@@ -13,7 +13,6 @@ container via @modal.enter (scale-to-zero friendly: scaledown_window=10).
 
 The first run builds the image (~10 min, cached afterwards).
 """
-from __future__ import annotations
 
 import os
 import shutil
@@ -23,17 +22,19 @@ import modal
 
 app = modal.App("reuse-server")
 
+# live job telemetry (Dict) + result audio (Volume), shared by web and GPU functions
+jobs = modal.Dict.from_name("reuse-jobs", create_if_missing=True)
+results = modal.Volume.from_name("reuse-results", create_if_missing=True)
+
 
 def _ensure_weights() -> None:
     """Weights are gitignored; fetch them from HF so a fresh clone works with
     any Modal account. No-op inside the container (the image ships them)."""
-    wd = Path("weights")
-    if not wd.is_dir():
-        wd = Path("/root/weights")
+    wd = Path("weights")  # container cwd is /root, where the image ships them
     if (wd / "model.safetensors").exists() and (wd / "config.json").exists():
         return
     from huggingface_hub import hf_hub_download
-    wd.mkdir(exist_ok=True)
+    wd.mkdir(parents=True, exist_ok=True)
     for f in ("model.safetensors", "config.json"):
         shutil.copy(hf_hub_download("nvidia/NVIDIA-NemotronLabs-RE-USE", f), wd / f)
 
@@ -65,9 +66,20 @@ image = (
 )
 
 
+def _auto_window(duration_s: float) -> tuple[float, float]:
+    """Best window for a file: the largest the GPU handles safely (30 s at
+    48 kHz on L40S), but never more than the file needs - so short clips run as
+    one exact pass and long files get maximal context per pass."""
+    w = min(max(6.0, float(duration_s)), 30.0)
+    return w, w / 2
+
+
 def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-                   silence_skip: bool) -> bytes:
-    """Compressed audio in, enhanced FLAC out (shared by the CLI and web paths)."""
+                   silence_skip: bool, report=None) -> bytes:
+    """Compressed audio in, enhanced FLAC out (shared by the CLI and web paths).
+
+    window <= 0 selects automatically. `report(stage, **info)` receives real
+    progress events (used by the web job telemetry)."""
     import tempfile
 
     import numpy as np
@@ -79,8 +91,12 @@ def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: 
     try:
         src = os.path.join(d, "input" + suffix)
         Path(src).write_bytes(audio)
+        if report:
+            report("decoding")
         raw = os.path.join(d, "in.raw")
         _, env, n = decode_to_raw(src, raw, sr, channels=1)
+        if window <= 0:
+            window, hop = _auto_window(n / sr)
         f = int(0.1 * sr)
         m = n // f
         if not len(env) and m:
@@ -88,8 +104,24 @@ def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: 
             env = np.sqrt((np.asarray(x[: m * f]).reshape(m, f) ** 2).mean(axis=1))
         windows = plan_windows(env, sr, n, window_s=window, hop_s=hop,
                                silence_dbfs=-55.0 if silence_skip else -200.0)
+        if report:
+            report("enhancing", windows_total=len(windows), windows_done=0,
+                   window=window, hop=hop, duration=round(n / sr, 1))
         out = np.empty(n, dtype=np.float32)
-        run_ola_engine(np.memmap(raw, dtype=np.float32, mode="r"), out, sr, windows, enh)
+        total = max(len(windows), 1)
+        step = max(1, total // 20)  # ~20 telemetry updates per job
+
+        def progress(frac):
+            done = int(round(frac * total))
+            if report and (done % step == 0 or done == total):
+                report("enhancing", windows_total=total, windows_done=done,
+                       window=window, hop=hop, duration=round(n / sr, 1),
+                       processed=round(frac * n / sr, 1))
+
+        run_ola_engine(np.memmap(raw, dtype=np.float32, mode="r"), out, sr, windows, enh,
+                       progress=progress)
+        if report:
+            report("encoding")
         raw_out = os.path.join(d, "out.raw")
         out.tofile(raw_out)
         dst = os.path.join(d, "out.flac")
@@ -100,7 +132,7 @@ def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: 
         shutil.rmtree(d, ignore_errors=True)
 
 
-@app.cls(image=image, gpu="L40S", timeout=1800)
+@app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results})
 class Enhance:
     """One enhancer per warm container; weights load once in @modal.enter."""
 
@@ -110,18 +142,40 @@ class Enhance:
         self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
 
     @modal.method()
-    def run(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-            silence_skip: bool) -> bytes:
+    def run_sync(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+                 silence_skip: bool = True) -> bytes:
+        """Blocking variant for the CLI entrypoint."""
         return _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip)
 
+    @modal.method()
+    def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+            silence_skip: bool = True) -> None:
+        import time
+        t0 = time.time()
+        base = {"gpu": "L40S"}
 
-@app.function(image=image, timeout=600)
+        def report(stage: str, **info):
+            jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **info}
+
+        report("queued")
+        try:
+            flac = _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip, report)
+            Path(f"/results/{job_id}.flac").write_bytes(flac)
+            results.commit()
+            report("done", size=len(flac))
+        except Exception as e:  # surface real errors to the UI
+            jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
+                            "message": f"{type(e).__name__}: {e}"[:300], **base}
+            raise
+
+
+@app.function(image=image, timeout=600, volumes={"/results": results})
 @modal.asgi_app()
 def web():
-    import time
+    import uuid
 
-    from fastapi import FastAPI, File, Form, UploadFile
-    from fastapi.responses import FileResponse, Response
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import FileResponse
 
     api = FastAPI(title="RE-USE")
 
@@ -130,14 +184,31 @@ def web():
         return FileResponse("/root/web/index.html")
 
     @api.post("/enhance")
-    async def enhance(file: UploadFile = File(...), sr: int = Form(48000),
-                      window: float = Form(30.0), hop: float = Form(22.5)):
-        data = await file.read()
-        suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
-        t0 = time.time()
-        flac = await Enhance().run.remote.aio(data, suffix, sr, window, hop, True)
-        return Response(flac, media_type="audio/flac",
-                        headers={"X-Elapsed": f"{time.time()-t0:.1f}", "X-Gpu": "L40S"})
+    async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
+                      hop: float = 0.0, filename: str = "input.wav"):
+        """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
+        data = await request.body()
+        suffix = Path(filename).suffix.lower() or ".wav"
+        job_id = uuid.uuid4().hex[:12]
+        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0}
+        Enhance().run.spawn(job_id, data, suffix, sr, window, hop, True)
+        return {"job": job_id, "gpu": "L40S"}
+
+    @api.get("/jobs/{job_id}")
+    def job(job_id: str):
+        return jobs.get(job_id) or {"stage": "unknown"}
+
+    @api.get("/jobs/{job_id}/result")
+    def result(job_id: str):
+        st = jobs.get(job_id) or {}
+        if st.get("stage") != "done":
+            raise HTTPException(409, "job not finished")
+        results.reload()
+        path = f"/results/{job_id}.flac"
+        if not Path(path).exists():
+            raise HTTPException(404, "result missing")
+        return FileResponse(path, media_type="audio/flac",
+                            filename=f"enhanced-{job_id}.flac")
 
     return api
 
@@ -217,7 +288,7 @@ def main(
     src = Path(input)
     data = src.read_bytes()
     fn = Enhance.with_options(gpu=gpu)() if gpu != "L40S" else Enhance()
-    flac = fn.run.remote(data, src.suffix.lower() or ".wav", sr, window, hop, silence_skip)
+    flac = fn.run_sync.remote(data, src.suffix.lower() or ".wav", sr, window, hop, silence_skip)
     with tempfile.TemporaryDirectory(prefix="reusemac_local_") as d:
         tmp = Path(d) / "enhanced.flac"
         tmp.write_bytes(flac)

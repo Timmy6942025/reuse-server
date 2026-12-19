@@ -346,6 +346,28 @@
     outline: 2px solid var(--amber); outline-offset: 1px;
     border-color: var(--amber);
   }
+  .auto-readout { display: flex; align-items: baseline; gap: 8px; padding: 7px 0 0; }
+  .auto-val { font-size: 13.5px; font-weight: 500; color: var(--text); }
+  .auto-sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+  .telemetry {
+    list-style: none; margin: 0; padding: 0; display: grid; gap: 2px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em; color: var(--faint);
+    max-height: 116px; overflow: auto; scrollbar-width: thin;
+  }
+  .telemetry li { display: flex; gap: 8px; line-height: 1.5; }
+  .telemetry li time { color: var(--faint); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+  .telemetry li b { color: var(--text-2); font-weight: 500; }
+  .receipt-grid {
+    display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 0 10px;
+    font-family: var(--mono); font-size: 10px; line-height: 1.8; letter-spacing: .02em;
+  }
+  .receipt-grid span { color: var(--faint); }
+  .receipt-grid b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spec-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 640px) { .spec-wrap { grid-template-columns: 1fr; } }
+  .spec-cell { display: grid; gap: 5px; min-width: 0; }
+  .spec-cap { font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+  .spec-cell canvas { width: 100%; height: 92px; display: block; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
   .gpu-list { list-style: none; margin: 0; padding: 3px 0 1px; display: grid; gap: 1px; }
   .gpu-list li {
     display: flex; justify-content: space-between; gap: 10px;
@@ -842,13 +864,12 @@
             <span class="hint" id="srHint">bandwidth extension to 20 kHz</span>
           </div>
           <div class="field">
-            <label for="preset">Window preset</label>
-            <select id="preset">
-              <option value="quality" selected>Quality · 24s</option>
-              <option value="balanced">Balanced · 12s</option>
-              <option value="fast">Fast · 6s</option>
-            </select>
-            <span class="hint">longer = closer to whole-file</span>
+            <label id="winLabel">Context window</label>
+            <div class="auto-readout" aria-labelledby="winLabel">
+              <span class="auto-val">Auto</span>
+              <span class="auto-sub" id="winAuto">best per file · up to 30 s</span>
+            </div>
+            <span class="hint">audio the model sees per pass</span>
           </div>
           <div class="field">
             <label id="computeLabel">Compute</label>
@@ -911,6 +932,7 @@
       <div class="progress" id="progress" role="status">
         <div class="meter"><i></i></div>
         <div class="row"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
+        <ol class="telemetry" id="telemetry" aria-live="polite"></ol>
       </div>
     </div>
   </aside>
@@ -957,6 +979,10 @@
           <span class="micro">Job receipt</span>
           <div class="receipt" id="receipt" aria-live="polite">no job yet · drop a file to begin</div>
         </div>
+        <button class="btn ghost" id="copyReceipt" aria-disabled="true" title="Copy receipt">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+          Copy
+        </button>
         <a class="btn ghost" id="download" aria-disabled="true" download>
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
           Download
@@ -1012,20 +1038,25 @@
 <div class="toast" id="toast" role="alert"></div>
 <audio id="audio" preload="metadata"></audio>
 
+<script type="module">
+  // third-party OSS FFT (fft.js, MIT) via jsDelivr; the app degrades gracefully without it
+  import FFT from 'https://cdn.jsdelivr.net/npm/fft.js@4.0.4/+esm';
+  window.FFT = FFT;
+  window.dispatchEvent(new Event('fft-ready'));
+</script>
 <script>
 (() => {
   const $ = (s) => document.querySelector(s);
   const drop = $('#drop'), fileInput = $('#file'), slot = $('#fileslot');
   const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
-  const runBtn = $('#run'), srSel = $('#sr'), presetSel = $('#preset'), gpuSel = $('#gpu');
+  const runBtn = $('#run'), srSel = $('#sr'), gpuSel = $('#gpu');
   const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
   const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
   const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
   const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
   const toastEl = $('#toast'), audio = $('#audio'), progress = $('#progress');
-  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta');
-  const apiState = $('#apiState'), sbGpu = $('#sbGpu'), sbSr = $('#sbSr');
-  const PRESETS = { quality: 24, balanced: 12, fast: 6 };
+  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta'), telemetry = $('#telemetry');
+  const apiState = $('#apiState'), sbGpu = $('#sbGpu'), sbSr = $('#sbSr'), copyReceipt = $('#copyReceipt');
   const RATE_HINT = {
     48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
@@ -1231,15 +1262,17 @@
       const on = g === gpu ? ' class="on"' : '';
       return `<li${on}><span>${g}</span><span>${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</span></li>`;
     }).join('');
-    $('#estimate').innerHTML = 'billed per GPU second, only while running';
+    const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
+    const cost = (est / 3600) * GPU_PRICE[gpu];
+    $('#estimate').innerHTML = `≈ <b>${short(est)}</b> · <b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> on <b>${gpu}</b><br>billed per GPU second, only while running`;
     $('#srHint').textContent = RATE_HINT[rate];
     sbGpu.textContent = gpu;
     sbSr.textContent = `${rate / 1000} kHz`;
     $('#chainSr').textContent = `${rate / 1000} kHz`;
-    $('#chainWin').textContent = `${winIn.value || PRESETS[presetSel.value]} / ${hopIn.value || PRESETS[presetSel.value] / 2} s`;
+    $('#chainWin').textContent = `${winIn.value || 'auto'} / ${hopIn.value || 'auto'} s`;
     $('#chainFmt').textContent = outfmtSel.value.toUpperCase();
   }
-  [srSel, presetSel, gpuSel, outfmtSel, winIn, hopIn].forEach((el) => el.addEventListener('change', updateEstimate));
+  [srSel, outfmtSel, winIn, hopIn].forEach((el) => el.addEventListener('change', updateEstimate));
 
   /* ---------- run ---------- */
   function setBusy(on) {
@@ -1252,53 +1285,109 @@
     if (on) {
       started = Date.now();
       elapsedEl.textContent = '0:00';
+      telemetry.innerHTML = '';
       tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
     } else clearInterval(tick);
   }
 
+  function logLine(html) {
+    const li = document.createElement('li');
+    const t = new Date().toLocaleTimeString([], { hour12: false });
+    li.innerHTML = `<time>${t}</time><span>${html}</span>`;
+    telemetry.appendChild(li);
+    telemetry.scrollTop = telemetry.scrollHeight;
+    while (telemetry.children.length > 60) telemetry.firstChild.remove();
+  }
+
+  let lastKey = '';
+  function applyJob(job) {
+    if (!job) return;
+    const key = `${job.stage}|${job.windows_done ?? ''}|${job.window ?? ''}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    if (job.window) {
+      $('#chainWin').textContent = `${job.window} / ${job.hop} s`;
+      $('#winAuto').textContent = `chose ${job.window} s / ${job.hop} s hop`;
+    }
+    if (job.stage === 'submitted' || job.stage === 'queued') logLine('job queued');
+    else if (job.stage === 'decoding') logLine('decoding audio');
+    else if (job.stage === 'enhancing') {
+      const proc = job.processed ?? (job.duration ? (job.windows_done / job.windows_total) * job.duration : 0);
+      const rtf = proc > 0 ? (job.elapsed / proc).toFixed(2) : '–';
+      logLine(`window <b>${job.windows_done}/${job.windows_total}</b> · ${proc.toFixed(1)} s audio · gpu <b>${job.elapsed.toFixed(1)} s</b> · rtf <b>${rtf}</b>`);
+    }
+    else if (job.stage === 'encoding') logLine('encoding result');
+    else if (job.stage === 'done') logLine(`done · <b>${job.elapsed.toFixed(1)} s</b> gpu · ${fmtBytes(job.size || 0)}`);
+    else if (job.stage === 'error') logLine(`<b>error</b> · ${job.message || 'unknown'}`);
+    stageEl.textContent = job.stage;
+  }
+
+  let receiptText = '';
   runBtn.addEventListener('click', async () => {
     if (!file) { fileInput.click(); return; }
     const endpoint = endpointIn.value.trim() || '/enhance';
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('sr', srSel.value);
-    fd.append('window', winIn.value || String(PRESETS[presetSel.value]));
-    fd.append('hop', hopIn.value || String(PRESETS[presetSel.value] / 2));
-    fd.append('gpu', gpuSel.value);
-    fd.append('fmt', outfmtSel.value);
+    const apiBase = endpoint.replace(/\/enhance$/, '');
+    const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: file.name });
     setBusy(true);
-    stageEl.textContent = 'uploading…';
-    const stageTimer = setTimeout(() => { if (busy) stageEl.textContent = 'enhancing on GPU…'; }, 2500);
+    lastKey = '';
     try {
-      const res = await fetch(endpoint, { method: 'POST', body: fd });
+      const res = await fetch(`${endpoint}?${qs}`, { method: 'POST', body: file });
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-      const blob = await res.blob();
+      const { job } = await res.json();
+      let state = {};
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 400));
+        const jr = await fetch(`${apiBase}/jobs/${job}`);
+        if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
+        state = await jr.json();
+        applyJob(state);
+        if (state.stage === 'done' || state.stage === 'error' || state.stage === 'unknown') break;
+      }
+      if (state.stage === 'error') throw new Error(state.message || 'job failed on the server');
+      if (state.stage !== 'done') throw new Error('job ended unexpectedly');
+      const rr = await fetch(`${apiBase}/jobs/${job}/result`);
+      if (!rr.ok) throw new Error((await rr.text()) || `result HTTP ${rr.status}`);
+      const blob = await rr.blob();
       if (outURL) URL.revokeObjectURL(outURL);
       outURL = URL.createObjectURL(blob);
-      const ext = outfmtSel.value === 'wav' ? 'wav' : 'flac';
       const base = file.name.replace(/\.[^.]+$/, '');
       download.href = outURL;
-      download.download = `${base}.enhanced.${ext}`;
+      download.download = `${base}.enhanced.flac`;
       download.setAttribute('aria-disabled', 'false');
-      const elapsed = Number(res.headers.get('X-Elapsed') || (Date.now() - started) / 1000);
-      const gpuUsed = res.headers.get('X-Gpu') || gpuSel.value;
-      receipt.innerHTML = `job <b>${base.slice(0, 22)}</b> · ${new Date().toLocaleTimeString()}<br>` +
-        `processed <b>${elapsed.toFixed(1)} s</b> · gpu <b>${gpuUsed}</b> · sr <b>${(Number(srSel.value) / 1000).toFixed(0)} kHz</b><br>` +
-        `approx cost <b>$${(elapsed / 3600 * (GPU_PRICE[gpuUsed] || 1.99)).toFixed(3)}</b> · ${fmtBytes(blob.size)} out`;
+      const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
+      const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
+      const rows = [
+        ['job', job], ['gpu', state.gpu || 'L40S'], ['rate', `${srSel.value / 1000} kHz`],
+        ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
+        ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
+        ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
+      ];
+      receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${k}</span><b>${v}</b>`).join('')}</div>`;
+      receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
+      copyReceipt.setAttribute('aria-disabled', 'false');
       const info = await decode(outURL);
-      if (info) { outPeaks = info.peaks; outInfo = { rate: info.rate, ch: 1 }; }
+      if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: 1 }; }
       tabOut.disabled = false;
       active = 'out';
       renderMonitor();
       syncClock();
+      renderSpecs();
     } catch (err) {
       apiState.classList.add('err');
       setTimeout(() => apiState.classList.remove('err'), 4000);
-      toast(err.message || 'Is the server running? Try `modal serve modal_app.py`.');
+      toast(err.message || 'Is the server deployed? Try `modal serve modal_app.py`.');
     } finally {
-      clearTimeout(stageTimer);
       setBusy(false);
     }
+  });
+
+  copyReceipt.addEventListener('click', async () => {
+    if (!receiptText) return;
+    try {
+      await navigator.clipboard.writeText(receiptText);
+      copyReceipt.lastChild.textContent = ' Copied';
+      setTimeout(() => { copyReceipt.lastChild.textContent = ' Copy'; }, 1600);
+    } catch { toast('Clipboard not available.'); }
   });
 
   /* ---------- keyboard ---------- */
@@ -1308,6 +1397,60 @@
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
     if (e.key.toLowerCase() === 'a' && outURL) switchTab(active === 'in' ? 'out' : 'in');
   });
+
+  /* ---------- spectrogram (fft.js) ---------- */
+  function drawSpec(canvas, samples, fftCtor) {
+    if (!canvas || !samples || !fftCtor) return;
+    const n = 512, hop = Math.floor(samples.length / 240) || 1;
+    const fft = new fftCtor(n);
+    const win = new Float32Array(n);
+    for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / n);
+    const frames = Math.max(1, Math.floor((samples.length - n) / hop));
+    const bins = n / 4;                       // show up to ~Nyquist/2 detail
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 400, h = canvas.clientHeight || 92;
+    canvas.width = frames * dpr; canvas.height = bins * dpr;
+    canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+    const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(frames, bins);
+    const input = fft.toComplexArray ? new Array(n * 2) : new Float32Array(n * 2);
+    for (let t = 0; t < frames; t++) {
+      for (let i = 0; i < n; i++) input[i] = samples[t * hop + i] * win[i];
+      const out = fft.createComplexArray();
+      fft.realTransform(out, input);
+      for (let bin = 0; bin < bins; bin++) {
+        const re = out[2 * bin], im = out[2 * bin + 1];
+        const mag = Math.sqrt(re * re + im * im);
+        const db = Math.max(0, Math.min(1, (20 * Math.log10(mag + 1e-9) + 60) / 60));
+        const o = ((bins - 1 - bin) * frames + t) * 4;
+        img.data[o] = 30 + db * 202;
+        img.data[o + 1] = 24 + db * 139;
+        img.data[o + 2] = 16 + db * 45;
+        img.data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  async function renderSpecs() {
+    const FFT = window.FFT;
+    if (!FFT) return;
+    const wrap = $('#specWrap');
+    wrap.hidden = false;
+    const [bi, bo] = await Promise.all([decodeSamples(inURL), decodeSamples(outURL)]);
+    drawSpec($('#specIn'), bi, FFT);
+    drawSpec($('#specOut'), bo, FFT);
+  }
+  async function decodeSamples(url) {
+    if (!url) return null;
+    try {
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const buf = await (await fetch(url)).arrayBuffer();
+      const data = await ac.decodeAudioData(buf);
+      ac.close();
+      return data.getChannelData(0);
+    } catch { return null; }
+  }
 
   /* ---------- theme ---------- */
   const themeBtn = $('#theme');
@@ -1327,6 +1470,14 @@
     void window.getComputedStyle(document.body).opacity;
     requestAnimationFrame(() => css.remove());
   });
+
+  /* ---------- dev harness (?demo=/media/x.wav&autorun=1) ---------- */
+  const qDemo = new URLSearchParams(location.search).get('demo');
+  if (qDemo) {
+    fetch(qDemo).then((r) => r.blob()).then((b) => pick(new File([b], qDemo.split('/').pop()))).then(() => {
+      if (new URLSearchParams(location.search).get('autorun')) runBtn.click();
+    }).catch(() => {});
+  }
 
   /* ---------- init ---------- */
   drawWave(wave, null, WAVE_IN, true);
