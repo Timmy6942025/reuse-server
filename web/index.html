@@ -59,7 +59,7 @@
   .brand { display: flex; align-items: baseline; gap: 10px; }
   .brand b { font-family: var(--mono); font-weight: 600; font-size: 17px; letter-spacing: .14em; text-transform: uppercase; }
   .brand b i { font-style: normal; color: var(--amber); }
-  .chrome-right { display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 11px; }
+  .chrome-right { display: flex; align-items: center; gap: 18px; font-family: var(--mono); font-size: 11.5px; }
   .chrome-right a { color: var(--muted); text-decoration: none; transition: color .15s var(--ease); }
   .chrome-right a:hover { color: var(--ivory); }
   .api {
@@ -91,10 +91,15 @@
     box-shadow: 0 1px 0 rgb(255 255 255 / .02) inset, 0 30px 60px -44px rgb(0 0 0 / .65);
   }
   .panel-h {
+    position: relative;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 11px 20px;
     border-bottom: 1px solid var(--line-soft);
     background: rgb(255 255 255 / .014);
+  }
+  .panel-h::after {
+    content: ""; position: absolute; inset-inline: 0; bottom: -1px; height: 1px;
+    background: linear-gradient(90deg, rgb(232 163 61 / .4), transparent 45%);
   }
   .panel-h h2 {
     margin: 0; font-family: var(--mono); font-weight: 500; font-size: 10.5px;
@@ -103,6 +108,9 @@
   .panel-h .meta { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
   .panel-b { padding: 20px; display: grid; gap: 20px; flex: 1; }
   .monitor .panel-b { display: flex; flex-direction: column; }
+  .session .panel-b { display: flex; flex-direction: column; }
+  .session .run-row { margin-top: auto; }
+  .monitor .transport { margin-top: auto; }
 
   /* ---------- drop / file ---------- */
   .drop {
@@ -115,7 +123,7 @@
   .drop:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
   .drop.drag { border-color: var(--amber); background: rgb(232 163 61 / .05); }
   .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-  .drop .lead { margin: 0; font-size: 15px; color: var(--ivory); }
+  .drop .lead { margin: 0; font-size: 16px; color: var(--ivory); }
   .drop .lead b { font-weight: 500; color: var(--amber-soft); }
   .drop .sub { margin: 0; font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; color: var(--muted); }
   .drop svg { color: var(--amber); opacity: .9; }
@@ -140,12 +148,12 @@
   @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
   .field { display: grid; gap: 6px; min-width: 0; }
   .field label {
-    font-family: var(--mono); font-size: 9.5px; letter-spacing: .16em;
-    text-transform: uppercase; color: var(--muted);
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: .14em;
+    text-transform: uppercase; color: #9a917f;
   }
   .field select, .field input {
     appearance: none; width: 100%; min-height: 36px;
-    font-family: var(--sans); font-size: 13px; color: var(--ivory);
+    font-family: var(--sans); font-size: 13.5px; color: var(--ivory);
     background-color: var(--ink-2);
     border: 1px solid var(--line); border-radius: var(--r-control); padding: 7px 30px 7px 10px;
     transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
@@ -226,18 +234,23 @@
   .scope {
     position: relative; border: 1px solid var(--line-soft); border-radius: var(--r-card);
     background:
+      repeating-linear-gradient(0deg, transparent 0 47px, rgb(255 255 255 / .028) 47px 48px),
       linear-gradient(var(--line-soft) 1px, transparent 1px) 0 50% / 100% 100% no-repeat,
       var(--ink-2);
     min-height: 240px; flex: 1; display: grid; place-items: center; overflow: hidden;
   }
+  .scope::before {
+    content: ""; position: absolute; inset: 12px; border: 1px solid rgb(255 255 255 / .045);
+    border-radius: 6px; pointer-events: none;
+  }
   .scope canvas { width: 100%; height: 100%; display: block; }
   .scope .empty {
     position: absolute; inset: 0; display: grid; place-items: center; gap: 6px;
-    color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
+    color: #8a8172; font-family: var(--mono); font-size: 11px; letter-spacing: .18em; text-transform: uppercase;
     transition: opacity .2s var(--ease);
   }
   .scope.has .empty { opacity: 0; pointer-events: none; }
-  .scope .empty svg { opacity: .5; }
+  .scope .empty svg { opacity: .8; color: var(--amber); width: 34px; height: 34px; }
 
   .transport { display: flex; align-items: center; gap: 16px; padding-block: 2px; }
   .play {
@@ -315,7 +328,7 @@
 
 <main class="workspace">
   <!-- ============ session desk ============ -->
-  <section class="panel" aria-label="Session">
+  <section class="panel session" aria-label="Session">
     <div class="panel-h"><h2>Session</h2><span class="meta" id="sessionMeta">no file</span></div>
     <div class="panel-b">
 
@@ -425,8 +438,8 @@
       <div class="scope" id="scope">
         <canvas id="wave" height="296"></canvas>
         <div class="empty" id="scopeEmpty">
-          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/></svg>
-          <span>no signal</span>
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/></svg>
+          <span>drop audio to begin</span>
         </div>
       </div>
 
