@@ -3,595 +3,675 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RE·USE — speech restoration</title>
+<title>RE·USE server</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
     --ink: #0f0e0b;
-    --ink-2: #161410;
-    --panel: #1b1813;
-    --panel-2: #211d17;
-    --line: #2e2a22;
-    --line-soft: #26221b;
+    --ink-2: #14120e;
+    --panel: #17140f;
+    --panel-2: #1c1813;
+    --raise: #221d16;
+    --line: #2b261e;
+    --line-soft: #221e17;
     --ivory: #f1ebdd;
-    --ivory-dim: #b7ae9c;
-    --muted: #7e7669;
+    --ivory-dim: #b8ae9c;
+    --muted: #7d7568;
     --amber: #e8a33d;
     --amber-soft: #f3c37a;
     --sage: #8a9a7f;
     --danger: #d96c5f;
-    --radius: 14px;
-    --radius-sm: 9px;
-    --shadow: 0 24px 60px -24px rgb(0 0 0 / .7), 0 2px 0 0 rgb(255 255 255 / .03) inset;
     --ease: cubic-bezier(.2, 0, 0, 1);
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+    --sans: "IBM Plex Sans", -apple-system, "Helvetica Neue", sans-serif;
+    --serif: "Instrument Serif", Georgia, serif;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; }
+  html, body { margin: 0; height: 100%; }
   body {
     min-height: 100dvh;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
     background:
-      radial-gradient(1200px 700px at 85% -10%, rgb(232 163 61 / .07), transparent 60%),
-      radial-gradient(900px 600px at -10% 30%, rgb(138 154 127 / .05), transparent 55%),
+      radial-gradient(1100px 600px at 80% -10%, rgb(232 163 61 / .05), transparent 60%),
       var(--ink);
     color: var(--ivory);
-    font-family: "IBM Plex Sans", sans-serif;
+    font-family: var(--sans);
     font-weight: 300;
-    line-height: 1.55;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
   }
-  .grain {
-    position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: .5; mix-blend-mode: overlay;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.18'/%3E%3C/svg%3E");
-  }
-  .wrap { position: relative; z-index: 1; max-width: 1080px; margin: 0 auto; padding: 0 clamp(20px, 4vw, 48px); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  a { color: inherit; }
+  button { font: inherit; }
 
-  /* ------ masthead ------ */
-  header {
-    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
-    padding-block: 28px 20px;
+  /* ---------- chrome ---------- */
+  .chrome {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px clamp(16px, 3vw, 28px);
+    border-bottom: 1px solid var(--line-soft);
   }
-  .wordmark { display: flex; align-items: baseline; gap: 12px; text-decoration: none; color: inherit; }
-  .wordmark b {
-    font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; letter-spacing: .02em;
-  }
-  .wordmark b i { color: var(--amber); font-style: normal; }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand b { font-family: var(--serif); font-weight: 400; font-size: 22px; letter-spacing: .03em; }
+  .brand b i { font-style: normal; color: var(--amber); }
   .tag {
-    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .18em;
-    text-transform: uppercase; color: var(--muted);
-    border: 1px solid var(--line); border-radius: 99px; padding: 3px 9px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .18em; text-transform: uppercase;
+    color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px;
   }
-  header nav { display: flex; gap: 20px; font-size: 13px; }
-  header nav a {
-    color: var(--ivory-dim); text-decoration: none; position: relative;
-    transition: color .15s var(--ease);
+  .chrome-right { display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 11px; }
+  .chrome-right a { color: var(--muted); text-decoration: none; transition: color .15s var(--ease); }
+  .chrome-right a:hover { color: var(--ivory); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    color: var(--ivory-dim); border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px;
+    font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
   }
-  header nav a::after {
-    content: ""; position: absolute; inset-inline: 0; bottom: -4px; height: 1px;
-    background: var(--amber); transform: scaleX(0); transform-origin: left;
-    transition: transform .25s var(--ease);
-  }
-  header nav a:hover { color: var(--ivory); }
-  header nav a:hover::after { transform: scaleX(1); }
+  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 99px; background: var(--sage); }
+  .pill.busy::before { background: var(--amber); animation: pulse 1.4s ease-in-out infinite; }
+  .pill.err::before { background: var(--danger); }
 
-  /* ------ hero ------ */
-  .hero { padding-block: clamp(28px, 6vw, 64px) clamp(24px, 4vw, 44px); max-width: 720px; }
-  .hero .kicker {
-    font-family: "IBM Plex Mono", monospace; font-size: 11px; letter-spacing: .22em;
-    text-transform: uppercase; color: var(--amber); margin: 0 0 14px;
-    display: flex; align-items: center; gap: 10px;
+  /* ---------- workspace ---------- */
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(340px, 460px) minmax(0, 1fr);
+    gap: clamp(12px, 2vw, 20px);
+    padding: clamp(12px, 2vw, 20px) clamp(16px, 3vw, 28px);
+    align-items: start;
+    max-width: 1400px; width: 100%; margin: 0 auto;
   }
-  .hero .kicker::before { content: ""; width: 22px; height: 1px; background: var(--amber); }
-  h1 {
-    font-family: "Instrument Serif", serif; font-weight: 400;
-    font-size: clamp(40px, 7vw, 68px); line-height: 1.04; letter-spacing: -.01em;
-    margin: 0 0 18px;
-  }
-  h1 em { font-style: italic; color: var(--amber-soft); }
-  .hero p { margin: 0; color: var(--ivory-dim); font-size: 16px; max-width: 56ch; }
-  .hero p b { color: var(--ivory); font-weight: 500; }
+  @media (max-width: 880px) { .workspace { grid-template-columns: 1fr; } }
 
-  /* ------ console card ------ */
-  .console {
-    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  .panel {
+    background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow);
+    border-radius: 12px;
     overflow: hidden;
-    animation: rise .6s var(--ease) both;
+    min-width: 0;
   }
-  .console-bar {
+  .panel-h {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 13px 20px;
-    border-block-end: 1px solid var(--line-soft);
-    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .16em;
-    text-transform: uppercase; color: var(--muted);
-    background: rgb(255 255 255 / .012);
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line-soft);
+    background: rgb(255 255 255 / .014);
   }
-  .console-bar .dot { display: inline-flex; align-items: center; gap: 7px; }
-  .console-bar .dot::before {
-    content: ""; width: 6px; height: 6px; border-radius: 99px; background: var(--sage);
-    box-shadow: 0 0 0 3px rgb(138 154 127 / .15);
+  .panel-h h2 {
+    margin: 0; font-family: var(--mono); font-weight: 500; font-size: 10px;
+    letter-spacing: .2em; text-transform: uppercase; color: var(--muted);
   }
-  body.busy .console-bar .dot::before { background: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .18); animation: pulse 1.4s ease-in-out infinite; }
-  .console-body { padding: clamp(18px, 3vw, 28px); display: grid; gap: 20px; }
+  .panel-h .meta { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
+  .panel-b { padding: 16px; display: grid; gap: 16px; }
 
-  /* dropzone */
+  /* ---------- drop / file ---------- */
   .drop {
-    position: relative; border: 1px dashed var(--line);
-    border-radius: var(--radius-sm);
-    padding: clamp(26px, 5vw, 44px) 24px;
-    text-align: center; cursor: pointer;
-    background: radial-gradient(600px 200px at 50% 0%, rgb(232 163 61 / .04), transparent 70%);
-    transition: border-color .2s var(--ease), background-color .2s var(--ease), transform .2s var(--ease);
+    position: relative; display: grid; place-items: center; gap: 6px;
+    border: 1px dashed var(--line); border-radius: 9px;
+    padding: 30px 16px; text-align: center; cursor: pointer;
+    transition: border-color .2s var(--ease), background-color .2s var(--ease);
   }
-  .drop:hover, .drop:focus-visible { border-color: #4a4234; }
-  .drop:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
-  .drop.drag { border-color: var(--amber); background-color: rgb(232 163 61 / .05); transform: scale(.995); }
-  .drop .glyph {
-    width: 44px; height: 44px; margin: 0 auto 14px; border-radius: 50%;
-    display: grid; place-items: center;
-    border: 1px solid var(--line); color: var(--amber);
-    background: rgb(232 163 61 / .06);
-  }
-  .drop .glyph svg { width: 20px; height: 20px; }
-  .drop .lead { font-size: 15px; color: var(--ivory); margin: 0 0 4px; }
-  .drop .lead b { font-weight: 500; border-bottom: 1px solid rgb(232 163 61 / .5); }
-  .drop .sub { font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--muted); margin: 0; letter-spacing: .06em; }
-  input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop:hover, .drop:focus-within { border-color: #453d2f; }
+  .drop:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .drop.drag { border-color: var(--amber); background: rgb(232 163 61 / .05); }
+  .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop .lead { margin: 0; font-size: 14px; color: var(--ivory); }
+  .drop .lead b { font-weight: 500; color: var(--amber-soft); }
+  .drop .sub { margin: 0; font-family: var(--mono); font-size: 10px; letter-spacing: .08em; color: var(--muted); }
+  .drop svg { color: var(--amber); opacity: .9; }
 
-  /* file chip */
-  .filechip {
-    display: none; align-items: center; gap: 14px;
-    border: 1px solid var(--line); border-radius: var(--radius-sm);
-    padding: 12px 14px; background: rgb(0 0 0 / .18);
-  }
-  .filechip.show { display: flex; animation: rise .35s var(--ease) both; }
-  .filechip .wave { flex: 0 0 92px; height: 30px; color: var(--amber); }
-  .filechip .meta { min-width: 0; flex: 1; }
-  .filechip .name { font-size: 14px; color: var(--ivory); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .filechip .specs { font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .04em; }
-  .filechip button {
-    all: unset; cursor: pointer; color: var(--muted); padding: 6px; border-radius: 6px; line-height: 0;
+  .fileslot { display: none; gap: 12px; align-items: center; }
+  .fileslot.show { display: flex; animation: rise .3s var(--ease) both; }
+  .fileslot canvas { flex: 0 0 96px; width: 96px; height: 34px; color: var(--amber); }
+  .fileslot .meta { flex: 1; min-width: 0; }
+  .fileslot .name { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fileslot .specs { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .04em; }
+  .icon-btn {
+    all: unset; display: grid; place-items: center; width: 30px; height: 30px;
+    border-radius: 7px; color: var(--muted); cursor: pointer;
     transition: color .15s var(--ease), background-color .15s var(--ease);
   }
-  .filechip button:hover { color: var(--ivory); background: var(--line-soft); }
-  .filechip button:focus-visible { outline: 2px solid var(--amber); }
+  .icon-btn:hover { color: var(--ivory); background: var(--raise); }
+  .icon-btn:focus-visible { outline: 2px solid var(--amber); }
 
-  /* settings */
-  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
-  .field { display: grid; gap: 6px; }
+  /* ---------- fields ---------- */
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
+  .field { display: grid; gap: 5px; min-width: 0; }
   .field label {
-    font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .16em;
     text-transform: uppercase; color: var(--muted);
   }
   .field select, .field input {
-    appearance: none; width: 100%;
-    font: inherit; font-size: 13.5px; color: var(--ivory);
-    background: var(--ink-2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%237e7669' stroke-width='1.4'/%3E%3C/svg%3E") no-repeat right 12px center;
-    border: 1px solid var(--line); border-radius: 8px; padding: 9px 34px 9px 12px;
+    appearance: none; width: 100%; min-height: 36px;
+    font-family: var(--sans); font-size: 13px; color: var(--ivory);
+    background-color: var(--ink-2);
+    border: 1px solid var(--line); border-radius: 7px; padding: 7px 30px 7px 10px;
     transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
   }
-  .field input { background-image: none; padding-inline-end: 12px; }
-  .field select:hover, .field input:hover { border-color: #3d372c; }
-  .field select:focus-visible, .field input:focus-visible { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .15); }
-  .field .hint { font-size: 10.5px; color: var(--muted); font-family: "IBM Plex Mono", monospace; }
+  .field input { padding-inline-end: 10px; font-family: var(--mono); font-size: 12px; }
+  .field select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' fill='none'%3E%3Cpath d='M1 1l3.5 3.5L8 1' stroke='%237d7568' stroke-width='1.3'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 10px center;
+  }
+  .field select:hover, .field input:hover { border-color: #3a3328; }
+  .field select:focus-visible, .field input:focus-visible { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .14); }
+  .field .hint { font-family: var(--mono); font-size: 9.5px; color: var(--muted); letter-spacing: .03em; }
 
-  details.advanced summary {
-    cursor: pointer; list-style: none; font-family: "IBM Plex Mono", monospace;
-    font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted);
-    display: inline-flex; align-items: center; gap: 8px; user-select: none;
+  details.adv summary {
+    list-style: none; cursor: pointer; user-select: none;
+    display: inline-flex; align-items: center; gap: 7px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--muted);
     transition: color .15s var(--ease);
   }
-  details.advanced summary::-webkit-details-marker { display: none; }
-  details.advanced summary::before { content: "+"; color: var(--amber); font-size: 13px; width: 10px; }
-  details.advanced[open] summary::before { content: "−"; }
-  details.advanced summary:hover { color: var(--ivory-dim); }
-  details.advanced .settings { margin-top: 12px; }
+  details.adv summary::-webkit-details-marker { display: none; }
+  details.adv summary::before { content: "+"; color: var(--amber); font-size: 12px; width: 8px; }
+  details.adv[open] summary::before { content: "−"; }
+  details.adv summary:hover { color: var(--ivory-dim); }
+  details.adv .fields { margin-top: 10px; }
 
-  /* action row */
-  .actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  /* ---------- run ---------- */
+  .run-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .btn {
-    all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 10px;
-    font-family: "IBM Plex Sans", sans-serif; font-weight: 500; font-size: 14.5px; letter-spacing: .02em;
-    color: #1a1408;
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+    min-height: 42px; padding: 0 22px; border-radius: 8px;
+    font-weight: 500; font-size: 13.5px; letter-spacing: .02em; color: #1a1408;
     background: linear-gradient(180deg, var(--amber-soft), var(--amber));
-    border-radius: 10px; padding: 13px 26px;
-    box-shadow: 0 1px 0 rgb(255 255 255 / .25) inset, 0 10px 30px -12px rgb(232 163 61 / .45);
-    transition: transform .12s var(--ease), filter .2s var(--ease), box-shadow .2s var(--ease);
-    min-height: 46px;
+    box-shadow: 0 1px 0 rgb(255 255 255 / .25) inset, 0 8px 24px -10px rgb(232 163 61 / .5);
+    transition: transform .12s var(--ease), filter .2s var(--ease);
   }
   .btn:hover { filter: brightness(1.06); }
   .btn:active { transform: scale(.96); }
   .btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
-  .btn:disabled { cursor: default; filter: saturate(.3) brightness(.8); transform: none; }
-  .btn svg { width: 15px; height: 15px; }
-  .estimate {
-    font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--muted);
-    letter-spacing: .04em; line-height: 1.7;
+  .btn:disabled { cursor: default; filter: saturate(.25) brightness(.75); transform: none; box-shadow: none; }
+  .btn.ghost {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+    min-height: 38px; padding: 0 14px; border-radius: 7px;
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--ivory-dim); border: 1px solid var(--line);
+    transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
   }
+  .btn.ghost:hover { color: var(--ivory); border-color: #453d2f; background: var(--raise); }
+  .btn.ghost:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .btn.ghost[aria-disabled=true] { opacity: .4; pointer-events: none; }
+  .estimate { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.7; letter-spacing: .03em; }
   .estimate b { color: var(--ivory-dim); font-weight: 500; }
 
-  /* progress */
-  .progress { display: none; gap: 10px; }
-  body.busy .progress { display: grid; animation: rise .3s var(--ease) both; }
-  .meter { height: 6px; border-radius: 99px; background: var(--ink-2); overflow: hidden; border: 1px solid var(--line-soft); }
+  .progress { display: none; gap: 8px; }
+  .progress.show { display: grid; animation: rise .25s var(--ease) both; }
+  .meter { height: 5px; border-radius: 99px; background: var(--ink-2); border: 1px solid var(--line-soft); overflow: hidden; }
   .meter i {
-    display: block; height: 100%; width: 30%;
+    display: block; height: 100%; width: 40%;
     background: linear-gradient(90deg, transparent, var(--amber), transparent);
-    background-size: 200% 100%;
-    animation: shimmer 1.6s linear infinite;
+    background-size: 200% 100%; animation: shimmer 1.5s linear infinite;
   }
-  .progress .stage {
-    display: flex; justify-content: space-between; gap: 12px;
-    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .08em;
-  }
-  .progress .stage b { color: var(--amber); font-weight: 500; }
+  .progress .row { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--muted); }
+  .progress .row b { color: var(--amber); font-weight: 500; }
 
-  /* results */
-  .results { display: none; gap: 18px; }
-  .results.show { display: grid; animation: rise .45s var(--ease) both; }
-  .results .rule { height: 1px; background: linear-gradient(90deg, var(--line), transparent); }
-  .ab { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 640px) { .ab { grid-template-columns: 1fr; } }
-  .player {
-    border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 14px;
-    background: rgb(0 0 0 / .18); display: grid; gap: 10px;
+  /* ---------- monitor ---------- */
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button {
+    all: unset; cursor: pointer; padding: 5px 12px; font-family: var(--mono);
+    font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted);
+    transition: background-color .15s var(--ease), color .15s var(--ease);
   }
-  .player header {
-    display: flex; justify-content: space-between; align-items: center; padding: 0; gap: 10px;
-    font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em;
-    text-transform: uppercase; color: var(--muted);
+  .seg button + button { border-inline-start: 1px solid var(--line); }
+  .seg button.on { background: var(--raise); color: var(--amber); }
+  .seg button:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
+  .seg button:disabled { opacity: .35; cursor: default; }
+
+  .scope {
+    position: relative; border: 1px solid var(--line-soft); border-radius: 9px;
+    background:
+      linear-gradient(var(--line-soft) 1px, transparent 1px) 0 50% / 100% 100% no-repeat,
+      repeating-linear-gradient(90deg, transparent 0 59px, rgb(255 255 255 / .025) 59px 60px),
+      var(--ink-2);
+    min-height: 148px; display: grid; place-items: center; overflow: hidden;
   }
-  .player header b { color: var(--ivory-dim); font-weight: 500; }
-  .player.enhanced { border-color: #3a3223; background: linear-gradient(180deg, rgb(232 163 61 / .05), rgb(0 0 0 / .18)); }
-  .player.enhanced header b { color: var(--amber); }
-  .player canvas { width: 100%; height: 46px; display: block; }
-  .player audio { width: 100%; height: 32px; filter: invert(.92) hue-rotate(180deg) saturate(.6); }
-  .player .stats { display: flex; gap: 14px; font-family: "IBM Plex Mono", monospace; font-size: 10px; color: var(--muted); letter-spacing: .05em; }
-  .player .stats b { color: var(--ivory-dim); font-weight: 500; }
-  .cta-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-  .btn-ghost {
-    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 9px;
-    font-family: "IBM Plex Mono", monospace; font-size: 11px; letter-spacing: .1em; text-transform: uppercase;
-    color: var(--ivory-dim); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px;
-    transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
-    min-height: 40px;
+  .scope canvas { width: 100%; height: 148px; display: block; }
+  .scope .empty {
+    position: absolute; inset: 0; display: grid; place-items: center; gap: 6px;
+    color: var(--muted); font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
+    transition: opacity .2s var(--ease);
   }
-  .btn-ghost:hover { color: var(--ivory); border-color: #4a4234; background: var(--line-soft); }
-  .btn-ghost:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-  .receipt { font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .05em; line-height: 1.8; }
+  .scope.has .empty { opacity: 0; pointer-events: none; }
+  .scope .empty svg { opacity: .5; }
+
+  .transport { display: flex; align-items: center; gap: 14px; }
+  .play {
+    all: unset; cursor: pointer; display: grid; place-items: center; width: 42px; height: 42px;
+    border-radius: 99px; color: var(--ink); background: var(--ivory);
+    transition: transform .12s var(--ease), background-color .15s var(--ease);
+  }
+  .play:hover { background: #fff; }
+  .play:active { transform: scale(.96); }
+  .play:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .play svg { width: 14px; height: 14px; }
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--ivory-dim); letter-spacing: .04em; font-variant-numeric: tabular-nums; }
+  .scrub { flex: 1; accent-color: var(--amber); min-width: 60px; }
+  .stats { display: flex; gap: 18px; flex-wrap: wrap; font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
+  .stats b { color: var(--ivory-dim); font-weight: 500; }
+
+  .receipt-box {
+    border-top: 1px solid var(--line-soft); padding-top: 12px;
+    display: flex; justify-content: space-between; gap: 14px; align-items: flex-start; flex-wrap: wrap;
+  }
+  .receipt { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.9; letter-spacing: .03em; }
   .receipt b { color: var(--ivory-dim); font-weight: 500; }
 
-  /* error toast */
+  /* ---------- status bar ---------- */
+  .statusbar {
+    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding: 9px clamp(16px, 3vw, 28px);
+    border-top: 1px solid var(--line-soft);
+    font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em;
+  }
+  .statusbar .right { display: flex; gap: 18px; }
+  .statusbar b { color: var(--ivory-dim); font-weight: 500; }
+
+  /* ---------- toast ---------- */
   .toast {
-    position: fixed; inset-inline: 0; bottom: 24px; margin-inline: auto; width: min(92vw, 560px);
+    position: fixed; inset-inline: 0; bottom: 42px; margin-inline: auto; width: min(92vw, 540px);
     background: #241a17; border: 1px solid #4a2e27; color: #f0cfc6;
-    border-radius: 10px; padding: 13px 16px; font-size: 13.5px;
+    border-radius: 9px; padding: 12px 15px; font-size: 13px;
     box-shadow: 0 20px 50px -20px rgb(0 0 0 / .8);
-    transform: translateY(12px); opacity: 0; pointer-events: none;
+    opacity: 0; transform: translateY(10px); pointer-events: none; z-index: 40;
     transition: opacity .25s var(--ease), transform .25s var(--ease);
-    z-index: 30;
   }
   .toast.show { opacity: 1; transform: none; }
   .toast b { color: var(--danger); font-weight: 500; }
 
-  /* stats strip + footer */
-  .strip {
-    margin-block: clamp(36px, 6vw, 64px) 8px;
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1px;
-    background: var(--line-soft); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
-    overflow: hidden;
-  }
-  .strip div { background: var(--ink); padding: 18px 20px; }
-  .strip .v { font-family: "Instrument Serif", serif; font-size: 26px; line-height: 1.1; color: var(--ivory); }
-  .strip .v i { font-style: normal; color: var(--amber); }
-  .strip .k { font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin-top: 6px; }
-  footer {
-    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-    padding-block: 28px 40px; margin-top: clamp(24px, 4vw, 44px);
-    border-top: 1px solid var(--line-soft);
-    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .06em;
-  }
-  footer a { color: var(--ivory-dim); text-decoration: none; border-bottom: 1px solid var(--line); transition: color .15s var(--ease), border-color .15s var(--ease); }
-  footer a:hover { color: var(--amber); border-color: var(--amber); }
-
-  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
   @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
-
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
   }
 </style>
 </head>
 <body>
-<div class="grain" aria-hidden="true"></div>
 
-<div class="wrap">
-  <header>
-    <a class="wordmark" href="/" aria-label="RE-USE home">
-      <b>RE<i>·</i>USE</b>
-      <span class="tag">server</span>
-    </a>
-    <nav>
-      <a href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
-      <a href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
-    </nav>
-  </header>
+<header class="chrome">
+  <div class="brand"><b>RE<i>·</i>USE</b><span class="tag">server</span></div>
+  <div class="chrome-right">
+    <span class="pill" id="apiState">API · stub</span>
+    <a href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
+    <a href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
+  </div>
+</header>
 
-  <section class="hero">
-    <p class="kicker">Universal speech enhancement</p>
-    <h1>Give speech back<br>its <em>body.</em></h1>
-    <p>Noise, reverb, clipping, codec damage, missing highs. One 9.6 M-parameter
-      network restores them all. <b>Upload a recording</b> and get the same
-      performance NVIDIA's reference model gives on a datacenter GPU.</p>
+<main class="workspace">
+  <!-- ============ session desk ============ -->
+  <section class="panel" aria-label="Session">
+    <div class="panel-h"><h2>Session</h2><span class="meta" id="sessionMeta">no file</span></div>
+    <div class="panel-b">
+
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <p class="lead">Drop audio or <b>browse</b></p>
+        <p class="sub">wav · mp3 · m4a · flac · ogg · mp4/mov</p>
+      </label>
+
+      <div class="fileslot" id="fileslot" aria-live="polite">
+        <canvas id="filewave" width="192" height="68" aria-hidden="true"></canvas>
+        <div class="meta">
+          <div class="name" id="fname">—</div>
+          <div class="specs" id="fspecs">—</div>
+        </div>
+        <button class="icon-btn" id="clear" title="Remove file" aria-label="Remove file">
+          <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2 2 12"/></svg>
+        </button>
+      </div>
+
+      <div class="fields">
+        <div class="field">
+          <label for="sr">Processing rate</label>
+          <select id="sr">
+            <option value="48000" selected>48 kHz · full band</option>
+            <option value="32000">32 kHz</option>
+            <option value="24000">24 kHz</option>
+            <option value="16000">16 kHz · fastest</option>
+          </select>
+          <span class="hint" id="srHint">bandwidth extension to 20 kHz</span>
+        </div>
+        <div class="field">
+          <label for="preset">Window preset</label>
+          <select id="preset">
+            <option value="quality" selected>Quality · 24 s</option>
+            <option value="balanced">Balanced · 12 s</option>
+            <option value="fast">Fast · 6 s</option>
+          </select>
+          <span class="hint">longer = closer to whole-file</span>
+        </div>
+        <div class="field">
+          <label for="gpu">GPU</label>
+          <select id="gpu">
+            <option value="L40S" selected>L40S · $1.99/h</option>
+            <option value="L4">L4 · $0.74/h</option>
+            <option value="A100-40GB">A100 40G · $2.19/h</option>
+            <option value="H100">H100 · $4.29/h</option>
+          </select>
+          <span class="hint" id="gpuHint">best value (RTF 0.13)</span>
+        </div>
+        <div class="field">
+          <label for="outfmt">Output</label>
+          <select id="outfmt">
+            <option value="flac" selected>FLAC · lossless</option>
+            <option value="wav">WAV · float32</option>
+          </select>
+          <span class="hint">download format</span>
+        </div>
+      </div>
+
+      <details class="adv">
+        <summary>Fine tuning</summary>
+        <div class="fields">
+          <div class="field">
+            <label for="window">Window (s)</label>
+            <input id="window" type="number" min="1" max="120" step="1" placeholder="from preset">
+          </div>
+          <div class="field">
+            <label for="hop">Hop (s)</label>
+            <input id="hop" type="number" min="0.5" max="120" step="0.5" placeholder="window / 2">
+          </div>
+          <div class="field">
+            <label for="endpoint">API endpoint</label>
+            <input id="endpoint" type="text" placeholder="/enhance" autocomplete="off">
+            <span class="hint">empty = this page's server</span>
+          </div>
+        </div>
+      </details>
+
+      <div class="run-row">
+        <button class="btn" id="run" disabled>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+          Enhance
+        </button>
+        <div class="estimate" id="estimate">cost <b>~$0.01</b> · time <b>~1 min</b><br>billed per GPU second, only while running</div>
+      </div>
+
+      <div class="progress" id="progress" role="status">
+        <div class="meter"><i></i></div>
+        <div class="row"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
+      </div>
+
+    </div>
   </section>
 
-  <main>
-    <section class="console" aria-label="Enhancement console">
-      <div class="console-bar">
-        <span class="dot" id="statusDot">ready</span>
-        <span>RE·USE · SEMamba 30× · fused CUDA scan</span>
+  <!-- ============ monitor ============ -->
+  <section class="panel" aria-label="Monitor">
+    <div class="panel-h">
+      <h2>Monitor</h2>
+      <div class="seg" role="tablist" aria-label="Monitor source">
+        <button id="tabIn" class="on" role="tab" aria-selected="true">Input</button>
+        <button id="tabOut" role="tab" aria-selected="false" disabled>Enhanced</button>
       </div>
-      <div class="console-body">
-        <label class="drop" id="drop" tabindex="0" aria-label="Upload audio">
-          <input type="file" id="file" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
-          <span class="glyph" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-          </span>
-          <p class="lead">Drop audio here, or <b>browse</b></p>
-          <p class="sub">wav · mp3 · m4a · flac · ogg · mp4/mov audio</p>
-        </label>
-
-        <div class="filechip" id="filechip" aria-live="polite">
-          <canvas class="wave" id="filewave" width="184" height="60" aria-hidden="true"></canvas>
-          <div class="meta">
-            <div class="name" id="fname">—</div>
-            <div class="specs" id="fspecs">—</div>
-          </div>
-          <button id="clear" title="Remove file" aria-label="Remove file">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 2l10 10M12 2 2 12"/></svg>
-          </button>
-        </div>
-
-        <div class="settings">
-          <div class="field">
-            <label for="sr">Processing rate</label>
-            <select id="sr">
-              <option value="48000" selected>48 kHz · full band</option>
-              <option value="32000">32 kHz</option>
-              <option value="24000">24 kHz</option>
-              <option value="16000">16 kHz · fastest</option>
-            </select>
-            <span class="hint" id="srHint">native · bandwidth extension to 20 kHz</span>
-          </div>
-          <div class="field">
-            <label for="preset">Preset</label>
-            <select id="preset">
-              <option value="quality" selected>Quality · 24 s</option>
-              <option value="balanced">Balanced · 12 s</option>
-              <option value="fast">Fast · 6 s</option>
-            </select>
-            <span class="hint">window length</span>
-          </div>
-          <div class="field">
-            <label for="gpu">GPU</label>
-            <select id="gpu">
-              <option value="L40S" selected>L40S · $1.99/h</option>
-              <option value="L4">L4 · $0.74/h</option>
-              <option value="A100-40GB">A100 40G · $2.19/h</option>
-              <option value="H100">H100 · $4.29/h</option>
-            </select>
-            <span class="hint">server-side</span>
-          </div>
-        </div>
-
-        <details class="advanced">
-          <summary>Fine tuning</summary>
-          <div class="settings">
-            <div class="field">
-              <label for="window">Window (s)</label>
-              <input id="window" type="number" min="1" max="120" step="1" placeholder="auto">
-            </div>
-            <div class="field">
-              <label for="hop">Hop (s)</label>
-              <input id="hop" type="number" min="1" max="120" step="0.5" placeholder="window / 2">
-            </div>
-            <div class="field">
-              <label for="endpoint">API endpoint</label>
-              <input id="endpoint" type="text" placeholder="/enhance" autocomplete="off">
-              <span class="hint">leave empty to use this page's server</span>
-            </div>
-          </div>
-        </details>
-
-        <div class="actions">
-          <button class="btn" id="run" disabled>
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-            Enhance
-          </button>
-          <div class="estimate" id="estimate">
-            cost <b>~$0.01</b> · time <b>~1 min</b><br>
-            billed per second of GPU time, only while running
-          </div>
-        </div>
-
-        <div class="progress" role="status">
-          <div class="meter"><i></i></div>
-          <div class="stage"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
-        </div>
-
-        <section class="results" id="results">
-          <div class="rule"></div>
-          <div class="ab">
-            <div class="player">
-              <header>Input <b>original</b></header>
-              <canvas id="inwave" height="92"></canvas>
-              <audio id="inaudio" controls preload="metadata"></audio>
-              <div class="stats" id="instats"></div>
-            </div>
-            <div class="player enhanced">
-              <header>Output <b>enhanced</b></header>
-              <canvas id="outwave" height="92"></canvas>
-              <audio id="outaudio" controls preload="metadata"></audio>
-              <div class="stats" id="outstats"></div>
-            </div>
-          </div>
-          <div class="cta-row">
-            <a class="btn-ghost" id="download" download>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
-              Download
-            </a>
-            <div class="receipt" id="receipt"></div>
-          </div>
-        </section>
-      </div>
-    </section>
-
-    <div class="strip" aria-label="Measured performance">
-      <div><div class="v">0.<i>13</i></div><div class="k">RTF · L40S</div></div>
-      <div><div class="v">~5<i>¢</i></div><div class="k">per 10 min audio</div></div>
-      <div><div class="v">9.6<i>M</i></div><div class="k">parameters</div></div>
-      <div><div class="v">100<i> dB</i></div><div class="k">SI-SDR vs ONNX reference</div></div>
     </div>
-  </main>
+    <div class="panel-b">
+      <div class="scope" id="scope">
+        <canvas id="wave" height="296"></canvas>
+        <div class="empty" id="scopeEmpty">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/></svg>
+          <span>no signal</span>
+        </div>
+      </div>
 
-  <footer>
-    <span>RE·USE server · NVIDIA NemotronLabs checkpoint · OpenMDW-1.1</span>
-    <span>runs on <a href="https://modal.com">Modal</a> GPUs</span>
-  </footer>
-</div>
+      <div class="transport">
+        <button class="play" id="play" aria-label="Play or pause">
+          <svg id="playIcon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        </button>
+        <span class="clock" id="clock">0:00.0 / 0:00.0</span>
+        <input class="scrub" id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
+      </div>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="receipt-box">
+        <div class="receipt" id="receipt">no job yet · drop a file to begin</div>
+        <a class="btn ghost" id="download" aria-disabled="true" download>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
+          Download
+        </a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="statusbar">
+  <span>RE·USE server · NVIDIA NemotronLabs checkpoint · OpenMDW-1.1</span>
+  <span class="right">
+    <span>GPU <b id="sbGpu">L40S</b></span>
+    <span>SR <b id="sbSr">48 kHz</b></span>
+    <span>RTF <b>0.13</b></span>
+    <span>on <a href="https://modal.com">Modal</a></span>
+  </span>
+</footer>
 
 <div class="toast" id="toast" role="alert"></div>
+<audio id="audio" preload="metadata"></audio>
 
 <script>
 (() => {
   const $ = (s) => document.querySelector(s);
-  const drop = $('#drop'), fileInput = $('#file'), chip = $('#filechip');
+  const drop = $('#drop'), fileInput = $('#file'), slot = $('#fileslot');
   const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
   const runBtn = $('#run'), srSel = $('#sr'), presetSel = $('#preset'), gpuSel = $('#gpu');
-  const winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
-  const results = $('#results'), inAudio = $('#inaudio'), outAudio = $('#outaudio');
-  const download = $('#download'), receipt = $('#receipt'), toastEl = $('#toast');
-  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), statusDot = $('#statusDot');
+  const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
+  const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
+  const play = $('#play'), playIcon = $('#playIcon'), clock = $('#clock'), scrub = $('#scrub');
+  const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
+  const toastEl = $('#toast'), audio = $('#audio'), progress = $('#progress');
+  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta');
+  const apiState = $('#apiState'), sbGpu = $('#sbGpu'), sbSr = $('#sbSr');
   const PRESETS = { quality: 24, balanced: 12, fast: 6 };
+  const RATE_HINT = {
+    48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
+    24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
+  };
+  const GPU_RTF = { L4: 0.21, L40S: 0.13, 'A100-40GB': 0.15, H100: 0.13 };
+  const GPU_PRICE = { L4: 0.74, L40S: 1.99, 'A100-40GB': 2.19, H100: 4.29 };
 
-  let file = null, fileURL = null, outURL = null, started = 0, tick = null;
+  let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
+  let active = 'in', started = 0, tick = null, busy = false;
 
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
-  const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
 
-  function toast(msg, bad = true) {
-    toastEl.innerHTML = bad ? `<b>That didn't work.</b> ${msg}` : msg;
+  function toast(msg) {
+    toastEl.innerHTML = `<b>That didn't work.</b> ${msg}`;
     toastEl.classList.add('show');
     clearTimeout(toast.hide);
-    toast.hide = setTimeout(() => toastEl.classList.remove('show'), 6000);
+    toast.hide = setTimeout(() => toastEl.classList.remove('show'), 6500);
   }
 
-  function drawWave(canvas, samples, color) {
+  /* ---------- waveform ---------- */
+  function drawWave(canvas, pks, color, big = false) {
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || canvas.width, h = canvas.height;
+    const w = canvas.clientWidth || (big ? 600 : 96), h = canvas.height;
     canvas.width = w * dpr; canvas.height = h * dpr;
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
-    if (!samples || !samples.length) return;
-    const bars = Math.max(24, Math.floor(w / 3)), step = Math.floor(samples.length / bars);
+    if (!pks || !pks.length) return;
+    const bars = Math.max(20, Math.floor(w / (big ? 3 : 2.5)));
+    const step = Math.max(1, Math.floor(pks.length / bars));
     ctx.fillStyle = color;
     for (let i = 0; i < bars; i++) {
       let peak = 0;
-      for (let j = i * step; j < (i + 1) * step && j < samples.length; j++) peak = Math.max(peak, Math.abs(samples[j]));
-      const bh = Math.max(1.5, peak * (h - 4));
-      const x = i * (w / bars) + 1, bw = Math.max(1, w / bars - 2);
-      ctx.fillRect(x, (h - bh) / 2, bw, bh);
+      for (let j = i * step; j < (i + 1) * step && j < pks.length; j++) peak = Math.max(peak, pks[j]);
+      const bh = Math.max(big ? 2 : 1.5, peak * (h - 6));
+      const x = i * (w / bars) + 1, bw = Math.max(1, w / bars - 1.6);
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(x, (h - bh) / 2, bw, bh, 1) : ctx.rect(x, (h - bh) / 2, bw, bh);
+      ctx.fill();
     }
+    // centre line
+    ctx.fillStyle = 'rgba(255,255,255,.06)';
+    ctx.fillRect(0, h / 2, w, 1);
   }
 
-  async function peaks(url) {
+  async function decode(url) {
     try {
       const buf = await (await fetch(url)).arrayBuffer();
       const ac = new (window.AudioContext || window.webkitAudioContext)();
-      const audio = await ac.decodeAudioData(buf);
-      const d = audio.getChannelData(0);
+      const data = await ac.decodeAudioData(buf);
+      const d = data.getChannelData(0);
       const stride = Math.max(1, Math.floor(d.length / 4000));
-      const out = new Float32Array(Math.floor(d.length / stride));
-      for (let i = 0; i < out.length; i++) {
+      const pks = new Float32Array(Math.floor(d.length / stride));
+      for (let i = 0; i < pks.length; i++) {
         let m = 0;
         for (let j = i * stride; j < (i + 1) * stride; j++) m = Math.max(m, Math.abs(d[j]));
-        out[i] = m;
+        pks[i] = m;
       }
       ac.close();
-      return { peaks: out, duration: audio.duration, rate: audio.sampleRate };
+      return { peaks: pks, duration: data.duration, rate: data.sampleRate };
     } catch { return null; }
   }
 
-  async function pick(f, silent = false) {
+  /* ---------- monitor ---------- */
+  function sourceInfo() {
+    if (active === 'out' && outURL) return { url: outURL, peaks: outPeaks };
+    if (inURL) return { url: inURL, peaks: inPeaks };
+    return null;
+  }
+
+  function renderMonitor() {
+    const src = sourceInfo();
+    tabIn.classList.toggle('on', active === 'in');
+    tabOut.classList.toggle('on', active === 'out');
+    tabIn.setAttribute('aria-selected', active === 'in');
+    tabOut.setAttribute('aria-selected', active === 'out');
+    scope.classList.toggle('has', !!src);
+    drawWave(wave, src && src.peaks, active === 'out' ? '#e8a33d' : '#7d7568', true);
+    if (src && audio.src !== src.url) {
+      const t = audio.currentTime || 0;
+      audio.src = src.url;
+      audio.addEventListener('loadedmetadata', () => { if (t > 0) audio.currentTime = Math.min(t, audio.duration - 0.1); }, { once: true });
+    }
+    const parts = [];
+    if (src) {
+      parts.push(`<span>dur <b>${fmtClock(audio.duration || 0)}</b></span>`);
+      parts.push(`<span>sr <b>${(audioRate() / 1000).toFixed(1)} kHz</b></span>`);
+      parts.push(`<span>ch <b>${audioChannels()}</b></span>`);
+    }
+    stats.innerHTML = parts.join('');
+  }
+  const audioRate = () => (active === 'out' ? outInfo.rate : inInfo.rate) || 0;
+  const audioChannels = () => (active === 'out' ? outInfo.ch : inInfo.ch) || '–';
+  let inInfo = {}, outInfo = {};
+
+  function syncClock() {
+    const d = audio.duration || 0, t = audio.currentTime || 0;
+    clock.textContent = `${fmtClock(t)} / ${fmtClock(d)}`;
+    scrub.value = d ? Math.round((t / d) * 1000) : 0;
+    scrub.disabled = !d;
+    playIcon.innerHTML = audio.paused
+      ? '<path d="M8 5v14l11-7z"/>'
+      : '<path d="M7 5h4v14H7zM14 5h4v14h-4z"/>';
+  }
+  audio.addEventListener('timeupdate', syncClock);
+  audio.addEventListener('play', syncClock);
+  audio.addEventListener('pause', syncClock);
+  audio.addEventListener('loadedmetadata', syncClock);
+  audio.addEventListener('ended', syncClock);
+
+  play.addEventListener('click', () => {
+    if (!audio.src) return;
+    audio.paused ? audio.play() : audio.pause();
+  });
+  scrub.addEventListener('input', () => {
+    if (audio.duration) audio.currentTime = (scrub.value / 1000) * audio.duration;
+  });
+  function switchTab(which) {
+    if (which === 'out' && !outURL) return;
+    active = which;
+    renderMonitor();
+  }
+  tabIn.addEventListener('click', () => switchTab('in'));
+  tabOut.addEventListener('click', () => switchTab('out'));
+
+  /* ---------- file handling ---------- */
+  async function pick(f) {
     if (!f) return;
-    if (!silent && f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
+    if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
     file = f;
     fname.textContent = f.name;
     fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
-    chip.classList.add('show');
+    sessionMeta.textContent = fmtBytes(f.size);
+    slot.classList.add('show');
     drop.style.display = 'none';
-    runBtn.disabled = false;
-    if (fileURL) URL.revokeObjectURL(fileURL);
-    fileURL = URL.createObjectURL(f);
-    const info = await peaks(fileURL);
+    runBtn.disabled = busy;
+    if (inURL) URL.revokeObjectURL(inURL);
+    inURL = URL.createObjectURL(f);
+    const info = await decode(inURL);
     if (info) {
-      fspecs.textContent = `${fmtBytes(f.size)} · ${fmtTime(info.duration)} · ${(info.rate / 1000).toFixed(1)} kHz`;
+      inPeaks = info.peaks; inInfo = { rate: info.rate, ch: 1 };
+      fspecs.textContent = `${fmtBytes(f.size)} · ${fmtClock(info.duration)} · ${(info.rate / 1000).toFixed(1)} kHz`;
       drawWave($('#filewave'), info.peaks, '#e8a33d');
     } else {
       fspecs.textContent = fmtBytes(f.size);
     }
+    active = 'in';
+    renderMonitor();
     updateEstimate();
   }
 
-  function clear() {
+  function clearFile() {
     file = null; fileInput.value = '';
-    chip.classList.remove('show');
+    slot.classList.remove('show');
     drop.style.display = '';
     runBtn.disabled = true;
-    if (fileURL) URL.revokeObjectURL(fileURL);
-    fileURL = null;
+    sessionMeta.textContent = 'no file';
+    if (inURL) URL.revokeObjectURL(inURL);
+    inURL = null; inPeaks = null; inInfo = {};
+    audio.pause(); audio.removeAttribute('src'); audio.load();
+    tabOut.disabled = true;
+    active = 'in';
+    renderMonitor(); syncClock();
   }
-
-  function updateEstimate() {
-    const secs = file ? (file.size / 16000) : 60;  // rough source duration guess
-    const rate = Number(srSel.value);
-    const scale = { 16000: 1, 24000: 1.6, 32000: 2.2, 48000: 3.3 }[rate];
-    const gpuScale = { L4: 2.0, L40S: 1, 'A100-40GB': 1.2, H100: 1 }[gpuSel.value];
-    const est = Math.max(2, secs * 0.15 * scale * gpuScale);
-    const cost = (est / 3600) * { L4: 0.74, L40S: 1.99, 'A100-40GB': 2.19, H100: 4.29 }[gpuSel.value];
-    $('#estimate').innerHTML = `cost <b>~$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> · time <b>~${est < 60 ? Math.ceil(est) + ' s' : Math.ceil(est / 60) + ' min'}</b><br>` +
-      'billed per second of GPU time, only while running';
-  }
-
-  function busy(on) {
-    document.body.classList.toggle('busy', on);
-    runBtn.disabled = on || !file;
-    statusDot.textContent = on ? 'processing' : 'ready';
-    if (on) {
-      started = Date.now();
-      tick = setInterval(() => elapsedEl.textContent = fmtTime((Date.now() - started) / 1000), 1000);
-    } else {
-      clearInterval(tick);
-    }
-  }
+  clearBtn.addEventListener('click', clearFile);
 
   drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
   fileInput.addEventListener('change', () => pick(fileInput.files[0]));
-  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
-  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('drag'); }));
-  drop.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
-  clearBtn.addEventListener('click', clear);
+  ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => document.addEventListener(ev, (e) => {
+    e.preventDefault();
+    if (ev === 'dragleave' && e.relatedTarget) return;
+    drop.classList.remove('drag');
+  }));
+  document.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+
+  /* ---------- estimate ---------- */
+  function updateEstimate() {
+    const rate = Number(srSel.value);
+    const rateScale = { 16000: 1, 24000: 1.5, 32000: 2.0, 48000: 3.0 }[rate];
+    const gpu = gpuSel.value;
+    const secs = audio.duration || (file ? file.size / 12000 : 60);
+    const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
+    const cost = (est / 3600) * GPU_PRICE[gpu];
+    $('#estimate').innerHTML = `cost <b>~$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> · time <b>${est < 60 ? Math.ceil(est) + ' s' : Math.ceil(est / 60) + ' min'}</b><br>billed per GPU second, only while running`;
+    $('#srHint').textContent = RATE_HINT[rate];
+    $('#gpuHint').textContent = `${gpu === 'L40S' ? 'best value' : 'server-side'} (RTF ${GPU_RTF[gpu]})`;
+    sbGpu.textContent = gpu;
+    sbSr.textContent = `${rate / 1000} kHz`;
+  }
   [srSel, presetSel, gpuSel].forEach((el) => el.addEventListener('change', updateEstimate));
-  srSel.addEventListener('change', () => {
-    $('#srHint').textContent = Number(srSel.value) >= 48000 ? 'native · bandwidth extension to 20 kHz' : 'lower rate · cheaper, less air';
-  });
+
+  /* ---------- run ---------- */
+  function setBusy(on) {
+    busy = on;
+    progress.classList.toggle('show', on);
+    apiState.classList.toggle('busy', on);
+    apiState.textContent = on ? 'API · working' : 'API · ready';
+    runBtn.disabled = on || !file;
+    play.disabled = on;
+    if (on) {
+      started = Date.now();
+      elapsedEl.textContent = '0:00';
+      tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
+    } else clearInterval(tick);
+  }
 
   runBtn.addEventListener('click', async () => {
     if (!file) return;
@@ -602,41 +682,58 @@
     fd.append('window', winIn.value || String(PRESETS[presetSel.value]));
     fd.append('hop', hopIn.value || String(PRESETS[presetSel.value] / 2));
     fd.append('gpu', gpuSel.value);
-    busy(true);
-    results.classList.remove('show');
+    fd.append('fmt', outfmtSel.value);
+    setBusy(true);
     stageEl.textContent = 'uploading…';
-    setTimeout(() => { if (document.body.classList.contains('busy')) stageEl.textContent = 'enhancing on GPU…'; }, 2500);
+    const stageTimer = setTimeout(() => { if (busy) stageEl.textContent = 'enhancing on GPU…'; }, 2500);
     try {
       const res = await fetch(endpoint, { method: 'POST', body: fd });
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
       const blob = await res.blob();
       if (outURL) URL.revokeObjectURL(outURL);
       outURL = URL.createObjectURL(blob);
-      const ext = { 'audio/flac': 'flac', 'audio/wav': 'wav' }[blob.type] || 'flac';
+      const ext = outfmtSel.value === 'wav' ? 'wav' : 'flac';
       const base = file.name.replace(/\.[^.]+$/, '');
       download.href = outURL;
       download.download = `${base}.enhanced.${ext}`;
+      download.setAttribute('aria-disabled', 'false');
       const elapsed = Number(res.headers.get('X-Elapsed') || (Date.now() - started) / 1000);
-      receipt.innerHTML = `processed in <b>${elapsed.toFixed(1)} s</b> · GPU <b>${res.headers.get('X-Gpu') || gpuSel.value}</b><br>` +
-        `sample rate <b>${(Number(srSel.value) / 1000).toFixed(0)} kHz</b> · billed time only while running`;
-      inAudio.src = fileURL;
-      outAudio.src = outURL;
-      const [pi, po] = await Promise.all([peaks(fileURL), peaks(outURL)]);
-      drawWave($('#inwave'), pi && pi.peaks, '#7e7669');
-      drawWave($('#outwave'), po && po.peaks, '#e8a33d');
-      $('#instats').innerHTML = pi ? `<span>dur <b>${fmtTime(pi.duration)}</b></span><span>sr <b>${(pi.rate / 1000).toFixed(1)} kHz</b></span>` : '';
-      $('#outstats').innerHTML = po ? `<span>dur <b>${fmtTime(po.duration)}</b></span><span>sr <b>${(po.rate / 1000).toFixed(1)} kHz</b></span><span>size <b>${fmtBytes(blob.size)}</b></span>` : '';
-      results.classList.add('show');
-      results.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const gpuUsed = res.headers.get('X-Gpu') || gpuSel.value;
+      receipt.innerHTML = `job <b>${base.slice(0, 22)}</b> · ${new Date().toLocaleTimeString()}<br>` +
+        `processed <b>${elapsed.toFixed(1)} s</b> · gpu <b>${gpuUsed}</b> · sr <b>${(Number(srSel.value) / 1000).toFixed(0)} kHz</b><br>` +
+        `approx cost <b>$${(elapsed / 3600 * (GPU_PRICE[gpuUsed] || 1.99)).toFixed(3)}</b> · ${fmtBytes(blob.size)} out`;
+      const info = await decode(outURL);
+      if (info) { outPeaks = info.peaks; outInfo = { rate: info.rate, ch: 1 }; }
+      tabOut.disabled = false;
+      active = 'out';
+      renderMonitor();
+      syncClock();
     } catch (err) {
+      apiState.classList.add('err');
+      setTimeout(() => apiState.classList.remove('err'), 4000);
       toast(err.message || 'Is the server running? Try `modal serve modal_app.py`.');
     } finally {
-      busy(false);
+      clearTimeout(stageTimer);
+      setBusy(false);
     }
   });
 
-  // demo file list is empty until a user picks something
+  /* ---------- keyboard ---------- */
+  document.addEventListener('keydown', (e) => {
+    if (e.target.matches('input, select, textarea')) return;
+    if (e.code === 'Space') { e.preventDefault(); play.click(); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
+    if (e.key.toLowerCase() === 'a' && outURL) switchTab(active === 'in' ? 'out' : 'in');
+  });
+
+  /* ---------- init ---------- */
+  const r = () => window.devicePixelRatio || 1;
+  $('#filewave').height = 34 * r();
+  wave.height = 148 * r();
+  drawWave(wave, null, '#7d7568', true);
+  syncClock();
   updateEstimate();
+  window.addEventListener('resize', () => { drawWave(wave, sourceInfo()?.peaks, active === 'out' ? '#e8a33d' : '#7d7568', true); });
 })();
 </script>
 </body>
