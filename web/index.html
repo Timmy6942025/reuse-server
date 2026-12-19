@@ -55,21 +55,16 @@
   .brand { display: flex; align-items: baseline; gap: 10px; }
   .brand b { font-family: var(--mono); font-weight: 600; font-size: 16px; letter-spacing: .14em; text-transform: uppercase; }
   .brand b i { font-style: normal; color: var(--amber); }
-  .tag {
-    font-family: var(--mono); font-size: 9.5px; letter-spacing: .18em; text-transform: uppercase;
-    color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px;
-  }
   .chrome-right { display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 11px; }
   .chrome-right a { color: var(--muted); text-decoration: none; transition: color .15s var(--ease); }
   .chrome-right a:hover { color: var(--ivory); }
-  .pill {
+  .api {
     display: inline-flex; align-items: center; gap: 7px;
-    color: var(--ivory-dim); border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px;
-    font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted); font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
   }
-  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 99px; background: var(--sage); }
-  .pill.busy::before { background: var(--amber); animation: pulse 1.4s ease-in-out infinite; }
-  .pill.err::before { background: var(--danger); }
+  .api::before { content: ""; width: 6px; height: 6px; border-radius: 99px; background: var(--sage); }
+  .api.busy::before { background: var(--amber); animation: pulse 1.4s ease-in-out infinite; }
+  .api.err::before { background: var(--danger); }
 
   /* ---------- workspace ---------- */
   .workspace {
@@ -290,9 +285,9 @@
 <body>
 
 <header class="chrome">
-  <div class="brand"><b>RE<i>·</i>USE</b><span class="tag">server</span></div>
+  <div class="brand"><b>RE<i>·</i>USE</b></div>
   <div class="chrome-right">
-    <span class="pill" id="apiState">API · stub</span>
+    <span class="api" id="apiState">stub</span>
     <a href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
     <a href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
   </div>
@@ -662,7 +657,7 @@
     busy = on;
     progress.classList.toggle('show', on);
     apiState.classList.toggle('busy', on);
-    apiState.textContent = on ? 'API · working' : 'API · ready';
+    apiState.textContent = on ? 'working' : 'ready';
     runBtn.disabled = on || !file;
     play.disabled = on;
     if (on) {
