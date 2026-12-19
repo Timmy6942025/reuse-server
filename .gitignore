@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+weights/
+logs_*.log
+*.wav
+*.mp3
+*.flac
+*.raw

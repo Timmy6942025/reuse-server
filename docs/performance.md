@@ -1,0 +1,100 @@
+# Server GPU deployment (Modal)
+
+Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
+`mamba_ssm` kernel. Local side: decode/encode on the Mac; GPU side: model only.
+
+```bash
+modal run modal_app.py --input in.wav --output out.wav                  # L4, 48 kHz
+modal run modal_app.py --input in.wav --output out.wav --gpu A100-40GB --window 36 --hop 36
+```
+
+## Modal pricing (Dec 2026)
+
+| resource | price |
+|---|---|
+| T4 | $0.54 / hr |
+| L4 | $0.74 / hr |
+| A10 | $0.99 / hr |
+| L40S | $1.99 / hr |
+| A100 40 GB | $2.19 / hr |
+| A100 80 GB | $2.69 / hr |
+| H100 SXM5 | $4.29 / hr |
+| H200 | $4.99 / hr |
+| B200 / B300 | $7.49 / $8.99 / hr |
+| CPU | $0.047 / core / hr |
+| RAM | $0.008 / GiB / hr |
+
+Starter plan includes **$30/month free credits** (Team: $100).
+
+## Measured on this project (48 kHz)
+
+**Full sermon (616 s), L40S, 30 s windows / 25 % overlap, bf16: 93.3 s wall
+(RTF 0.151) ≈ $0.05.** This is the practical number: short-clip measurements
+below overstate cost because model load and kernel JIT dominate them.
+
+| GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
+|---|---|---|---|---|
+| L40S | 30 s windows, 25 % overlap, bf16 | **0.151** | ~$0.005 | ~1.5 min, ~$0.05 |
+| L40S | 30 s windows, no overlap, bf16 | 0.135 | ~$0.0045 | ~1.4 min, ~$0.045 |
+| H100 | 30 s windows, no overlap, bf16 | 0.130 | ~$0.009 | ~1.3 min, ~$0.09 |
+
+RTF is flat from L40S to H100: the workload is not GPU-bound at this
+model size. H100 buys nothing; use L40S.
+
+| GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
+|---|---|---|---|---|
+| L4 | 24 s windows, 50 % overlap | 1.68 | ~$0.021 | ~17 min |
+| L40S | single pass (36 s window) | 0.515 | ~$0.017 | ~5.3 min |
+| L40S | + bf16 autocast | **0.461** | ~$0.015 | ~4.7 min |
+| A100 40 GB | single pass (36 s window) | 0.564 | ~$0.021 | ~6 min |
+
+Precision notes: **bf16 autocast is safe** (SI-SDR 44.3 dB vs fp32 output,
+corr 0.999982) and ~10 % faster. **fp16 autocast is not** (all-NaN output:
+the state recurrence overflows fp16's range); the backend adds a
+non-finite fp32 fallback per window for this reason.
+
+(Beware RTF claims from other sources: 0.09 on L40S would be 5.7x faster
+than measured here; that figure matches the iPhone 17 Pro MLX port, not a
+server GPU.)
+
+Per-audio-minute cost is nearly identical across GPUs: faster GPUs cost
+proportionally more. Cheapest configuration measured so far: L4 with
+hop = window (no overlap averaging), ≈ RTF 0.84 ≈ **$0.010/audio-min** →
+~$0.10 for your 10-minute sermon. Your $30 credits ≈ 1400+ minutes of audio.
+
+Context: the HF Space (A100) runs at RTF ≈ 0.64 on short clips; the A100
+single-pass config here matches that per audio second, with the whole file in
+one model pass (highest quality, no chunk seams).
+
+## Hill-climb log (what was tried on the server path)
+
+| idea | result |
+|---|---|
+| fused `mamba_ssm` kernel (prebuilt wheels) | **12x vs pure-torch loop** (RTF 12.2 -> 1.68 on L4 with OLA) |
+| bf16 autocast | **+10 %** (0.515 -> 0.461 on L40S), quality-neutral (44.3 dB SI-SDR vs fp32) |
+| fp16 autocast | **broken** (all-NaN: state overflows fp16) - fp32 fallback guard added |
+| `torch.compile(mode="reduce-overhead")` | **worse** (RTF 1.62): graph breaks at the custom scan op, no CUDA graph capture |
+| batching windows | **no gain**: 693/722/919 ms per window at batch 1/2/4 (state-bound, GPU saturated at batch 1) |
+| 60 s windows on L40S (48 GB) | **OOM** at 48 kHz (Mamba intermediates at T′=3000); 30 s fits |
+| manual CUDA graph capture | **worse**: 4.45 s vs 2.18 s eager per 30 s window (2× slower) |
+| Triton channel-blocked scan | correct (3.8e-06) but **slower**: 17.4/17.7 ms vs mamba_ssm ~13.5 ms per scan at both real shapes (same memory traffic; the CUDA kernel is already bandwidth-limited) |
+
+The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
+(matmul/tensor-core) form, which requires weight conversion + short
+distillation (the ONNX port achieved PESQ parity this way). It trades a
+small quality risk for potentially large speedups.
+
+## What "under one minute" would take
+
+For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
+→ only ~1.5× short. Dropping the remaining overlap (hop = window) gets
+≈0.11 (~70 s); H100 or a 50 %-cheaper config gets under a minute.
+For 1-minute inputs it is already comfortably achieved.
+
+## Quality notes for the server path
+
+- Whole-file single pass when it fits in VRAM → exactly the HF Space behaviour.
+- Same STFT scaling, mean downmix, sweep-artifact fix, and overlap-add engine
+  as the Mac path (shared `reusemac` package).
+- The Mac port is numerically verified against NVIDIA's ONNX export
+  (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
