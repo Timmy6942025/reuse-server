@@ -75,7 +75,7 @@ def _auto_window(duration_s: float) -> tuple[float, float]:
 
 
 def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-                   silence_skip: bool, report=None) -> bytes:
+                   silence_skip: bool, report=None, out_fmt: str = "flac") -> bytes:
     """Compressed audio in, enhanced FLAC out (shared by the CLI and web paths).
 
     window <= 0 selects automatically. `report(stage, **info)` receives real
@@ -124,7 +124,8 @@ def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: 
             report("encoding")
         raw_out = os.path.join(d, "out.raw")
         out.tofile(raw_out)
-        dst = os.path.join(d, "out.flac")
+        ext = "wav" if out_fmt == "wav" else "flac"
+        dst = os.path.join(d, f"out.{ext}")
         encode_from_raw(raw_out, dst, sample_rate=sr, channels=1)
         return Path(dst).read_bytes()
     finally:
@@ -149,7 +150,7 @@ class Enhance:
 
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-            silence_skip: bool = True) -> None:
+            silence_skip: bool = True, out_fmt: str = "flac") -> None:
         import time
         t0 = time.time()
         base = {"gpu": "L40S"}
@@ -159,10 +160,11 @@ class Enhance:
 
         report("queued")
         try:
-            flac = _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip, report)
-            Path(f"/results/{job_id}.flac").write_bytes(flac)
+            data = _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip, report, out_fmt)
+            ext = "wav" if out_fmt == "wav" else "flac"
+            Path(f"/results/{job_id}.{ext}").write_bytes(data)
             results.commit()
-            report("done", size=len(flac))
+            report("done", size=len(data), fmt=ext)
         except Exception as e:  # surface real errors to the UI
             jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
                             "message": f"{type(e).__name__}: {e}"[:300], **base}
@@ -185,13 +187,13 @@ def web():
 
     @api.post("/enhance")
     async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
-                      hop: float = 0.0, filename: str = "input.wav"):
+                      hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac"):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
         data = await request.body()
         suffix = Path(filename).suffix.lower() or ".wav"
         job_id = uuid.uuid4().hex[:12]
         jobs[job_id] = {"stage": "submitted", "elapsed": 0.0}
-        Enhance().run.spawn(job_id, data, suffix, sr, window, hop, True)
+        Enhance().run.spawn(job_id, data, suffix, sr, window, hop, True, "wav" if fmt == "wav" else "flac")
         return {"job": job_id, "gpu": "L40S"}
 
     @api.get("/jobs/{job_id}")
@@ -204,11 +206,12 @@ def web():
         if st.get("stage") != "done":
             raise HTTPException(409, "job not finished")
         results.reload()
-        path = f"/results/{job_id}.flac"
+        ext = st.get("fmt", "flac")
+        path = f"/results/{job_id}.{ext}"
         if not Path(path).exists():
             raise HTTPException(404, "result missing")
-        return FileResponse(path, media_type="audio/flac",
-                            filename=f"enhanced-{job_id}.flac")
+        return FileResponse(path, media_type="audio/wav" if ext == "wav" else "audio/flac",
+                            filename=f"enhanced-{job_id}.{ext}")
 
     return api
 
@@ -274,8 +277,8 @@ def main(
     input: str,
     output: str,
     sr: int = 48000,
-    window: float = 30.0,
-    hop: float = 22.5,
+    window: float = 0.0,
+    hop: float = 0.0,
     gpu: str = "L40S",
     silence_skip: bool = True,
     quiet: bool = False,
