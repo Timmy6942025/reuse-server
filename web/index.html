@@ -43,7 +43,30 @@
     --z-sticky: 10;
     --z-topbar: 20;
     --z-toast: 60;
+    color-scheme: light;
   }
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b0b0c;
+    --bg-2: #0f0f11;
+    --panel: #121214;
+    --panel-2: #141416;
+    --raise: #1c1c1f;
+    --line: #27272b;
+    --line-soft: #1d1d20;
+    --text: #ece9e2;
+    --text-2: #cbc7bd;
+    --muted: #938e82;
+    --faint: #5f5b51;
+    --amber: #d2a45c;
+    --amber-hi: #e8a33d;
+    --amber-deep: #a97b2c;
+    --red: #d96c5f;
+  }
+  [data-theme="dark"] ::selection { background: #3a2f1d; color: var(--text); }
+  [data-theme="dark"] .drop.drag { background: #1c1811; }
+  [data-theme="dark"] .play { background: #ece9e2; color: #141210; }
+  [data-theme="dark"] .play:hover { background: #fff; }
 
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
@@ -73,6 +96,18 @@
     outline-offset: 2px;
     border-radius: 2px;
   }
+
+  .theme-toggle {
+    width: 30px; height: 30px; display: grid; place-items: center;
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: transparent; color: var(--muted); cursor: pointer;
+    transition: color .15s var(--ease), border-color .15s var(--ease);
+  }
+  .theme-toggle:hover { color: var(--text); border-color: var(--faint); }
+  .theme-toggle:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .theme-toggle .i-sun { display: none; }
+  [data-theme="dark"] .theme-toggle .i-sun { display: block; }
+  [data-theme="dark"] .theme-toggle .i-moon { display: none; }
 
   /* ================= top bar ================= */
   .topbar {
@@ -311,6 +346,14 @@
     outline: 2px solid var(--amber); outline-offset: 1px;
     border-color: var(--amber);
   }
+  .gpu-list { list-style: none; margin: 0; padding: 3px 0 1px; display: grid; gap: 1px; }
+  .gpu-list li {
+    display: flex; justify-content: space-between; gap: 10px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .02em;
+    color: var(--faint); font-variant-numeric: tabular-nums;
+  }
+  .gpu-list li.on { color: var(--text-2); }
+  .gpu-list li.on span:first-child::before { content: "● "; color: var(--amber); font-size: 7px; vertical-align: 1px; }
   .field .hint {
     font-size: 10.5px; letter-spacing: .01em;
     color: var(--faint); line-height: 1.45; min-height: 11px; text-wrap: pretty;
@@ -452,7 +495,7 @@
   }
   .scope {
     position: relative; flex: 1; min-height: 220px; overflow: hidden;
-    background: #f2efe6;
+    background: var(--bg-2);
   }
   .scope::before {
     content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px;
@@ -730,6 +773,10 @@
   <div class="topbar-right">
     <span class="api" id="apiState">ready</span>
     <span class="top-sep" aria-hidden="true"></span>
+    <button class="theme-toggle" id="theme" type="button" aria-label="Toggle dark mode" title="Toggle theme">
+      <svg class="i-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8z"/></svg>
+      <svg class="i-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
     <a class="top-link" href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
     <a class="top-link" href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
   </div>
@@ -804,14 +851,10 @@
             <span class="hint">longer = closer to whole-file</span>
           </div>
           <div class="field">
-            <label for="gpu">GPU</label>
-            <select id="gpu">
-              <option value="L40S" selected>L40S · $1.99</option>
-              <option value="L4">L4 · $0.74</option>
-              <option value="A100-40GB">A100 · $2.19</option>
-              <option value="H100">H100 · $4.29</option>
-            </select>
-            <span class="hint" id="gpuHint">best value (RTF 0.13)</span>
+            <label id="computeLabel">Compute</label>
+            <ul class="gpu-list" id="gpuList" aria-labelledby="computeLabel"></ul>
+            <input type="hidden" id="gpu" value="L40S">
+            <span class="hint" id="gpuHint">time / price for this file</span>
           </div>
           <div class="field">
             <label for="outfmt">Output</label>
@@ -1005,29 +1048,36 @@
   }
 
   /* ---------- waveform ---------- */
-  function drawWave(canvas, pks, color, big = false) {
+  function drawWave(canvas, env, color, big = false) {
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || (big ? 600 : 96), h = canvas.clientHeight || (big ? 176 : 34);
     canvas.width = w * dpr; canvas.height = h * dpr;
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
-    if (!pks || !pks.length) return;
-    const bars = Math.max(20, Math.floor(w / (big ? 3 : 2.5)));
-    const step = Math.max(1, Math.floor(pks.length / bars));
+    ctx.globalAlpha = 1;
     ctx.fillStyle = color;
-    for (let i = 0; i < bars; i++) {
-      let peak = 0;
-      for (let j = i * step; j < (i + 1) * step && j < pks.length; j++) peak = Math.max(peak, pks[j]);
-      const bh = Math.max(big ? 2 : 1.5, peak * (h - 6));
-      const x = i * (w / bars) + 1, bw = Math.max(1, w / bars - 1.6);
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(x, (h - bh) / 2, bw, bh, 1) : ctx.rect(x, (h - bh) / 2, bw, bh);
-      ctx.fill();
+    ctx.fillRect(0, Math.round(h / 2), w, 1);
+    if (env && env.min && env.min.length) {
+      const bars = Math.max(20, Math.floor(w / (big ? 3 : 2.5)));
+      const step = Math.max(1, Math.floor(env.min.length / bars));
+      const mid = h / 2, half = (h - 6) / 2;
+      for (let i = 0; i < bars; i++) {
+        let lo = 0, hi = 0;
+        for (let j = i * step; j < (i + 1) * step && j < env.min.length; j++) {
+          if (env.min[j] < lo) lo = env.min[j];
+          if (env.max[j] > hi) hi = env.max[j];
+        }
+        const top = mid - hi * half, bot = mid - lo * half;
+        const bh = Math.max(big ? 1.5 : 1, bot - top);
+        const x = i * (w / bars) + (w / bars > 2 ? 0.7 : 0), bw = Math.max(1, w / bars - 1.2);
+        ctx.beginPath();
+        if (ctx.roundRect && bw > 1.6) ctx.roundRect(x, top, bw, bh, 0.8);
+        else ctx.rect(x, top, bw, bh);
+        ctx.fill();
+      }
     }
-    // centre line
-    ctx.fillStyle = 'rgba(255,255,255,.06)';
-    ctx.fillRect(0, h / 2, w, 1);
+    ctx.globalAlpha = 1;
   }
 
   async function decode(url) {
@@ -1037,14 +1087,19 @@
       const data = await ac.decodeAudioData(buf);
       const d = data.getChannelData(0);
       const stride = Math.max(1, Math.floor(d.length / 4000));
-      const pks = new Float32Array(Math.floor(d.length / stride));
-      for (let i = 0; i < pks.length; i++) {
-        let m = 0;
-        for (let j = i * stride; j < (i + 1) * stride; j++) m = Math.max(m, Math.abs(d[j]));
-        pks[i] = m;
+      const cnt = Math.floor(d.length / stride);
+      const pmin = new Float32Array(cnt), pmax = new Float32Array(cnt);
+      for (let i = 0; i < cnt; i++) {
+        let lo = 0, hi = 0;
+        for (let j = i * stride; j < (i + 1) * stride; j++) {
+          const v = d[j];
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        pmin[i] = lo; pmax[i] = hi;
       }
       ac.close();
-      return { peaks: pks, duration: data.duration, rate: data.sampleRate };
+      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate };
     } catch { return null; }
   }
 
@@ -1168,11 +1223,16 @@
     const rateScale = { 16000: 1, 24000: 1.5, 32000: 2.0, 48000: 3.0 }[rate];
     const gpu = gpuSel.value;
     const secs = audio.duration || (file ? file.size / 12000 : 60);
-    const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
-    const cost = (est / 3600) * GPU_PRICE[gpu];
-    $('#estimate').innerHTML = `cost <b>~$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> · time <b>${est < 60 ? Math.ceil(est) + ' s' : Math.ceil(est / 60) + ' min'}</b><br>billed per GPU second, only while running`;
+    // compute readout: time and price per GPU, actual one marked (not a control)
+    const short = (t) => t < 60 ? `${Math.ceil(t)} s` : `${Math.ceil(t / 60)} min`;
+    $('#gpuList').innerHTML = Object.keys(GPU_RTF).map((g) => {
+      const est = Math.max(3, secs * GPU_RTF[g] * rateScale);
+      const cost = (est / 3600) * GPU_PRICE[g];
+      const on = g === gpu ? ' class="on"' : '';
+      return `<li${on}><span>${g}</span><span>${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</span></li>`;
+    }).join('');
+    $('#estimate').innerHTML = 'billed per GPU second, only while running';
     $('#srHint').textContent = RATE_HINT[rate];
-    $('#gpuHint').textContent = `${gpu === 'L40S' ? 'best value' : 'server-side'} (RTF ${GPU_RTF[gpu]})`;
     sbGpu.textContent = gpu;
     sbSr.textContent = `${rate / 1000} kHz`;
     $('#chainSr').textContent = `${rate / 1000} kHz`;
@@ -1247,6 +1307,25 @@
     if (e.code === 'Space') { e.preventDefault(); play.click(); }
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
     if (e.key.toLowerCase() === 'a' && outURL) switchTab(active === 'in' ? 'out' : 'in');
+  });
+
+  /* ---------- theme ---------- */
+  const themeBtn = $('#theme');
+  const qTheme = new URLSearchParams(location.search).get('theme');
+  const savedTheme = qTheme || localStorage.getItem('reuse-theme');
+  if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+    document.documentElement.dataset.theme = 'dark';
+  }
+  themeBtn.addEventListener('click', () => {
+    const root = document.documentElement;
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    const css = document.createElement('style');
+    css.textContent = '*,*::before,*::after{transition:none !important}';
+    document.head.appendChild(css);
+    if (next === 'dark') root.dataset.theme = 'dark'; else root.removeAttribute('data-theme');
+    localStorage.setItem('reuse-theme', next);
+    void window.getComputedStyle(document.body).opacity;
+    requestAnimationFrame(() => css.remove());
   });
 
   /* ---------- init ---------- */
