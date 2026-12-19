@@ -1,0 +1,998 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RE·USE · audio restoration</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..600;1,9..144,300..600&family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400..600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f5f1e8;
+    --paper-2: #faf7f0;
+    --card: #fbf8f2;
+    --ink: #1b1710;
+    --ink-2: #453f33;
+    --muted: #6e6657;
+    --faint: #a39a89;
+    --line: #e3ddce;
+    --line-strong: #cfc6b2;
+    --amber: #e8a33d;
+    --amber-soft: #f2bd6b;
+    --amber-ink: #8a5a08;
+    --sage: #7f8a6d;
+    --danger: #b0442e;
+    --display: "Fraunces", "Iowan Old Style", Georgia, serif;
+    --sans: "Instrument Sans", -apple-system, "Helvetica Neue", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", monospace;
+    --ease: cubic-bezier(.2, 0, 0, 1);
+  }
+  * { box-sizing: border-box; }
+  html { height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    background:
+      radial-gradient(1100px 480px at 50% -160px, #fdfbf6, transparent 70%),
+      var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  a { color: inherit; }
+  ::selection { background: rgb(232 163 61 / .28); }
+  .shell { width: min(720px, 100%); margin-inline: auto; padding-inline: 24px; }
+
+  /* ---------- chrome ---------- */
+  .chrome { border-bottom: 1px solid var(--line); }
+  .chrome .shell {
+    display: flex; align-items: center; justify-content: space-between; gap: 18px;
+    padding-block: 18px;
+  }
+  .brand {
+    font-family: var(--display);
+    font-size: 21px; font-weight: 420; letter-spacing: -.015em;
+    line-height: 1; white-space: nowrap;
+  }
+  .brand i { font-style: normal; color: var(--amber-ink); padding-inline: 1px; }
+  .chrome-right { display: flex; align-items: center; gap: 20px; }
+  .chrome-links { display: flex; gap: 16px; }
+  .chrome-links a {
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--muted); text-decoration: none; transition: color .15s var(--ease);
+  }
+  .chrome-links a:hover { color: var(--ink); }
+  .api {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .api::before {
+    content: ""; width: 5px; height: 5px; border-radius: 50%;
+    background: var(--sage); box-shadow: 0 0 0 3px rgb(127 138 109 / .16);
+  }
+  .api.busy::before { background: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .18); animation: pulse 1.4s ease-in-out infinite; }
+  .api.err::before { background: var(--danger); box-shadow: 0 0 0 3px rgb(176 68 46 / .15); }
+
+  /* ---------- flow ---------- */
+  .flow { flex: 1; padding-bottom: 24px; }
+
+  .hero { padding-top: clamp(48px, 9vw, 84px); animation: rise .6s var(--ease) both; }
+  .eyebrow {
+    margin: 0; display: flex; align-items: center; gap: 12px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 500; letter-spacing: .2em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .eyebrow::before { content: ""; width: 26px; height: 1px; background: var(--amber-ink); opacity: .55; }
+  .display {
+    margin: 20px 0 0; max-width: 12ch;
+    font-family: var(--display); font-optical-sizing: auto;
+    font-weight: 340; font-size: clamp(38px, 7.2vw, 56px);
+    line-height: 1.02; letter-spacing: -.028em;
+    text-wrap: balance;
+  }
+  .display em { font-style: italic; font-weight: 320; }
+  .display .period { color: var(--amber-ink); }
+  .lede { margin: 20px 0 0; max-width: 47ch; font-size: 15px; line-height: 1.65; color: var(--ink-2); }
+  .lede b { font-weight: 500; color: var(--ink); }
+
+  .section { margin-top: clamp(44px, 7vw, 60px); animation: rise .6s var(--ease) both; }
+  .settings { animation-delay: .04s; }
+  .action { animation-delay: .08s; }
+  .monitor { animation-delay: .12s; }
+  .section-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+    padding: 0 2px 12px;
+  }
+  .section-head h2 {
+    margin: 0; display: flex; align-items: baseline; gap: 10px;
+    font-family: var(--mono); font-size: 10px; font-weight: 500; letter-spacing: .18em;
+    text-transform: uppercase; color: var(--ink);
+  }
+  .section-head .idx { color: var(--faint); font-weight: 400; }
+  .section-head .head-meta {
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .04em; color: var(--muted);
+  }
+
+  /* ---------- drop ---------- */
+  .drop {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 20px;
+    padding: 28px 26px;
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    background:
+      radial-gradient(120% 170% at 100% 0%, rgb(232 163 61 / .06), transparent 55%),
+      var(--card);
+    cursor: pointer;
+    transition: border-color .2s var(--ease), background-color .2s var(--ease), box-shadow .2s var(--ease);
+  }
+  .drop::before {
+    content: ""; position: absolute; inset: 6px;
+    border: 1px dashed var(--line); border-radius: 11px;
+    pointer-events: none;
+    transition: border-color .2s var(--ease);
+  }
+  .drop:hover { border-color: #d9b25f; }
+  .drop:hover::before { border-color: rgb(232 163 61 / .55); }
+  .drop.drag { border-color: var(--amber); background: #fdf6e9; box-shadow: 0 0 0 4px rgb(232 163 61 / .12); }
+  .drop.drag::before { border-color: var(--amber); }
+  .drop:has(#file:focus-visible) { outline: 2px solid var(--amber-ink); outline-offset: 3px; }
+  .drop input[type="file"] {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    opacity: 0; cursor: pointer; z-index: 2;
+  }
+  .drop-icon {
+    width: 46px; height: 46px; border-radius: 12px;
+    display: grid; place-items: center;
+    border: 1px solid var(--line); background: var(--paper-2);
+    color: var(--amber-ink);
+    transition: border-color .2s var(--ease), background-color .2s var(--ease), transform .2s var(--ease);
+  }
+  .drop:hover .drop-icon { border-color: rgb(232 163 61 / .5); background: #fdf4e4; }
+  .drop.drag .drop-icon { transform: translateY(-1px) scale(1.04); }
+  .drop-copy { display: grid; gap: 3px; min-width: 0; }
+  .drop-title { font-size: 15.5px; font-weight: 500; letter-spacing: -.01em; color: var(--ink); }
+  .drop-sub { font-size: 12.5px; color: var(--muted); }
+  .drop-sub u { text-decoration-color: var(--amber-ink); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+  .drop-formats {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .12em; text-transform: uppercase;
+    line-height: 2; text-align: right; color: var(--muted);
+  }
+
+  .fileslot {
+    display: none; align-items: center; gap: 16px;
+    padding: 16px 18px;
+    border: 1px solid var(--line-strong); border-radius: 16px;
+    background: var(--card);
+  }
+  .fileslot.show { display: flex; animation: rise .35s var(--ease) both; }
+  #filewave { flex: 0 0 96px; width: 96px; height: 34px; color: var(--amber-ink); }
+  .fileslot .meta { flex: 1; min-width: 0; }
+  .fileslot .name { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fileslot .specs { margin-top: 2px; font-family: var(--mono); font-size: 10px; letter-spacing: .03em; color: var(--muted); }
+  .icon-btn {
+    all: unset; cursor: pointer; width: 30px; height: 30px; flex: 0 0 auto;
+    display: grid; place-items: center; border-radius: 8px;
+    color: var(--muted); transition: background-color .15s var(--ease), color .15s var(--ease);
+  }
+  .icon-btn:hover { background: var(--paper); color: var(--ink); }
+  .icon-btn:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 1px; }
+
+  /* ---------- settings rows ---------- */
+  .rows { border-top: 1px solid var(--line); }
+  .rows > .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 24px;
+    padding: 14px 2px;
+    border-bottom: 1px solid var(--line);
+  }
+  .row-text { display: grid; gap: 3px; min-width: 0; }
+  .rows label { font-size: 14px; font-weight: 500; letter-spacing: -.005em; color: var(--ink); cursor: pointer; }
+  .hint { font-family: var(--mono); font-size: 10px; letter-spacing: .03em; color: var(--muted); }
+  .control {
+    appearance: none; -webkit-appearance: none;
+    border: 0; background-color: transparent;
+    font-family: var(--mono); font-size: 12px; letter-spacing: .01em;
+    color: var(--ink-2); text-align: right;
+    padding: 6px 22px 6px 8px; border-radius: 6px;
+    max-width: 62%; cursor: pointer;
+    transition: color .15s var(--ease), background-color .15s var(--ease);
+  }
+  select.control {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' fill='none'%3E%3Cpath d='M1 1l3.5 3.5L8 1' stroke='%236e6657' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 5px center;
+  }
+  select.control option { background: var(--paper-2); color: var(--ink); }
+  .control:hover { color: var(--ink); background-color: rgb(27 23 16 / .035); }
+  .control:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 2px; }
+  input.control { cursor: text; padding-right: 8px; text-align: right; width: 210px; }
+  #window, #hop { width: 150px; }
+  input.control::placeholder { color: var(--muted); opacity: .7; }
+  input.control:hover { background-color: transparent; }
+  input.control:focus-visible { background-color: var(--paper-2); }
+  input[type="number"].control::-webkit-inner-spin-button,
+  input[type="number"].control::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  input[type="number"].control { -moz-appearance: textfield; }
+
+  .adv { margin-top: 2px; }
+  .adv summary {
+    list-style: none; cursor: pointer; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 2px; border-bottom: 1px solid var(--line);
+    font-family: var(--mono); font-size: 9.5px; font-weight: 500; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--muted);
+    transition: color .15s var(--ease);
+  }
+  .adv summary::-webkit-details-marker { display: none; }
+  .adv summary:hover { color: var(--ink); }
+  .adv summary:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 2px; }
+  .adv summary .plus { display: grid; place-items: center; width: 14px; height: 14px; color: var(--amber-ink); transition: transform .2s var(--ease); }
+  .adv[open] summary .plus { transform: rotate(45deg); }
+  .adv .rows { border-top: 0; }
+  .adv .rows > .row:last-child { border-bottom: 0; }
+
+  /* ---------- action ---------- */
+  .action { margin-top: 34px; }
+  .btn {
+    all: unset; box-sizing: border-box;
+    cursor: pointer; width: 100%; min-height: 52px;
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    border-radius: 12px;
+    background: linear-gradient(180deg, var(--amber-soft), var(--amber));
+    color: #241804; font-weight: 600; font-size: 14px; letter-spacing: .01em;
+    box-shadow: 0 1px 0 rgb(255 255 255 / .35) inset, 0 10px 22px -14px rgb(138 90 8 / .55);
+    transition: filter .2s var(--ease), transform .12s var(--ease), box-shadow .2s var(--ease);
+  }
+  .btn:hover { filter: brightness(1.04); }
+  .btn:active { transform: translateY(1px) scale(.995); }
+  .btn:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 3px; }
+  .btn:disabled { cursor: default; background: var(--line); color: var(--faint); box-shadow: none; filter: none; }
+  .btn svg { transition: transform .2s var(--ease); }
+  .btn:hover:not(:disabled) svg.arrow { transform: translateX(3px); }
+  .btn .kbd {
+    margin-left: 6px; padding: 2px 5px;
+    font-family: var(--mono); font-size: 9px; font-weight: 500; letter-spacing: .04em;
+    color: rgb(36 24 4 / .55); border: 1px solid rgb(36 24 4 / .25); border-radius: 4px;
+  }
+  .estimate {
+    margin: 12px 0 0; text-align: center;
+    font-family: var(--mono); font-size: 10px; line-height: 1.9; letter-spacing: .02em;
+    color: var(--muted);
+  }
+  .estimate b { color: var(--ink-2); font-weight: 500; }
+
+  .progress { display: none; margin-top: 20px; gap: 10px; }
+  .progress.show { display: grid; animation: rise .3s var(--ease) both; }
+  .meter { height: 3px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .meter i {
+    display: block; height: 100%; width: 40%; border-radius: inherit;
+    background: linear-gradient(90deg, transparent, var(--amber), var(--amber-ink), transparent);
+    background-size: 200% 100%;
+    animation: shimmer 1.6s linear infinite;
+  }
+  .progress .row {
+    display: flex; justify-content: space-between; gap: 12px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .05em; color: var(--muted);
+  }
+  .progress .row b { color: var(--amber-ink); font-weight: 500; }
+
+  /* ---------- monitor ---------- */
+  .seg { display: flex; align-items: center; gap: 16px; }
+  .seg button {
+    all: unset; cursor: pointer;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted); padding: 3px 0 5px;
+    border-bottom: 1px solid transparent;
+    transition: color .15s var(--ease), border-color .15s var(--ease);
+  }
+  .seg button.on { color: var(--ink); border-bottom-color: var(--amber); }
+  .seg button:hover:not(:disabled) { color: var(--ink); }
+  .seg button:disabled { opacity: .35; cursor: default; }
+  .seg button:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 3px; border-radius: 2px; }
+
+  .scope {
+    position: relative; margin-top: 14px;
+    height: clamp(180px, 30vw, 230px);
+    border: 1px solid var(--line-strong); border-radius: 16px;
+    overflow: hidden;
+    background:
+      linear-gradient(var(--line) 1px, transparent 1px) 0 50% / 100% 100% no-repeat,
+      repeating-linear-gradient(90deg, transparent 0 71px, rgb(27 23 16 / .035) 71px 72px),
+      var(--card);
+    transition: border-color .4s var(--ease);
+  }
+  .scope canvas { width: 100%; height: 100%; display: block; }
+  .scope .empty {
+    position: absolute; inset: 0;
+    display: grid; place-content: center; justify-items: center; gap: 10px;
+    padding: 20px; text-align: center;
+    transition: opacity .35s var(--ease), visibility 0s;
+  }
+  .scope .empty svg { color: var(--faint); }
+  .scope .empty .dot { fill: var(--amber); }
+  .scope .empty span {
+    font-family: var(--mono); font-size: 10px; letter-spacing: .18em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .scope .empty small { font-size: 12px; color: var(--muted); }
+  .scope.has .empty {
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity .35s var(--ease), visibility 0s .35s;
+  }
+  .monitor.has-result .scope { border-color: #d8c9a8; }
+
+  .transport { display: flex; align-items: center; gap: 16px; margin-top: 14px; }
+  .play {
+    all: unset; position: relative; cursor: pointer; flex: 0 0 auto;
+    width: 40px; height: 40px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--ink); color: var(--paper);
+    transition: background-color .18s var(--ease), color .18s var(--ease), transform .12s var(--ease);
+  }
+  .play:hover { background: var(--amber); color: #241804; }
+  .play:active { transform: scale(.95); }
+  .play:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 3px; }
+  .play:disabled { opacity: .4; cursor: default; }
+  .play svg {
+    position: absolute; inset: 0; margin: auto; width: 13px; height: 13px;
+    transition: opacity .18s var(--ease), transform .18s var(--ease);
+  }
+  .play .i-play { transform: translateX(1px); }
+  .play .i-pause { opacity: 0; transform: scale(.3); }
+  .play.playing .i-play { opacity: 0; transform: scale(.3); }
+  .play.playing .i-pause { opacity: 1; transform: scale(1); }
+  .clock {
+    font-family: var(--mono); font-size: 11px; letter-spacing: .02em;
+    font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap;
+  }
+  .scrub { -webkit-appearance: none; appearance: none; flex: 1; min-width: 60px; height: 20px; background: transparent; cursor: pointer; }
+  .scrub::-webkit-slider-runnable-track { height: 2px; border-radius: 2px; background: var(--line-strong); }
+  .scrub::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 12px; height: 12px; margin-top: -5px;
+    border-radius: 50%; border: 0; background: var(--ink);
+    transition: transform .15s var(--ease), background-color .15s var(--ease);
+  }
+  .scrub:hover::-webkit-slider-thumb { transform: scale(1.2); background: var(--amber-ink); }
+  .scrub::-moz-range-track { height: 2px; border-radius: 2px; background: var(--line-strong); }
+  .scrub::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: var(--ink); }
+  .scrub:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 4px; border-radius: 4px; }
+  .scrub:disabled { opacity: .4; cursor: default; }
+
+  .stats {
+    display: flex; gap: 20px; flex-wrap: wrap;
+    margin-top: 12px; min-height: 15px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .05em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .stats b { color: var(--ink-2); font-weight: 500; text-transform: none; }
+
+  .receipt-box {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap;
+    margin-top: 16px; padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .receipt {
+    min-height: 38px;
+    font-family: var(--mono); font-size: 10px; line-height: 1.9; letter-spacing: .02em;
+    color: var(--muted);
+  }
+  .receipt b { color: var(--ink-2); font-weight: 500; }
+  .download {
+    all: unset; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--ink);
+    transition: border-color .15s var(--ease), background-color .15s var(--ease), opacity .3s var(--ease);
+  }
+  .download:hover { border-color: var(--ink); background: var(--card); }
+  .download:focus-visible { outline: 2px solid var(--amber-ink); outline-offset: 2px; }
+  .download[aria-disabled="true"] { opacity: .35; pointer-events: none; }
+  .monitor.has-result .receipt-box { animation: rise .5s var(--ease) both; }
+  .monitor.has-result .download { animation: rise .5s .05s var(--ease) both; }
+
+  /* ---------- footer ---------- */
+  .statusbar { border-top: 1px solid var(--line); margin-top: clamp(48px, 8vw, 80px); }
+  .statusbar .shell {
+    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding-block: 16px 20px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .03em; color: var(--muted);
+  }
+  .statusbar .right { display: flex; gap: 16px; flex-wrap: wrap; }
+  .statusbar b { color: var(--ink-2); font-weight: 500; }
+  .statusbar a { text-decoration: none; border-bottom: 1px solid var(--line-strong); }
+  .statusbar a:hover { color: var(--ink); }
+
+  /* ---------- toast ---------- */
+  .toast {
+    position: fixed; left: 50%; bottom: 28px; z-index: 40;
+    width: min(92vw, 520px);
+    padding: 12px 16px;
+    background: #1d1913; color: #f3eee3;
+    border: 1px solid #3a332a; border-radius: 10px;
+    font-size: 12.5px; line-height: 1.5;
+    box-shadow: 0 24px 60px -20px rgb(0 0 0 / .5);
+    opacity: 0; pointer-events: none;
+    transform: translate(-50%, 10px);
+    transition: opacity .25s var(--ease), transform .25s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast b { color: var(--amber-soft); font-weight: 500; }
+
+  #audio { display: none; }
+
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+  @media (max-width: 620px) {
+    .chrome-links { display: none; }
+    .drop { grid-template-columns: auto 1fr; padding: 24px 20px; gap: 14px; }
+    .drop-formats { display: none; }
+    .display { font-size: clamp(34px, 9.4vw, 44px); }
+    .scope { height: 170px; }
+    .control { max-width: 55%; font-size: 11px; }
+  }
+  @media (max-width: 460px) {
+    .rows > .row { flex-direction: column; align-items: stretch; gap: 8px; }
+    .control { max-width: 100%; text-align: left; padding-left: 0; background-position: right 4px center; }
+    input.control { padding-left: 0; width: 100%; }
+    .btn .kbd { display: none; }
+    .section-head .head-meta { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: .001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: .001ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+</style>
+</head>
+<body>
+
+<header class="chrome">
+  <div class="shell">
+    <span class="brand">re<i>·</i>use</span>
+    <div class="chrome-right">
+      <nav class="chrome-links" aria-label="Resources">
+        <a href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
+        <a href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
+      </nav>
+      <span class="api" id="apiState">ready</span>
+    </div>
+  </div>
+</header>
+
+<main class="flow shell">
+
+  <section class="hero">
+    <p class="eyebrow">Audio restoration · server</p>
+    <h1 class="display">Give every recording <em>its full range</em><span class="period">.</span></h1>
+    <p class="lede">Bandwidth extension for <b>wav, mp3, m4a, flac, ogg</b> and <b>mp4/mov</b>. One file in &mdash; the same file out, wider and cleaner.</p>
+  </section>
+
+  <!-- ---------- 01 · source ---------- -->
+  <section class="section source" aria-labelledby="source-h">
+    <div class="section-head">
+      <h2 id="source-h"><span class="idx">01</span> Source</h2>
+      <span class="head-meta" id="sessionMeta">no file</span>
+    </div>
+
+    <label class="drop" id="drop">
+      <input type="file" id="file" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov" aria-label="Choose an audio file">
+      <span class="drop-icon" aria-hidden="true">
+        <svg width="30" height="24" viewBox="0 0 32 24" fill="currentColor">
+          <rect x="2" y="9" width="2.4" height="6" rx="1.2"/>
+          <rect x="6.8" y="5" width="2.4" height="14" rx="1.2"/>
+          <rect x="11.6" y="1" width="2.4" height="22" rx="1.2"/>
+          <rect x="16.4" y="7" width="2.4" height="10" rx="1.2"/>
+          <rect x="21.2" y="3" width="2.4" height="18" rx="1.2"/>
+          <rect x="26" y="10" width="2.4" height="4" rx="1.2"/>
+        </svg>
+      </span>
+      <span class="drop-copy">
+        <span class="drop-title">Drop a recording here</span>
+        <span class="drop-sub">or <u>browse</u> · up to 512 MB</span>
+      </span>
+      <span class="drop-formats" aria-hidden="true">wav · mp3 · m4a<br>flac · ogg · mp4</span>
+    </label>
+
+    <div class="fileslot" id="fileslot" aria-live="polite">
+      <canvas id="filewave" width="192" height="68" aria-hidden="true"></canvas>
+      <div class="meta">
+        <div class="name" id="fname">&mdash;</div>
+        <div class="specs" id="fspecs">&mdash;</div>
+      </div>
+      <button class="icon-btn" id="clear" title="Remove file" aria-label="Remove file">
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2 2 12"/></svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- ---------- 02 · settings ---------- -->
+  <section class="section settings" aria-labelledby="settings-h">
+    <div class="section-head">
+      <h2 id="settings-h"><span class="idx">02</span> Settings</h2>
+      <span class="head-meta">gpu billed by the second</span>
+    </div>
+
+    <div class="rows">
+      <div class="row">
+        <div class="row-text">
+          <label for="sr">Processing rate</label>
+          <span class="hint" id="srHint">bandwidth extension to 20 kHz</span>
+        </div>
+        <select class="control" id="sr">
+          <option value="48000" selected>48 kHz · full band</option>
+          <option value="32000">32 kHz</option>
+          <option value="24000">24 kHz</option>
+          <option value="16000">16 kHz · fastest</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-text">
+          <label for="preset">Window preset</label>
+          <span class="hint">longer = closer to whole-file</span>
+        </div>
+        <select class="control" id="preset">
+          <option value="quality" selected>Quality · 24 s</option>
+          <option value="balanced">Balanced · 12 s</option>
+          <option value="fast">Fast · 6 s</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-text">
+          <label for="gpu">GPU</label>
+          <span class="hint" id="gpuHint">best value (RTF 0.13)</span>
+        </div>
+        <select class="control" id="gpu">
+          <option value="L40S" selected>L40S · $1.99/h</option>
+          <option value="L4">L4 · $0.74/h</option>
+          <option value="A100-40GB">A100 40G · $2.19/h</option>
+          <option value="H100">H100 · $4.29/h</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-text">
+          <label for="outfmt">Output</label>
+          <span class="hint">download format</span>
+        </div>
+        <select class="control" id="outfmt">
+          <option value="flac" selected>FLAC · lossless</option>
+          <option value="wav">WAV · float32</option>
+        </select>
+      </div>
+    </div>
+
+    <details class="adv">
+      <summary>
+        <span>Fine tuning</span>
+        <span class="plus" aria-hidden="true">
+          <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5 1v8M1 5h8"/></svg>
+        </span>
+      </summary>
+      <div class="rows">
+        <div class="row">
+          <div class="row-text">
+            <label for="window">Window</label>
+            <span class="hint">seconds · empty = preset</span>
+          </div>
+          <input class="control" id="window" type="number" min="1" max="120" step="1" placeholder="from preset" inputmode="numeric">
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label for="hop">Hop</label>
+            <span class="hint">seconds · empty = window / 2</span>
+          </div>
+          <input class="control" id="hop" type="number" min="0.5" max="120" step="0.5" placeholder="window / 2" inputmode="decimal">
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label for="endpoint">API endpoint</label>
+            <span class="hint">empty = this page's server</span>
+          </div>
+          <input class="control" id="endpoint" type="text" placeholder="/enhance" autocomplete="off">
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- ---------- action ---------- -->
+  <section class="section action" aria-label="Run">
+    <button class="btn" id="run">
+      <span>Enhance audio</span>
+      <svg class="arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-6-6m6 6-6 6"/></svg>
+      <span class="kbd" aria-hidden="true">⌘⏎</span>
+    </button>
+    <p class="estimate" id="estimate">cost <b>~$0.01</b> · time <b>~1 min</b><br>billed per GPU second, only while running</p>
+    <div class="progress" id="progress" role="status" aria-live="polite">
+      <div class="meter"><i></i></div>
+      <div class="row"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
+    </div>
+  </section>
+
+  <!-- ---------- 03 · monitor ---------- -->
+  <section class="section monitor" aria-labelledby="monitor-h">
+    <div class="section-head">
+      <h2 id="monitor-h"><span class="idx">03</span> Monitor</h2>
+      <div class="seg" role="tablist" aria-label="Monitor source">
+        <button id="tabIn" class="on" role="tab" aria-selected="true" aria-controls="scope">Input</button>
+        <button id="tabOut" role="tab" aria-selected="false" aria-controls="scope" disabled>Enhanced</button>
+      </div>
+    </div>
+
+    <div class="scope" id="scope">
+      <canvas id="wave" height="296" aria-hidden="true"></canvas>
+      <div class="empty">
+        <svg width="72" height="14" viewBox="0 0 72 14" fill="none" aria-hidden="true">
+          <path d="M0 7h26M46 7h26" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-dasharray="1 5"/>
+          <circle class="dot" cx="36" cy="7" r="2.4"/>
+        </svg>
+        <span>No signal yet</span>
+        <small>Drop a recording above · input and enhanced waveforms land here.</small>
+      </div>
+    </div>
+
+    <div class="transport">
+      <button class="play" id="play" aria-label="Play or pause">
+        <svg class="i-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <svg class="i-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zM14 5h4v14h-4z"/></svg>
+      </button>
+      <span class="clock" id="clock">0:00.0 / 0:00.0</span>
+      <input class="scrub" id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
+    </div>
+
+    <div class="stats" id="stats"></div>
+
+    <div class="receipt-box">
+      <div class="receipt" id="receipt" aria-live="polite">no job yet · drop a file to begin</div>
+      <a class="download" id="download" aria-disabled="true" download>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5"/><path d="M4 19.5h16"/></svg>
+        Download
+      </a>
+    </div>
+  </section>
+
+</main>
+
+<footer class="statusbar">
+  <div class="shell">
+    <span>RE·USE server · NVIDIA NemotronLabs checkpoint · OpenMDW-1.1</span>
+    <span class="right">
+      <span>GPU <b id="sbGpu">L40S</b></span>
+      <span>SR <b id="sbSr">48 kHz</b></span>
+      <span>on <a href="https://modal.com">Modal</a></span>
+    </span>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="alert"></div>
+<audio id="audio" preload="metadata"></audio>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const drop = $('#drop'), fileInput = $('#file'), slot = $('#fileslot');
+  const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
+  const runBtn = $('#run'), srSel = $('#sr'), presetSel = $('#preset'), gpuSel = $('#gpu');
+  const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
+  const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
+  const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
+  const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
+  const toastEl = $('#toast'), audio = $('#audio'), progress = $('#progress');
+  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta');
+  const apiState = $('#apiState'), sbGpu = $('#sbGpu'), sbSr = $('#sbSr');
+  const monitor = $('.monitor');
+  const estimateEl = $('#estimate'), srHintEl = $('#srHint'), gpuHintEl = $('#gpuHint');
+
+  const PRESETS = { quality: 24, balanced: 12, fast: 6 };
+  const RATE_HINT = {
+    48000: 'bandwidth extension to 20 kHz',
+    32000: 'extension to 16 kHz',
+    24000: 'extension to 12 kHz',
+    16000: 'extension to 8 kHz · cheapest',
+  };
+  const GPU_RTF = { L4: 0.21, L40S: 0.13, 'A100-40GB': 0.15, H100: 0.13 };
+  const GPU_PRICE = { L4: 0.74, L40S: 1.99, 'A100-40GB': 2.19, H100: 4.29 };
+
+  let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
+  let active = 'in', started = 0, tick = null, busy = false;
+  let inInfo = {}, outInfo = {};
+
+  const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+  const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
+
+  function toast(msg) {
+    toastEl.innerHTML = `<b>That didn't work.</b> ${msg}`;
+    toastEl.classList.add('show');
+    clearTimeout(toast.hide);
+    toast.hide = setTimeout(() => toastEl.classList.remove('show'), 6500);
+  }
+
+  /* ---------- waveform ---------- */
+  function drawWave(canvas, pks, color, big = false) {
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || (big ? 600 : 96);
+    const h = canvas.clientHeight || (big ? 176 : 34);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (!pks || !pks.length) return;
+    const bars = Math.max(20, Math.floor(w / (big ? 3 : 2.5)));
+    const step = Math.max(1, Math.floor(pks.length / bars));
+    ctx.fillStyle = color;
+    for (let i = 0; i < bars; i++) {
+      let peak = 0;
+      for (let j = i * step; j < (i + 1) * step && j < pks.length; j++) peak = Math.max(peak, pks[j]);
+      const bh = Math.max(big ? 2 : 1.5, peak * (h - 6));
+      const x = i * (w / bars) + 1, bw = Math.max(1, w / bars - 1.6);
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(x, (h - bh) / 2, bw, bh, 1) : ctx.rect(x, (h - bh) / 2, bw, bh);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(27,23,16,.08)';
+    ctx.fillRect(0, h / 2, w, 1);
+  }
+
+  async function decode(url) {
+    try {
+      const buf = await (await fetch(url)).arrayBuffer();
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const data = await ac.decodeAudioData(buf);
+      const d = data.getChannelData(0);
+      const stride = Math.max(1, Math.floor(d.length / 4000));
+      const pks = new Float32Array(Math.floor(d.length / stride));
+      for (let i = 0; i < pks.length; i++) {
+        let m = 0;
+        for (let j = i * stride; j < (i + 1) * stride; j++) m = Math.max(m, Math.abs(d[j]));
+        pks[i] = m;
+      }
+      ac.close();
+      return { peaks: pks, duration: data.duration, rate: data.sampleRate };
+    } catch { return null; }
+  }
+
+  /* ---------- monitor ---------- */
+  function sourceInfo() {
+    if (active === 'out' && outURL) return { url: outURL, peaks: outPeaks };
+    if (inURL) return { url: inURL, peaks: inPeaks };
+    return null;
+  }
+  const audioRate = () => (active === 'out' ? outInfo.rate : inInfo.rate) || 0;
+  const audioChannels = () => (active === 'out' ? outInfo.ch : inInfo.ch) || '–';
+
+  function renderMonitor() {
+    const src = sourceInfo();
+    tabIn.classList.toggle('on', active === 'in');
+    tabOut.classList.toggle('on', active === 'out');
+    tabIn.setAttribute('aria-selected', active === 'in');
+    tabOut.setAttribute('aria-selected', active === 'out');
+    scope.classList.toggle('has', !!src);
+    drawWave(wave, src && src.peaks, active === 'out' ? '#c98a24' : '#8f8674', true);
+    if (src && audio.src !== src.url) {
+      const t = audio.currentTime || 0;
+      audio.src = src.url;
+      audio.addEventListener('loadedmetadata', () => { if (t > 0) audio.currentTime = Math.min(t, audio.duration - 0.1); }, { once: true });
+    }
+    renderStats();
+  }
+
+  function renderStats() {
+    const src = sourceInfo();
+    const parts = [];
+    if (src) {
+      parts.push(`<span>dur <b>${fmtClock(audio.duration || 0)}</b></span>`);
+      parts.push(`<span>sr <b>${(audioRate() / 1000).toFixed(1)} kHz</b></span>`);
+      parts.push(`<span>ch <b>${audioChannels()}</b></span>`);
+    }
+    stats.innerHTML = parts.join('');
+  }
+
+  function syncClock() {
+    const d = audio.duration || 0, t = audio.currentTime || 0;
+    clock.textContent = `${fmtClock(t)} / ${fmtClock(d)}`;
+    scrub.value = d ? Math.round((t / d) * 1000) : 0;
+    scrub.disabled = !d;
+    play.classList.toggle('playing', !audio.paused);
+  }
+  audio.addEventListener('timeupdate', syncClock);
+  audio.addEventListener('play', syncClock);
+  audio.addEventListener('pause', syncClock);
+  audio.addEventListener('loadedmetadata', syncClock);
+  audio.addEventListener('loadedmetadata', () => { renderStats(); updateEstimate(); });
+  audio.addEventListener('ended', syncClock);
+
+  play.addEventListener('click', () => {
+    if (!audio.src) return;
+    audio.paused ? audio.play() : audio.pause();
+  });
+  scrub.addEventListener('input', () => {
+    if (audio.duration) audio.currentTime = (scrub.value / 1000) * audio.duration;
+  });
+
+  function switchTab(which) {
+    if (which === 'out' && !outURL) return;
+    active = which;
+    renderMonitor();
+  }
+  tabIn.addEventListener('click', () => switchTab('in'));
+  tabOut.addEventListener('click', () => switchTab('out'));
+
+  /* ---------- file handling ---------- */
+  function resetResult() {
+    audio.pause();
+    if (outURL) URL.revokeObjectURL(outURL);
+    outURL = null; outPeaks = null; outInfo = {};
+    tabOut.disabled = true;
+    download.setAttribute('aria-disabled', 'true');
+    download.removeAttribute('href');
+    download.removeAttribute('download');
+    receipt.innerHTML = 'no job yet · drop a file to begin';
+    monitor.classList.remove('has-result');
+    active = 'in';
+  }
+
+  async function pick(f) {
+    if (!f) return;
+    if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
+    resetResult();
+    file = f;
+    fname.textContent = f.name;
+    fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
+    sessionMeta.textContent = fmtBytes(f.size);
+    slot.classList.add('show');
+    drop.style.display = 'none';
+    runBtn.disabled = false;
+    if (inURL) URL.revokeObjectURL(inURL);
+    inURL = URL.createObjectURL(f);
+    const info = await decode(inURL);
+    if (info) {
+      inPeaks = info.peaks; inInfo = { rate: info.rate, ch: 1 };
+      fspecs.textContent = `${fmtBytes(f.size)} · ${fmtClock(info.duration)} · ${(info.rate / 1000).toFixed(1)} kHz`;
+      drawWave($('#filewave'), info.peaks, '#c98a24');
+    } else {
+      fspecs.textContent = fmtBytes(f.size);
+    }
+    active = 'in';
+    renderMonitor();
+    updateEstimate();
+  }
+
+  function clearFile() {
+    resetResult();
+    file = null; fileInput.value = '';
+    slot.classList.remove('show');
+    drop.style.display = '';
+    runBtn.disabled = false;
+    sessionMeta.textContent = 'no file';
+    if (inURL) URL.revokeObjectURL(inURL);
+    inURL = null; inPeaks = null; inInfo = {};
+    audio.pause(); audio.removeAttribute('src'); audio.load();
+    active = 'in';
+    renderMonitor(); syncClock();
+  }
+  clearBtn.addEventListener('click', clearFile);
+
+  drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
+  drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  fileInput.addEventListener('change', () => pick(fileInput.files[0]));
+  ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => document.addEventListener(ev, (e) => {
+    e.preventDefault();
+    if (ev === 'dragleave' && e.relatedTarget) return;
+    drop.classList.remove('drag');
+  }));
+  document.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+
+  /* ---------- estimate ---------- */
+  function updateEstimate() {
+    const rate = Number(srSel.value);
+    const rateScale = { 16000: 1, 24000: 1.5, 32000: 2.0, 48000: 3.0 }[rate];
+    const gpu = gpuSel.value;
+    const secs = audio.duration || (file ? file.size / 12000 : 60);
+    const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
+    const cost = (est / 3600) * GPU_PRICE[gpu];
+    estimateEl.innerHTML = `cost <b>~$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> · time <b>${est < 60 ? Math.ceil(est) + ' s' : Math.ceil(est / 60) + ' min'}</b><br>billed per GPU second, only while running`;
+    srHintEl.textContent = RATE_HINT[rate];
+    gpuHintEl.textContent = `${gpu === 'L40S' ? 'best value' : 'server-side'} (RTF ${GPU_RTF[gpu]})`;
+    sbGpu.textContent = gpu;
+    sbSr.textContent = `${rate / 1000} kHz`;
+  }
+  [srSel, presetSel, gpuSel].forEach((el) => el.addEventListener('change', updateEstimate));
+
+  /* ---------- run ---------- */
+  function setBusy(on) {
+    busy = on;
+    progress.classList.toggle('show', on);
+    apiState.classList.toggle('busy', on);
+    apiState.textContent = on ? 'working' : 'ready';
+    runBtn.disabled = on;
+    play.disabled = on;
+    if (on) {
+      started = Date.now();
+      elapsedEl.textContent = '0:00';
+      tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
+    } else clearInterval(tick);
+  }
+
+  runBtn.addEventListener('click', async () => {
+    if (!file) { fileInput.click(); return; }
+    const endpoint = endpointIn.value.trim() || '/enhance';
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('sr', srSel.value);
+    fd.append('window', winIn.value || String(PRESETS[presetSel.value]));
+    fd.append('hop', hopIn.value || String(PRESETS[presetSel.value] / 2));
+    fd.append('gpu', gpuSel.value);
+    fd.append('fmt', outfmtSel.value);
+    setBusy(true);
+    stageEl.textContent = 'uploading…';
+    const stageTimer = setTimeout(() => { if (busy) stageEl.textContent = 'enhancing on GPU…'; }, 2500);
+    try {
+      const res = await fetch(endpoint, { method: 'POST', body: fd });
+      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (outURL) URL.revokeObjectURL(outURL);
+      outURL = URL.createObjectURL(blob);
+      const ext = outfmtSel.value === 'wav' ? 'wav' : 'flac';
+      const base = file.name.replace(/\.[^.]+$/, '');
+      download.href = outURL;
+      download.download = `${base}.enhanced.${ext}`;
+      download.setAttribute('aria-disabled', 'false');
+      const elapsed = Number(res.headers.get('X-Elapsed') || (Date.now() - started) / 1000);
+      const gpuUsed = res.headers.get('X-Gpu') || gpuSel.value;
+      receipt.innerHTML = `job <b>${base.slice(0, 22)}</b> · ${new Date().toLocaleTimeString()}<br>` +
+        `processed <b>${elapsed.toFixed(1)} s</b> · gpu <b>${gpuUsed}</b> · sr <b>${(Number(srSel.value) / 1000).toFixed(0)} kHz</b><br>` +
+        `approx cost <b>$${(elapsed / 3600 * (GPU_PRICE[gpuUsed] || 1.99)).toFixed(3)}</b> · ${fmtBytes(blob.size)} out`;
+      const info = await decode(outURL);
+      if (info) { outPeaks = info.peaks; outInfo = { rate: info.rate, ch: 1 }; }
+      tabOut.disabled = false;
+      active = 'out';
+      renderMonitor();
+      syncClock();
+      monitor.classList.remove('has-result');
+      void monitor.offsetWidth;
+      monitor.classList.add('has-result');
+    } catch (err) {
+      apiState.classList.add('err');
+      setTimeout(() => apiState.classList.remove('err'), 4000);
+      toast(err.message || 'Is the server running? Try `modal serve modal_app.py`.');
+    } finally {
+      clearTimeout(stageTimer);
+      setBusy(false);
+    }
+  });
+
+  /* ---------- keyboard ---------- */
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runBtn.click(); return; }
+    if (e.target.closest('input, select, textarea, button, a, summary')) return;
+    if (e.code === 'Space') { e.preventDefault(); play.click(); }
+    if (e.key.toLowerCase() === 'a' && outURL) switchTab(active === 'in' ? 'out' : 'in');
+  });
+
+  /* ---------- init ---------- */
+  apiState.textContent = 'ready';
+  drawWave(wave, null, '#8f8674', true);
+  syncClock();
+  updateEstimate();
+  window.addEventListener('resize', () => { drawWave(wave, sourceInfo()?.peaks, active === 'out' ? '#c98a24' : '#8f8674', true); });
+})();
+</script>
+</body>
+</html>
