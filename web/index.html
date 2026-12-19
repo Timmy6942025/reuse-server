@@ -368,14 +368,17 @@
   .spec-cell { display: grid; gap: 5px; min-width: 0; }
   .spec-cap { font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
   .spec-cell canvas { width: 100%; height: 92px; display: block; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
-  .gpu-list { list-style: none; margin: 0; padding: 3px 0 1px; display: grid; gap: 1px; }
-  .gpu-list li {
-    display: flex; justify-content: space-between; gap: 10px;
-    font-family: var(--mono); font-size: 10px; letter-spacing: .02em;
-    color: var(--faint); font-variant-numeric: tabular-nums;
+  .gpu-list { display: grid; gap: 1px; padding: 2px 0 1px; }
+  .gpu-opt {
+    all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 10px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .02em; padding: 2px 4px; margin-inline: -4px;
+    border-radius: 4px; color: var(--faint); font-variant-numeric: tabular-nums;
+    transition: color .15s var(--ease), background-color .15s var(--ease);
   }
-  .gpu-list li.on { color: var(--text-2); }
-  .gpu-list li.on span:first-child::before { content: "● "; color: var(--amber); font-size: 7px; vertical-align: 1px; }
+  .gpu-opt:hover { color: var(--text-2); background: var(--raise); }
+  .gpu-opt:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
+  .gpu-opt[aria-checked="true"] { color: var(--text-2); }
+  .gpu-opt[aria-checked="true"] span:first-child::before { content: "● "; color: var(--amber); font-size: 7px; vertical-align: 1px; }
   .field .hint {
     font-size: 10.5px; letter-spacing: .01em;
     color: var(--faint); line-height: 1.45; min-height: 11px; text-wrap: pretty;
@@ -873,7 +876,7 @@
           </div>
           <div class="field">
             <label id="computeLabel">Compute</label>
-            <ul class="gpu-list" id="gpuList" aria-labelledby="computeLabel"></ul>
+            <div class="gpu-list" id="gpuList" role="radiogroup" aria-labelledby="computeLabel"></div>
             <input type="hidden" id="gpu" value="L40S">
             <span class="hint" id="gpuHint">time / price for this file</span>
           </div>
@@ -1261,10 +1264,14 @@
     $('#gpuList').innerHTML = Object.keys(GPU_RTF).map((g) => {
       const est = Math.max(3, secs * GPU_RTF[g] * rateScale);
       const cost = (est / 3600) * GPU_PRICE[g];
-      const on = g === gpu ? ' class="on"' : '';
       const val = known ? `${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}` : '–';
-      return `<li${on}><span>${g}</span><span>${val}</span></li>`;
+      return `<button type="button" class="gpu-opt" role="radio" aria-checked="${g === gpu}" data-gpu="${g}"><span>${g}</span><span>${val}</span></button>`;
     }).join('');
+    $('#gpuList').querySelectorAll('.gpu-opt').forEach((el) => el.addEventListener('click', () => {
+      gpuSel.value = el.dataset.gpu;
+      updateEstimate();
+      el.focus();
+    }));
     const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
     const cost = (est / 3600) * GPU_PRICE[gpu];
     $('#estimate').innerHTML = `≈ <b>${short(est)}</b> · <b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> on <b>${gpu}</b><br>billed per GPU second, only while running`;
@@ -1331,7 +1338,7 @@
     if (!file) { fileInput.click(); return; }
     const endpoint = endpointIn.value.trim() || '/enhance';
     const apiBase = endpoint.replace(/\/enhance$/, '');
-    const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: file.name, fmt: outfmtSel.value });
+    const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: file.name, fmt: outfmtSel.value, gpu: gpuSel.value });
     setBusy(true);
     lastKey = '';
     try {

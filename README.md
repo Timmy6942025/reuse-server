@@ -22,6 +22,30 @@ requested output format. Weights download from Hugging Face on first run.
 Requirements: Python 3.11+, `ffmpeg` on PATH (local decode/encode), and a
 Modal account. Model weights are NVIDIA's, under OpenMDW-1.1.
 
+### Run from any device (macOS · Linux · Windows)
+
+The client side is deliberately light: it decodes/encodes with ffmpeg and talks
+to Modal over HTTPS. Nothing Apple-specific is imported on this path.
+
+```bash
+# ffmpeg
+brew install ffmpeg                 # macOS
+sudo apt-get install ffmpeg         # Debian/Ubuntu
+winget install ffmpeg              # Windows
+
+pip install modal
+modal setup                        # or: modal token set --token-id … --token-secret …
+```
+
+Then `modal run modal_app.py --input in.wav --output out.wav` from the repo.
+A Raspberry-Pi-class machine is enough for the client; the GPU work is remote.
+
+### Pick the GPU
+
+`--gpu L40S` (default, best value) or `--gpu H100` (faster, pricier); the web
+console exposes the same choice per job. Measured on a 15 s clip: 8.4 s on L40S
+vs 5.0 s on H100.
+
 ## Measured performance (this project, 48 kHz)
 
 | GPU | config | RTF | 10-min file | cost |

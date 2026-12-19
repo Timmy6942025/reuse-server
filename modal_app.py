@@ -152,8 +152,12 @@ class Enhance:
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
             silence_skip: bool = True, out_fmt: str = "flac") -> None:
         import time
+
+        import torch
         t0 = time.time()
-        base = {"gpu": "L40S"}
+        dev_name = torch.cuda.get_device_name(0)
+        gpu_name = "H100" if "H100" in dev_name else "L40S" if "L40S" in dev_name else dev_name
+        base = {"gpu": gpu_name}
 
         def report(stage: str, **info):
             jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **info}
@@ -187,14 +191,17 @@ def web():
 
     @api.post("/enhance")
     async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
-                      hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac"):
+                      hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac",
+                      gpu: str = "L40S"):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
         data = await request.body()
         suffix = Path(filename).suffix.lower() or ".wav"
+        gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         job_id = uuid.uuid4().hex[:12]
-        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0}
-        Enhance().run.spawn(job_id, data, suffix, sr, window, hop, True, "wav" if fmt == "wav" else "flac")
-        return {"job": job_id, "gpu": "L40S"}
+        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu}
+        Enhance.with_options(gpu=gpu)().run.spawn(
+            job_id, data, suffix, sr, window, hop, True, "wav" if fmt == "wav" else "flac")
+        return {"job": job_id, "gpu": gpu}
 
     @api.get("/jobs/{job_id}")
     def job(job_id: str):
