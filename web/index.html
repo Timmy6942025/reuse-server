@@ -1061,7 +1061,8 @@
     48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
   };
-  const GPU_RTF = { L4: 0.21, L40S: 0.13, 'A100-40GB': 0.15, H100: 0.13 };
+  // end-to-end RTF at 48 kHz (measured on the full sermon where available)
+  const GPU_RTF = { L4: 0.45, L40S: 0.151, 'A100-40GB': 0.16, H100: 0.13 };
   const GPU_PRICE = { L4: 0.74, L40S: 1.99, 'A100-40GB': 2.19, H100: 4.29 };
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
 
@@ -1251,16 +1252,18 @@
   /* ---------- estimate ---------- */
   function updateEstimate() {
     const rate = Number(srSel.value);
-    const rateScale = { 16000: 1, 24000: 1.5, 32000: 2.0, 48000: 3.0 }[rate];
+    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0 }[rate];
     const gpu = gpuSel.value;
     const secs = audio.duration || (file ? file.size / 12000 : 60);
     // compute readout: time and price per GPU, actual one marked (not a control)
-    const short = (t) => t < 60 ? `${Math.ceil(t)} s` : `${Math.ceil(t / 60)} min`;
+    const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
+    const known = audio.duration || file;
     $('#gpuList').innerHTML = Object.keys(GPU_RTF).map((g) => {
       const est = Math.max(3, secs * GPU_RTF[g] * rateScale);
       const cost = (est / 3600) * GPU_PRICE[g];
       const on = g === gpu ? ' class="on"' : '';
-      return `<li${on}><span>${g}</span><span>${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</span></li>`;
+      const val = known ? `${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}` : '–';
+      return `<li${on}><span>${g}</span><span>${val}</span></li>`;
     }).join('');
     const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
     const cost = (est / 3600) * GPU_PRICE[gpu];
