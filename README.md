@@ -19,6 +19,9 @@ The compressed source audio is shipped to the container (ffmpeg decodes it
 there); the result comes back as FLAC and is transcoded locally to the
 requested output format. Weights download from Hugging Face on first run.
 
+Requirements: Python 3.11+, `ffmpeg` on PATH (local decode/encode), and a
+Modal account. Model weights are NVIDIA's, under OpenMDW-1.1.
+
 ## Measured performance (this project, 48 kHz)
 
 | GPU | config | RTF | 10-min file | cost |
