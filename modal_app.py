@@ -54,14 +54,50 @@ image = (
         "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.0/causal_conv1d-1.6.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
         "https://github.com/state-spaces/mamba/releases/download/v2.3.0/mamba_ssm-2.3.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
     )
-    .pip_install("transformers==4.44.2")
+    .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
     .add_local_python_source("reusemac")
     .add_local_file("server_cuda.py", remote_path="/root/server_cuda.py")
     .add_local_file("experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
+    .add_local_file("web/index.html", remote_path="/root/web/index.html")
     .add_local_file("weights/model.safetensors", remote_path="/root/weights/model.safetensors")
     .add_local_file("weights/config.json", remote_path="/root/weights/config.json")
 )
+
+
+def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+                   silence_skip: bool) -> bytes:
+    """Compressed audio in, enhanced FLAC out (shared by the CLI and web paths)."""
+    import tempfile
+
+    import numpy as np
+
+    from reusemac.audio import decode_to_raw, encode_from_raw
+    from reusemac.chunking import plan_windows, run_ola_engine
+
+    d = tempfile.mkdtemp(prefix="reusemac_")
+    try:
+        src = os.path.join(d, "input" + suffix)
+        Path(src).write_bytes(audio)
+        raw = os.path.join(d, "in.raw")
+        _, env, n = decode_to_raw(src, raw, sr, channels=1)
+        f = int(0.1 * sr)
+        m = n // f
+        if not len(env) and m:
+            x = np.memmap(raw, dtype=np.float32, mode="r")
+            env = np.sqrt((np.asarray(x[: m * f]).reshape(m, f) ** 2).mean(axis=1))
+        windows = plan_windows(env, sr, n, window_s=window, hop_s=hop,
+                               silence_dbfs=-55.0 if silence_skip else -200.0)
+        out = np.empty(n, dtype=np.float32)
+        run_ola_engine(np.memmap(raw, dtype=np.float32, mode="r"), out, sr, windows, enh)
+        raw_out = os.path.join(d, "out.raw")
+        out.tofile(raw_out)
+        dst = os.path.join(d, "out.flac")
+        encode_from_raw(raw_out, dst, sample_rate=sr, channels=1)
+        return Path(dst).read_bytes()
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
 
 
 @app.cls(image=image, gpu="L40S", timeout=1800)
@@ -76,36 +112,34 @@ class Enhance:
     @modal.method()
     def run(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
             silence_skip: bool) -> bytes:
-        import tempfile
+        return _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip)
 
-        import numpy as np
 
-        from reusemac.audio import decode_to_raw, encode_from_raw
-        from reusemac.chunking import plan_windows, run_ola_engine
+@app.function(image=image, timeout=600)
+@modal.asgi_app()
+def web():
+    import time
 
-        d = tempfile.mkdtemp(prefix="reusemac_")
-        try:
-            src = os.path.join(d, "input" + suffix)
-            Path(src).write_bytes(audio)
-            raw = os.path.join(d, "in.raw")
-            _, env, n = decode_to_raw(src, raw, sr, channels=1)
-            f = int(0.1 * sr)
-            m = n // f
-            if not len(env) and m:
-                x = np.memmap(raw, dtype=np.float32, mode="r")
-                env = np.sqrt((np.asarray(x[: m * f]).reshape(m, f) ** 2).mean(axis=1))
-            windows = plan_windows(env, sr, n, window_s=window, hop_s=hop,
-                                   silence_dbfs=-55.0 if silence_skip else -200.0)
-            out = np.empty(n, dtype=np.float32)
-            run_ola_engine(np.memmap(raw, dtype=np.float32, mode="r"), out, sr, windows, self.enh)
-            raw_out = os.path.join(d, "out.raw")
-            out.tofile(raw_out)
-            dst = os.path.join(d, "out.flac")
-            encode_from_raw(raw_out, dst, sample_rate=sr, channels=1)
-            return Path(dst).read_bytes()
-        finally:
-            import shutil
-            shutil.rmtree(d, ignore_errors=True)
+    from fastapi import FastAPI, File, Form, UploadFile
+    from fastapi.responses import FileResponse, Response
+
+    api = FastAPI(title="RE-USE")
+
+    @api.get("/")
+    def index():
+        return FileResponse("/root/web/index.html")
+
+    @api.post("/enhance")
+    async def enhance(file: UploadFile = File(...), sr: int = Form(48000),
+                      window: float = Form(30.0), hop: float = Form(22.5)):
+        data = await file.read()
+        suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
+        t0 = time.time()
+        flac = await Enhance().run.remote.aio(data, suffix, sr, window, hop, True)
+        return Response(flac, media_type="audio/flac",
+                        headers={"X-Elapsed": f"{time.time()-t0:.1f}", "X-Gpu": "L40S"})
+
+    return api
 
 
 @app.function(image=image, gpu="L40S", timeout=900)

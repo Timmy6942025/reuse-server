@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RE·USE — speech restoration</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #0f0e0b;
+    --ink-2: #161410;
+    --panel: #1b1813;
+    --panel-2: #211d17;
+    --line: #2e2a22;
+    --line-soft: #26221b;
+    --ivory: #f1ebdd;
+    --ivory-dim: #b7ae9c;
+    --muted: #7e7669;
+    --amber: #e8a33d;
+    --amber-soft: #f3c37a;
+    --sage: #8a9a7f;
+    --danger: #d96c5f;
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 24px 60px -24px rgb(0 0 0 / .7), 0 2px 0 0 rgb(255 255 255 / .03) inset;
+    --ease: cubic-bezier(.2, 0, 0, 1);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100dvh;
+    background:
+      radial-gradient(1200px 700px at 85% -10%, rgb(232 163 61 / .07), transparent 60%),
+      radial-gradient(900px 600px at -10% 30%, rgb(138 154 127 / .05), transparent 55%),
+      var(--ink);
+    color: var(--ivory);
+    font-family: "IBM Plex Sans", sans-serif;
+    font-weight: 300;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  .grain {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: .5; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.18'/%3E%3C/svg%3E");
+  }
+  .wrap { position: relative; z-index: 1; max-width: 1080px; margin: 0 auto; padding: 0 clamp(20px, 4vw, 48px); }
+
+  /* ------ masthead ------ */
+  header {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+    padding-block: 28px 20px;
+  }
+  .wordmark { display: flex; align-items: baseline; gap: 12px; text-decoration: none; color: inherit; }
+  .wordmark b {
+    font-family: "Instrument Serif", serif; font-weight: 400; font-size: 28px; letter-spacing: .02em;
+  }
+  .wordmark b i { color: var(--amber); font-style: normal; }
+  .tag {
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .18em;
+    text-transform: uppercase; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 99px; padding: 3px 9px;
+  }
+  header nav { display: flex; gap: 20px; font-size: 13px; }
+  header nav a {
+    color: var(--ivory-dim); text-decoration: none; position: relative;
+    transition: color .15s var(--ease);
+  }
+  header nav a::after {
+    content: ""; position: absolute; inset-inline: 0; bottom: -4px; height: 1px;
+    background: var(--amber); transform: scaleX(0); transform-origin: left;
+    transition: transform .25s var(--ease);
+  }
+  header nav a:hover { color: var(--ivory); }
+  header nav a:hover::after { transform: scaleX(1); }
+
+  /* ------ hero ------ */
+  .hero { padding-block: clamp(28px, 6vw, 64px) clamp(24px, 4vw, 44px); max-width: 720px; }
+  .hero .kicker {
+    font-family: "IBM Plex Mono", monospace; font-size: 11px; letter-spacing: .22em;
+    text-transform: uppercase; color: var(--amber); margin: 0 0 14px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .hero .kicker::before { content: ""; width: 22px; height: 1px; background: var(--amber); }
+  h1 {
+    font-family: "Instrument Serif", serif; font-weight: 400;
+    font-size: clamp(40px, 7vw, 68px); line-height: 1.04; letter-spacing: -.01em;
+    margin: 0 0 18px;
+  }
+  h1 em { font-style: italic; color: var(--amber-soft); }
+  .hero p { margin: 0; color: var(--ivory-dim); font-size: 16px; max-width: 56ch; }
+  .hero p b { color: var(--ivory); font-weight: 500; }
+
+  /* ------ console card ------ */
+  .console {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+    animation: rise .6s var(--ease) both;
+  }
+  .console-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 13px 20px;
+    border-block-end: 1px solid var(--line-soft);
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--muted);
+    background: rgb(255 255 255 / .012);
+  }
+  .console-bar .dot { display: inline-flex; align-items: center; gap: 7px; }
+  .console-bar .dot::before {
+    content: ""; width: 6px; height: 6px; border-radius: 99px; background: var(--sage);
+    box-shadow: 0 0 0 3px rgb(138 154 127 / .15);
+  }
+  body.busy .console-bar .dot::before { background: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .18); animation: pulse 1.4s ease-in-out infinite; }
+  .console-body { padding: clamp(18px, 3vw, 28px); display: grid; gap: 20px; }
+
+  /* dropzone */
+  .drop {
+    position: relative; border: 1px dashed var(--line);
+    border-radius: var(--radius-sm);
+    padding: clamp(26px, 5vw, 44px) 24px;
+    text-align: center; cursor: pointer;
+    background: radial-gradient(600px 200px at 50% 0%, rgb(232 163 61 / .04), transparent 70%);
+    transition: border-color .2s var(--ease), background-color .2s var(--ease), transform .2s var(--ease);
+  }
+  .drop:hover, .drop:focus-visible { border-color: #4a4234; }
+  .drop:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+  .drop.drag { border-color: var(--amber); background-color: rgb(232 163 61 / .05); transform: scale(.995); }
+  .drop .glyph {
+    width: 44px; height: 44px; margin: 0 auto 14px; border-radius: 50%;
+    display: grid; place-items: center;
+    border: 1px solid var(--line); color: var(--amber);
+    background: rgb(232 163 61 / .06);
+  }
+  .drop .glyph svg { width: 20px; height: 20px; }
+  .drop .lead { font-size: 15px; color: var(--ivory); margin: 0 0 4px; }
+  .drop .lead b { font-weight: 500; border-bottom: 1px solid rgb(232 163 61 / .5); }
+  .drop .sub { font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--muted); margin: 0; letter-spacing: .06em; }
+  input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+  /* file chip */
+  .filechip {
+    display: none; align-items: center; gap: 14px;
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    padding: 12px 14px; background: rgb(0 0 0 / .18);
+  }
+  .filechip.show { display: flex; animation: rise .35s var(--ease) both; }
+  .filechip .wave { flex: 0 0 92px; height: 30px; color: var(--amber); }
+  .filechip .meta { min-width: 0; flex: 1; }
+  .filechip .name { font-size: 14px; color: var(--ivory); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .filechip .specs { font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .04em; }
+  .filechip button {
+    all: unset; cursor: pointer; color: var(--muted); padding: 6px; border-radius: 6px; line-height: 0;
+    transition: color .15s var(--ease), background-color .15s var(--ease);
+  }
+  .filechip button:hover { color: var(--ivory); background: var(--line-soft); }
+  .filechip button:focus-visible { outline: 2px solid var(--amber); }
+
+  /* settings */
+  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
+  .field { display: grid; gap: 6px; }
+  .field label {
+    font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .field select, .field input {
+    appearance: none; width: 100%;
+    font: inherit; font-size: 13.5px; color: var(--ivory);
+    background: var(--ink-2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%237e7669' stroke-width='1.4'/%3E%3C/svg%3E") no-repeat right 12px center;
+    border: 1px solid var(--line); border-radius: 8px; padding: 9px 34px 9px 12px;
+    transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
+  }
+  .field input { background-image: none; padding-inline-end: 12px; }
+  .field select:hover, .field input:hover { border-color: #3d372c; }
+  .field select:focus-visible, .field input:focus-visible { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .15); }
+  .field .hint { font-size: 10.5px; color: var(--muted); font-family: "IBM Plex Mono", monospace; }
+
+  details.advanced summary {
+    cursor: pointer; list-style: none; font-family: "IBM Plex Mono", monospace;
+    font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 8px; user-select: none;
+    transition: color .15s var(--ease);
+  }
+  details.advanced summary::-webkit-details-marker { display: none; }
+  details.advanced summary::before { content: "+"; color: var(--amber); font-size: 13px; width: 10px; }
+  details.advanced[open] summary::before { content: "−"; }
+  details.advanced summary:hover { color: var(--ivory-dim); }
+  details.advanced .settings { margin-top: 12px; }
+
+  /* action row */
+  .actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  .btn {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+    font-family: "IBM Plex Sans", sans-serif; font-weight: 500; font-size: 14.5px; letter-spacing: .02em;
+    color: #1a1408;
+    background: linear-gradient(180deg, var(--amber-soft), var(--amber));
+    border-radius: 10px; padding: 13px 26px;
+    box-shadow: 0 1px 0 rgb(255 255 255 / .25) inset, 0 10px 30px -12px rgb(232 163 61 / .45);
+    transition: transform .12s var(--ease), filter .2s var(--ease), box-shadow .2s var(--ease);
+    min-height: 46px;
+  }
+  .btn:hover { filter: brightness(1.06); }
+  .btn:active { transform: scale(.96); }
+  .btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+  .btn:disabled { cursor: default; filter: saturate(.3) brightness(.8); transform: none; }
+  .btn svg { width: 15px; height: 15px; }
+  .estimate {
+    font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--muted);
+    letter-spacing: .04em; line-height: 1.7;
+  }
+  .estimate b { color: var(--ivory-dim); font-weight: 500; }
+
+  /* progress */
+  .progress { display: none; gap: 10px; }
+  body.busy .progress { display: grid; animation: rise .3s var(--ease) both; }
+  .meter { height: 6px; border-radius: 99px; background: var(--ink-2); overflow: hidden; border: 1px solid var(--line-soft); }
+  .meter i {
+    display: block; height: 100%; width: 30%;
+    background: linear-gradient(90deg, transparent, var(--amber), transparent);
+    background-size: 200% 100%;
+    animation: shimmer 1.6s linear infinite;
+  }
+  .progress .stage {
+    display: flex; justify-content: space-between; gap: 12px;
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .08em;
+  }
+  .progress .stage b { color: var(--amber); font-weight: 500; }
+
+  /* results */
+  .results { display: none; gap: 18px; }
+  .results.show { display: grid; animation: rise .45s var(--ease) both; }
+  .results .rule { height: 1px; background: linear-gradient(90deg, var(--line), transparent); }
+  .ab { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .ab { grid-template-columns: 1fr; } }
+  .player {
+    border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 14px;
+    background: rgb(0 0 0 / .18); display: grid; gap: 10px;
+  }
+  .player header {
+    display: flex; justify-content: space-between; align-items: center; padding: 0; gap: 10px;
+    font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .player header b { color: var(--ivory-dim); font-weight: 500; }
+  .player.enhanced { border-color: #3a3223; background: linear-gradient(180deg, rgb(232 163 61 / .05), rgb(0 0 0 / .18)); }
+  .player.enhanced header b { color: var(--amber); }
+  .player canvas { width: 100%; height: 46px; display: block; }
+  .player audio { width: 100%; height: 32px; filter: invert(.92) hue-rotate(180deg) saturate(.6); }
+  .player .stats { display: flex; gap: 14px; font-family: "IBM Plex Mono", monospace; font-size: 10px; color: var(--muted); letter-spacing: .05em; }
+  .player .stats b { color: var(--ivory-dim); font-weight: 500; }
+  .cta-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .btn-ghost {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 9px;
+    font-family: "IBM Plex Mono", monospace; font-size: 11px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--ivory-dim); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px;
+    transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
+    min-height: 40px;
+  }
+  .btn-ghost:hover { color: var(--ivory); border-color: #4a4234; background: var(--line-soft); }
+  .btn-ghost:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .receipt { font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .05em; line-height: 1.8; }
+  .receipt b { color: var(--ivory-dim); font-weight: 500; }
+
+  /* error toast */
+  .toast {
+    position: fixed; inset-inline: 0; bottom: 24px; margin-inline: auto; width: min(92vw, 560px);
+    background: #241a17; border: 1px solid #4a2e27; color: #f0cfc6;
+    border-radius: 10px; padding: 13px 16px; font-size: 13.5px;
+    box-shadow: 0 20px 50px -20px rgb(0 0 0 / .8);
+    transform: translateY(12px); opacity: 0; pointer-events: none;
+    transition: opacity .25s var(--ease), transform .25s var(--ease);
+    z-index: 30;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast b { color: var(--danger); font-weight: 500; }
+
+  /* stats strip + footer */
+  .strip {
+    margin-block: clamp(36px, 6vw, 64px) 8px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1px;
+    background: var(--line-soft); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .strip div { background: var(--ink); padding: 18px 20px; }
+  .strip .v { font-family: "Instrument Serif", serif; font-size: 26px; line-height: 1.1; color: var(--ivory); }
+  .strip .v i { font-style: normal; color: var(--amber); }
+  .strip .k { font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin-top: 6px; }
+  footer {
+    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding-block: 28px 40px; margin-top: clamp(24px, 4vw, 44px);
+    border-top: 1px solid var(--line-soft);
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .06em;
+  }
+  footer a { color: var(--ivory-dim); text-decoration: none; border-bottom: 1px solid var(--line); transition: color .15s var(--ease), border-color .15s var(--ease); }
+  footer a:hover { color: var(--amber); border-color: var(--amber); }
+
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<div class="wrap">
+  <header>
+    <a class="wordmark" href="/" aria-label="RE-USE home">
+      <b>RE<i>·</i>USE</b>
+      <span class="tag">server</span>
+    </a>
+    <nav>
+      <a href="https://github.com/Timmy6942025/reuse-server">GitHub</a>
+      <a href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <p class="kicker">Universal speech enhancement</p>
+    <h1>Give speech back<br>its <em>body.</em></h1>
+    <p>Noise, reverb, clipping, codec damage, missing highs. One 9.6 M-parameter
+      network restores them all. <b>Upload a recording</b> and get the same
+      performance NVIDIA's reference model gives on a datacenter GPU.</p>
+  </section>
+
+  <main>
+    <section class="console" aria-label="Enhancement console">
+      <div class="console-bar">
+        <span class="dot" id="statusDot">ready</span>
+        <span>RE·USE · SEMamba 30× · fused CUDA scan</span>
+      </div>
+      <div class="console-body">
+        <label class="drop" id="drop" tabindex="0" aria-label="Upload audio">
+          <input type="file" id="file" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
+          <span class="glyph" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          </span>
+          <p class="lead">Drop audio here, or <b>browse</b></p>
+          <p class="sub">wav · mp3 · m4a · flac · ogg · mp4/mov audio</p>
+        </label>
+
+        <div class="filechip" id="filechip" aria-live="polite">
+          <canvas class="wave" id="filewave" width="184" height="60" aria-hidden="true"></canvas>
+          <div class="meta">
+            <div class="name" id="fname">—</div>
+            <div class="specs" id="fspecs">—</div>
+          </div>
+          <button id="clear" title="Remove file" aria-label="Remove file">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 2l10 10M12 2 2 12"/></svg>
+          </button>
+        </div>
+
+        <div class="settings">
+          <div class="field">
+            <label for="sr">Processing rate</label>
+            <select id="sr">
+              <option value="48000" selected>48 kHz · full band</option>
+              <option value="32000">32 kHz</option>
+              <option value="24000">24 kHz</option>
+              <option value="16000">16 kHz · fastest</option>
+            </select>
+            <span class="hint" id="srHint">native · bandwidth extension to 20 kHz</span>
+          </div>
+          <div class="field">
+            <label for="preset">Preset</label>
+            <select id="preset">
+              <option value="quality" selected>Quality · 24 s</option>
+              <option value="balanced">Balanced · 12 s</option>
+              <option value="fast">Fast · 6 s</option>
+            </select>
+            <span class="hint">window length</span>
+          </div>
+          <div class="field">
+            <label for="gpu">GPU</label>
+            <select id="gpu">
+              <option value="L40S" selected>L40S · $1.99/h</option>
+              <option value="L4">L4 · $0.74/h</option>
+              <option value="A100-40GB">A100 40G · $2.19/h</option>
+              <option value="H100">H100 · $4.29/h</option>
+            </select>
+            <span class="hint">server-side</span>
+          </div>
+        </div>
+
+        <details class="advanced">
+          <summary>Fine tuning</summary>
+          <div class="settings">
+            <div class="field">
+              <label for="window">Window (s)</label>
+              <input id="window" type="number" min="1" max="120" step="1" placeholder="auto">
+            </div>
+            <div class="field">
+              <label for="hop">Hop (s)</label>
+              <input id="hop" type="number" min="1" max="120" step="0.5" placeholder="window / 2">
+            </div>
+            <div class="field">
+              <label for="endpoint">API endpoint</label>
+              <input id="endpoint" type="text" placeholder="/enhance" autocomplete="off">
+              <span class="hint">leave empty to use this page's server</span>
+            </div>
+          </div>
+        </details>
+
+        <div class="actions">
+          <button class="btn" id="run" disabled>
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+            Enhance
+          </button>
+          <div class="estimate" id="estimate">
+            cost <b>~$0.01</b> · time <b>~1 min</b><br>
+            billed per second of GPU time, only while running
+          </div>
+        </div>
+
+        <div class="progress" role="status">
+          <div class="meter"><i></i></div>
+          <div class="stage"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
+        </div>
+
+        <section class="results" id="results">
+          <div class="rule"></div>
+          <div class="ab">
+            <div class="player">
+              <header>Input <b>original</b></header>
+              <canvas id="inwave" height="92"></canvas>
+              <audio id="inaudio" controls preload="metadata"></audio>
+              <div class="stats" id="instats"></div>
+            </div>
+            <div class="player enhanced">
+              <header>Output <b>enhanced</b></header>
+              <canvas id="outwave" height="92"></canvas>
+              <audio id="outaudio" controls preload="metadata"></audio>
+              <div class="stats" id="outstats"></div>
+            </div>
+          </div>
+          <div class="cta-row">
+            <a class="btn-ghost" id="download" download>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
+              Download
+            </a>
+            <div class="receipt" id="receipt"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <div class="strip" aria-label="Measured performance">
+      <div><div class="v">0.<i>13</i></div><div class="k">RTF · L40S</div></div>
+      <div><div class="v">~5<i>¢</i></div><div class="k">per 10 min audio</div></div>
+      <div><div class="v">9.6<i>M</i></div><div class="k">parameters</div></div>
+      <div><div class="v">100<i> dB</i></div><div class="k">SI-SDR vs ONNX reference</div></div>
+    </div>
+  </main>
+
+  <footer>
+    <span>RE·USE server · NVIDIA NemotronLabs checkpoint · OpenMDW-1.1</span>
+    <span>runs on <a href="https://modal.com">Modal</a> GPUs</span>
+  </footer>
+</div>
+
+<div class="toast" id="toast" role="alert"></div>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const drop = $('#drop'), fileInput = $('#file'), chip = $('#filechip');
+  const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
+  const runBtn = $('#run'), srSel = $('#sr'), presetSel = $('#preset'), gpuSel = $('#gpu');
+  const winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
+  const results = $('#results'), inAudio = $('#inaudio'), outAudio = $('#outaudio');
+  const download = $('#download'), receipt = $('#receipt'), toastEl = $('#toast');
+  const stageEl = $('#stage'), elapsedEl = $('#elapsed'), statusDot = $('#statusDot');
+  const PRESETS = { quality: 24, balanced: 12, fast: 6 };
+
+  let file = null, fileURL = null, outURL = null, started = 0, tick = null;
+
+  const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+  const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+  function toast(msg, bad = true) {
+    toastEl.innerHTML = bad ? `<b>That didn't work.</b> ${msg}` : msg;
+    toastEl.classList.add('show');
+    clearTimeout(toast.hide);
+    toast.hide = setTimeout(() => toastEl.classList.remove('show'), 6000);
+  }
+
+  function drawWave(canvas, samples, color) {
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || canvas.width, h = canvas.height;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+    if (!samples || !samples.length) return;
+    const bars = Math.max(24, Math.floor(w / 3)), step = Math.floor(samples.length / bars);
+    ctx.fillStyle = color;
+    for (let i = 0; i < bars; i++) {
+      let peak = 0;
+      for (let j = i * step; j < (i + 1) * step && j < samples.length; j++) peak = Math.max(peak, Math.abs(samples[j]));
+      const bh = Math.max(1.5, peak * (h - 4));
+      const x = i * (w / bars) + 1, bw = Math.max(1, w / bars - 2);
+      ctx.fillRect(x, (h - bh) / 2, bw, bh);
+    }
+  }
+
+  async function peaks(url) {
+    try {
+      const buf = await (await fetch(url)).arrayBuffer();
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const audio = await ac.decodeAudioData(buf);
+      const d = audio.getChannelData(0);
+      const stride = Math.max(1, Math.floor(d.length / 4000));
+      const out = new Float32Array(Math.floor(d.length / stride));
+      for (let i = 0; i < out.length; i++) {
+        let m = 0;
+        for (let j = i * stride; j < (i + 1) * stride; j++) m = Math.max(m, Math.abs(d[j]));
+        out[i] = m;
+      }
+      ac.close();
+      return { peaks: out, duration: audio.duration, rate: audio.sampleRate };
+    } catch { return null; }
+  }
+
+  async function pick(f, silent = false) {
+    if (!f) return;
+    if (!silent && f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
+    file = f;
+    fname.textContent = f.name;
+    fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
+    chip.classList.add('show');
+    drop.style.display = 'none';
+    runBtn.disabled = false;
+    if (fileURL) URL.revokeObjectURL(fileURL);
+    fileURL = URL.createObjectURL(f);
+    const info = await peaks(fileURL);
+    if (info) {
+      fspecs.textContent = `${fmtBytes(f.size)} · ${fmtTime(info.duration)} · ${(info.rate / 1000).toFixed(1)} kHz`;
+      drawWave($('#filewave'), info.peaks, '#e8a33d');
+    } else {
+      fspecs.textContent = fmtBytes(f.size);
+    }
+    updateEstimate();
+  }
+
+  function clear() {
+    file = null; fileInput.value = '';
+    chip.classList.remove('show');
+    drop.style.display = '';
+    runBtn.disabled = true;
+    if (fileURL) URL.revokeObjectURL(fileURL);
+    fileURL = null;
+  }
+
+  function updateEstimate() {
+    const secs = file ? (file.size / 16000) : 60;  // rough source duration guess
+    const rate = Number(srSel.value);
+    const scale = { 16000: 1, 24000: 1.6, 32000: 2.2, 48000: 3.3 }[rate];
+    const gpuScale = { L4: 2.0, L40S: 1, 'A100-40GB': 1.2, H100: 1 }[gpuSel.value];
+    const est = Math.max(2, secs * 0.15 * scale * gpuScale);
+    const cost = (est / 3600) * { L4: 0.74, L40S: 1.99, 'A100-40GB': 2.19, H100: 4.29 }[gpuSel.value];
+    $('#estimate').innerHTML = `cost <b>~$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> · time <b>~${est < 60 ? Math.ceil(est) + ' s' : Math.ceil(est / 60) + ' min'}</b><br>` +
+      'billed per second of GPU time, only while running';
+  }
+
+  function busy(on) {
+    document.body.classList.toggle('busy', on);
+    runBtn.disabled = on || !file;
+    statusDot.textContent = on ? 'processing' : 'ready';
+    if (on) {
+      started = Date.now();
+      tick = setInterval(() => elapsedEl.textContent = fmtTime((Date.now() - started) / 1000), 1000);
+    } else {
+      clearInterval(tick);
+    }
+  }
+
+  drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
+  drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  fileInput.addEventListener('change', () => pick(fileInput.files[0]));
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+  clearBtn.addEventListener('click', clear);
+  [srSel, presetSel, gpuSel].forEach((el) => el.addEventListener('change', updateEstimate));
+  srSel.addEventListener('change', () => {
+    $('#srHint').textContent = Number(srSel.value) >= 48000 ? 'native · bandwidth extension to 20 kHz' : 'lower rate · cheaper, less air';
+  });
+
+  runBtn.addEventListener('click', async () => {
+    if (!file) return;
+    const endpoint = endpointIn.value.trim() || '/enhance';
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('sr', srSel.value);
+    fd.append('window', winIn.value || String(PRESETS[presetSel.value]));
+    fd.append('hop', hopIn.value || String(PRESETS[presetSel.value] / 2));
+    fd.append('gpu', gpuSel.value);
+    busy(true);
+    results.classList.remove('show');
+    stageEl.textContent = 'uploading…';
+    setTimeout(() => { if (document.body.classList.contains('busy')) stageEl.textContent = 'enhancing on GPU…'; }, 2500);
+    try {
+      const res = await fetch(endpoint, { method: 'POST', body: fd });
+      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (outURL) URL.revokeObjectURL(outURL);
+      outURL = URL.createObjectURL(blob);
+      const ext = { 'audio/flac': 'flac', 'audio/wav': 'wav' }[blob.type] || 'flac';
+      const base = file.name.replace(/\.[^.]+$/, '');
+      download.href = outURL;
+      download.download = `${base}.enhanced.${ext}`;
+      const elapsed = Number(res.headers.get('X-Elapsed') || (Date.now() - started) / 1000);
+      receipt.innerHTML = `processed in <b>${elapsed.toFixed(1)} s</b> · GPU <b>${res.headers.get('X-Gpu') || gpuSel.value}</b><br>` +
+        `sample rate <b>${(Number(srSel.value) / 1000).toFixed(0)} kHz</b> · billed time only while running`;
+      inAudio.src = fileURL;
+      outAudio.src = outURL;
+      const [pi, po] = await Promise.all([peaks(fileURL), peaks(outURL)]);
+      drawWave($('#inwave'), pi && pi.peaks, '#7e7669');
+      drawWave($('#outwave'), po && po.peaks, '#e8a33d');
+      $('#instats').innerHTML = pi ? `<span>dur <b>${fmtTime(pi.duration)}</b></span><span>sr <b>${(pi.rate / 1000).toFixed(1)} kHz</b></span>` : '';
+      $('#outstats').innerHTML = po ? `<span>dur <b>${fmtTime(po.duration)}</b></span><span>sr <b>${(po.rate / 1000).toFixed(1)} kHz</b></span><span>size <b>${fmtBytes(blob.size)}</b></span>` : '';
+      results.classList.add('show');
+      results.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (err) {
+      toast(err.message || 'Is the server running? Try `modal serve modal_app.py`.');
+    } finally {
+      busy(false);
+    }
+  });
+
+  // demo file list is empty until a user picks something
+  updateEstimate();
+})();
+</script>
+</body>
+</html>
