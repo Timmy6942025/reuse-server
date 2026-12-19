@@ -14,11 +14,11 @@
     --panel: #17140f;
     --panel-2: #1c1813;
     --raise: #221d16;
-    --line: #2b261e;
+    --line: #332d24;
     --line-soft: #221e17;
     --ivory: #f1ebdd;
     --ivory-dim: #b8ae9c;
-    --muted: #7d7568;
+    --muted: #8a8172;
     --amber: #e8a33d;
     --amber-soft: #f3c37a;
     --sage: #8a9a7f;
@@ -57,7 +57,7 @@
     border-bottom: 1px solid var(--line-soft);
   }
   .brand { display: flex; align-items: baseline; gap: 10px; }
-  .brand b { font-family: var(--mono); font-weight: 600; font-size: 16px; letter-spacing: .14em; text-transform: uppercase; }
+  .brand b { font-family: var(--mono); font-weight: 600; font-size: 17px; letter-spacing: .14em; text-transform: uppercase; }
   .brand b i { font-style: normal; color: var(--amber); }
   .chrome-right { display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 11px; }
   .chrome-right a { color: var(--muted); text-decoration: none; transition: color .15s var(--ease); }
@@ -73,11 +73,11 @@
   /* ---------- workspace ---------- */
   .workspace {
     display: grid;
-    grid-template-columns: minmax(340px, 460px) minmax(0, 1fr);
+    grid-template-columns: minmax(340px, 430px) minmax(0, 1fr);
     gap: clamp(14px, 2vw, 18px);
     padding: clamp(14px, 2vw, 22px) clamp(16px, 3vw, 28px);
-    align-items: start;
-    max-width: 1400px; width: 100%; margin: 0 auto;
+    align-items: stretch;
+    max-width: 1280px; width: 100%; margin: 0 auto; min-height: 0;
   }
   @media (max-width: 880px) { .workspace { grid-template-columns: 1fr; } }
 
@@ -87,6 +87,7 @@
     border-radius: var(--r-panel);
     overflow: hidden;
     min-width: 0;
+    display: flex; flex-direction: column;
     box-shadow: 0 1px 0 rgb(255 255 255 / .02) inset, 0 30px 60px -44px rgb(0 0 0 / .65);
   }
   .panel-h {
@@ -96,31 +97,33 @@
     background: rgb(255 255 255 / .014);
   }
   .panel-h h2 {
-    margin: 0; font-family: var(--mono); font-weight: 500; font-size: 10px;
-    letter-spacing: .2em; text-transform: uppercase; color: var(--muted);
+    margin: 0; font-family: var(--mono); font-weight: 500; font-size: 10.5px;
+    letter-spacing: .18em; text-transform: uppercase; color: var(--ivory-dim);
   }
   .panel-h .meta { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
-  .panel-b { padding: 20px; display: grid; gap: 20px; }
+  .panel-b { padding: 20px; display: grid; gap: 20px; flex: 1; }
+  .monitor .panel-b { display: flex; flex-direction: column; }
 
   /* ---------- drop / file ---------- */
   .drop {
-    position: relative; display: grid; place-items: center; gap: 6px;
+    position: relative; display: grid; place-items: center; gap: 8px;
     border: 1px dashed var(--line); border-radius: var(--r-card);
-    padding: 34px 16px; text-align: center; cursor: pointer;
+    padding: 44px 16px; text-align: center; cursor: pointer;
     transition: border-color .2s var(--ease), background-color .2s var(--ease);
   }
   .drop:hover, .drop:focus-within { border-color: #453d2f; }
   .drop:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
   .drop.drag { border-color: var(--amber); background: rgb(232 163 61 / .05); }
   .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-  .drop .lead { margin: 0; font-size: 14px; color: var(--ivory); }
+  .drop .lead { margin: 0; font-size: 15px; color: var(--ivory); }
   .drop .lead b { font-weight: 500; color: var(--amber-soft); }
-  .drop .sub { margin: 0; font-family: var(--mono); font-size: 10px; letter-spacing: .08em; color: var(--muted); }
+  .drop .sub { margin: 0; font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; color: var(--muted); }
   .drop svg { color: var(--amber); opacity: .9; }
 
   .fileslot { display: none; gap: 14px; align-items: center; }
   .fileslot.show { display: flex; animation: rise .3s var(--ease) both; }
   .fileslot canvas { flex: 0 0 96px; width: 96px; height: 34px; color: var(--amber); }
+  #filewave { width: 96px; height: 34px; }
   .fileslot .meta { flex: 1; min-width: 0; }
   .fileslot .name { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fileslot .specs { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .04em; }
@@ -154,7 +157,7 @@
   }
   .field select:hover, .field input:hover { border-color: #3a3328; }
   .field select:focus-visible, .field input:focus-visible { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgb(232 163 61 / .14); }
-  .field .hint { font-family: var(--mono); font-size: 9.5px; color: var(--muted); letter-spacing: .03em; }
+  .field .hint { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .03em; }
 
   details.adv summary {
     list-style: none; cursor: pointer; user-select: none;
@@ -224,14 +227,13 @@
     position: relative; border: 1px solid var(--line-soft); border-radius: var(--r-card);
     background:
       linear-gradient(var(--line-soft) 1px, transparent 1px) 0 50% / 100% 100% no-repeat,
-      repeating-linear-gradient(90deg, transparent 0 59px, rgb(255 255 255 / .025) 59px 60px),
       var(--ink-2);
-    min-height: 176px; display: grid; place-items: center; overflow: hidden;
+    min-height: 240px; flex: 1; display: grid; place-items: center; overflow: hidden;
   }
-  .scope canvas { width: 100%; height: 176px; display: block; }
+  .scope canvas { width: 100%; height: 100%; display: block; }
   .scope .empty {
     position: absolute; inset: 0; display: grid; place-items: center; gap: 6px;
-    color: var(--muted); font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
     transition: opacity .2s var(--ease);
   }
   .scope.has .empty { opacity: 0; pointer-events: none; }
@@ -255,14 +257,14 @@
   .play.playing .i-pause { opacity: 1; transform: translateX(1px) scale(1); filter: blur(0); }
   .clock { font-family: var(--mono); font-size: 12px; color: var(--ivory-dim); letter-spacing: .04em; font-variant-numeric: tabular-nums; }
   .scrub { flex: 1; accent-color: var(--amber); min-width: 60px; }
-  .stats { display: flex; gap: 22px; flex-wrap: wrap; font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
+  .stats { display: flex; gap: 22px; flex-wrap: wrap; font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; min-height: 15px; }
   .stats b { color: var(--ivory-dim); font-weight: 500; }
 
   .receipt-box {
     border-top: 1px solid var(--line-soft); padding-top: 16px;
     display: flex; justify-content: space-between; gap: 14px; align-items: flex-start; flex-wrap: wrap;
   }
-  .receipt { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.9; letter-spacing: .03em; }
+  .receipt { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.9; letter-spacing: .03em; min-height: 38px; }
   .receipt b { color: var(--ivory-dim); font-weight: 500; }
 
   /* ---------- status bar ---------- */
@@ -395,7 +397,7 @@
       </details>
 
       <div class="run-row">
-        <button class="btn" id="run" disabled>
+        <button class="btn" id="run">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
           Enhance
         </button>
@@ -411,7 +413,7 @@
   </section>
 
   <!-- ============ monitor ============ -->
-  <section class="panel" aria-label="Monitor">
+  <section class="panel monitor" aria-label="Monitor">
     <div class="panel-h">
       <h2>Monitor</h2>
       <div class="seg" role="tablist" aria-label="Monitor source">
@@ -501,7 +503,7 @@
   function drawWave(canvas, pks, color, big = false) {
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || (big ? 600 : 96), h = canvas.height;
+    const w = canvas.clientWidth || (big ? 600 : 96), h = canvas.clientHeight || (big ? 176 : 34);
     canvas.width = w * dpr; canvas.height = h * dpr;
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
@@ -611,7 +613,7 @@
     sessionMeta.textContent = fmtBytes(f.size);
     slot.classList.add('show');
     drop.style.display = 'none';
-    runBtn.disabled = busy;
+    runBtn.disabled = false;
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = URL.createObjectURL(f);
     const info = await decode(inURL);
@@ -631,7 +633,7 @@
     file = null; fileInput.value = '';
     slot.classList.remove('show');
     drop.style.display = '';
-    runBtn.disabled = true;
+    runBtn.disabled = false;
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
@@ -675,7 +677,7 @@
     progress.classList.toggle('show', on);
     apiState.classList.toggle('busy', on);
     apiState.textContent = on ? 'working' : 'ready';
-    runBtn.disabled = on || !file;
+    runBtn.disabled = on;
     play.disabled = on;
     if (on) {
       started = Date.now();
@@ -685,7 +687,7 @@
   }
 
   runBtn.addEventListener('click', async () => {
-    if (!file) return;
+    if (!file) { fileInput.click(); return; }
     const endpoint = endpointIn.value.trim() || '/enhance';
     const fd = new FormData();
     fd.append('file', file);
@@ -738,9 +740,6 @@
   });
 
   /* ---------- init ---------- */
-  const r = () => window.devicePixelRatio || 1;
-  $('#filewave').height = 34 * r();
-  wave.height = 176 * r();
   drawWave(wave, null, '#7d7568', true);
   syncClock();
   updateEstimate();
