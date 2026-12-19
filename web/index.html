@@ -24,6 +24,10 @@
     --sage: #8a9a7f;
     --danger: #d96c5f;
     --ease: cubic-bezier(.2, 0, 0, 1);
+    --r-panel: 14px;
+    --r-card: 10px;
+    --r-control: 8px;
+    --r-chip: 7px;
     --mono: "IBM Plex Mono", ui-monospace, monospace;
     --sans: "IBM Plex Sans", -apple-system, "Helvetica Neue", sans-serif;
     }
@@ -80,9 +84,10 @@
   .panel {
     background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: var(--r-panel);
     overflow: hidden;
     min-width: 0;
+    box-shadow: 0 1px 0 rgb(255 255 255 / .02) inset, 0 30px 60px -44px rgb(0 0 0 / .65);
   }
   .panel-h {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -100,7 +105,7 @@
   /* ---------- drop / file ---------- */
   .drop {
     position: relative; display: grid; place-items: center; gap: 6px;
-    border: 1px dashed var(--line); border-radius: 9px;
+    border: 1px dashed var(--line); border-radius: var(--r-card);
     padding: 34px 16px; text-align: center; cursor: pointer;
     transition: border-color .2s var(--ease), background-color .2s var(--ease);
   }
@@ -121,7 +126,7 @@
   .fileslot .specs { font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .04em; }
   .icon-btn {
     all: unset; display: grid; place-items: center; width: 30px; height: 30px;
-    border-radius: 7px; color: var(--muted); cursor: pointer;
+    border-radius: var(--r-chip); color: var(--muted); cursor: pointer;
     transition: color .15s var(--ease), background-color .15s var(--ease);
   }
   .icon-btn:hover { color: var(--ivory); background: var(--raise); }
@@ -139,7 +144,7 @@
     appearance: none; width: 100%; min-height: 36px;
     font-family: var(--sans); font-size: 13px; color: var(--ivory);
     background-color: var(--ink-2);
-    border: 1px solid var(--line); border-radius: 7px; padding: 7px 30px 7px 10px;
+    border: 1px solid var(--line); border-radius: var(--r-control); padding: 7px 30px 7px 10px;
     transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
   }
   .field input { padding-inline-end: 10px; font-family: var(--mono); font-size: 12px; }
@@ -167,7 +172,7 @@
   .run-row { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
   .btn {
     all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 9px;
-    min-height: 42px; padding: 0 22px; border-radius: 8px;
+    min-height: 44px; padding: 0 22px; border-radius: var(--r-control);
     font-weight: 500; font-size: 13.5px; letter-spacing: .02em; color: #1a1408;
     background: linear-gradient(180deg, var(--amber-soft), var(--amber));
     box-shadow: 0 1px 0 rgb(255 255 255 / .25) inset, 0 8px 24px -10px rgb(232 163 61 / .5);
@@ -179,7 +184,7 @@
   .btn:disabled { cursor: default; filter: saturate(.25) brightness(.75); transform: none; box-shadow: none; }
   .btn.ghost {
     all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
-    min-height: 38px; padding: 0 14px; border-radius: 7px;
+    min-height: 40px; padding: 0 14px; border-radius: var(--r-chip);
     font-family: var(--mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
     color: var(--ivory-dim); border: 1px solid var(--line);
     transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
@@ -202,7 +207,7 @@
   .progress .row b { color: var(--amber); font-weight: 500; }
 
   /* ---------- monitor ---------- */
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r-chip); overflow: hidden; }
   .seg button {
     all: unset; cursor: pointer; padding: 6px 13px; font-family: var(--mono);
     font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted);
@@ -210,11 +215,13 @@
   }
   .seg button + button { border-inline-start: 1px solid var(--line); }
   .seg button.on { background: var(--raise); color: var(--amber); }
+  .seg button, .btn.ghost, .icon-btn { transition: transform .12s var(--ease), background-color .15s var(--ease), color .15s var(--ease), border-color .15s var(--ease); }
+  .seg button:active, .btn.ghost:active, .icon-btn:active { transform: scale(.96); }
   .seg button:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
   .seg button:disabled { opacity: .35; cursor: default; }
 
   .scope {
-    position: relative; border: 1px solid var(--line-soft); border-radius: 9px;
+    position: relative; border: 1px solid var(--line-soft); border-radius: var(--r-card);
     background:
       linear-gradient(var(--line-soft) 1px, transparent 1px) 0 50% / 100% 100% no-repeat,
       repeating-linear-gradient(90deg, transparent 0 59px, rgb(255 255 255 / .025) 59px 60px),
@@ -239,7 +246,13 @@
   .play:hover { background: #fff; }
   .play:active { transform: scale(.96); }
   .play:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-  .play svg { width: 14px; height: 14px; }
+  .play { position: relative; }
+  .play svg { position: absolute; inset: 0; margin: auto; width: 14px; height: 14px;
+    transition: opacity .18s var(--ease), transform .18s var(--ease), filter .18s var(--ease); }
+  .play .i-play { transform: translateX(1px); }
+  .play .i-pause { opacity: 0; transform: translateX(1px) scale(.25); filter: blur(4px); }
+  .play.playing .i-play { opacity: 0; transform: translateX(1px) scale(.25); filter: blur(4px); }
+  .play.playing .i-pause { opacity: 1; transform: translateX(1px) scale(1); filter: blur(0); }
   .clock { font-family: var(--mono); font-size: 12px; color: var(--ivory-dim); letter-spacing: .04em; font-variant-numeric: tabular-nums; }
   .scrub { flex: 1; accent-color: var(--amber); min-width: 60px; }
   .stats { display: flex; gap: 22px; flex-wrap: wrap; font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: .05em; }
@@ -266,7 +279,7 @@
   .toast {
     position: fixed; inset-inline: 0; bottom: 42px; margin-inline: auto; width: min(92vw, 540px);
     background: #241a17; border: 1px solid #4a2e27; color: #f0cfc6;
-    border-radius: 9px; padding: 12px 15px; font-size: 13px;
+    border-radius: var(--r-card); padding: 12px 15px; font-size: 13px;
     box-shadow: 0 20px 50px -20px rgb(0 0 0 / .8);
     opacity: 0; transform: translateY(10px); pointer-events: none; z-index: 40;
     transition: opacity .25s var(--ease), transform .25s var(--ease);
@@ -275,6 +288,11 @@
   .toast b { color: var(--danger); font-weight: 500; }
 
   @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .chrome { animation: rise .45s var(--ease) both; }
+  .workspace > :nth-child(1) { animation: rise .55s .07s var(--ease) both; }
+  .workspace > :nth-child(2) { animation: rise .55s .14s var(--ease) both; }
+  .statusbar { animation: rise .5s .2s var(--ease) both; }
+  ::selection { background: rgb(232 163 61 / .28); color: var(--ivory); }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
   @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
   @media (prefers-reduced-motion: reduce) {
@@ -412,7 +430,8 @@
 
       <div class="transport">
         <button class="play" id="play" aria-label="Play or pause">
-          <svg id="playIcon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+          <svg class="i-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zM14 5h4v14h-4z"/></svg>
         </button>
         <span class="clock" id="clock">0:00.0 / 0:00.0</span>
         <input class="scrub" id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
@@ -452,7 +471,7 @@
   const runBtn = $('#run'), srSel = $('#sr'), presetSel = $('#preset'), gpuSel = $('#gpu');
   const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
   const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
-  const play = $('#play'), playIcon = $('#playIcon'), clock = $('#clock'), scrub = $('#scrub');
+  const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
   const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
   const toastEl = $('#toast'), audio = $('#audio'), progress = $('#progress');
   const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta');
@@ -559,9 +578,7 @@
     clock.textContent = `${fmtClock(t)} / ${fmtClock(d)}`;
     scrub.value = d ? Math.round((t / d) * 1000) : 0;
     scrub.disabled = !d;
-    playIcon.innerHTML = audio.paused
-      ? '<path d="M8 5v14l11-7z"/>'
-      : '<path d="M7 5h4v14H7zM14 5h4v14h-4z"/>';
+    play.classList.toggle('playing', !audio.paused);
   }
   audio.addEventListener('timeupdate', syncClock);
   audio.addEventListener('play', syncClock);
