@@ -7,3 +7,4 @@ logs_*.log
 *.mp3
 *.flac
 *.raw
+*.egg-info/

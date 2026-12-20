@@ -1629,7 +1629,8 @@
       const proc = job.processed ?? (job.duration ? (job.windows_done / job.windows_total) * job.duration : 0);
       const rtf = proc > 0 ? (job.elapsed / proc).toFixed(2) : '–';
       logLine(`window <b>${job.windows_done}/${job.windows_total}</b> · ${proc.toFixed(1)} s audio · gpu <b>${job.elapsed.toFixed(1)} s</b> · rtf <b>${rtf}</b>`);
-      const pct = job.duration ? (proc / job.duration) * 100
+      const pct = job.progress != null ? job.progress * 100
+        : job.duration ? (proc / job.duration) * 100
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
       $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
     }
