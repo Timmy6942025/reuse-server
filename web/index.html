@@ -1302,6 +1302,7 @@
     if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
     const seq = ++pickSeq;
     file = f;
+    idbSet('lastInput', f).catch(() => {});
     resetResult();
     fname.textContent = f.name;
     fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
@@ -1344,6 +1345,8 @@
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
+    idbSet('lastInput', null).catch(() => {});
+    localStorage.removeItem(LAST_JOB_KEY);
     resetResult();
     specCache.clear();
     cropStartIn.value = ''; cropEndIn.value = '';
@@ -1499,6 +1502,51 @@
   }
 
   let receiptText = '';
+  const LAST_JOB_KEY = 'reuseLastJob';
+
+  async function trackJob(job, apiBase) {
+    let state = {};
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 400));
+      const jr = await fetch(`${apiBase}/jobs/${job}`);
+      if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
+      state = await jr.json();
+      applyJob(state);
+      if (state.stage === 'done' || state.stage === 'error' || state.stage === 'unknown') break;
+    }
+    if (state.stage === 'error') throw new Error(state.message || 'job failed on the server');
+    if (state.stage !== 'done') throw new Error('job ended unexpectedly');
+    const rr = await fetch(`${apiBase}/jobs/${job}/result`);
+    if (!rr.ok) throw new Error((await rr.text()) || `result HTTP ${rr.status}`);
+    return { state, blob: await rr.blob() };
+  }
+
+  async function applyResult(job, state, blob, fileName) {
+    if (outURL) URL.revokeObjectURL(outURL);
+    outURL = URL.createObjectURL(blob);
+    const base = fileName.replace(/\.[^.]+$/, '');
+    download.href = outURL;
+    download.download = `${base}.enhanced.${outfmtSel.value}`;
+    download.setAttribute('aria-disabled', 'false');
+    const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
+    const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
+    const rows = [
+      ['job', job], ['gpu', state.gpu === 'stub' ? 'stub · input echoed' : (state.gpu || 'L40S')], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
+      ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
+      ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
+      ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
+    ];
+    receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${k}</span><b>${v}</b>`).join('')}</div>`;
+    receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
+    copyReceipt.setAttribute('aria-disabled', 'false');
+    const info = await decode(outURL);
+    if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: info.ch }; }
+    tabOut.disabled = false;
+    active = 'out';
+    renderMonitor();
+    syncClock();
+  }
+
   runBtn.addEventListener('click', async () => {
     if (!file) { fileInput.click(); return; }
     const crop = cropInfo();
@@ -1513,44 +1561,11 @@
       const res = await fetch(`${endpoint}?${qs}`, { method: 'POST', body: f });
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
       const { job } = await res.json();
-      let state = {};
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 400));
-        const jr = await fetch(`${apiBase}/jobs/${job}`);
-        if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
-        state = await jr.json();
-        applyJob(state);
-        if (state.stage === 'done' || state.stage === 'error' || state.stage === 'unknown') break;
-      }
-      if (state.stage === 'error') throw new Error(state.message || 'job failed on the server');
-      if (state.stage !== 'done') throw new Error('job ended unexpectedly');
-      const rr = await fetch(`${apiBase}/jobs/${job}/result`);
-      if (!rr.ok) throw new Error((await rr.text()) || `result HTTP ${rr.status}`);
-      const blob = await rr.blob();
+      // survive a refresh: the job keeps running server-side, the UI can reattach
+      localStorage.setItem(LAST_JOB_KEY, JSON.stringify({ job, apiBase, filename: f.name, endpoint }));
+      const { state, blob } = await trackJob(job, apiBase);
       if (file !== f) return;  // the input changed while the job ran; drop the result
-      if (outURL) URL.revokeObjectURL(outURL);
-      outURL = URL.createObjectURL(blob);
-      const base = f.name.replace(/\.[^.]+$/, '');
-      download.href = outURL;
-      download.download = `${base}.enhanced.${outfmtSel.value}`;
-      download.setAttribute('aria-disabled', 'false');
-      const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
-      const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
-      const rows = [
-        ['job', job], ['gpu', state.gpu === 'stub' ? 'stub · input echoed' : (state.gpu || 'L40S')], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
-        ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
-        ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
-        ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
-      ];
-      receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${k}</span><b>${v}</b>`).join('')}</div>`;
-      receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
-      copyReceipt.setAttribute('aria-disabled', 'false');
-      const info = await decode(outURL);
-      if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: info.ch }; }
-      tabOut.disabled = false;
-      active = 'out';
-      renderMonitor();
-      syncClock();
+      await applyResult(job, state, blob, f.name);
     } catch (err) {
       apiState.classList.add('err');
       setTimeout(() => apiState.classList.remove('err'), 4000);
@@ -1720,10 +1735,57 @@
     }).catch(() => {});
   }
 
+  /* ---------- resume the last run after a reload ---------- */
+  const idb = () => new Promise((res, rej) => {
+    const rq = indexedDB.open('reuse', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('files');
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
+  });
+  const idbSet = async (k, v) => {
+    const db = await idb();
+    return new Promise((res, rej) => {
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').put(v, k);
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+  };
+  const idbGet = async (k) => {
+    const db = await idb();
+    return new Promise((res, rej) => {
+      const rq = db.transaction('files').objectStore('files').get(k);
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    });
+  };
+
+  async function restoreLast() {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(LAST_JOB_KEY) || 'null'); } catch { saved = null; }
+    if (!saved) return;
+    const blob = await idbGet('lastInput').catch(() => null);
+    if (!blob) return;
+    endpointIn.value = saved.endpoint || '';
+    await pick(new File([blob], saved.filename || 'restored.wav'));
+    if (!file) return;
+    localStorage.setItem(LAST_JOB_KEY, JSON.stringify(saved));  // pick() clears it
+    setBusy(true);
+    try {
+      const { state, blob: out } = await trackJob(saved.job, saved.apiBase || '');
+      await applyResult(saved.job, state, out, saved.filename || 'restored.wav');
+    } catch {
+      /* job gone (server restarted, result deleted) - the input is still restored */
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /* ---------- init ---------- */
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
+  if (!qDemo) restoreLast();
   window.addEventListener('resize', () => renderMonitor());
 })();
 </script>
