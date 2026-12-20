@@ -1327,6 +1327,7 @@
   }
 
   function resetResult() {
+    idbSet('lastOutput', null).catch(() => {});
     if (outURL) URL.revokeObjectURL(outURL);
     outURL = null; outPeaks = null; outInfo = {};
     tabOut.disabled = true;
@@ -1524,9 +1525,14 @@
   async function applyResult(job, state, blob, fileName) {
     if (outURL) URL.revokeObjectURL(outURL);
     outURL = URL.createObjectURL(blob);
+    idbSet('lastOutput', blob).catch(() => {});
+    try {
+      const saved = JSON.parse(localStorage.getItem(LAST_JOB_KEY) || '{}');
+      localStorage.setItem(LAST_JOB_KEY, JSON.stringify({ ...saved, state }));
+    } catch { /* storage full or blocked: restore falls back to the server */ }
     const base = fileName.replace(/\.[^.]+$/, '');
     download.href = outURL;
-    download.download = `${base}.enhanced.${outfmtSel.value}`;
+    download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
     download.setAttribute('aria-disabled', 'false');
     const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
     const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
@@ -1767,9 +1773,15 @@
     const blob = await idbGet('lastInput').catch(() => null);
     if (!blob) return;
     endpointIn.value = saved.endpoint || '';
+    const savedOut = await idbGet('lastOutput').catch(() => null);  // before pick() resets it
     await pick(new File([blob], saved.filename || 'restored.wav'));
     if (!file) return;
     localStorage.setItem(LAST_JOB_KEY, JSON.stringify(saved));  // pick() clears it
+    if (savedOut && saved.state) {
+      // fully local restore: no server round trip needed
+      await applyResult(saved.job, saved.state, savedOut, saved.filename || 'restored.wav');
+      return;
+    }
     setBusy(true);
     try {
       const { state, blob: out } = await trackJob(saved.job, saved.apiBase || '');
