@@ -119,13 +119,18 @@
   }
   .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .brand-mark {
+    all: unset; cursor: pointer;
     width: 30px; height: 30px; flex: none;
     display: grid; place-items: center;
     color: var(--amber);
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
+    transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
   }
+  .brand-mark:hover { border-color: var(--faint); background: var(--raise); }
+  .brand-mark[aria-expanded="true"] { border-color: var(--amber); color: var(--amber-hi); }
+  .brand-mark:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .brand-name {
     font-weight: 600; font-size: 17px; line-height: 1;
     letter-spacing: .02em; text-transform: uppercase; white-space: nowrap;
@@ -157,6 +162,72 @@
   }
   .top-link:hover { color: var(--text); border-bottom-color: var(--text); }
   .top-link:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 2px; }
+
+  /* ================= run history drawer ================= */
+  .drawer-scrim {
+    position: fixed; inset: 0; z-index: 45;
+    background: rgba(0, 0, 0, .35);
+    opacity: 0; transition: opacity .18s var(--ease);
+  }
+  .drawer-scrim.show { opacity: 1; }
+  .drawer {
+    position: fixed; top: 0; bottom: 0; left: 0; z-index: 50;
+    width: min(320px, 86vw);
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 14px 12px 12px;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    box-shadow: 12px 0 32px rgba(0, 0, 0, .18);
+    transform: translateX(-102%);
+    transition: transform .2s var(--ease);
+  }
+  .drawer.open { transform: none; }
+  .drawer-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 2px 10px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .drawer-title { flex: 1; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .drawer .btn.ghost { min-height: 28px; padding: 0 10px; font-size: 10px; }
+  .run-list {
+    list-style: none; margin: 0; padding: 0; flex: 1;
+    display: grid; gap: 2px; align-content: start; overflow: auto;
+    scrollbar-width: thin;
+  }
+  .run-item { display: flex; align-items: center; border-radius: var(--radius-sm); }
+  .run-item:hover { background: var(--raise); }
+  .run-item.active { background: var(--raise); box-shadow: inset 2px 0 0 var(--amber); }
+  .run-open {
+    all: unset; flex: 1; min-width: 0;
+    display: grid; gap: 3px;
+    padding: 8px; border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .run-open:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
+  .run-name {
+    font-size: 12px; font-weight: 500; color: var(--text-2);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .run-item.active .run-name { color: var(--text); }
+  .run-meta {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .01em;
+    color: var(--faint); font-variant-numeric: tabular-nums;
+  }
+  .run-dot { width: 5px; height: 5px; border-radius: 50%; border: 1px solid var(--faint); flex: none; }
+  .run-dot.done { background: var(--amber); border-color: var(--amber); }
+  .run-del {
+    all: unset; flex: none; cursor: pointer;
+    display: grid; place-items: center;
+    width: 24px; height: 24px; margin-right: 4px;
+    border-radius: 3px; color: var(--faint);
+    opacity: 0;
+    transition: opacity .12s var(--ease), color .12s var(--ease), background-color .12s var(--ease);
+  }
+  .run-item:hover .run-del, .run-del:focus-visible { opacity: 1; }
+  .run-del:hover { color: var(--red); background: var(--bg-2); }
+  .run-del:focus-visible { outline: 2px solid var(--amber); }
+  .drawer-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: 11px; color: var(--faint); }
 
   /* ================= workspace ================= */
   .workspace {
@@ -830,14 +901,14 @@
 
 <header class="topbar">
   <div class="brand">
-    <span class="brand-mark" aria-hidden="true">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <button class="brand-mark" id="historyToggle" type="button" aria-label="Previous runs" aria-expanded="false" aria-controls="drawerHistory" title="Previous runs">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.7"/>
         <path d="M20 4v4.7h-4.7"/>
         <path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.3"/>
         <path d="M4 20v-4.7h4.7"/>
       </svg>
-    </span>
+    </button>
     <span class="brand-name">RE<i>·</i>USE</span>
     <span class="brand-tag">Enhancement console</span>
   </div>
@@ -852,6 +923,19 @@
     <a class="top-link" href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
   </div>
 </header>
+
+<div class="drawer-scrim" id="drawerScrim" hidden></div>
+<aside class="drawer" id="drawerHistory" aria-label="Previous runs" aria-hidden="true" inert>
+  <div class="drawer-head">
+    <span class="drawer-title">Runs</span>
+    <button class="btn ghost" id="newRun" type="button">
+      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      New
+    </button>
+  </div>
+  <ol class="run-list" id="runList"></ol>
+  <p class="drawer-empty" id="runEmpty">No runs yet - enhance something.</p>
+</aside>
 
 <main class="workspace">
 
@@ -1302,7 +1386,6 @@
     if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
     const seq = ++pickSeq;
     file = f;
-    idbSet('lastInput', f).catch(() => {});
     resetResult();
     fname.textContent = f.name;
     fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
@@ -1327,7 +1410,6 @@
   }
 
   function resetResult() {
-    idbSet('lastOutput', null).catch(() => {});
     if (outURL) URL.revokeObjectURL(outURL);
     outURL = null; outPeaks = null; outInfo = {};
     tabOut.disabled = true;
@@ -1346,8 +1428,9 @@
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
-    idbSet('lastInput', null).catch(() => {});
-    localStorage.removeItem(LAST_JOB_KEY);
+    activeRunId = null;
+    saveRuns();
+    renderRuns();
     resetResult();
     specCache.clear();
     cropStartIn.value = ''; cropEndIn.value = '';
@@ -1503,7 +1586,9 @@
   }
 
   let receiptText = '';
-  const LAST_JOB_KEY = 'reuseLastJob';
+  const HISTORY_KEY = 'reuseHistory', ACTIVE_KEY = 'reuseActive';
+  let runs = [];          // newest first: {id, job, apiBase, endpoint, filename, savedAt, state}
+  let activeRunId = null;
 
   async function trackJob(job, apiBase) {
     let state = {};
@@ -1525,11 +1610,8 @@
   async function applyResult(job, state, blob, fileName) {
     if (outURL) URL.revokeObjectURL(outURL);
     outURL = URL.createObjectURL(blob);
-    idbSet('lastOutput', blob).catch(() => {});
-    try {
-      const saved = JSON.parse(localStorage.getItem(LAST_JOB_KEY) || '{}');
-      localStorage.setItem(LAST_JOB_KEY, JSON.stringify({ ...saved, state }));
-    } catch { /* storage full or blocked: restore falls back to the server */ }
+    idbSet(`out:${job}`, blob).catch(() => {});
+    upsertRun({ id: job, state });
     const base = fileName.replace(/\.[^.]+$/, '');
     download.href = outURL;
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
@@ -1568,7 +1650,9 @@
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
       const { job } = await res.json();
       // survive a refresh: the job keeps running server-side, the UI can reattach
-      localStorage.setItem(LAST_JOB_KEY, JSON.stringify({ job, apiBase, filename: f.name, endpoint }));
+      activeRunId = job;
+      upsertRun({ id: job, job, apiBase, endpoint, filename: f.name, savedAt: Date.now(), state: null });
+      idbSet(`in:${job}`, f).catch(() => {});
       const { state, blob } = await trackJob(job, apiBase);
       if (file !== f) return;  // the input changed while the job ran; drop the result
       await applyResult(job, state, blob, f.name);
@@ -1766,26 +1850,93 @@
     });
   };
 
-  async function restoreLast() {
-    let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(LAST_JOB_KEY) || 'null'); } catch { saved = null; }
-    if (!saved) return;
-    const blob = await idbGet('lastInput').catch(() => null);
-    if (!blob) return;
-    endpointIn.value = saved.endpoint || '';
-    const savedOut = await idbGet('lastOutput').catch(() => null);  // before pick() resets it
-    await pick(new File([blob], saved.filename || 'restored.wav'));
+  function saveRuns() {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(runs));
+      if (activeRunId) localStorage.setItem(ACTIVE_KEY, activeRunId);
+      else localStorage.removeItem(ACTIVE_KEY);
+    } catch { /* storage full or blocked: the drawer just won't persist */ }
+  }
+
+  function upsertRun(entry) {
+    const i = runs.findIndex((x) => x.id === entry.id);
+    if (i >= 0) runs[i] = { ...runs[i], ...entry };
+    else runs.unshift(entry);
+    for (const old of runs.splice(8)) dropRunFiles(old.id);  // keep the 8 newest
+    saveRuns();
+    renderRuns();
+  }
+
+  function dropRunFiles(id) {
+    idbSet(`in:${id}`, null).catch(() => {});
+    idbSet(`out:${id}`, null).catch(() => {});
+  }
+
+  function deleteRun(id) {
+    runs = runs.filter((x) => x.id !== id);
+    dropRunFiles(id);
+    if (activeRunId === id) {
+      activeRunId = null;
+      saveRuns();
+      clearFile();
+    } else {
+      saveRuns();
+      renderRuns();
+    }
+  }
+
+  function timeAgo(ts) {
+    const s = Math.max(0, (Date.now() - (ts || 0)) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} d ago`;
+  }
+
+  function renderRuns() {
+    $('#runEmpty').hidden = runs.length > 0;
+    $('#runList').innerHTML = runs.map((e) => {
+      const st = e.state || {};
+      const cost = st.elapsed ? `$${((st.elapsed / 3600) * (GPU_PRICE[st.gpu] || 1.99)).toFixed(3)}` : '';
+      const meta = [st.duration ? fmtClock(st.duration) : '', cost, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
+      const cur = e.id === activeRunId;
+      return `<li class="run-item${cur ? ' active' : ''}">
+        <button type="button" class="run-open" data-id="${esc(e.id)}"${cur ? ' aria-current="true"' : ''}>
+          <span class="run-name">${esc(e.filename || 'audio')}</span>
+          <span class="run-meta"><i class="run-dot${e.state ? ' done' : ''}"></i>${esc(meta)}</span>
+        </button>
+        <button type="button" class="run-del" data-del="${esc(e.id)}" aria-label="Delete run" title="Delete">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </li>`;
+    }).join('');
+    $('#runList').querySelectorAll('.run-open').forEach((el) =>
+      el.addEventListener('click', () => openRun(runs.find((x) => x.id === el.dataset.id))));
+    $('#runList').querySelectorAll('.run-del').forEach((el) =>
+      el.addEventListener('click', () => deleteRun(el.dataset.del)));
+  }
+
+  async function openRun(e) {
+    if (!e) return;
+    closeDrawer();
+    const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
+    if (!inBlob) return toast("This run's audio is no longer stored.");
+    endpointIn.value = e.endpoint || '';
+    await pick(new File([inBlob], e.filename || 'restored.wav'));
     if (!file) return;
-    localStorage.setItem(LAST_JOB_KEY, JSON.stringify(saved));  // pick() clears it
-    if (savedOut && saved.state) {
-      // fully local restore: no server round trip needed
-      await applyResult(saved.job, saved.state, savedOut, saved.filename || 'restored.wav');
+    activeRunId = e.id;
+    saveRuns();
+    renderRuns();
+    const outBlob = await idbGet(`out:${e.id}`).catch(() => null);
+    if (outBlob && e.state) {
+      await applyResult(e.job || e.id, e.state, outBlob, e.filename || 'restored.wav');
       return;
     }
+    if (!e.job || !e.apiBase) return;
     setBusy(true);
     try {
-      const { state, blob: out } = await trackJob(saved.job, saved.apiBase || '');
-      await applyResult(saved.job, state, out, saved.filename || 'restored.wav');
+      const { state, blob: out } = await trackJob(e.job, e.apiBase);
+      await applyResult(e.job, state, out, e.filename || 'restored.wav');
     } catch {
       /* job gone (server restarted, result deleted) - the input is still restored */
     } finally {
@@ -1793,11 +1944,74 @@
     }
   }
 
+  /* one-time migration from the single last-run storage */
+  async function migrateRuns() {
+    if (runs.length) return;
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem('reuseLastJob') || 'null'); } catch { saved = null; }
+    if (!saved) return;
+    const inBlob = await idbGet('lastInput').catch(() => null);
+    if (!inBlob) return;
+    const outBlob = await idbGet('lastOutput').catch(() => null);
+    const id = saved.job;
+    await idbSet(`in:${id}`, inBlob).catch(() => {});
+    if (outBlob) await idbSet(`out:${id}`, outBlob).catch(() => {});
+    runs = [{ id, job: saved.job, apiBase: saved.apiBase, endpoint: saved.endpoint,
+              filename: saved.filename, savedAt: Date.now(), state: saved.state || null }];
+    activeRunId = localStorage.getItem(ACTIVE_KEY) || id;
+    saveRuns();
+    localStorage.removeItem('reuseLastJob');
+    idbSet('lastInput', null).catch(() => {});
+    idbSet('lastOutput', null).catch(() => {});
+  }
+
+  /* ---------- history drawer ---------- */
+  const drawer = $('#drawerHistory'), scrim = $('#drawerScrim'), drawerToggle = $('#historyToggle');
+  function openDrawer() {
+    drawer.classList.add('open');
+    drawer.inert = false;
+    drawer.setAttribute('aria-hidden', 'false');
+    drawerToggle.setAttribute('aria-expanded', 'true');
+    scrim.hidden = false;
+    requestAnimationFrame(() => scrim.classList.add('show'));
+    renderRuns();
+    $('#newRun').focus();
+  }
+  function closeDrawer() {
+    if (!drawer.classList.contains('open')) return;
+    const hadFocus = drawer.contains(document.activeElement);
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+    drawer.inert = true;
+    drawerToggle.setAttribute('aria-expanded', 'false');
+    scrim.classList.remove('show');
+    setTimeout(() => { if (!drawer.classList.contains('open')) scrim.hidden = true; }, 220);
+    if (hadFocus) drawerToggle.focus();
+  }
+  drawerToggle.addEventListener('click', () => {
+    drawer.classList.contains('open') ? closeDrawer() : openDrawer();
+  });
+  scrim.addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+  $('#newRun').addEventListener('click', () => {
+    clearFile();
+    closeDrawer();
+    fileInput.focus();
+  });
+
   /* ---------- init ---------- */
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
-  if (!qDemo) restoreLast();
+  (async () => {
+    try { runs = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { runs = []; }
+    activeRunId = localStorage.getItem(ACTIVE_KEY);
+    await migrateRuns();
+    renderRuns();
+    if (qDemo) return;
+    const e = runs.find((x) => x.id === activeRunId);
+    if (e) openRun(e);
+  })();
   window.addEventListener('resize', () => renderMonitor());
 })();
 </script>

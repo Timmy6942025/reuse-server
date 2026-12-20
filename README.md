@@ -72,6 +72,10 @@ jobs on your account. The GPU class is capped at one container
 (`max_containers=1`), but stop the app when you are done:
 `modal app stop reuse-server`.
 
+The console keeps the last 8 runs in the browser (input and enhanced audio in
+IndexedDB, metadata in localStorage): the drawer behind the logo button lists
+them, and a reload - even mid-run - reattaches to the job instead of losing it.
+
 ## Measured performance (this project, 48 kHz)
 
 | GPU | config | RTF | 10-min file | cost |
