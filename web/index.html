@@ -1176,9 +1176,9 @@
           <div class="field wide">
             <label for="cropStart">Crop (s)</label>
             <div class="pair">
-              <input id="cropStart" type="number" min="0" step="0.1" placeholder="0" aria-label="Crop start in seconds">
+              <input id="cropStart" type="number" min="0" step="0.1" placeholder="0" inputmode="decimal" aria-label="Crop start in seconds" aria-describedby="cropHint">
               <span class="pair-dash" aria-hidden="true">–</span>
-              <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" aria-label="Crop end in seconds">
+              <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" inputmode="decimal" aria-label="Crop end in seconds" aria-describedby="cropHint">
             </div>
             <span class="hint" id="cropHint">full file · only the selected range is enhanced</span>
           </div>
@@ -1836,6 +1836,8 @@
           ? `crop ${crop.cs.toFixed(1)}-${crop.end.toFixed(1)} s · ${(crop.end - crop.cs).toFixed(1)} s enhanced`
           : `full file · ${crop.dur.toFixed(1)} s`;
     $('#cropHint').classList.toggle('err', !crop.ok);
+    cropStartIn.setAttribute('aria-invalid', String(!crop.ok));
+    cropEndIn.setAttribute('aria-invalid', String(!crop.ok));
     // collapsed fine-tuning summary: only non-default settings
     const badges = [];
     if (amp !== 'bf16') badges.push('fp32');
