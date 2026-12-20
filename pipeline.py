@@ -64,6 +64,8 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             report("decoding", sample_rate=sr, channels=nch)
         raw = os.path.join(d, "in.raw")
         _, env, n = decode_to_raw(src, raw, sr, channels=nch)
+        if n == 0:
+            raise ValueError("empty audio input")
         n0, n1 = 0, n
         if start > 0 or end > 0:
             n0 = max(0, min(n, int(round(start * sr))))
@@ -74,7 +76,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
         n_region = n1 - n0
         if window <= 0:
-            window, hop = auto_window(n_region / sr)
+            window, auto_hop = auto_window(n_region / sr)
+            if hop <= 0:
+                hop = auto_hop
         if hop <= 0:
             hop = window / 2
         if not 0 < window <= 30:
