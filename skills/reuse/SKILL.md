@@ -16,7 +16,8 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
   compute). Sign in once with `modal setup` - or, when the web console is
   running locally, click **Sign in with Modal**.
 - The project installed: `pip install -e .` (this puts the `reuse` command on
-  PATH; `pip install modal` first if needed).
+  PATH; `pip install modal` first if needed) - or nothing installed at all:
+  `uvx --from git+https://github.com/Timmy6942025/reuse-server reuse ...`
 - An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
   video's audio track).
 

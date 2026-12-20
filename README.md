@@ -10,18 +10,30 @@ you three ways in: a `reuse` command, a local web console, and an HTTP API.
 
 ## Quick start
 
+Sign in to Modal once (you need a Modal account with a payment method; the
+Starter plan includes $30/month of free compute):
+
 ```bash
-pip install modal && modal setup   # sign in to your Modal account
-pip install -e .                   # installs the `reuse` command + reusemac engine
+pip install modal && modal setup
+```
+
+Then run it - either without installing anything, or from a clone:
+
+```bash
+# no checkout or environment to manage (uvx runs it isolated)
+uvx --from git+https://github.com/Timmy6942025/reuse-server reuse enhance in.wav out.wav
+
+# or from a clone
+pip install -e .
 reuse enhance in.wav out.wav
 ```
 
 That's it - the job runs on an L40S, streams progress, and the app stops when
 the command exits. You only pay for the seconds it runs.
 
-Requirements: Python 3.11+, `ffmpeg` on PATH, and a Modal account with a
-payment method on file. The model weights (~38 MB) download from Hugging Face
-on first use.
+Requirements: `ffmpeg` on PATH and a Modal account; Python 3.11+ (or `uv`, which
+manages it for you). The model weights (~38 MB) download from Hugging Face on
+first use.
 
 ### Or let your agent do it
 
