@@ -10,6 +10,7 @@ Requires: torch (CUDA), mamba-ssm, causal-conv1d.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -82,8 +83,17 @@ class CudaEnhancer:
         self.n_chunks = 0
         self.seconds_done = 0.0
 
+    def _autocast(self):
+        if self.amp == "bf16":
+            return torch.autocast("cuda", dtype=torch.bfloat16)
+        if self.amp == "fp16":
+            return torch.autocast("cuda", dtype=torch.float16)
+        return contextlib.nullcontext()
+
     def to(self, device: str):
         """Move the model to a device (used after a memory-snapshot restore)."""
+        self._graph_cache.clear()
+        self._compiled_fwd = None
         self.device = torch.device(device)
         self.model = self.model.to(self.device)
         if self.device.type == "cuda":
@@ -113,6 +123,7 @@ class CudaEnhancer:
             with torch.cuda.graph(g):
                 samp, spha_out, _ = self.model(smag, spha)
             entry = (g, smag, spha, samp, spha_out)
+            self._graph_cache.clear()  # one shape at a time: graphs pin memory pools
             self._graph_cache[key] = entry
         g, smag, spha, samp, spha_out = entry
         smag.copy_(mag)
@@ -122,11 +133,13 @@ class CudaEnhancer:
 
     def _post(self, amp: torch.Tensor, ph: torch.Tensor, sr: int, length: int) -> torch.Tensor:
         """Sweep-artifact suppression (upstream fix) + iSTFT, shared by all paths."""
-        amp, ph = amp.float(), ph.float()
+        # finite, sane values whatever the path produced: expm1 overflows to inf
+        # for large-but-finite bf16 outputs, which would turn the audio into NaN
+        amp = torch.nan_to_num(amp.float(), nan=0.0, posinf=30.0, neginf=-30.0).clamp(-50.0, 30.0)
+        ph = torch.nan_to_num(ph.float(), nan=0.0, posinf=0.0, neginf=0.0)
         m = torch.expm1(torch.relu(amp))
-        zp = (m == 0).float().mean(dim=1)
-        # keep the mask on the GPU: boolean-index assignment forces a host sync
-        amp = amp * (~(zp > 0.5)[0])[None, None, :]
+        zp = (m == 0).float().mean(dim=1)              # [B, T]
+        amp = amp * (~(zp > 0.5))[:, None, :]          # per batch element, on the GPU
         return mag_phase_istft(amp, ph, sr, length=length)
 
     @torch.no_grad()
@@ -134,18 +147,20 @@ class CudaEnhancer:
         t = torch.tensor(np.ascontiguousarray(wav, dtype=np.float32)[None, :], device=self.device)
         mag, pha = mag_phase_stft(t, sr)
         if self.use_graphs:
-            with torch.autocast("cuda", dtype=torch.bfloat16) if self.amp == "bf16" else torch.no_grad():
+            with self._autocast():
                 amp, ph = self._forward_graphed(mag, pha)
             out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr
             return out[0].cpu().numpy().astype(np.float32)
         if self.use_compile:
-            if self._compiled_fwd is None:
+            if self._compiled_fwd is None or getattr(self, "_compiled_amp", None) != self.amp:
                 # reduce-overhead = CUDA graphs: removes per-op launch overhead
                 self._compiled_fwd = torch.compile(
                     lambda m, p: self.model(m, p), mode="reduce-overhead")
-            amp, ph, _ = self._compiled_fwd(mag, pha)
+                self._compiled_amp = self.amp
+            with self._autocast():
+                amp, ph, _ = self._compiled_fwd(mag, pha)
             out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr

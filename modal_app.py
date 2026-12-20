@@ -51,6 +51,11 @@ def _ensure_weights() -> None:
 
 _ensure_weights()
 
+if not (ROOT / "web/index.html").is_file():
+    raise RuntimeError(
+        f"{ROOT} has no web/ directory - reuse-server needs a repo checkout "
+        "(install with `pip install -e .` from the repository)")
+
 CUDA_VERSION = "12.4.1"
 TORCH_VERSION = "2.5.1"
 
@@ -81,7 +86,7 @@ image = (
 
 @app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
-         max_containers=1)  # cap worst-case spend: one L40S at a time
+         max_containers=1)  # caps each GPU config; the web endpoint is the only door
 class Enhance:
     """One enhancer per warm container; weights load once in @modal.enter.
 
@@ -124,8 +129,11 @@ class Enhance:
 
         q: queue.Queue = queue.Queue()
         box: dict = {}
+        cancel = threading.Event()
 
         def report(stage: str, **info):
+            if cancel.is_set():
+                raise RuntimeError("cancelled")  # client is gone: stop burning GPU
             q.put(json.dumps({"stage": stage, **info}))
 
         def work():
@@ -140,12 +148,18 @@ class Enhance:
 
         th = threading.Thread(target=work)
         th.start()
-        while True:
-            item = q.get()
-            if item is None:
-                break
-            yield item
-        th.join()
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            # disconnect (GeneratorExit) or normal end: the worker must never
+            # outlive this request on the shared enhancer
+            if th.is_alive():
+                cancel.set()
+            th.join()
         if "error" in box:
             yield json.dumps({"stage": "error", "message": box["error"][:300]})
             return
@@ -167,7 +181,10 @@ class Enhance:
             for k in ("window", "hop", "duration", "sample_rate", "channels"):
                 if k in info:
                     meta[k] = info[k]
-            jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **meta, **info}
+            try:
+                jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **meta, **info}
+            except Exception:
+                pass  # telemetry is best effort; never abort the enhancement
 
         meta: dict = {}
         report("queued")
@@ -204,16 +221,23 @@ def web():
                       gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
                       start: float = 0.0, end: float = 0.0):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
+        cl = request.headers.get("content-length")
+        if cl and int(cl) > 512 * 1048576:
+            raise HTTPException(413, "audio too large (512 MB max)")
         data = await request.body()
         suffix = Path(filename).suffix.lower() or ".wav"
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         amp = amp if amp in AMP_CHOICES else "none"
-        job_id = uuid.uuid4().hex[:12]
+        job_id = uuid.uuid4().hex[:16]
         jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu}
-        Enhance.with_options(gpu=gpu)().run.spawn(
-            job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
-            silence_skip=True, out_fmt="wav" if fmt == "wav" else "flac",
-            mono=mono, amp=amp, start=start, end=end)
+        try:
+            Enhance.with_options(gpu=gpu)().run.spawn(
+                job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
+                silence_skip=True, out_fmt="wav" if fmt == "wav" else "flac",
+                mono=mono, amp=amp, start=start, end=end)
+        except Exception as e:
+            jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300], "gpu": gpu}
+            raise
         return {"job": job_id, "gpu": gpu}
 
     @api.get("/jobs/{job_id}")
@@ -312,7 +336,11 @@ def main(
     import time
 
     t0 = time.time()
-    src = Path(input)
+    src, dst = Path(input), Path(output)
+    if not src.is_file():
+        raise SystemExit(f"error: {src} not found")
+    if not dst.parent.is_dir():
+        raise SystemExit(f"error: output directory {dst.parent} does not exist")
     data = src.read_bytes()
     fn = Enhance.with_options(gpu=gpu)() if gpu != "L40S" else Enhance()
     flac = fn.run_sync.remote(audio=data, suffix=src.suffix.lower() or ".wav",
@@ -322,7 +350,10 @@ def main(
     with tempfile.TemporaryDirectory(prefix="reusemac_local_") as d:
         tmp = Path(d) / "enhanced.flac"
         tmp.write_bytes(flac)
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(output)], check=True)
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)], check=True)
+        except subprocess.CalledProcessError as e:
+            raise SystemExit(f"error: ffmpeg could not write {dst}: {e}") from None
     dt = time.time() - t0
     if not quiet:
         print(f"done in {dt:.1f}s on {gpu} -> {output}")

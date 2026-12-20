@@ -27,6 +27,23 @@ PRESETS = {
 }
 
 
+def _secs(s: str) -> float:
+    v = float(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
+def _short_err(e: Exception) -> str:
+    stderr = getattr(e, "stderr", None)
+    if stderr:
+        text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else str(stderr)
+        lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+        if lines:
+            return lines[-1]
+    return type(e).__name__
+
+
 def _bar(frac: float, width: int = 24) -> str:
     frac = max(0.0, min(1.0, frac))
     n = int(frac * width)
@@ -40,8 +57,12 @@ def _fmt_s(x: float) -> str:
 def cmd_analyze(args) -> int:
     from reusemac.audio import analyze, probe, recommend_sr
 
-    info = probe(args.input)
-    a = analyze(args.input)
+    try:
+        info = probe(args.input)
+        a = analyze(args.input)
+    except Exception as e:
+        print(f"error: cannot read {args.input}: {_short_err(e)}", file=sys.stderr)
+        return 2
     sr, why = recommend_sr(a)
     print(f"file:        {args.input}")
     print(f"duration:    {info.duration_s:.1f} s")
@@ -66,6 +87,26 @@ def cmd_enhance(args) -> int:
         cfg["window"] = args.window
     if args.hop is not None:
         cfg["hop"] = args.hop
+
+    # validate locally: a bad config must not cost a GPU startup first
+    if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 192000:
+        print("error: --sr must be 0 (auto) or between 8000 and 192000", file=sys.stderr)
+        return 2
+    if cfg["window"] > 30:
+        print("error: --window max is 30 s (GPU memory)", file=sys.stderr)
+        return 2
+    if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
+        # a preset hop must not outlive an explicit --window override
+        cfg["hop"] = cfg["window"] / 2
+    from reusemac.audio import probe
+    try:
+        dur = probe(src).duration_s
+    except Exception as e:
+        print(f"error: cannot read {src}: {_short_err(e)}", file=sys.stderr)
+        return 2
+    if args.start >= dur or (args.end > 0 and args.end <= args.start):
+        print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
+        return 2
 
     from modal_app import Enhance, app
 
@@ -152,14 +193,14 @@ def main(argv=None) -> int:
     e.add_argument("--preset", choices=list(PRESETS),
                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content; default 48000)")
-    e.add_argument("--window", type=float, help="window in seconds (default: auto, max 30)")
-    e.add_argument("--hop", type=float, help="hop in seconds (default: window / 2 = 50 %% overlap)")
+    e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
+    e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default="bf16", help="compute precision (default bf16)")
     e.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
     e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     e.add_argument("--no-silence-skip", action="store_true")
-    e.add_argument("--start", type=float, default=0.0, help="crop start in seconds")
-    e.add_argument("--end", type=float, default=0.0, help="crop end in seconds (0 = to the end)")
+    e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
+    e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)
 
     a = sub.add_parser("analyze", help="inspect a file and suggest settings (local, no GPU)")

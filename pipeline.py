@@ -77,7 +77,13 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             window, hop = auto_window(n_region / sr)
         if hop <= 0:
             hop = window / 2
-        f = int(0.1 * sr)
+        if not 0 < window <= 30:
+            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
+        if hop > window:
+            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
+        if not 8000 <= sr <= 48000:
+            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
+        f = max(1, int(0.1 * sr))
         if len(env):
             env = env[n0 // f: max(n0 // f + 1, -(-n1 // f))]
         else:
@@ -92,30 +98,30 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                                silence_dbfs=-55.0 if silence_skip else -200.0)
         total_work = max(len(windows) * nch, 1)
         if report:
-            report("enhancing", windows_total=len(windows), windows_done=0,
+            report("enhancing", windows_total=len(windows) * nch, windows_done=0,
                    window=window, hop=hop, duration=round(n_region / sr, 1),
                    channels=nch, sample_rate=sr, progress=0.0)
         step = max(1, total_work // 20)  # ~20 telemetry updates per job
 
         raw_out = os.path.join(d, "out.raw")
-        inp = np.memmap(raw, dtype=np.float32, mode="r")
+        raw_in = np.memmap(raw, dtype=np.float32, mode="r")
         if nch > 1:
-            inp = inp.reshape(n, nch)[n0:n1]
+            inp = raw_in.reshape(n, nch)[n0:n1]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
             for c in range(nch):
-                col_in = np.array(inp[:, c], dtype=np.float32)
+                col_in = inp[:, c]  # strided view: RAM stays independent of file length
                 col_tmp = os.path.join(d, f"out_c{c}.raw")
                 col_out = np.memmap(col_tmp, dtype=np.float32, mode="w+", shape=n_region)
 
                 def progress(frac, c=c):
                     overall = int(round((c + frac) * len(windows)))
                     if report and (overall % step == 0 or overall == total_work):
-                        report("enhancing", windows_total=len(windows),
-                               windows_done=int(round(frac * len(windows))),
+                        report("enhancing", windows_total=len(windows) * nch,
+                               windows_done=int(round((c + frac) * len(windows))),
                                channel=c + 1, window=window, hop=hop, duration=round(n_region / sr, 1),
                                channels=nch, sample_rate=sr,
                                progress=round((c + frac) / nch, 4),
-                               processed=round((c + frac) * n_region / sr, 1))
+                               processed=round((c + frac) / nch * n_region / sr, 1))
 
                 run_ola_engine(col_in, col_out, sr, windows, enh, progress=progress)
                 out[:, c] = col_out
@@ -123,6 +129,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             out.flush()
             del out
         else:
+            inp = raw_in[n0:n1]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
 
             def progress(frac):

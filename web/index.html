@@ -1089,7 +1089,7 @@
         <div class="fields">
           <div class="field">
             <label for="window">Window (s)</label>
-            <input id="window" type="number" min="1" max="120" step="1" placeholder="from preset">
+            <input id="window" type="number" min="1" max="30" step="1" placeholder="from preset">
           </div>
           <div class="field">
             <label for="hop">Hop (s)</label>
@@ -1277,6 +1277,9 @@
 <script>
 (() => {
   const $ = (s) => document.querySelector(s);
+  const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+  const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* private mode */ } };
   const drop = $('#drop'), fileInput = $('#file'), slot = $('#fileslot');
   const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
   const runBtn = $('#run'), srSel = $('#sr'), gpuSel = $('#gpu');
@@ -1309,7 +1312,7 @@
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
 
   function toast(msg) {
-    toastEl.innerHTML = `<b>That didn't work.</b> ${msg}`;
+    toastEl.innerHTML = `<b>That didn't work.</b> ${esc(msg)}`;
     toastEl.classList.add('show');
     clearTimeout(toast.hide);
     toast.hide = setTimeout(() => toastEl.classList.remove('show'), 6500);
@@ -1349,9 +1352,10 @@
   }
 
   async function decode(url) {
+    let ac = null;
     try {
       const buf = await (await fetch(url)).arrayBuffer();
-      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      ac = new (window.AudioContext || window.webkitAudioContext)();
       const data = await ac.decodeAudioData(buf);
       const d = data.getChannelData(0);
       const stride = Math.max(1, Math.floor(d.length / 4000));
@@ -1366,9 +1370,8 @@
         }
         pmin[i] = lo; pmax[i] = hi;
       }
-      ac.close();
       return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate, ch: data.numberOfChannels };
-    } catch { return null; }
+    } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
   }
 
   /* ---------- monitor ---------- */
@@ -1437,21 +1440,28 @@
   tabOut.addEventListener('click', () => switchTab('out'));
 
   /* ---------- file handling ---------- */
-  let pickSeq = 0;
+  let pickSeq = 0, runGen = 0;
   async function pick(f) {
     if (!f) return;
     if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
     const seq = ++pickSeq;
+    runGen++;  // any in-flight run or history open is now stale
     file = f;
+    fileInput.value = '';  // the same file can be picked again
+    inPeaks = null; inInfo = {};  // never validate against the previous file
+    activeRunId = null;
+    saveRuns();
+    renderRuns();
     resetResult();
     fname.textContent = f.name;
     fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
     sessionMeta.textContent = fmtBytes(f.size);
     slot.classList.add('show');
     drop.style.display = 'none';
-    runBtn.disabled = false;
+    runBtn.disabled = true;
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = URL.createObjectURL(f);
+    updateEstimate();
     const info = await decode(inURL);
     if (seq !== pickSeq) return;  // a newer pick won
     if (info) {
@@ -1459,8 +1469,9 @@
       fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch`;
       drawWave($('#filewave'), info, WAVE_FILE);
     } else {
-      fspecs.textContent = fmtBytes(f.size);
+      fspecs.textContent = `${fmtBytes(f.size)} · unreadable`;
     }
+    runBtn.disabled = busy;
     active = 'in';
     renderMonitor();
     updateEstimate();
@@ -1475,13 +1486,20 @@
     receipt.textContent = 'no job yet · drop a file to begin';
     receiptText = '';
     copyReceipt.setAttribute('aria-disabled', 'true');
+    active = 'in';
+    if (!busy) {
+      stageEl.textContent = 'idle';
+      $('#progress .meter i').style.width = '0%';
+    }
   }
 
   function clearFile() {
+    pickSeq++;
+    runGen++;
     file = null; fileInput.value = '';
     slot.classList.remove('show');
     drop.style.display = '';
-    runBtn.disabled = false;
+    runBtn.disabled = busy;
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
@@ -1549,7 +1567,7 @@
     $('#gpuList').querySelectorAll('.gpu-opt').forEach((el) => el.addEventListener('click', () => {
       gpuSel.value = el.dataset.gpu;
       updateEstimate();
-      el.focus();
+      $('#gpuList').querySelector(`[data-gpu="${gpuSel.value}"]`)?.focus();
     }));
     const est = Math.max(3, STARTUP_S + secs * GPU_RTF[gpu] * scale);
     const cost = (est / 3600) * GPU_PRICE[gpu];
@@ -1599,11 +1617,12 @@
       elapsedEl.textContent = '0:00';
       $('#progress .meter i').style.width = '0%';
       telemetry.innerHTML = '';
+      clearInterval(tick);
       tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
     } else clearInterval(tick);
   }
 
-  const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   function logLine(html) {
     const li = document.createElement('li');
     const t = new Date().toLocaleTimeString([], { hour12: false });
@@ -1654,8 +1673,10 @@
 
   async function trackJob(job, apiBase) {
     let state = {};
+    const t0 = Date.now();
     for (;;) {
       await new Promise((r) => setTimeout(r, 400));
+      if (Date.now() - t0 > 35 * 60 * 1000) throw new Error('job timed out');  // server timeout is 30 min
       const jr = await fetch(`${apiBase}/jobs/${job}`);
       if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
       state = await jr.json();
@@ -1672,8 +1693,9 @@
   async function applyResult(job, state, blob, fileName) {
     if (outURL) URL.revokeObjectURL(outURL);
     outURL = URL.createObjectURL(blob);
+    const mine = outURL;
     idbSet(`out:${job}`, blob).catch(() => {});
-    upsertRun({ id: job, state });
+    if (runs.some((x) => x.id === job)) upsertRun({ id: job, state });  // never resurrect a deleted run
     const base = fileName.replace(/\.[^.]+$/, '');
     download.href = outURL;
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
@@ -1686,10 +1708,11 @@
       ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
       ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
     ];
-    receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${k}</span><b>${v}</b>`).join('')}</div>`;
+    receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${esc(k)}</span><b>${esc(v)}</b>`).join('')}</div>`;
     receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
     copyReceipt.setAttribute('aria-disabled', 'false');
     const info = await decode(outURL);
+    if (outURL !== mine) return;  // a newer result replaced this one while decoding
     if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: info.ch }; }
     tabOut.disabled = false;
     active = 'out';
@@ -1699,10 +1722,12 @@
 
   runBtn.addEventListener('click', async () => {
     if (!file) { fileInput.click(); return; }
+    if (busy) return;
     const crop = cropInfo();
     if (!crop.ok) return toast('Crop range is outside the file.');
     const f = file;  // the file this job belongs to
-    const endpoint = endpointIn.value.trim() || '/enhance';
+    const gen = runGen;
+    const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
     const apiBase = endpoint.replace(/\/enhance$/, '');
     const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: f.name, fmt: outfmtSel.value, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono', start: crop.cs, end: crop.ce });
     setBusy(true);
@@ -1710,13 +1735,14 @@
     try {
       const res = await fetch(`${endpoint}?${qs}`, { method: 'POST', body: f });
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+      if (gen !== runGen || file !== f) return;  // input changed while POSTing
       const { job } = await res.json();
       // survive a refresh: the job keeps running server-side, the UI can reattach
       activeRunId = job;
       upsertRun({ id: job, job, apiBase, endpoint, filename: f.name, savedAt: Date.now(), state: null });
       idbSet(`in:${job}`, f).catch(() => {});
       const { state, blob } = await trackJob(job, apiBase);
-      if (file !== f) return;  // the input changed while the job ran; drop the result
+      if (gen !== runGen || file !== f) return;  // the input changed while the job ran
       await applyResult(job, state, blob, f.name);
     } catch (err) {
       apiState.classList.add('err');
@@ -1741,7 +1767,8 @@
     if (e.target.closest('input, select, textarea, button, a, summary, [contenteditable]')) return;
     if (e.code === 'Space') { e.preventDefault(); play.click(); }
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
-    if (e.key.toLowerCase() === 'a' && outURL) switchTab(active === 'in' ? 'out' : 'in');
+    if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat && outURL)
+      switchTab(active === 'in' ? 'out' : 'in');
   });
 
   /* ---------- spectrogram (fft.js) ---------- */
@@ -1816,9 +1843,15 @@
       drawWave(wave, src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);
       return;
     }
+    if (!window.FFT) return;  // the CDN module has not arrived yet
     const img = await specImage(url, window.FFT);
-    if (!img || scopeMode !== 'spec' || sourceInfo()?.url !== url) return;
+    if (scopeMode !== 'spec' || sourceInfo()?.url !== url) return;
     const canvas = $('#spec');
+    if (!img) {
+      specCache.delete(url);  // retry next time instead of caching the failure
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || 600, h = canvas.clientHeight || 300;
     canvas.width = w * dpr; canvas.height = h * dpr;
@@ -1866,22 +1899,26 @@
   }
   $('#modeWave').addEventListener('click', () => setScopeMode('wave'));
   $('#modeSpec').addEventListener('click', () => setScopeMode('spec'));
+  window.addEventListener('fft-ready', () => {
+    specCache.clear();
+    if (scopeMode === 'spec') renderScope();
+  });
 
   async function decodeSamples(url) {
     if (!url) return null;
+    let ac = null;
     try {
-      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      ac = new (window.AudioContext || window.webkitAudioContext)();
       const buf = await (await fetch(url)).arrayBuffer();
       const data = await ac.decodeAudioData(buf);
-      ac.close();
       return data.getChannelData(0);
-    } catch { return null; }
+    } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
   }
 
   /* ---------- theme ---------- */
   const themeBtn = $('#theme');
   const qTheme = new URLSearchParams(location.search).get('theme');
-  const savedTheme = qTheme || localStorage.getItem('reuse-theme');
+  const savedTheme = qTheme || lsGet('reuse-theme');
   if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
     document.documentElement.dataset.theme = 'dark';
   }
@@ -1892,7 +1929,7 @@
     css.textContent = '*,*::before,*::after{transition:none !important}';
     document.head.appendChild(css);
     if (next === 'dark') root.dataset.theme = 'dark'; else root.removeAttribute('data-theme');
-    localStorage.setItem('reuse-theme', next);
+    lsSet('reuse-theme', next);
     void window.getComputedStyle(document.body).opacity;
     requestAnimationFrame(() => css.remove());
   });
@@ -1915,10 +1952,16 @@
       $('#modalLink').hidden = !!st.connected;
     } catch { /* deployed app has no such endpoint */ }
   }
-  let linkPoll = null;
+  let linkPoll = null, linkTries = 0;
   async function pollLink() {
     if (linkPoll) return;
+    linkTries = 0;
     linkPoll = setInterval(async () => {
+      if (++linkTries > 200) {  // 5 minutes, then stop polling
+        clearInterval(linkPoll); linkPoll = null;
+        $('#modalWait').hidden = true;
+        return;
+      }
       try {
         const st = await (await fetch('/modal/status')).json();
         if (st.connected) {
@@ -1927,7 +1970,7 @@
           $('#modalWait').hidden = true;
           $('#modalLink').hidden = true;
         }
-      } catch { /* ignore */ }
+      } catch { /* keep trying until the cap */ }
     }, 1500);
   }
   $('#modalSignin').addEventListener('click', async () => {
@@ -1971,12 +2014,18 @@
   });
 
   /* ---------- resume the last run after a reload ---------- */
-  const idb = () => new Promise((res, rej) => {
-    const rq = indexedDB.open('reuse', 1);
-    rq.onupgradeneeded = () => rq.result.createObjectStore('files');
-    rq.onsuccess = () => res(rq.result);
-    rq.onerror = () => rej(rq.error);
-  });
+  let dbPromise = null;
+  const idb = () => {
+    if (!dbPromise) {
+      dbPromise = new Promise((res, rej) => {
+        const rq = indexedDB.open('reuse', 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore('files');
+        rq.onsuccess = () => res(rq.result);
+        rq.onerror = () => rej(rq.error);
+      }).catch((e) => { dbPromise = null; throw e; });
+    }
+    return dbPromise;
+  };
   const idbSet = async (k, v) => {
     const db = await idb();
     return new Promise((res, rej) => {
@@ -1997,9 +2046,9 @@
 
   function saveRuns() {
     try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(runs));
-      if (activeRunId) localStorage.setItem(ACTIVE_KEY, activeRunId);
-      else localStorage.removeItem(ACTIVE_KEY);
+      lsSet(HISTORY_KEY, JSON.stringify(runs));
+      if (activeRunId) lsSet(ACTIVE_KEY, activeRunId);
+      else lsDel(ACTIVE_KEY);
     } catch { /* storage full or blocked: the drawer just won't persist */ }
   }
 
@@ -2007,7 +2056,10 @@
     const i = runs.findIndex((x) => x.id === entry.id);
     if (i >= 0) runs[i] = { ...runs[i], ...entry };
     else runs.unshift(entry);
-    for (const old of runs.splice(8)) dropRunFiles(old.id);  // keep the 8 newest
+    for (const old of runs.splice(8)) {  // keep the 8 newest
+      dropRunFiles(old.id);
+      if (old.id === activeRunId) activeRunId = null;
+    }
     saveRuns();
     renderRuns();
   }
@@ -2062,17 +2114,19 @@
   }
 
   async function openRun(e) {
-    if (!e) return;
+    if (!e || busy) return;
     closeDrawer();
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
     if (!inBlob) return toast("This run's audio is no longer stored.");
     endpointIn.value = e.endpoint || '';
     await pick(new File([inBlob], e.filename || 'restored.wav'));
     if (!file) return;
+    const gen = runGen;  // pick() just bumped it; anything later invalidates us
     activeRunId = e.id;
     saveRuns();
     renderRuns();
     const outBlob = await idbGet(`out:${e.id}`).catch(() => null);
+    if (gen !== runGen) return;
     if (outBlob && e.state) {
       await applyResult(e.job || e.id, e.state, outBlob, e.filename || 'restored.wav');
       return;
@@ -2081,6 +2135,7 @@
     setBusy(true);
     try {
       const { state, blob: out } = await trackJob(e.job, e.apiBase);
+      if (gen !== runGen) return;
       await applyResult(e.job, state, out, e.filename || 'restored.wav');
     } catch {
       /* job gone (server restarted, result deleted) - the input is still restored */
@@ -2150,13 +2205,17 @@
   updateEstimate();
   modalLinkStatus();
   (async () => {
-    try { runs = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { runs = []; }
-    activeRunId = localStorage.getItem(ACTIVE_KEY);
+    try {
+      const parsed = JSON.parse(lsGet(HISTORY_KEY) || '[]');
+      runs = Array.isArray(parsed) ? parsed.filter((x) => x && typeof x === 'object' && x.id) : [];
+    } catch { runs = []; }
+    activeRunId = lsGet(ACTIVE_KEY);
     await migrateRuns();
     renderRuns();
-    if (qDemo) return;
-    const e = runs.find((x) => x.id === activeRunId);
-    if (e) openRun(e);
+    if (qDemo || busy || file) return;  // the user already did something
+    const restoreId = activeRunId;
+    const e = runs.find((x) => x.id === restoreId);
+    if (e && activeRunId === restoreId) openRun(e);
   })();
   window.addEventListener('resize', () => renderMonitor());
 })();
