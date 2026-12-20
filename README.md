@@ -86,6 +86,10 @@ run; a 10-minute file is ~5 min of processing). Outputs are
 `<stem>.enhanced.<ext>` (lossless FLAC by default), de-duplicated with `-1`
 suffixes, and one bad file does not stop the batch.
 
+Batches stream in bounded chunks (`REUSE_BATCH_MB`, default 256): a multi-GB
+folder is read, sent, enhanced and written back a chunk at a time, so memory
+stays flat however big the folder is. The container stays warm across chunks.
+
 The web console's file picker also accepts multiple files: they run one after
 another on the same warm container, each landing in the run history.
 
