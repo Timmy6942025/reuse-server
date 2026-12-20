@@ -113,7 +113,7 @@
     background: transparent; color: var(--muted); cursor: pointer;
     transition: color .15s var(--ease), border-color .15s var(--ease);
   }
-  .theme-toggle:hover { color: var(--text); border-color: var(--faint); }
+  @media (hover: hover) { .theme-toggle:hover { color: var(--text); border-color: var(--faint); } }
   .theme-toggle:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .theme-toggle .i-sun { display: none; }
   [data-theme="dark"] .theme-toggle .i-sun { display: block; }
@@ -138,7 +138,7 @@
     border-radius: var(--radius-sm);
     transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
   }
-  .brand-mark:hover { border-color: var(--faint); background: var(--raise); }
+  @media (hover: hover) { .brand-mark:hover { border-color: var(--faint); background: var(--raise); } }
   .brand-mark[aria-expanded="true"] { border-color: var(--amber); color: var(--amber-hi); }
   .brand-mark:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .brand-name {
@@ -170,7 +170,7 @@
     border-bottom: 1px solid transparent;
     transition: color .15s var(--ease), border-color .15s var(--ease);
   }
-  .top-link:hover { color: var(--text); border-bottom-color: var(--text); }
+  @media (hover: hover) { .top-link:hover { color: var(--text); border-bottom-color: var(--text); } }
   .top-link:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 2px; }
 
   /* ================= run history drawer ================= */
@@ -319,7 +319,7 @@
     background: var(--panel-2);
     transition: border-color .15s var(--ease), background-color .15s var(--ease);
   }
-  .drop:hover { border-color: var(--faint); background: var(--bg-2); }
+  @media (hover: hover) { .drop:hover { border-color: var(--faint); background: var(--bg-2); } }
   .drop:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
   .drop.drag { border-color: var(--amber); border-style: solid; background: #f7efdf; }
   .drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
@@ -346,7 +346,7 @@
     border-bottom: 1px dotted var(--faint);
     transition: color .15s var(--ease), border-color .15s var(--ease);
   }
-  .linkish:hover { color: var(--text); border-bottom-color: var(--text); }
+  @media (hover: hover) { .linkish:hover { color: var(--text); border-bottom-color: var(--text); } }
   .linkish:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 2px; }
   .queue-panel .sec-label b { color: var(--text-2); font-weight: 500; margin-left: 4px; }
   .queue-panel .sec-label .linkish { text-transform: none; letter-spacing: .01em; }
@@ -384,7 +384,7 @@
     font-size: 11px; font-weight: 500; color: var(--amber); text-decoration: none;
     border-bottom: 1px solid transparent;
   }
-  .link-flow:hover { border-bottom-color: var(--amber); }
+  @media (hover: hover) { .link-flow:hover { border-bottom-color: var(--amber); } }
   .link-wait { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
   .link-more summary {
     list-style: none; cursor: pointer; font-size: 10px; letter-spacing: .06em;
@@ -393,12 +393,12 @@
   .link-more summary::-webkit-details-marker { display: none; }
   .link-more summary::before { content: "+ "; color: var(--faint); }
   .link-more[open] summary::before { content: "− "; }
-  .link-more summary:hover { color: var(--text); }
+  @media (hover: hover) { .link-more summary:hover { color: var(--text); } }
   .link-more .fields { margin-top: 8px; }
   .link-more .btn.ghost { margin-top: 8px; }
   .link-box .btn.ghost { justify-self: start; }
   .link-box .hint a { color: var(--amber); text-decoration: none; border-bottom: 1px solid transparent; }
-  .link-box .hint a:hover { border-bottom-color: var(--amber); }
+  @media (hover: hover) { .link-box .hint a:hover { border-bottom-color: var(--amber); } }
   .link-box code { font-family: var(--mono); font-size: .92em; }
 
   /* loaded file */
@@ -436,7 +436,7 @@
     color: var(--muted); cursor: pointer;
     transition: color .15s var(--ease), background-color .15s var(--ease), border-color .15s var(--ease);
   }
-  .icon-btn:hover { color: var(--text); background: var(--raise); border-color: var(--line); }
+  @media (hover: hover) { .icon-btn:hover { color: var(--text); background: var(--raise); border-color: var(--line); } }
   .icon-btn:active { transform: scale(.96); }
   .icon-btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
 
@@ -487,7 +487,7 @@
   [data-theme="dark"] .field select {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' fill='none'%3E%3Cpath d='M1 1l3.5 3.5L8 1' stroke='%23938e82' stroke-width='1.3'/%3E%3C/svg%3E");
   }
-  .field select:hover, .field input:hover { border-color: var(--faint); }
+  @media (hover: hover) { .field select:hover, .field input:hover { border-color: var(--faint); } }
   .field select:focus-visible, .field input:focus-visible {
     outline: 2px solid var(--amber); outline-offset: 1px;
     border-color: var(--amber);
@@ -551,7 +551,7 @@
     transition: color .15s var(--ease), background-color .15s var(--ease);
   }
   details.adv summary::-webkit-details-marker { display: none; }
-  details.adv summary:hover { color: var(--text); background: var(--raise); }
+  @media (hover: hover) { details.adv summary:hover { color: var(--text); background: var(--raise); } }
   details.adv summary:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 3px; }
   .adv-caret {
     display: grid; place-items: center; width: 12px; height: 12px; flex: none;
@@ -818,7 +818,7 @@
     background: var(--text);
     transition: background-color .15s var(--ease), transform .12s var(--ease);
   }
-  .play:hover { background: #000; }
+  @media (hover: hover) { .play:hover { background: #000; } }
   .play:active { transform: scale(.95); }
   .play:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
   .play:disabled { opacity: .35; cursor: default; }
