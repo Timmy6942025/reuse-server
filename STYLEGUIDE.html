@@ -18,6 +18,7 @@
     --sans: "Instrument Sans", system-ui, -apple-system, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", monospace;
     --radius: 6px; --radius-sm: 4px;
+    --ease: cubic-bezier(.2, 0, 0, 1);
     color-scheme: light;
   }
   [data-theme="dark"] {
@@ -30,380 +31,563 @@
     --red: #d96c5f;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
   body {
     margin: 0; background: var(--bg); color: var(--text);
-    font-family: var(--sans); font-size: 14px; line-height: 1.55;
+    font-family: var(--sans); font-size: 14px; line-height: 1.5;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 940px; margin: 0 auto; padding: 28px 20px 80px; }
-  .topbar {
-    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    padding-bottom: 18px; margin-bottom: 22px; border-bottom: 1px solid var(--line);
+  ::selection { background: #f6e3c2; }
+  [data-theme="dark"] ::selection { background: #3a2f1d; }
+  :where(a, button, input, select, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 2px;
   }
-  h1 { font-size: 22px; font-weight: 600; letter-spacing: -.01em; margin: 0; line-height: 1; text-transform: uppercase; }
+  code, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .micro { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+
+  /* ---------------- chrome ---------------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--bg);
+  }
+  .brand-mark {
+    all: unset; cursor: pointer;
+    width: 30px; height: 30px; display: grid; place-items: center;
+    color: var(--amber); background: var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    font-family: var(--mono); font-size: 13px;
+    transition: border-color .15s var(--ease), color .15s var(--ease);
+  }
+  .brand-mark:hover { border-color: var(--faint); color: var(--amber-hi); }
+  h1 { font-size: 17px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; margin: 0; line-height: 1; }
   h1 i { font-style: normal; color: var(--amber); }
-  .top-meta { margin-left: auto; font-family: var(--mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .brand-tag { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding-left: 12px; border-left: 1px solid var(--line); }
   .chip {
+    margin-left: auto;
     font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--amber); border: 1px solid var(--amber); border-radius: 3px; padding: 1px 7px;
   }
-  section { margin: 34px 0 0; }
-  .sec-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+
+  /* ---------------- shell ---------------- */
+  .app { display: grid; grid-template-columns: 208px minmax(0, 1fr); min-height: calc(100dvh - 55px); }
+  @media (max-width: 860px) { .app { grid-template-columns: 1fr; } }
+  .rail {
+    position: sticky; top: 55px; align-self: start;
+    height: calc(100dvh - 55px); overflow: auto;
+    padding: 16px 10px 16px 16px;
+    border-right: 1px solid var(--line);
+    display: grid; gap: 1px; align-content: start;
+    scrollbar-width: thin;
+  }
+  @media (max-width: 860px) {
+    .rail { position: static; height: auto; display: flex; gap: 6px; overflow-x: auto;
+            padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
+    .rail a { white-space: nowrap; }
+  }
+  .rail a {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 6px 8px; border-radius: var(--radius-sm);
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: .01em;
+    color: var(--muted); text-decoration: none;
+    transition: color .12s var(--ease), background-color .12s var(--ease);
+  }
+  .rail a b { color: var(--faint); font-weight: 500; font-size: 9px; }
+  .rail a:hover { color: var(--text); background: var(--raise); }
+  .rail a.on { color: var(--text); background: var(--raise); box-shadow: inset 2px 0 0 var(--amber); }
+  .rail a.on b { color: var(--amber); }
+
+  main { min-width: 0; padding: 22px 24px 90px; max-width: 980px; }
+  @media (max-width: 480px) { main { padding: 16px 12px 60px; } }
+
+  section { margin: 0 0 26px; scroll-margin-top: 70px; }
+  .sec-head { display: flex; align-items: baseline; gap: 10px; margin: 0 0 10px; }
   .sec-num { font-family: var(--mono); font-size: 10px; color: var(--amber); letter-spacing: .06em; }
   h2 { font-size: 17px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
   .sec-head::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); align-self: center; }
-  p { margin: 0 0 10px; color: var(--text-2); max-width: 72ch; }
-  .micro { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .note { font-size: 12px; color: var(--muted); max-width: 72ch; }
-  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  .panel {
-    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
-    padding: 16px; margin: 12px 0;
-  }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 700px) { .grid2 { grid-template-columns: 1fr; } }
-  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 2px 12px; font-family: var(--mono); font-size: 11px; line-height: 1.8; }
-  .kv span { color: var(--faint); }
-  .kv b { color: var(--text-2); font-weight: 500; }
+  .lead { margin: 0 0 10px; color: var(--text-2); max-width: 72ch; font-size: 12.5px; }
 
-  /* type specimens */
-  .spec { border-bottom: 1px solid var(--line-soft); padding: 12px 0; display: grid; gap: 4px; }
-  .spec:last-child { border-bottom: 0; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px 16px; margin: 0 0 10px;
+  }
+  .card > .micro { display: block; margin-bottom: 10px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+
+  /* ---------------- type specimens ---------------- */
+  .spec { display: grid; gap: 3px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+  .spec:first-of-type { padding-top: 0; }
+  .spec:last-child { border-bottom: 0; padding-bottom: 0; }
   .spec .sample { color: var(--text); }
   .spec .meta { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
   .t-display { font-size: 24px; font-weight: 600; letter-spacing: -.015em; line-height: 1; }
-  .t-title { font-size: 17px; font-weight: 600; }
+  .t-title { font-size: 16px; font-weight: 600; }
   .t-body { font-size: 14px; }
   .t-small { font-size: 11.5px; color: var(--muted); }
   .t-label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   .t-mono { font-family: var(--mono); font-size: 10px; letter-spacing: .02em; }
   .t-value { font-family: var(--mono); font-size: 13px; font-weight: 500; }
 
-  /* colour rows */
-  .swatches { display: grid; gap: 1px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
-  .sw { display: grid; grid-template-columns: 44px 190px 1fr; align-items: center; gap: 12px; padding: 8px 12px; background: var(--panel); font-family: var(--mono); font-size: 10px; }
-  .sw i { width: 44px; height: 20px; border-radius: 3px; border: 1px solid var(--line); }
+  /* ---------------- colour ---------------- */
+  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 1px;
+              background: var(--line-soft); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+  .sw { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--panel);
+        font-family: var(--mono); font-size: 10px; cursor: copy; }
+  .sw:hover { background: var(--raise); }
+  .sw i { width: 26px; height: 18px; border-radius: 3px; border: 1px solid var(--line); flex: none; }
   .sw b { font-weight: 500; color: var(--text-2); }
-  .sw span { color: var(--faint); }
+  .sw span { margin-left: auto; color: var(--faint); font-size: 9px; text-align: right; }
 
-  /* components */
-  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+  /* ---------------- space ---------------- */
+  .scale { display: grid; gap: 6px; }
+  .scale .row { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+  .scale .blk { height: 10px; border-radius: 2px; background: var(--amber); opacity: .75; }
+
+  /* ---------------- live kit ---------------- */
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0 10px; }
+  .row:last-child { margin-bottom: 0; }
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 9px;
     min-height: 44px; padding: 0 18px; border-radius: var(--radius-sm);
-    font-weight: 600; font-size: 13px; letter-spacing: .04em; text-transform: uppercase;
+    font: 600 13px var(--sans); letter-spacing: .04em; text-transform: uppercase;
     color: var(--on-amber); background: var(--amber-hi); border: 1px solid var(--amber-border);
     cursor: pointer;
+    transition: background-color .15s var(--ease), transform .12s var(--ease);
   }
+  .btn:hover { background: var(--amber-hover); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .45; cursor: default; }
   .btn.ghost {
     min-height: 36px; padding: 0 14px; font-size: 11px; color: var(--text-2);
     background: var(--panel); border: 1px solid var(--control-line);
   }
+  .btn.ghost:hover { color: var(--text); border-color: var(--faint); background: var(--bg); }
+  .btn.ghost[aria-disabled="true"] { opacity: .4; pointer-events: none; }
   .field { display: grid; gap: 5px; }
   .field label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   .field select, .field input {
-    width: 100%; min-height: 34px; font: 500 12.5px var(--sans);
+    appearance: none; width: 100%; min-height: 34px; font: 500 12.5px var(--sans);
     color: var(--text); background: var(--panel);
     border: 1px solid var(--control-line); border-radius: var(--radius-sm); padding: 6px 10px;
   }
-  .badge { font-family: var(--mono); font-size: 9.5px; border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; line-height: 15px; color: var(--text-2); background: var(--panel); }
+  .field input:focus-visible, .field select:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; border-color: var(--amber); }
+  .field .hint { font-size: 10.5px; color: var(--faint); }
+  .field .hint.err { color: var(--red); }
+  .badge { font-family: var(--mono); font-size: 9.5px; border: 1px solid var(--line); border-radius: 3px;
+           padding: 0 5px; line-height: 15px; color: var(--text-2); background: var(--panel); }
   .badge.default { border-color: transparent; background: none; color: var(--faint); }
   .chain-line { display: flex; flex-wrap: wrap; font-family: var(--mono); font-size: 9.5px; color: var(--muted); }
   .chain-line span:not(:last-child)::after { content: "·"; margin: 0 7px; color: var(--faint); }
+
   .console {
-    display: grid; grid-template-rows: auto auto 1fr; gap: 6px; height: 7.5em; padding: 8px 10px;
+    display: grid; grid-template-rows: auto auto 1fr; gap: 6px;
+    height: 7.5em; padding: 8px 10px;
     border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--bg);
     font-family: var(--mono); font-size: 9.5px;
   }
   .console-head { display: flex; gap: 8px; font-size: 10px; text-transform: uppercase; color: var(--muted); }
-  .console-head .st { flex: 1; color: var(--text-2); }
+  .console-head .st { flex: 1; color: var(--amber); }
   .console-head b { color: var(--text); font-weight: 500; }
   .meter { height: 6px; border-radius: 2px; overflow: hidden; background: var(--bg-2); border: 1px solid var(--line-soft); }
   .meter i { display: block; height: 100%; width: 62%; background: var(--amber); }
-  .telemetry { list-style: none; margin: 0; padding: 0; overflow: auto; color: var(--faint); }
+  .telemetry { list-style: none; margin: 0; padding: 0; overflow: auto; color: var(--faint); display: grid; gap: 2px; align-content: start; }
   .telemetry li { display: flex; gap: 8px; }
   .telemetry b { color: var(--text-2); font-weight: 500; }
-  .receipt-grid { display: grid; grid-template-columns: repeat(3, 52px minmax(0, 240px)); gap: 0 10px; justify-content: start; font-family: var(--mono); font-size: 10px; line-height: 1.9; }
+
+  .receipt-grid { display: grid; grid-template-columns: repeat(3, 52px minmax(0, 240px)); gap: 0 10px; justify-content: start;
+                  font-family: var(--mono); font-size: 10px; line-height: 1.9; }
+  @media (max-width: 720px) { .receipt-grid { grid-template-columns: repeat(2, 52px minmax(0, 1fr)); } }
   .receipt-grid span { color: var(--faint); }
   .receipt-grid b { color: var(--text-2); font-weight: 500; }
+
   .estimate {
     font-family: var(--mono); font-size: 10px; color: var(--muted);
-    border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--bg); padding: 8px 10px;
-    max-width: 340px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+    background: var(--bg); padding: 8px 10px; max-width: 340px;
   }
   .estimate .main { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--text); }
   .estimate .main i { font-style: normal; color: var(--faint); }
   .estimate .sub { font-size: 9.5px; }
-  pre {
-    font-family: var(--mono); font-size: 11px; line-height: 1.65;
-    background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
-    padding: 12px 14px; overflow: auto; color: var(--text-2); margin: 10px 0;
+
+  /* rules */
+  .rules { display: grid; gap: 1px; background: var(--line-soft); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+  .rule { display: flex; gap: 10px; align-items: baseline; padding: 8px 10px; background: var(--panel); font-size: 11.5px; color: var(--text-2); }
+  .rule::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); flex: none; align-self: center; }
+  .rule.no::before { background: var(--red); }
+  .rule.ok::before { background: var(--amber); }
+  .rule b { color: var(--text); font-weight: 600; }
+
+  table.tokens { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 10px; }
+  table.tokens td, table.tokens th { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  table.tokens th { color: var(--faint); font-weight: 500; text-transform: uppercase; font-size: 9px; letter-spacing: .06em; }
+  table.tokens td:first-child { color: var(--text-2); white-space: nowrap; }
+  table.tokens td:last-child { color: var(--muted); }
+
+  details.prompt { border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel-2); }
+  details.prompt + details.prompt { margin-top: 8px; }
+  details.prompt summary {
+    list-style: none; cursor: pointer; user-select: none;
+    display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+    font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
   }
-  ul.rules { margin: 6px 0 12px; padding-left: 18px; color: var(--text-2); }
-  ul.rules li { margin: 3px 0; max-width: 72ch; }
-  ul.rules li b { color: var(--text); font-weight: 600; }
-  .do-dont { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 700px) { .do-dont { grid-template-columns: 1fr; } }
-  .do-dont h3 { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 6px; color: var(--muted); }
-  .do-dont .panel { margin: 0; }
-  .ok { color: var(--text-2); }
-  .no { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--red); }
-  footer { margin-top: 44px; padding-top: 14px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 9.5px; color: var(--faint); display: flex; gap: 14px; flex-wrap: wrap; }
+  details.prompt summary::-webkit-details-marker { display: none; }
+  details.prompt summary::before { content: "+"; color: var(--faint); font-family: var(--mono); }
+  details.prompt[open] summary::before { content: "−"; }
+  details.prompt summary:hover { color: var(--text); }
+  details.prompt .body { display: grid; gap: 8px; padding: 0 12px 12px; }
+  details.prompt pre {
+    margin: 0; font-family: var(--mono); font-size: 10.5px; line-height: 1.6;
+    background: var(--bg); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+    padding: 10px 12px; overflow: auto; color: var(--text-2); white-space: pre-wrap;
+  }
+  .copy-fb { font-family: var(--mono); font-size: 9px; color: var(--amber); }
+
+  footer {
+    grid-column: 2; padding: 14px 24px;
+    border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 9.5px; color: var(--faint);
+    display: flex; gap: 12px; flex-wrap: wrap;
+  }
+  @media (max-width: 860px) { footer { grid-column: 1; } }
 </style>
 </head>
 <body>
-<div class="wrap">
 
 <header class="topbar">
+  <button class="brand-mark" id="theme" type="button" aria-label="Toggle theme" title="Toggle theme">◐</button>
   <h1>RE<i>·</i>USE</h1>
-  <span class="micro">Style guide</span>
+  <span class="brand-tag">Style guide</span>
   <span class="chip">locked language</span>
-  <span class="top-meta">v1 · Dec 2026</span>
 </header>
 
-<p class="note">This guide records the visual language of the RE·USE Enhancement Console. It does not
-redesign it: every rule below is already in the product. Use it to make new artifacts that belong to
-the same system - and to know what must not drift.</p>
+<div class="app">
+  <nav class="rail" aria-label="Sections">
+    <a href="#premise" class="on"><b>01</b> Premise</a>
+    <a href="#type"><b>02</b> Typography</a>
+    <a href="#color"><b>03</b> Colour</a>
+    <a href="#space"><b>04</b> Space</a>
+    <a href="#components"><b>05</b> Components</a>
+    <a href="#motion"><b>06</b> Motion</a>
+    <a href="#responsive"><b>07</b> Responsive</a>
+    <a href="#a11y"><b>08</b> Accessibility</a>
+    <a href="#rules"><b>09</b> Rules</a>
+    <a href="#status"><b>10</b> Status</a>
+    <a href="#handoff"><b>11</b> Handoff</a>
+  </nav>
 
-<section>
-  <div class="sec-head"><span class="sec-num">01</span><h2>Premise</h2></div>
-  <p>A speech-enhancement console that should read like a piece of studio hardware on warm paper, not
-  like a SaaS dashboard: dense, quiet, precise, with exactly one amber signal colour. The subject is
-  audio restoration - signal in, signal out - so the interface borrows from instruments (scopes,
-  meters, receipts, readouts) without pretending to be a physical device.</p>
-  <div class="kv panel">
-    <span>character</span><b>calm, technical, hand-built; never playful or decorative</b>
-    <span>medium</span><b>browser console, 320 px to ultrawide, light and dark</b>
-    <span>authority</span><b>the running product; this guide is a record, not a proposal</b>
-  </div>
-</section>
-
-<section>
-  <div class="sec-head"><span class="sec-num">02</span><h2>Typography</h2></div>
-  <p>Two families only. Instrument Sans carries language and headings; IBM Plex Mono carries every
-  number, label and machine string. Case is meaning: uppercase = label or status, sentence case =
-  prose, lowercase mono = data.</p>
-  <div class="panel">
-    <div class="spec"><span class="sample t-display">Session · Monitor</span><span class="meta">Instrument Sans 600 · 21-24 px · tracking -.015em · headings</span></div>
-    <div class="spec"><span class="sample t-title">Nothing uploaded</span><span class="meta">Instrument Sans 600 · 15-17 px · empty states, titles</span></div>
-    <div class="spec"><span class="sample t-body">Drop audio anywhere, or click to browse.</span><span class="meta">Instrument Sans 400 · 14 px · prose, hints</span></div>
-    <div class="spec"><span class="sample t-small">crop 5.0-20.0 s · 15.0 s enhanced</span><span class="meta">Instrument Sans 400 · 11.5 px · secondary text</span></div>
-    <div class="spec"><span class="sample t-label">Parameters · Context window · Rate</span><span class="meta">IBM Plex Mono 400 · 9-10 px · uppercase · tracking .06-.08em</span></div>
-    <div class="spec"><span class="sample t-mono">0:30.0 · 48 kHz · 2 ch · $0.009 · rtf 0.57</span><span class="meta">IBM Plex Mono 400/500 · 9.5-10 px · tabular numerals</span></div>
-    <div class="spec"><span class="sample t-value">27 s · $0.01</span><span class="meta">IBM Plex Mono 500 · 12-13 px · readout values</span></div>
-  </div>
-  <ul class="rules">
-    <li><b>Never</b> mix in a third family, and never use the mono face for prose.</li>
-    <li>Numbers are tabular everywhere: clocks, cost, windows, receipt.</li>
-    <li>Small text is for labels and data, never for sentences the user must read.</li>
-  </ul>
-</section>
-
-<section>
-  <div class="sec-head"><span class="sec-num">03</span><h2>Colour</h2></div>
-  <p>Warm paper ground, ink in four steps, and one signal colour. Amber marks the primary action,
-  the active run, the armed scope and the live trace. Red exists only for errors. Colour is a role,
-  never decoration.</p>
-  <div class="swatches">
-    <div class="sw"><i style="background:var(--bg)"></i><b>--bg</b><span>page ground · #faf9f6 / #0b0b0c</span></div>
-    <div class="sw"><i style="background:var(--panel)"></i><b>--panel</b><span>surfaces · #fffefb / #121214</span></div>
-    <div class="sw"><i style="background:var(--text)"></i><b>--text</b><span>primary ink · #1d1b17 / #ece9e2</span></div>
-    <div class="sw"><i style="background:var(--text-2)"></i><b>--text-2</b><span>values, titles · #3b382f / #cbc7bd</span></div>
-    <div class="sw"><i style="background:var(--muted)"></i><b>--muted</b><span>secondary text · #6f6a5e / #938e82</span></div>
-    <div class="sw"><i style="background:var(--faint)"></i><b>--faint</b><span>micro labels · #847d6b / #807a6d</span></div>
-    <div class="sw"><i style="background:var(--amber)"></i><b>--amber</b><span>signal · #b26b00 / #d2a45c</span></div>
-    <div class="sw"><i style="background:var(--amber-hi)"></i><b>--amber-hi</b><span>primary action · #f2a93e / #e8a33d</span></div>
-    <div class="sw"><i style="background:var(--line)"></i><b>--line</b><span>hairlines (decorative) · #e3dfd4 / #27272b</span></div>
-    <div class="sw"><i style="background:var(--control-line)"></i><b>--control-line</b><span>control boundaries · ≥3:1 · #a39c8b / #6b675c</span></div>
-    <div class="sw"><i style="background:var(--red)"></i><b>--red</b><span>errors only · #a8342a / #d96c5f</span></div>
-  </div>
-  <ul class="rules">
-    <li><b>One accent.</b> If a new element needs a second accent colour, the design is wrong.</li>
-    <li>Text meant to be read is at least 4.5:1; decorative hairlines may be lower, control boundaries may not.</li>
-    <li>Status is never colour alone: dots carry text or an aria-label, errors carry the word.</li>
-  </ul>
-</section>
-
-<section>
-  <div class="sec-head"><span class="sec-num">04</span><h2>Space and rhythm</h2></div>
-  <div class="panel kv">
-    <span>base</span><b>4 px - use 4 / 6 / 8 / 10 / 12 / 14 / 16</b>
-    <span>section padding</span><b>14-16 px</b>
-    <span>control height</span><b>34 px fields · 36 px ghost · 44 px primary</b>
-    <span>panel radius</span><b>6 px (4 px controls, 3 px micro chips)</b>
-    <span>density</span><b>a full job fits 1280×800; the rack scrolls, the run dock never does</b>
-  </div>
-  <p class="note">Density is deliberate. Do not add breathing room to make it feel modern - add
-  hierarchy instead.</p>
-</section>
-
-<section>
-  <div class="sec-head"><span class="sec-num">05</span><h2>Components</h2></div>
-
-  <div class="grid2">
-    <div class="panel">
-      <span class="micro">Primary action</span>
-      <div class="row"><button class="btn" type="button">Enhance</button></div>
-      <p class="note">One per view. Amber fill, dark ink, uppercase 13 px, 44 px tall.</p>
-    </div>
-    <div class="panel">
-      <span class="micro">Secondary</span>
-      <div class="row"><button class="btn ghost" type="button">Copy</button><button class="btn ghost" type="button">Download</button></div>
-      <p class="note">Panel fill, control-line border, 36 px tall. Never amber.</p>
-    </div>
-    <div class="panel">
-      <span class="micro">Fields</span>
-      <div class="row" style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-        <div class="field"><label>Rate</label><select><option>48 kHz</option></select></div>
-        <div class="field"><label>Precision</label><select><option>Fast · bf16</option></select></div>
+  <main>
+    <section id="premise">
+      <div class="sec-head"><span class="sec-num">01</span><h2>Premise</h2></div>
+      <p class="lead">A speech-enhancement console that reads like studio hardware on warm paper, not a
+      SaaS dashboard: dense, quiet, precise, one amber signal colour. It borrows from instruments -
+      scopes, meters, receipts, readouts - without pretending to be a physical device.</p>
+      <div class="card">
+        <table class="tokens">
+          <tr><td>character</td><td>calm, technical, hand-built; never playful or decorative</td></tr>
+          <tr><td>medium</td><td>browser console, 320 px to ultrawide, light and dark</td></tr>
+          <tr><td>authority</td><td>the running product; this guide records it, it does not propose</td></tr>
+        </table>
       </div>
-    </div>
-    <div class="panel">
-      <span class="micro">Micro chips and summary</span>
-      <div class="row"><span class="badge">bf16</span><span class="badge">mono</span><span class="badge">crop 5-20 s</span><span class="badge default">defaults</span></div>
-      <p class="note">Non-default settings only; hidden when the section is open.</p>
-    </div>
-  </div>
+    </section>
 
-  <div class="panel">
-    <span class="micro">Signal chain line</span>
-    <div class="chain-line" role="group" aria-label="Signal chain"><span>48 kHz</span><span>2 ch · per channel</span><span>24 / 12 s</span><span>FLAC · bf16</span></div>
-    <p class="note">Separators hang off the preceding item, so a wrapped line never starts with “·”.</p>
-  </div>
-
-  <div class="grid2">
-    <div class="panel">
-      <span class="micro">Activity console · fixed height</span>
-      <div class="console">
-        <div class="console-head"><span class="micro">Activity</span><span class="st">enhancing</span><b>0:12</b></div>
-        <div class="meter"><i></i></div>
-        <ol class="telemetry">
-          <li><span>12:04:01</span><span>job queued</span></li>
-          <li><span>12:04:02</span><span>window <b>6/20</b> · 180 s audio · rtf <b>0.51</b></span></li>
-        </ol>
+    <section id="type">
+      <div class="sec-head"><span class="sec-num">02</span><h2>Typography</h2></div>
+      <p class="lead">Two families. Instrument Sans for language and headings, IBM Plex Mono for every
+      number, label and machine string. Case is meaning: uppercase = label, sentence = prose, mono = data.</p>
+      <div class="card">
+        <div class="spec"><span class="sample t-display">Session · Monitor</span><span class="meta">Instrument Sans 600 · 21-24 px · -.015em · headings</span></div>
+        <div class="spec"><span class="sample t-title">Nothing uploaded</span><span class="meta">Instrument Sans 600 · 15-17 px · titles, empty states</span></div>
+        <div class="spec"><span class="sample t-body">Drop audio anywhere, or click to browse.</span><span class="meta">Instrument Sans 400 · 14 px · prose</span></div>
+        <div class="spec"><span class="sample t-small">crop 5.0-20.0 s · 15.0 s enhanced</span><span class="meta">Instrument Sans 400 · 11.5 px · secondary</span></div>
+        <div class="spec"><span class="sample t-label">Parameters · Context window · Rate</span><span class="meta">IBM Plex Mono 400 · 9-10 px · .06-.08em</span></div>
+        <div class="spec"><span class="sample t-mono">0:30.0 · 48 kHz · 2 ch · $0.009 · rtf 0.57</span><span class="meta">IBM Plex Mono 400/500 · 9.5-10 px · tabular</span></div>
+        <div class="spec"><span class="sample t-value">27 s · $0.01</span><span class="meta">IBM Plex Mono 500 · 12-13 px · readouts</span></div>
       </div>
-      <p class="note">Logs scroll inside; the page never reflows when a job streams.</p>
-    </div>
-    <div class="panel">
-      <span class="micro">Cost estimate</span>
-      <div class="estimate"><div class="main"><b>27 s</b><i>·</i><b>$0.01</b></div><div class="sub">L40S · billed per GPU second, only while running</div></div>
-      <p class="note">Always startup + duration × rate/channels/precision/overlap.</p>
-    </div>
-  </div>
+      <div class="rules">
+        <div class="rule"><b>Two families only.</b> Never a third, never mono for prose.</div>
+        <div class="rule">Numbers are tabular everywhere: clocks, cost, windows, receipts.</div>
+        <div class="rule no">Small text for sentences the user must read.</div>
+      </div>
+    </section>
 
-  <div class="panel">
-    <span class="micro">Job receipt</span>
-    <div class="receipt-grid">
-      <span>job</span><b>9f3c1a2b7d</b><span>gpu</span><b>L40S</b><span>rate</span><b>48.0 kHz · 2 ch</b>
-      <span>window</span><b>30 / 15 s</b><span>audio</span><b>0:30.0</b><span>gpu time</span><b>26.8 s</b>
-      <span>rtf</span><b>0.89</b><span>cost</span><b>$0.015</b><span>output</span><b>3.9 MB</b>
-    </div>
-    <p class="note">Reserved height: the monitor does not move when a job lands.</p>
-  </div>
-</section>
+    <section id="color">
+      <div class="sec-head"><span class="sec-num">03</span><h2>Colour</h2></div>
+      <p class="lead">Warm paper, four ink steps, one signal colour. Amber marks the primary action,
+      the active run, the armed scope and the live trace; red is errors only. Click a row to copy its token.</p>
+      <div class="swatches" id="swatches">
+        <div class="sw" data-copy="--bg"><i style="background:var(--bg)"></i><b>--bg</b><span>page ground</span></div>
+        <div class="sw" data-copy="--panel"><i style="background:var(--panel)"></i><b>--panel</b><span>surfaces</span></div>
+        <div class="sw" data-copy="--text"><i style="background:var(--text)"></i><b>--text</b><span>primary ink</span></div>
+        <div class="sw" data-copy="--text-2"><i style="background:var(--text-2)"></i><b>--text-2</b><span>values, titles</span></div>
+        <div class="sw" data-copy="--muted"><i style="background:var(--muted)"></i><b>--muted</b><span>secondary text</span></div>
+        <div class="sw" data-copy="--faint"><i style="background:var(--faint)"></i><b>--faint</b><span>micro labels</span></div>
+        <div class="sw" data-copy="--amber"><i style="background:var(--amber)"></i><b>--amber</b><span>signal</span></div>
+        <div class="sw" data-copy="--amber-hi"><i style="background:var(--amber-hi)"></i><b>--amber-hi</b><span>primary action</span></div>
+        <div class="sw" data-copy="--line"><i style="background:var(--line)"></i><b>--line</b><span>hairlines</span></div>
+        <div class="sw" data-copy="--control-line"><i style="background:var(--control-line)"></i><b>--control-line</b><span>controls ≥3:1</span></div>
+        <div class="sw" data-copy="--red"><i style="background:var(--red)"></i><b>--red</b><span>errors only</span></div>
+      </div>
+      <div class="rules" style="margin-top:10px">
+        <div class="rule"><b>One accent.</b> A second accent colour means the design is wrong.</div>
+        <div class="rule">Text meant to be read stays ≥ 4.5:1; control boundaries ≥ 3:1.</div>
+        <div class="rule">Status is never colour alone: dots carry text or an aria-label.</div>
+      </div>
+    </section>
 
-<section>
-  <div class="sec-head"><span class="sec-num">06</span><h2>Interaction and motion</h2></div>
-  <ul class="rules">
-    <li>Transitions are 120-200 ms on colour, border and transform - nothing else. The scope sweep is the one ambient animation, and it stops under <span class="mono">prefers-reduced-motion</span>.</li>
-    <li>Every control is keyboard reachable, with a visible amber focus ring. The drawer is a modal: the rest of the page is inert, Escape closes, focus returns to the toggle.</li>
-    <li>Busy states disable the parameters instead of letting the readout describe a job that is not running. Primary buttons keep focus by moving it to the status line.</li>
-    <li>Nothing critical is hover-only; touch devices get the same affordances revealed.</li>
-    <li>Destructive actions are recoverable: a run can be deleted, a queue item removed, and history re-opens from local storage.</li>
-  </ul>
-</section>
+    <section id="space">
+      <div class="sec-head"><span class="sec-num">04</span><h2>Space and rhythm</h2></div>
+      <div class="card">
+        <span class="micro">4 px base scale</span>
+        <div class="scale">
+          <div class="row"><span style="width:34px">4</span><span class="blk" style="width:4px"></span></div>
+          <div class="row"><span style="width:34px">6</span><span class="blk" style="width:6px"></span></div>
+          <div class="row"><span style="width:34px">8</span><span class="blk" style="width:8px"></span></div>
+          <div class="row"><span style="width:34px">10</span><span class="blk" style="width:10px"></span></div>
+          <div class="row"><span style="width:34px">12</span><span class="blk" style="width:12px"></span></div>
+          <div class="row"><span style="width:34px">14</span><span class="blk" style="width:14px"></span></div>
+          <div class="row"><span style="width:34px">16</span><span class="blk" style="width:16px"></span></div>
+        </div>
+      </div>
+      <div class="card">
+        <table class="tokens">
+          <tr><th>rule</th><th>value</th></tr>
+          <tr><td>section padding</td><td>14-16 px</td></tr>
+          <tr><td>control heights</td><td>34 px fields · 36 px ghost · 44 px primary</td></tr>
+          <tr><td>radii</td><td>6 px panels · 4 px controls · 3 px micro chips</td></tr>
+          <tr><td>density</td><td>a full job fits 1280×800; the rack scrolls, the run dock never does</td></tr>
+        </table>
+      </div>
+    </section>
 
-<section>
-  <div class="sec-head"><span class="sec-num">07</span><h2>Responsive rules</h2></div>
-  <div class="panel kv">
-    <span>≥ 901 px</span><b>rack (330-382 px) + monitor side by side; monitor scrolls internally on short windows</b>
-    <span>≤ 900 px</span><b>panels stack, rack first</b>
-    <span>≤ 560 px</span><b>transport A/B takes its own row</b>
-    <span>≤ 480 px</span><b>tighter bars; MODEL link hidden; stats lose separators</b>
-    <span>≤ 420 px</span><b>field grids go single column; scope caption hidden; folder link keeps its target</b>
-    <span>≤ 380 px</span><b>receipt is one key/value pair per row (container query, not viewport)</b>
-  </div>
-  <p class="note">The monitor's receipt uses a container query: it responds to the panel width, not the window.</p>
-</section>
+    <section id="components">
+      <div class="sec-head"><span class="sec-num">05</span><h2>Components</h2></div>
+      <p class="lead">Live specimens - hover, focus and resize them like the real thing.</p>
 
-<section>
-  <div class="sec-head"><span class="sec-num">08</span><h2>Accessibility boundary</h2></div>
-  <p>WCAG 2.2 AA is the floor, not the style. Native elements first, ARIA only where native cannot
-  express the behaviour. Keyboard operation, visible focus, 4.5:1 text, non-colour status cues, quiet
-  live regions, reduced motion, and recoverable destructive actions are fixed boundaries - never
-  traded for looks.</p>
-</section>
+      <div class="grid2">
+        <div class="card">
+          <span class="micro">Primary action</span>
+          <div class="row"><button class="btn" type="button">Enhance</button><button class="btn" type="button" disabled>Busy</button></div>
+          <p class="lead" style="margin:0">One per view. Amber fill, dark ink, uppercase 13 px, 44 px tall.</p>
+        </div>
+        <div class="card">
+          <span class="micro">Secondary</span>
+          <div class="row"><button class="btn ghost" type="button">Copy</button><button class="btn ghost" type="button">Download</button><button class="btn ghost" type="button" aria-disabled="true">Disabled</button></div>
+          <p class="lead" style="margin:0">Panel fill, control-line border, 36 px. Never amber.</p>
+        </div>
+        <div class="card">
+          <span class="micro">Fields</span>
+          <div class="row" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:start">
+            <div class="field"><label for="s1">Rate</label><select id="s1"><option>48 kHz</option><option>Auto · content</option></select><span class="hint">bandwidth extension to 20 kHz</span></div>
+            <div class="field"><label for="s2">Crop (s)</label><input id="s2" value="25" aria-invalid="true"><span class="hint err">invalid range · file is 30.0 s</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <span class="micro">Badges and chain line</span>
+          <div class="row"><span class="badge">bf16</span><span class="badge">mono</span><span class="badge">crop 5-20 s</span><span class="badge default">defaults</span></div>
+          <div class="chain-line" role="group" aria-label="Signal chain"><span>48 kHz</span><span>2 ch · per channel</span><span>24 / 12 s</span><span>FLAC · bf16</span></div>
+        </div>
+      </div>
 
-<section>
-  <div class="sec-head"><span class="sec-num">09</span><h2>Invariants, variation, prohibited mutations</h2></div>
-  <div class="do-dont">
-    <div class="panel">
-      <h3>Locked invariants</h3>
-      <ul class="rules ok">
-        <li>warm paper + one amber + sans/mono pairing</li>
-        <li>the two-panel rack / monitor split and the pinned run dock</li>
-        <li>uppercase micro-labels and tabular numerals</li>
-        <li>the fixed-height activity console and the receipt grid</li>
-        <li>instrument language: scope grid, LED, chain line, dBFS</li>
-      </ul>
-    </div>
-    <div class="panel">
-      <h3>Never</h3>
-      <ul class="rules no">
-        <li>glassmorphism, gradient buttons, drop shadows on panels</li>
-        <li>purple/indigo accents or a second accent colour</li>
-        <li>rounded-2xl cards, pill everything, emoji icons</li>
-        <li>centered hero sections, stock card grids, spinner-only loading</li>
-        <li>hover-only critical actions, motion without a reason</li>
-      </ul>
-    </div>
-  </div>
-  <p class="note">Allowed variation: panel widths above the floor, breakpoint-dependent stacking, theme,
-  the number of rack fields, drawer width up to 320 px, and the content inside fixed components.</p>
-</section>
+      <div class="grid2">
+        <div class="card">
+          <span class="micro">Activity console · fixed height</span>
+          <div class="console">
+            <div class="console-head"><span class="micro">Activity</span><span class="st">enhancing</span><b>0:12</b></div>
+            <div class="meter"><i></i></div>
+            <ol class="telemetry">
+              <li><span>12:04:01</span><span>job queued</span></li>
+              <li><span>12:04:02</span><span>window <b>6/20</b> · 180 s audio · rtf <b>0.51</b></span></li>
+              <li><span>12:04:03</span><span>window <b>12/20</b> · 360 s audio · rtf <b>0.50</b></span></li>
+            </ol>
+          </div>
+        </div>
+        <div class="card">
+          <span class="micro">Cost estimate</span>
+          <div class="estimate"><div class="main"><b>27 s</b><i>·</i><b>$0.01</b></div><div class="sub">L40S · billed per GPU second, only while running</div></div>
+          <p class="lead" style="margin:10px 0 0">Startup + duration × rate / channels / precision / overlap.</p>
+        </div>
+      </div>
 
-<section>
-  <div class="sec-head"><span class="sec-num">10</span><h2>Verification status</h2></div>
-  <div class="panel kv">
-    <span>direction</span><b>locked: the console's committed language</b>
-    <span>round-2 artifact</span><b>this guide + the working console</b>
-    <span>rendered</span><b>headless Chromium at 320 / 768 / 1280 / 1440 px, light and dark</b>
-    <span>checked</span><b>contrast audit, responsive probes, keyboard/focus/drawer, job cycle, zero console errors</b>
-    <span>not proven</span><b>human aesthetic acceptance; screen-reader output on a real device; 200 % text-only zoom</b>
-  </div>
-  <p class="note">Proof level: the direction is locked and a Round 2 artifact system exists. Human
-  acceptance of this guide is the open decision.</p>
-</section>
+      <div class="card">
+        <span class="micro">Job receipt</span>
+        <div class="receipt-grid">
+          <span>job</span><b>9f3c1a2b7d</b><span>gpu</span><b>L40S</b><span>rate</span><b>48.0 kHz · 2 ch</b>
+          <span>window</span><b>30 / 15 s</b><span>audio</span><b>0:30.0</b><span>gpu time</span><b>26.8 s</b>
+          <span>rtf</span><b>0.89</b><span>cost</span><b>$0.015</b><span>output</span><b>3.9 MB</b>
+        </div>
+      </div>
+    </section>
 
-<section>
-  <div class="sec-head"><span class="sec-num">11</span><h2>Handoff prompts</h2></div>
-  <p class="note">Copy one, replace the brackets, keep the direction locked.</p>
-  <span class="micro">Create another artifact</span>
-  <pre>Read ROUND-2-CONTEXT.md and STYLEGUIDE.html. The visual direction is locked.
+    <section id="motion">
+      <div class="sec-head"><span class="sec-num">06</span><h2>Motion and interaction</h2></div>
+      <div class="rules">
+        <div class="rule">120-200 ms, one ease (<span class="mono">cubic-bezier(.2,0,0,1)</span>), colour/border/transform only. The scope sweep is the one ambient animation and stops under reduced motion.</div>
+        <div class="rule">Every control is keyboard reachable with a visible amber focus ring. The drawer is modal: page inert, Escape closes, focus returns.</div>
+        <div class="rule">Busy states disable the parameters, so the readout never describes a job that is not running.</div>
+        <div class="rule">Nothing critical is hover-only; touch devices get the same affordances.</div>
+        <div class="rule">Destructive actions are recoverable: runs delete, queue items remove, history reopens from local storage.</div>
+      </div>
+    </section>
+
+    <section id="responsive">
+      <div class="sec-head"><span class="sec-num">07</span><h2>Responsive</h2></div>
+      <div class="card">
+        <table class="tokens">
+          <tr><th>width</th><th>behaviour</th></tr>
+          <tr><td>≥ 901 px</td><td>rack (330-382 px) + monitor side by side; monitor scrolls internally on short windows</td></tr>
+          <tr><td>≤ 900 px</td><td>panels stack, rack first</td></tr>
+          <tr><td>≤ 560 px</td><td>transport A/B takes its own row</td></tr>
+          <tr><td>≤ 480 px</td><td>tighter bars, MODEL link hidden, stats lose separators</td></tr>
+          <tr><td>≤ 420 px</td><td>field grids single column, scope caption hidden</td></tr>
+          <tr><td>≤ 380 px</td><td>receipt is one pair per row (container query, not viewport)</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <section id="a11y">
+      <div class="sec-head"><span class="sec-num">08</span><h2>Accessibility boundary</h2></div>
+      <p class="lead">WCAG 2.2 AA is the floor, not the style. Native elements first; ARIA only where
+      native cannot express the behaviour. Keyboard operation, visible focus, 4.5:1 text, non-colour
+      status cues, quiet live regions, reduced motion and recoverable destructive actions are fixed
+      boundaries - never traded for looks.</p>
+    </section>
+
+    <section id="rules">
+      <div class="sec-head"><span class="sec-num">09</span><h2>Rules</h2></div>
+      <div class="grid2">
+        <div class="card">
+          <span class="micro">Locked invariants</span>
+          <div class="rules">
+            <div class="rule ok">warm paper + one amber + sans/mono pairing</div>
+            <div class="rule ok">two-panel rack/monitor split, pinned run dock</div>
+            <div class="rule ok">uppercase micro-labels, tabular numerals</div>
+            <div class="rule ok">fixed-height activity console, receipt grid</div>
+            <div class="rule ok">instrument language: scope grid, LED, chain line</div>
+          </div>
+        </div>
+        <div class="card">
+          <span class="micro">Never</span>
+          <div class="rules">
+            <div class="rule no">glassmorphism, gradient buttons, panel shadows</div>
+            <div class="rule no">purple/indigo or any second accent colour</div>
+            <div class="rule no">rounded-2xl cards, pill everything, emoji icons</div>
+            <div class="rule no">centered hero sections, stock card grids, spinner-only loading</div>
+            <div class="rule no">hover-only critical actions, motion without a reason</div>
+          </div>
+        </div>
+      </div>
+      <p class="lead" style="margin-top:10px">Allowed variation: panel widths above the floor, breakpoint
+      stacking, theme, the number of rack fields, drawer width up to 320 px, and content inside fixed
+      components.</p>
+    </section>
+
+    <section id="status">
+      <div class="sec-head"><span class="sec-num">10</span><h2>Status</h2></div>
+      <div class="card">
+        <table class="tokens">
+          <tr><td>direction</td><td>locked: the console's committed language</td></tr>
+          <tr><td>round-2 artifact</td><td>this guide + the working console</td></tr>
+          <tr><td>rendered</td><td>headless Chromium, 320 / 768 / 1280 / 1440 px, light and dark</td></tr>
+          <tr><td>checked</td><td>contrast audit, responsive probes, keyboard/focus/drawer, job cycle, zero console errors</td></tr>
+          <tr><td>not proven</td><td>human aesthetic acceptance; real screen-reader output; 200 % text-only zoom</td></tr>
+        </table>
+      </div>
+      <p class="lead">Proof level: the direction is locked and a Round 2 artifact system exists. Human
+      acceptance is the open decision.</p>
+    </section>
+
+    <section id="handoff">
+      <div class="sec-head"><span class="sec-num">11</span><h2>Handoff prompts</h2></div>
+      <p class="lead">Copy one, replace the brackets, keep the direction locked.</p>
+      <details class="prompt">
+        <summary>Create another artifact</summary>
+        <div class="body">
+          <pre id="p1">Read ROUND-2-CONTEXT.md and STYLEGUIDE.html. The visual direction is locked.
 Create [artifact and quantity] for [real format] using the exact copy below.
 Preserve the frozen invariants and generation rules. Do not generate alternative
 directions or import a new style.
 
 [exact copy]</pre>
-  <span class="micro">Revise without reopening</span>
-  <pre>Revise [artifact path] to solve [specific problem]. Keep the chosen direction
+          <div><button class="btn ghost" data-copy="p1" type="button">Copy prompt</button> <span class="copy-fb"></span></div>
+        </div>
+      </details>
+      <details class="prompt">
+        <summary>Revise without reopening</summary>
+        <div class="body">
+          <pre id="p2">Revise [artifact path] to solve [specific problem]. Keep the chosen direction
 locked. Preserve [named qualities that must survive]. Do not propose another
 concept or change unrelated generation rules. Return the revised artifact for
 human judgement and state exactly what changed.</pre>
-  <span class="micro">Continue in a new thread</span>
-  <pre>Read [absolute path to ROUND-2-CONTEXT.md] and [absolute path to STYLEGUIDE.html]
+          <div><button class="btn ghost" data-copy="p2" type="button">Copy prompt</button> <span class="copy-fb"></span></div>
+        </div>
+      </details>
+      <details class="prompt">
+        <summary>Continue in a new thread</summary>
+        <div class="body">
+          <pre id="p3">Read [absolute path to ROUND-2-CONTEXT.md] and [absolute path to STYLEGUIDE.html]
 before working. Treat them as the governing context. The visual direction and
 approved generation rules are frozen. Create [requested artifact] with the exact
 content and production constraints below. Do not reopen the direction unless I
 explicitly ask.
 
 [exact content and constraints]</pre>
-</section>
+          <div><button class="btn ghost" data-copy="p3" type="button">Copy prompt</button> <span class="copy-fb"></span></div>
+        </div>
+      </details>
+    </section>
+  </main>
 
-<footer>
-  <span>RE·USE server</span><span>/</span><span>NVIDIA NemotronLabs checkpoint</span><span>/</span><span>OpenMDW-1.1 weights · MIT code</span>
-</footer>
-
+  <footer>
+    <span>RE·USE server</span><span>/</span><span>NVIDIA NemotronLabs checkpoint</span><span>/</span><span>OpenMDW-1.1 weights · MIT code</span>
+  </footer>
 </div>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  // theme: persisted, same key as the console
+  const root = document.documentElement;
+  try {
+    const saved = localStorage.getItem('reuse-theme');
+    if (saved === 'dark') root.dataset.theme = 'dark';
+  } catch { /* private mode */ }
+  $('#theme').addEventListener('click', () => {
+    const dark = root.dataset.theme !== 'dark';
+    if (dark) root.dataset.theme = 'dark'; else root.removeAttribute('data-theme');
+    try { localStorage.setItem('reuse-theme', dark ? 'dark' : 'light'); } catch { /* ignore */ }
+  });
+
+  // copy a token or prompt
+  async function copy(text, fb) {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (fb) { fb.textContent = 'copied'; setTimeout(() => { fb.textContent = ''; }, 1400); }
+    } catch { /* clipboard blocked */ }
+  }
+  document.querySelectorAll('.sw').forEach((el) => el.addEventListener('click', () => {
+    const name = el.dataset.copy;
+    copy(name, null);
+    const last = el.lastElementChild, prev = last.textContent;
+    last.textContent = 'copied';
+    setTimeout(() => { last.textContent = prev; }, 1200);
+  }));
+  document.querySelectorAll('button[data-copy]').forEach((b) => b.addEventListener('click', () => {
+    copy($('#' + b.dataset.copy).textContent, b.parentElement.querySelector('.copy-fb'));
+  }));
+
+  // rail highlight
+  const links = [...document.querySelectorAll('.rail a')];
+  const obs = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      links.forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id));
+    }
+  }, { rootMargin: '-20% 0px -70% 0px' });
+  document.querySelectorAll('main section').forEach((sec) => obs.observe(sec));
+})();
+</script>
 </body>
 </html>
