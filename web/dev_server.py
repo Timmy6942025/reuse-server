@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import threading
 import time
 import uuid
@@ -25,29 +26,51 @@ PASSTHROUGH: Path | None = None
 LOCK = threading.Lock()
 
 
+def _probe_duration(payload: bytes) -> float:
+    """Real duration of the uploaded file (ffprobe needs a seekable file), size fallback."""
+    import tempfile
+
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+            f.write(payload)
+            f.flush()
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", f.name],
+                               capture_output=True, check=True)
+        return max(float(r.stdout.strip()), 0.1)
+    except Exception:
+        return max(len(payload) / 12000.0, 2.0)
+
+
 def _walk_job(job_id: str, duration: float) -> None:
-    """Fake but realistic stage progression."""
+    """Fake but realistic stage progression.
+
+    Timings mimic the real backend's shape (RTF ~0.5 for the current
+    stereo/fp32 defaults at 48 kHz + ~2 s of overhead), so the receipt shows
+    plausible numbers instead of invented ones. The audio itself is still the
+    stub's passthrough - the receipt says so.
+    """
+    RTF, OVERHEAD = 0.5, 2.0
     time.sleep(1)
     with LOCK:
         JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
     time.sleep(1)
     total = 24
-    t0 = time.time()
     for i in range(total + 1):
         time.sleep(0.06)
         proc = duration * i / total
         with LOCK:
             JOBS[job_id] = {"stage": "enhancing", "windows_total": total, "windows_done": i,
-                            "window": 24.0, "hop": 12.0, "duration": round(duration, 1),
-                            "processed": round(proc, 1), "elapsed": round(time.time() - t0 + 1.5, 1),
+                            "window": 30.0, "hop": 15.0, "duration": round(duration, 1),
+                            "processed": round(proc, 1), "elapsed": round(OVERHEAD + RTF * proc, 1),
                             "gpu": "stub"}
     with LOCK:
-        JOBS[job_id] = {"stage": "encoding", "elapsed": round(time.time() - t0 + 1.5, 1), "gpu": "stub"}
+        JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
     time.sleep(0.5)
     with LOCK:
         st = dict(JOBS[job_id])
-        st.update({"stage": "done", "elapsed": round(time.time() - t0 + 2.0, 1),
-                   "duration": round(duration, 1), "window": 24.0, "hop": 12.0,
+        st.update({"stage": "done", "elapsed": round(OVERHEAD + RTF * duration, 1),
+                   "duration": round(duration, 1), "window": 30.0, "hop": 15.0,
                    "gpu": "stub", "size": len(FILES.get(job_id, b""))})
         JOBS[job_id] = st
 
@@ -115,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         job_id = uuid.uuid4().hex[:12]
         FILES[job_id] = payload
-        duration = max(len(payload) / 12000.0, 2.0)
+        duration = _probe_duration(payload)
         with LOCK:
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0}
         threading.Thread(target=_walk_job, args=(job_id, duration), daemon=True).start()
