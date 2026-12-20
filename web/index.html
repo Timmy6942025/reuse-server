@@ -69,6 +69,7 @@
   [data-theme="dark"] .play:hover { background: #fff; }
 
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html { -webkit-text-size-adjust: 100%; }
   html, body { margin: 0; }
   body {
@@ -335,7 +336,7 @@
     padding: 1px 6px; background: var(--panel);
   }
 
-  .drop-more { display: flex; justify-content: center; margin-top: -4px; }
+  .drop-more { display: flex; justify-content: center; margin-top: -8px; }
   .linkish {
     all: unset; cursor: pointer;
     font-size: 10.5px; letter-spacing: .01em; color: var(--muted);
@@ -1044,11 +1045,6 @@
         </div>
       </section>
 
-      <div class="drop-more">
-        <button class="linkish" id="pickFolder" type="button">or select a whole folder</button>
-        <input type="file" id="folder" webkitdirectory directory multiple hidden>
-      </div>
-
       <label class="drop" id="drop">
         <input type="file" id="file" multiple aria-label="Choose audio files" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
         <span class="drop-icon" aria-hidden="true">
@@ -1063,6 +1059,10 @@
           <span class="formats">wav · mp3 · m4a · flac · ogg · mp4</span>
         </span>
       </label>
+      <div class="drop-more">
+        <button class="linkish" id="pickFolder" type="button">or select a whole folder</button>
+        <input type="file" id="folder" webkitdirectory directory multiple hidden>
+      </div>
 
       <div class="fileslot" id="fileslot" aria-live="polite">
         <div class="tape">
@@ -1480,7 +1480,7 @@
     const parts = [];
     if (src) {
       parts.push(`<span>dur <b>${fmtClock(audio.duration || 0)}</b></span>`);
-      parts.push(`<span>sr <b>${(audioRate() / 1000).toFixed(1)} kHz</b></span>`);
+      parts.push(`<span>sr <b>${audioRate() ? `${(audioRate() / 1000).toFixed(1)} kHz` : '–'}</b></span>`);
       parts.push(`<span>ch <b>${audioChannels()}</b></span>`);
     }
     stats.innerHTML = parts.join('');
@@ -1538,6 +1538,8 @@
     sessionMeta.textContent = fmtBytes(f.size);
     slot.classList.add('show');
     drop.style.display = 'none';
+    $('.drop-more').style.display = 'none';
+    drawWave($('#filewave'), null, WAVE_FILE);  // baseline while decoding
     runBtn.disabled = true;
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = URL.createObjectURL(f);
@@ -1636,6 +1638,7 @@
     file = null; fileInput.value = '';
     slot.classList.remove('show');
     drop.style.display = '';
+    $('.drop-more').style.display = '';
     runBtn.disabled = busy;
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
