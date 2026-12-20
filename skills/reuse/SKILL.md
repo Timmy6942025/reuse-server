@@ -68,12 +68,19 @@ large or repeated, say what it will roughly cost before starting it.
 
 ## Web console
 
+From the repo root:
+
 ```bash
-python web/dev_server.py          # UI preview with a stub backend (free)
+python web/dev_server.py          # UI preview with a stub backend (free, instant)
 python web/dev_server.py --modal  # the same UI running real GPU jobs
+python web/dev_server.py --port 9000 --passthrough out.flac   # other knobs
 ```
-Then open http://127.0.0.1:8765. The console supports A/B playback, waveform
-and spectrogram views, crop, precision/channel choice and a run-history drawer.
+
+The command blocks, so start it in the background and then open
+http://127.0.0.1:8765 in a browser. The console does A/B playback, waveform and
+spectrogram views, crop, precision/channel choice and a run-history drawer.
+`modal serve modal_app.py` serves the same console through Modal instead (it
+has a public URL while it runs - stop it when done).
 
 ## HTTP API (when a web endpoint is served)
 
