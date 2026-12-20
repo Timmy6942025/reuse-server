@@ -1041,10 +1041,10 @@
           <div class="field">
             <label for="amp">Precision</label>
             <select id="amp">
-              <option value="none" selected>Full · fp32</option>
-              <option value="bf16">Fast · bf16</option>
+              <option value="bf16" selected>Fast · bf16</option>
+              <option value="none">Full · fp32</option>
             </select>
-            <span class="hint">≈10 % faster, small loss</span>
+            <span class="hint">fp32 = exact, ~10 % slower</span>
           </div>
           <div class="field">
             <label for="chan">Channels</label>
@@ -1516,7 +1516,7 @@
     $('#cropHint').classList.toggle('err', !crop.ok);
     // collapsed fine-tuning summary: only non-default settings
     const badges = [];
-    if (amp === 'bf16') badges.push('bf16');
+    if (amp !== 'bf16') badges.push('fp32');
     if (mono) badges.push('mono');
     if (win) badges.push(`${win}/${hop || win / 2} s`);
     if (crop.cs > 0 || crop.ce > 0) badges.push(`crop ${crop.cs || 0}-${crop.ce || 'end'} s`);

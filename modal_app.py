@@ -7,8 +7,7 @@ Runs the RE-USE pipeline on server GPUs with NVIDIA's fused mamba_ssm kernel.
     modal run modal_app.py --input in.wav --output out.wav --amp bf16 --sr 0
 
 Defaults match the Mac CLI's `quality` preset: per-channel (stereo stays
-stereo), fp32 weights (--amp bf16 trades ~10 % speed for a small accuracy
-loss), 50 %-overlapping Hann windows, and the output keeps the source rate.
+stereo), bf16 compute (--amp none for exact fp32, ~10 % slower), 50 %-overlapping Hann windows, and the output keeps the source rate.
 
 Transport: the *compressed* source audio is shipped to the container (ffmpeg
 decodes it there), and the result comes back as FLAC (transcoded locally to the
@@ -91,7 +90,7 @@ class Enhance:
     @modal.enter(snap=True)
     def load_cpu(self):
         from server_cuda import CudaEnhancer
-        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="none", device="cpu")
+        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", device="cpu")
 
     @modal.enter()
     def load_gpu(self):
@@ -105,7 +104,7 @@ class Enhance:
 
     @modal.method()
     def run_sync(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-                 silence_skip: bool = True, mono: bool = False, amp: str = "none",
+                 silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                  start: float = 0.0, end: float = 0.0) -> bytes:
         """Blocking variant for the CLI entrypoint."""
         return process_audio(self._enh(amp), audio, suffix, sr, window, hop,
@@ -114,7 +113,7 @@ class Enhance:
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
             silence_skip: bool = True, out_fmt: str = "flac", mono: bool = False,
-            amp: str = "none", start: float = 0.0, end: float = 0.0) -> None:
+            amp: str = "bf16", start: float = 0.0, end: float = 0.0) -> None:
         import time
 
         import torch
@@ -161,7 +160,7 @@ def web():
     @api.post("/enhance")
     async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
                       hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac",
-                      gpu: str = "L40S", mono: bool = False, amp: str = "none",
+                      gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
                       start: float = 0.0, end: float = 0.0):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
         data = await request.body()
@@ -262,7 +261,7 @@ def main(
     gpu: str = "L40S",
     silence_skip: bool = True,
     mono: bool = False,
-    amp: str = "none",
+    amp: str = "bf16",
     start: float = 0.0,
     end: float = 0.0,
     quiet: bool = False,

@@ -18,9 +18,9 @@ modal run modal_app.py --input in.wav --output out.wav --start 12 --end 42  # en
 ```
 
 Defaults match the Mac CLI's `quality` preset: stereo input is processed per
-channel (and stays stereo), fp32 weights, 50 %-overlapping Hann windows, and
-the output keeps the source sample rate. `--amp bf16` is the old faster/lower
-precision mode, `--mono` forces the old mono downmix, `--sr 0` picks the rate
+channel (and stays stereo), bf16 compute, 50 %-overlapping Hann windows, and
+the output keeps the source sample rate. `--amp none` runs exact fp32 (~10 %
+slower), `--mono` forces a mono downmix, `--sr 0` picks the rate
 from the content (32 kHz for band-limited input, like the Mac preset), and
 `--start/--end` (or the Crop fields in the web UI) enhance only that range.
 
@@ -87,10 +87,10 @@ them, and a reload - even mid-run - reattaches to the job instead of losing it.
 | H100 | 30 s windows, no overlap | 0.130 | 80 s | ~$0.09 |
 
 These were measured with the old mono/bf16 defaults. The current defaults
-(Mac-parity: stereo, fp32, 50 % overlap) cost more GPU time - extrapolated from
-the measured components above, RTF ≈ 0.51 at 48 kHz (10-min file ≈ 5 min,
-≈ $0.17), or ≈ 0.34 with `--sr 0` on band-limited input (≈ 3.4 min, ≈ $0.11);
-mono input halves that. Still 2-6× faster and cheaper than the same run on the
+(stereo, bf16, 50 % overlap) cost more GPU time - extrapolated from the
+measured components above, RTF ≈ 0.45 at 48 kHz (10-min file ≈ 4.5 min,
+≈ $0.15), or ≈ 0.30 with `--sr 0` on band-limited input (≈ 3 min, ≈ $0.10);
+mono input halves that, and `--amp none` (fp32) adds ~10 %. Still 2-6× faster and cheaper than the same run on the
 Mac (RTF 0.77 at 48 kHz). Use `--window 30 --hop 22.5 --mono --amp bf16` to get
 back to the old numbers.
 

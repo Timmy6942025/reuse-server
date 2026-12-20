@@ -5,7 +5,7 @@ Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
 run the model, encode (the `reusemac` engine is shared with the Mac path).
 
 ```bash
-modal run modal_app.py --input in.wav --output out.wav                  # L40S, 48 kHz, stereo, fp32
+modal run modal_app.py --input in.wav --output out.wav                  # L40S, 48 kHz, stereo, bf16
 modal run modal_app.py --input in.wav --output out.wav --sr 0           # adaptive rate (cheaper)
 modal run modal_app.py --input in.wav --output out.wav --amp bf16 --window 30 --hop 30
 ```
@@ -129,10 +129,10 @@ apply to deployed apps: `modal deploy modal_app.py`, not `modal run`.
   as the Mac path (shared `reusemac` package).
 - The Mac port is numerically verified against NVIDIA's ONNX export
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
-- Defaults now match the Mac CLI `quality` preset: per-channel stereo
-  (`mono=False`), fp32 (`amp="none"`), 50 % overlap, output restored to the
-  source rate. `--amp bf16`, `--mono` and `--window/--hop` reproduce the older
-  faster/lower-precision behaviour.
+- Defaults: per-channel stereo (`mono=False`), bf16 compute, 50 % overlap,
+  output restored to the source rate. `--amp none` switches to exact fp32
+  (~10 % slower; 44.3 dB SI-SDR apart, and listening tests on the sermon
+  found no difference), `--mono`/`--window`/`--hop` override the rest.
 
 ### Cost of quality parity (extrapolated, not re-measured)
 
@@ -144,9 +144,10 @@ state-bound), and 32 kHz instead of 48 kHz is ×2/3.
 | config | RTF (est.) | 10-min file | cost (est.) |
 |---|---|---|---|
 | old default: mono, 48 k, bf16, 25 % overlap | 0.151 | 93 s | $0.05 |
-| Mac-parity: stereo, 48 k, fp32, 50 % overlap | ~0.51 | ~5 min | ~$0.17 |
-| Mac-parity + `--sr 0` (32 k for band-limited input) | ~0.34 | ~3.4 min | ~$0.11 |
-| same, mono source | ~0.17 | ~1.7 min | ~$0.06 |
+| new default: stereo, 48 k, bf16, 50 % overlap | ~0.45 | ~4.5 min | ~$0.15 |
+| new default + `--sr 0` (32 k for band-limited input) | ~0.30 | ~3 min | ~$0.10 |
+| same, mono source | ~0.15 | ~1.5 min | ~$0.05 |
+| exact fp32 (`--amp none`), stereo, 48 k, 50 % | ~0.51 | ~5 min | ~$0.17 |
 
 The Mac's own `quality` preset already picks 32 kHz for band-limited input
 (`recommend_sr`), so `--sr 0` is the closest match to how the Mac actually runs
