@@ -335,6 +335,35 @@
     padding: 1px 6px; background: var(--panel);
   }
 
+  .link-box {
+    display: grid; gap: 10px;
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    padding: 10px; background: var(--panel-2);
+  }
+  .link-status { font-size: 11px; color: var(--muted); }
+  .link-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .link-actions .btn { padding: 0 14px; }
+  .link-flow {
+    font-size: 11px; font-weight: 500; color: var(--amber); text-decoration: none;
+    border-bottom: 1px solid transparent;
+  }
+  .link-flow:hover { border-bottom-color: var(--amber); }
+  .link-wait { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+  .link-more summary {
+    list-style: none; cursor: pointer; font-size: 10px; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .link-more summary::-webkit-details-marker { display: none; }
+  .link-more summary::before { content: "+ "; color: var(--faint); }
+  .link-more[open] summary::before { content: "− "; }
+  .link-more summary:hover { color: var(--text); }
+  .link-more .fields { margin-top: 8px; }
+  .link-more .btn.ghost { margin-top: 8px; }
+  .link-box .btn.ghost { justify-self: start; }
+  .link-box .hint a { color: var(--amber); text-decoration: none; border-bottom: 1px solid transparent; }
+  .link-box .hint a:hover { border-bottom-color: var(--amber); }
+  .link-box code { font-family: var(--mono); font-size: .92em; }
+
   /* loaded file */
   .fileslot {
     display: none; gap: 12px; align-items: center; padding: 10px;
@@ -953,6 +982,34 @@
     </header>
 
     <div class="rack-body">
+
+      <section class="rack-sec" id="modalLink" aria-label="Modal account" hidden>
+        <div class="sec-label"><span>Modal account</span></div>
+        <div class="link-box">
+          <span class="link-status" id="modalLinkStatus">Not connected - sign in to run jobs on the GPU.</span>
+          <div class="link-actions">
+            <button class="btn" id="modalSignin" type="button">Sign in with Modal</button>
+            <a class="link-flow" id="modalFlow" target="_blank" rel="noopener" hidden>Open the authorization page</a>
+            <span class="link-wait" id="modalWait" hidden>waiting for you to approve…</span>
+          </div>
+          <span class="hint">No account? <a href="https://modal.com/signup" target="_blank" rel="noopener">Sign up at modal.com</a> - it includes $30/month of free compute.</span>
+          <details class="link-more">
+            <summary>or paste a token</summary>
+            <div class="fields">
+              <div class="field">
+                <label for="modalTokenId">Token ID</label>
+                <input id="modalTokenId" autocomplete="off" spellcheck="false" placeholder="ak-…">
+              </div>
+              <div class="field">
+                <label for="modalTokenSecret">Token secret</label>
+                <input id="modalTokenSecret" type="password" autocomplete="off" placeholder="as-…">
+              </div>
+            </div>
+            <button class="btn ghost" id="modalConnect" type="button">Connect</button>
+            <span class="hint">Tokens live at <a href="https://modal.com/settings/tokens" target="_blank" rel="noopener">modal.com/settings/tokens</a>.</span>
+          </details>
+        </div>
+      </section>
 
       <label class="drop" id="drop">
         <input type="file" id="file" aria-label="Choose an audio file" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
@@ -1576,6 +1633,10 @@
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
       $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
     }
+    else if (job.stage === 'running') {
+      logLine(`running on <b>${job.gpu || 'GPU'}</b> · <b>${(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
+      $('#progress .meter i').style.width = '45%';
+    }
     else if (job.stage === 'encoding') logLine('encoding result');
     else if (job.stage === 'done') {
       logLine(`done · <b>${job.elapsed.toFixed(1)} s</b> gpu · ${fmtBytes(job.size || 0)}`);
@@ -1843,6 +1904,71 @@
     }).catch(() => {});
   }
 
+  /* ---------- link a Modal account (dev_server.py --modal only) ---------- */
+  async function modalLinkStatus() {
+    try {
+      const r = await fetch('/modal/status');
+      if (!r.ok) return;
+      const st = await r.json();
+      if (st.mode !== 'modal') return;   // stub server or deployed app: nothing to link
+      $('#modalLink').hidden = !!st.connected;
+    } catch { /* deployed app has no such endpoint */ }
+  }
+  let linkPoll = null;
+  async function pollLink() {
+    if (linkPoll) return;
+    linkPoll = setInterval(async () => {
+      try {
+        const st = await (await fetch('/modal/status')).json();
+        if (st.connected) {
+          clearInterval(linkPoll); linkPoll = null;
+          $('#modalFlow').hidden = true;
+          $('#modalWait').hidden = true;
+          $('#modalLink').hidden = true;
+        }
+      } catch { /* ignore */ }
+    }, 1500);
+  }
+  $('#modalSignin').addEventListener('click', async () => {
+    $('#modalSignin').disabled = true;
+    try {
+      const r = await fetch('/modal/login/start', { method: 'POST' });
+      const st = await r.json().catch(() => ({}));
+      if (!r.ok) return toast(st.error || 'Could not start the sign-in flow.');
+      if (st.url) {
+        $('#modalFlow').href = st.url;
+        $('#modalFlow').hidden = false;
+        $('#modalWait').hidden = false;
+        $('#modalFlow').focus?.();
+        pollLink();
+      } else {
+        toast('The sign-in flow did not start. Try pasting a token instead.');
+      }
+    } finally {
+      $('#modalSignin').disabled = false;
+    }
+  });
+  $('#modalConnect').addEventListener('click', async () => {
+    const token_id = $('#modalTokenId').value.trim();
+    const token_secret = $('#modalTokenSecret').value.trim();
+    if (!token_id || !token_secret) return toast('Token ID and secret are required.');
+    $('#modalConnect').disabled = true;
+    try {
+      const r = await fetch('/modal/token', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token_id, token_secret }),
+      });
+      const st = await r.json().catch(() => ({}));
+      if (!r.ok || !st.connected) return toast(st.detail || 'Could not connect to Modal.');
+      $('#modalTokenId').value = '';
+      $('#modalTokenSecret').value = '';
+      $('#modalLinkStatus').textContent = `Connected to ${st.workspace || 'Modal'}.`;
+      modalLinkStatus();
+    } finally {
+      $('#modalConnect').disabled = false;
+    }
+  });
+
   /* ---------- resume the last run after a reload ---------- */
   const idb = () => new Promise((res, rej) => {
     const rq = indexedDB.open('reuse', 1);
@@ -2021,6 +2147,7 @@
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
+  modalLinkStatus();
   (async () => {
     try { runs = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { runs = []; }
     activeRunId = localStorage.getItem(ACTIVE_KEY);

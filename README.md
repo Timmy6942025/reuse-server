@@ -62,10 +62,16 @@ rate / GPU / precision / channels, optionally crop, and watch live job
 telemetry.
 
 ```bash
-python web/dev_server.py          # UI preview with a stub backend -> http://127.0.0.1:8765
+python web/dev_server.py          # UI preview, stub backend -> http://127.0.0.1:8765
+python web/dev_server.py --modal  # the same UI on real GPUs via your Modal account
 modal serve modal_app.py          # the same UI against real GPUs (while it runs)
 modal deploy modal_app.py         # same, persistent (enables memory snapshots)
 ```
+
+With `--modal` the console offers **Sign in with Modal** (browser authorization -
+no token copying; a pasted token works too) and runs jobs through `modal run` on
+this repo: your account, no public endpoint. Signing in there writes the normal
+Modal config, so the terminal CLI is signed in as well.
 
 **A Modal web endpoint is public by default** - anyone with the URL can submit
 jobs on your account. The GPU class is capped at one container
