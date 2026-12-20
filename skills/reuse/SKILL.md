@@ -1,0 +1,97 @@
+---
+name: reuse
+description: How to run RE-USE speech enhancement (denoise, dereverb, restore, bandwidth-extend) on Modal GPUs with the `reuse` CLI or local web console from the reuse-server project. Use this whenever the user wants to clean up speech audio, remove background noise or reverb, restore a muffled or band-limited recording, wants a noisy podcast/interview/sermon/voice memo enhanced, or asks about RE-USE, reuse-server or `reuse enhance`. Also use it when a task involves enhancing audio at 8-48 kHz, processing very long recordings with bounded memory, or estimating Modal GPU time and cost for an audio job.
+---
+
+# Using RE-USE Server
+
+RE-USE is NVIDIA's universal speech-enhancement model (9.6 M-param SEMamba):
+it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
+8-48 kHz in and out. This project runs it on Modal GPUs. This skill is about
+*using* it, not training or modifying it.
+
+## Prerequisites
+
+- A Modal account with a payment method (Starter includes $30/month of free
+  compute). Sign in once with `modal setup` - or, when the web console is
+  running locally, click **Sign in with Modal**.
+- The project installed: `pip install -e .` (this puts the `reuse` command on
+  PATH; `pip install modal` first if needed).
+- An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
+  video's audio track).
+
+## Workflow
+
+1. **Inspect** the file first:
+   ```bash
+   reuse analyze in.wav
+   ```
+   It prints duration, rate, channels, bandwidth, noise floor and a suggested
+   processing rate. Cheap and local - no GPU.
+
+2. **Pick settings.** Defaults are good for most speech:
+   - `reuse enhance in.wav out.wav` - 48 kHz, auto window (up to 30 s), 50 %
+     overlap, stereo per channel, bf16.
+   - `--preset quality` - adaptive rate + 24/12 s windows (best fidelity).
+   - `--preset fast` - 32 kHz + 12/6 s windows, roughly 3x cheaper.
+   - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
+     process at 32 kHz (`--sr 0` or either preset picks it). The model
+     synthesises the missing high band; above ~12 kHz nothing is audible, so
+     48 kHz buys nothing there. Keep the native rate for genuinely wideband
+     sources.
+   - **Long files**: no flags needed - it streams window by window (a 5-hour
+     file runs with well under 1 GB of RAM).
+   - **Crop**: `--start 12 --end 42` enhances only that range and returns only
+     that range.
+   - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
+     processing each channel.
+
+3. **Enhance**:
+   ```bash
+   reuse enhance in.wav out.wav            # progress streams from the GPU job
+   ```
+   The command exits when the job is done and the Modal app stops itself.
+   Only the seconds it ran are billed.
+
+4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
+   and channel count as the input and a matching duration (cropped length when
+   cropping). For a quick sanity check compare band energy above 8 kHz before
+   and after - a band-limited input should gain a restored high band.
+
+## Cost
+
+L40S is $1.99/h; H100 $4.29/h. Rule of thumb for the defaults: a 30 s clip is
+~1.5-3 cents including container startup, a 10-minute stereo file at 48 kHz is
+~$0.15 (~$0.10 at 32 kHz), a mono source half that. Startup is ~7 s on a
+snapshot-enabled deployment and dominates very short clips. If a run would be
+large or repeated, say what it will roughly cost before starting it.
+
+## Web console
+
+```bash
+python web/dev_server.py          # UI preview with a stub backend (free)
+python web/dev_server.py --modal  # the same UI running real GPU jobs
+```
+Then open http://127.0.0.1:8765. The console supports A/B playback, waveform
+and spectrogram views, crop, precision/channel choice and a run-history drawer.
+
+## HTTP API (when a web endpoint is served)
+
+- `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=`
+  with the audio bytes as the body -> `{job, gpu}`
+- `GET /jobs/{id}` -> live stage/progress, then final metadata
+- `GET /jobs/{id}/result` -> the enhanced file (409 until done)
+
+## Pitfalls
+
+- **A Modal web endpoint is public by default.** Never leave `modal serve` or
+  `modal deploy` running without telling the user; stop it when done
+  (`modal app stop reuse-server`). CLI runs are ephemeral and private.
+- Window is capped at 30 s and hop must not exceed the window - bigger windows
+  can OOM the GPU.
+- The model is not gain-invariant: enhance at the original level. Don't
+  normalize, limit or compress first, and don't power-normalize a downmix
+  (the tool mean-mixes on purpose).
+- Output keeps the source sample rate and channel count; there is no realtime
+  microphone API - this is offline/batched only.
+- First run downloads ~38 MB of weights from Hugging Face (needs network).

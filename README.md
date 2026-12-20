@@ -23,6 +23,21 @@ Requirements: Python 3.11+, `ffmpeg` on PATH, and a Modal account with a
 payment method on file. The model weights (~38 MB) download from Hugging Face
 on first use.
 
+### Or let your agent do it
+
+Most people don't set this up by hand anymore. Paste this into your coding
+agent:
+
+> Set up RE-USE Server for me.
+>
+> 1. Install the `reuse` skill for yourself: `npx skills add Timmy6942025/reuse-server` (if `npx` is unavailable, read `skills/reuse/SKILL.md` from the repo instead).
+> 2. Clone https://github.com/Timmy6942025/reuse-server, create a Python 3.11+ virtualenv and run `pip install -e .` in it.
+> 3. Make sure the `modal` CLI is signed in with `modal setup` - if I don't have a Modal account, stop and ask me.
+> 4. From now on use the `reuse` skill: ask me for an audio file, run `reuse analyze` on it, suggest settings, and enhance it once I confirm. Tell me the estimated cost before starting anything that spends GPU time.
+
+The skill lives in this repo at [`skills/reuse/SKILL.md`](skills/reuse/SKILL.md) -
+it teaches any agent the CLI, the web console, the API, cost rules and pitfalls.
+
 ## The `reuse` CLI
 
 ```bash
@@ -150,6 +165,7 @@ modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
 web/              console frontend + local dev server
+skills/reuse/     agent skill: how to use this project (npx skills add ...)
 experiments/      kernel/serving research and measurements
 docs/             performance log and engineering log
 ```
