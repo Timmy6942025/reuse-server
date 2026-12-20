@@ -19,6 +19,7 @@ container via @modal.enter (scale-to-zero friendly: scaledown_window=10).
 The first run builds the image (~10 min, cached afterwards).
 """
 
+import os
 import shutil
 from pathlib import Path
 
@@ -37,24 +38,22 @@ jobs = modal.Dict.from_name("reuse-jobs", create_if_missing=True)
 results = modal.Volume.from_name("reuse-results", create_if_missing=True)
 
 
-def _ensure_weights() -> None:
-    """Weights are gitignored; fetch them from HF so a fresh clone works with
-    any Modal account. No-op inside the container (the image ships them)."""
-    wd = ROOT / "weights"  # in the container that is /root/weights
-    if (wd / "model.safetensors").exists() and (wd / "config.json").exists():
-        return
+def _local_weights() -> Path:
+    """Weights to ship in the image: the repo's weights/ if present, else a
+    user cache - an installed wheel cannot write into site-packages.
+    No-op inside the container (the image already ships them)."""
+    cache = Path(os.environ.get("REUSE_CACHE") or Path.home() / ".cache" / "reuse") / "weights"
+    for wd in (ROOT / "weights", cache):
+        if (wd / "model.safetensors").exists() and (wd / "config.json").exists():
+            return wd
     from huggingface_hub import hf_hub_download
-    wd.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
     for f in ("model.safetensors", "config.json"):
-        shutil.copy(hf_hub_download("nvidia/NVIDIA-NemotronLabs-RE-USE", f), wd / f)
+        shutil.copy(hf_hub_download("nvidia/NVIDIA-NemotronLabs-RE-USE", f), cache / f)
+    return cache
 
 
-_ensure_weights()
-
-if not (ROOT / "web/index.html").is_file():
-    raise RuntimeError(
-        f"{ROOT} has no web/ directory - reuse-server needs a repo checkout "
-        "(install with `pip install -e .` from the repository)")
+_WEIGHTS = _local_weights()
 
 CUDA_VERSION = "12.4.1"
 TORCH_VERSION = "2.5.1"
@@ -72,15 +71,22 @@ image = (
     )
     .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
-    # weights copied into the image layer (rarely change), before the per-run files
-    .add_local_file(ROOT / "weights/model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
-    .add_local_file(ROOT / "weights/config.json", remote_path="/root/weights/config.json", copy=True)
+)
+
+# local files go last (Modal's build-cache rule); optional ones only if present,
+# so an installed wheel (which ships only the Python modules) still works
+image = (
+    image
+    .add_local_file(_WEIGHTS / "model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
+    .add_local_file(_WEIGHTS / "config.json", remote_path="/root/weights/config.json", copy=True)
     .add_local_python_source("reusemac")
     .add_local_file(ROOT / "pipeline.py", remote_path="/root/pipeline.py")
     .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
-    .add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
-    .add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
 )
+if (ROOT / "experiments/triton_scan/triton_scan.py").is_file():
+    image = image.add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
+if (ROOT / "web/index.html").is_file():
+    image = image.add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
 
 
 
@@ -245,6 +251,8 @@ def web():
 
     @api.get("/")
     def index():
+        if not Path("/root/web/index.html").is_file():
+            raise HTTPException(404, "web console not shipped in this install - use the CLI")
         return FileResponse("/root/web/index.html")
 
     @api.post("/enhance")

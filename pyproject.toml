@@ -6,8 +6,15 @@ build-backend = "setuptools.build_meta"
 name = "reuse-server"
 version = "0.1.0"
 description = "NVIDIA NemotronLabs RE-USE speech enhancement on Modal GPUs (fused mamba_ssm kernel)"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT (code); weights OpenMDW-1.1" }
+keywords = ["speech-enhancement", "audio", "denoise", "dereverb", "bandwidth-extension", "modal", "mamba"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "modal>=1.0",
     "reusemac @ git+https://github.com/Timmy6942025/reusemac",
@@ -15,6 +22,10 @@ dependencies = [
     "safetensors>=0.4",
     "huggingface_hub>=0.24",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Timmy6942025/reuse-server"
+Issues = "https://github.com/Timmy6942025/reuse-server/issues"
 
 [project.scripts]
 reuse = "cli:main"
