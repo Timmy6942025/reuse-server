@@ -155,6 +155,55 @@ class Enhance:
                              silence_skip, mono=mono, start=start, end=end)
 
     @modal.method()
+    def run_batch(self, items: list, sr: int, window: float, hop: float,
+                  silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+                  start: float = 0.0, end: float = 0.0):
+        """Process many files in one container, streaming results back.
+
+        `items` is a list of (name, suffix, audio bytes). Yields JSON progress events
+        (tagged with the file name and index), then one
+        ("result", name, enhanced bytes) tuple per finished file. Model load,
+        CUDA init and kernel JIT are paid once for the whole batch instead of
+        once per file.
+        """
+        import json
+        import queue
+        import threading
+
+        total = len(items)
+        for i, (name, suffix, audio) in enumerate(items):
+            q: queue.Queue = queue.Queue()
+            box: dict = {}
+
+            def report(stage: str, _q=q, _i=i, _name=name, **info):
+                _q.put(json.dumps({"stage": stage, "file": _name, "index": _i,
+                                   "files": total, **info}))
+
+            def work(_audio=audio, _q=q, _box=box, _report=report):
+                try:
+                    _box["data"] = process_audio(self._enh(amp), _audio, suffix, sr, window, hop,
+                                                 silence_skip, _report, "flac", mono=mono,
+                                                 start=start, end=end)
+                except Exception as e:
+                    _box["error"] = f"{type(e).__name__}: {e}"
+                finally:
+                    _q.put(None)
+
+            th = threading.Thread(target=work)
+            th.start()
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                yield item
+            th.join()
+            if "error" in box:
+                yield json.dumps({"stage": "error", "file": name, "index": i,
+                                  "files": total, "message": box["error"][:300]})
+            else:
+                yield ("result", name, box["data"])
+
+    @modal.method()
     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                    start: float = 0.0, end: float = 0.0):

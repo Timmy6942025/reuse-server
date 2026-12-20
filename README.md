@@ -71,6 +71,29 @@ reuse analyze in.wav                              # inspect a file, suggest sett
 | `--mono` | off | mix to mono instead of per-channel |
 | `--start` / `--end` | full file | crop, in seconds |
 
+### Batches
+
+```bash
+reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recursively
+reuse enhance a.wav b.wav c.wav --out-dir enhanced/      # or a list of files
+reuse enhance recordings/ --out-dir enhanced/ --out-ext wav
+```
+
+Every file in a batch shares **one container**: model load, CUDA init and
+kernel JIT are paid once instead of once per file - that is where the savings
+come from, and they matter most for short files (startup is 15-20 s of a CLI
+run; a 10-minute file is ~5 min of processing). Outputs are
+`<stem>.enhanced.<ext>` (lossless FLAC by default), de-duplicated with `-1`
+suffixes, and one bad file does not stop the batch.
+
+The web console's file picker also accepts multiple files: they run one after
+another on the same warm container, each landing in the run history.
+
+For wall-clock throughput on huge folders, Modal can fan out across many
+containers (`.map` / `spawn_map`); that parallelises but does not reduce cost
+per file, because every container pays its own startup. GPU choice does not
+change with batching: L40S stays cheapest per audio-hour.
+
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
 

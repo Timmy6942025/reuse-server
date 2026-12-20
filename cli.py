@@ -73,11 +73,106 @@ def cmd_analyze(args) -> int:
     return 0
 
 
+AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma",
+             ".aiff", ".aif", ".mp4", ".mov", ".mkv", ".webm"}
+
+
+def _collect(inputs: list[str]) -> list[Path]:
+    """Expand files and folders (recursively) into a sorted audio-file list."""
+    out: list[Path] = []
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir():
+            out += sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXT)
+        elif p.is_file():
+            out.append(p)
+        else:
+            print(f"warning: {p} not found", file=sys.stderr)
+    seen, uniq = set(), []
+    for f in out:
+        if f not in seen:
+            seen.add(f)
+            uniq.append(f)
+    return uniq
+
+
+def _batch_names(files: list[Path], ext: str) -> dict[Path, str]:
+    """<stem>.enhanced.<ext>, de-duplicated within the batch."""
+    used: set[str] = set()
+    names = {}
+    for f in files:
+        base = f.stem + ".enhanced"
+        name, i = f"{base}.{ext}", 1
+        while name in used:
+            name, i = f"{base}-{i}.{ext}", i + 1
+        used.add(name)
+        names[f] = name
+    return names
+
+
+def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
+    """Enhance a whole list in ONE Modal container (startup paid once)."""
+    from modal_app import Enhance, app
+
+    ext = args.out_ext
+    names = _batch_names(files, ext)
+    # the path is the item id (names alone can collide); display stays the basename
+    items = [(str(f), f.suffix.lower(), f.read_bytes()) for f in files]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    done = failed = 0
+    cur = ""
+    try:
+        with app.run():
+            stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
+                items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                silence_skip=not args.no_silence_skip, mono=args.mono,
+                amp=args.amp, start=args.start, end=args.end)
+            for item in stream:
+                if isinstance(item, tuple) and item and item[0] == "result":
+                    _, name, data = item
+                    src = next(f for f in files if str(f) == name)
+                    dst = out_dir / names[src]
+                    tmp = dst.with_suffix(".tmp.flac")
+                    tmp.write_bytes(data)
+                    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
+                                       capture_output=True, text=True)
+                    tmp.unlink(missing_ok=True)
+                    if r.returncode != 0:
+                        failed += 1
+                        print(f"\n  {Path(name).name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
+                    else:
+                        done += 1
+                        print(f"\n  {Path(name).name} -> {dst}", file=sys.stderr)
+                    continue
+                ev = json.loads(item)
+                if ev.get("stage") == "error":
+                    failed += 1
+                    print(f"\n  {ev.get('file')}: {ev.get('message')}", file=sys.stderr)
+                    continue
+                if ev.get("stage") != "enhancing":
+                    continue
+                tag = f"[{ev.get('index', 0) + 1}/{ev.get('files', len(files))}]"
+                if tag != cur:
+                    cur = tag
+                    sys.stderr.write("\n" if cur != f"[1/{len(files)}]" else "")
+                frac = ev.get("progress") or 0.0
+                sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
+                                 f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
+                sys.stderr.flush()
+    except KeyboardInterrupt:
+        print("\ncancelled", file=sys.stderr)
+        return 130
+    except Exception as e:
+        print(f"\nerror: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
+        return 1
+    wall = time.time() - t0
+    print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
+          file=sys.stderr)
+    return 0 if failed == 0 else 1
+
+
 def cmd_enhance(args) -> int:
-    src = Path(args.input)
-    if not src.is_file():
-        print(f"error: {src} not found", file=sys.stderr)
-        return 2
     cfg = {"sr": 48000, "window": 0.0, "hop": 0.0}
     if args.preset:
         cfg.update(PRESETS[args.preset])
@@ -98,6 +193,23 @@ def cmd_enhance(args) -> int:
     if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
         # a preset hop must not outlive an explicit --window override
         cfg["hop"] = cfg["window"] / 2
+    if args.out_dir:
+        if args.output:
+            print("error: give either an output file or --out-dir, not both", file=sys.stderr)
+            return 2
+        files = _collect(args.input)
+        if not files:
+            print("error: no audio files found", file=sys.stderr)
+            return 2
+        return _run_batch(files, Path(args.out_dir), cfg, args)
+    if len(args.input) != 1 or not args.output:
+        print("error: reuse enhance INPUT OUTPUT (or INPUT... --out-dir DIR for batches)",
+              file=sys.stderr)
+        return 2
+    src = Path(args.input[0])
+    if not src.is_file():
+        print(f"error: {src} not found", file=sys.stderr)
+        return 2
     from reusemac.audio import probe
     try:
         dur = probe(src).duration_s
@@ -188,8 +300,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("enhance", help="enhance an audio file on Modal GPUs")
-    e.add_argument("input")
-    e.add_argument("output")
+    e.add_argument("input", nargs="+", help="audio file(s) or folder(s)")
+    e.add_argument("output", nargs="?", help="output file (single-file mode)")
     e.add_argument("--preset", choices=list(PRESETS),
                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content; default 48000)")
@@ -199,6 +311,9 @@ def main(argv=None) -> int:
     e.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
     e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     e.add_argument("--no-silence-skip", action="store_true")
+    e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
+    e.add_argument("--out-ext", choices=["flac", "wav"], default="flac",
+                   help="batch output format (default flac, lossless)")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)

@@ -42,6 +42,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      sources.
    - **Long files**: no flags needed - it streams window by window (a 5-hour
      file runs with well under 1 GB of RAM).
+   - **Folders / many files**: `reuse enhance <folder-or-files...> --out-dir OUT`
+     processes them in ONE container, so startup is paid once. Keep each batch
+     under ~512 MB total and split huge folders; outputs are
+     `<stem>.enhanced.<ext>` (lossless FLAC by default).
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of

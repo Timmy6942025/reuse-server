@@ -93,6 +93,22 @@ For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
 ≈0.11 (~70 s); H100 or a 50 %-cheaper config gets under a minute.
 For 1-minute inputs it is already comfortably achieved.
 
+## Batches and GPU choice
+
+A batch of N files in one container pays the startup once: measured, 2 files
+(30 s + 12 s of audio) took 25 s end to end versus ~55-60 s as two separate
+runs. Steady-state GPU cost per audio second is unchanged, so bulk is strictly
+cheaper than N runs - and quality is identical (same model and settings per
+file).
+
+Parallel fan-out (`.map`/`spawn_map`, one input per container) trades that
+saving for wall-clock speed: every extra container pays its own startup, so it
+is faster but not cheaper per file.
+
+GPU choice does not change with batching. Cost per audio-hour at the measured
+configs: L40S $0.30, H100 $0.56, L4 $1.24, A100-40GB $1.24 - L40S stays the
+value pick; H100 only buys wall time.
+
 ## Startup / cold start
 
 What the container does before it can enhance anything: import torch + mamba_ssm,
