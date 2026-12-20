@@ -1340,7 +1340,7 @@
 (() => {
   const $ = (s) => document.querySelector(s);
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
-  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
   const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* private mode */ } };
   const drop = $('#drop'), fileInput = $('#file'), slot = $('#fileslot');
   const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
@@ -2071,22 +2071,32 @@
   /* ---------- spectrogram (fft.js) ---------- */
   /* ---------- spectrogram (scope mode) ---------- */
   const specCache = new Map();
-  const SPEC_STOPS = [
-    [0.00, [11, 11, 12]], [0.22, [42, 22, 44]], [0.45, [97, 39, 58]],
-    [0.65, [160, 69, 44]], [0.82, [214, 122, 45]], [0.94, [242, 169, 62]], [1.00, [255, 236, 190]],
-  ];
-  function specColor(v) {
-    for (let i = 1; i < SPEC_STOPS.length; i++) {
-      if (v <= SPEC_STOPS[i][0]) {
-        const [v0, c0] = SPEC_STOPS[i - 1], [v1, c1] = SPEC_STOPS[i];
+  const SPEC_STOPS = {
+    // magma on black for the dark console
+    dark: [
+      [0.00, [11, 11, 12]], [0.22, [42, 22, 44]], [0.45, [97, 39, 58]],
+      [0.65, [160, 69, 44]], [0.82, [214, 122, 45]], [0.94, [242, 169, 62]], [1.00, [255, 236, 190]],
+    ],
+    // paper ground with amber-to-ink peaks for the light console
+    light: [
+      [0.00, [250, 249, 246]], [0.22, [240, 230, 212]], [0.45, [222, 190, 141]],
+      [0.65, [178, 107, 0]], [0.82, [122, 74, 0]], [0.94, [58, 34, 6]], [1.00, [24, 16, 4]],
+    ],
+  };
+  function specColor(v, theme) {
+    const stops = SPEC_STOPS[theme === 'dark' ? 'dark' : 'light'];
+    for (let i = 1; i < stops.length; i++) {
+      if (v <= stops[i][0]) {
+        const [v0, c0] = stops[i - 1], [v1, c1] = stops[i];
         const k = (v - v0) / (v1 - v0);
         return [0, 1, 2].map((j) => Math.round(c0[j] + k * (c1[j] - c0[j])));
       }
     }
-    return SPEC_STOPS[SPEC_STOPS.length - 1][1];
+    return stops[stops.length - 1][1];
   }
-  function specImage(url, fftCtor) {
-    if (specCache.has(url)) return specCache.get(url);
+  function specImage(url, fftCtor, theme) {
+    const key = `${url}|${theme}`;
+    if (specCache.has(key)) return specCache.get(key);
     const p = (async () => {
       const samples = await decodeSamples(url);
       if (!samples || !fftCtor) return null;
@@ -2120,7 +2130,7 @@
       for (let t = 0; t < frames; t++) {
         for (let b = 0; b < bins; b++) {
           const v = Math.max(0, Math.min(1, (db[t * bins + b] - lo) / range));
-          const col = specColor(v);
+          const col = specColor(v, theme);
           const o = ((bins - 1 - b) * frames + t) * 4;
           img.data[o] = col[0]; img.data[o + 1] = col[1]; img.data[o + 2] = col[2]; img.data[o + 3] = 255;
         }
@@ -2128,7 +2138,7 @@
       ctx.putImageData(img, 0, 0);
       return c;
     })();
-    specCache.set(url, p);
+    specCache.set(key, p);
     return p;
   }
   async function renderScope() {
@@ -2143,48 +2153,58 @@
     }
     if (!window.FFT) return;  // the CDN module has not arrived yet
     const canvas = $('#spec');
-    canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(audio.duration || 0)}`);
+    const duration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
+    canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(duration)}`);
     // never leave the previous file's spectrogram on screen while this one computes
     canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-    const img = await specImage(url, window.FFT);
+    const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    const img = await specImage(url, window.FFT, theme);
     if (scopeMode !== 'spec' || sourceInfo()?.url !== url) return;
-    if (!img) {
-      specCache.delete(url);  // retry next time instead of caching the failure
-      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || 600, h = canvas.clientHeight || 300;
     canvas.width = w * dpr; canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    // axes: frequency gridlines and time ticks, like the upstream demo
+    if (!img) {
+      specCache.delete(`${url}|${theme}`);  // retry next time instead of caching the failure
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     const W = canvas.width, H = canvas.height;
-    const maxF = (audioRate() || 48000) / 2;
+    const padL = 26 * dpr, padB = 13 * dpr;   // axis gutters, like the upstream demo
+    const plotW = W - padL, plotH = H - padB;
+    ctx.imageSmoothingEnabled = true;
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(img, padL, 0, plotW, plotH);
+
+    const ink = theme === 'dark' ? 'rgba(255,255,255,.55)' : 'rgba(29,27,23,.6)';
+    const grid = theme === 'dark' ? 'rgba(255,255,255,.10)' : 'rgba(29,27,23,.12)';
     ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+    // frequency labels live in the left gutter, never on the image
+    const maxF = (audioRate() || 48000) / 2;
+    ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const khz of [4, 8, 12, 16, 20]) {
       if (khz * 1000 >= maxF) continue;
-      const y = H * (1 - (khz * 1000) / maxF);
-      ctx.fillStyle = 'rgba(255,255,255,.08)';
-      ctx.fillRect(0, y, W, 1);
-      ctx.fillStyle = 'rgba(255,255,255,.5)';
-      ctx.fillText(`${khz}k`, 6 * dpr, y - 6 * dpr);
+      const y = plotH * (1 - (khz * 1000) / maxF);
+      ctx.fillStyle = grid;
+      ctx.fillRect(padL, y, plotW, 1);
+      ctx.fillStyle = ink;
+      ctx.fillText(`${khz}k`, padL - 5 * dpr, y);
     }
-    const dur = audio.duration || 0;
-    if (dur > 0) {
+    // time labels live in the bottom gutter
+    if (duration > 0) {
       const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
-      const st = steps.find((x) => dur / x <= 7) || 900;
-      ctx.textBaseline = 'bottom';
-      for (let t = 0; t <= dur + 1e-6; t += st) {
-        const x = W * (t / dur);
-        ctx.fillStyle = 'rgba(255,255,255,.08)';
-        ctx.fillRect(x, 0, 1, H);
+      const st = steps.find((x) => duration / x <= 7) || 900;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let t = 0; t <= duration + 1e-6; t += st) {
+        const x = padL + plotW * (t / duration);
+        ctx.fillStyle = grid;
+        ctx.fillRect(x, 0, 1, plotH);
         const label = fmtClock(t).replace(/\.\d$/, '');
-        ctx.fillStyle = 'rgba(255,255,255,.5)';
-        ctx.fillText(label, Math.max(4 * dpr, Math.min(x + 4 * dpr, W - ctx.measureText(label).width - 4 * dpr)), H - 4 * dpr);
+        ctx.fillStyle = ink;
+        const half = ctx.measureText(label).width / 2;
+        ctx.fillText(label, Math.max(padL + half, Math.min(x, W - half - 2 * dpr)), plotH + 3 * dpr);
       }
     }
   }
@@ -2238,6 +2258,8 @@
     if (next === 'dark') root.dataset.theme = 'dark'; else root.removeAttribute('data-theme');
     lsSet('reuse-theme', next);
     syncThemeBtn();
+    specCache.clear();
+    if (scopeMode === 'spec') renderScope();
     void window.getComputedStyle(document.body).opacity;
     requestAnimationFrame(() => css.remove());
   });
