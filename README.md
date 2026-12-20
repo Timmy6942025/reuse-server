@@ -113,20 +113,20 @@ runs are kept in the browser (last 8) in a drawer behind the logo button, so a
 reload - even mid-run - reattaches instead of losing the job.
 
 ```bash
-python web/dev_server.py          # UI preview, fake backend -> http://127.0.0.1:8765
-python web/dev_server.py --modal  # same UI, real GPU jobs through your account
+python web/dev_server.py          # local console, real GPU jobs through your account
+python web/dev_server.py --stub   # UI preview, fake backend (free, instant)
 modal serve modal_app.py          # the console served by Modal (while it runs)
 modal deploy modal_app.py         # same, persistent (enables memory snapshots)
 ```
 
-With `--modal`, the console offers **Sign in with Modal** - one browser
-authorization, no token copying - and runs jobs through `modal run` on this
-repo. Signing in there writes the normal Modal config, so your terminal is
-signed in too.
+The console offers **Sign in with Modal** - one browser authorization, no token
+copying - and runs jobs through `modal run` on this repo. Signing in there
+writes the normal Modal config, so your terminal is signed in too. `--stub`
+swaps the GPU for a fake backend while you work on the UI.
 
 > **A Modal web endpoint is public by default.** Anyone with the URL can submit
 > jobs on your account. The GPU class is capped at one container
-> (`max_containers=1`), but use `--modal` / `modal run` for private use, and
+> (`max_containers=1`), but use the local console / `modal run` for private use, and
 > stop any deployment you don't need: `modal app stop reuse-server`.
 
 ## HTTP API

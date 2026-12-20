@@ -78,8 +78,8 @@ it.
 From the repo root:
 
 ```bash
-python web/dev_server.py          # UI preview with a stub backend (free, instant)
-python web/dev_server.py --modal  # the same UI running real GPU jobs
+python web/dev_server.py          # the console running real GPU jobs
+python web/dev_server.py --stub   # UI preview with a fake backend (free, instant)
 python web/dev_server.py --port 9000 --passthrough out.flac   # other knobs
 ```
 

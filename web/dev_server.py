@@ -1,18 +1,18 @@
-"""Local UI preview: serves web/index.html and fakes or runs the job API.
+"""Local console server: serves web/index.html and runs the job API.
 
-    python web/dev_server.py                 # stub, no GPU, no account needed
+    python web/dev_server.py                 # real GPU jobs via your Modal account
+    python web/dev_server.py --stub          # fake backend for UI work (free)
     python web/dev_server.py --passthrough enhanced.flac
-    python web/dev_server.py --modal         # real GPU jobs via your Modal account
 
-The stub implements the same contract as modal_app.py's web endpoint
-(POST /enhance -> {job}, GET /jobs/{id}, GET /jobs/{id}/result) and walks a
-job through the real stage names so the telemetry log can be exercised
-without spending GPU credits.
+By default POST /enhance shells out to `modal run` on this repo: real
+enhancement through your own Modal account, no public web endpoint involved.
+The page can link an account (GET /modal/status, POST /modal/login/start,
+POST /modal/token); ffmpeg is used through the CLI.
 
-With --modal the page can link a Modal account (GET /modal/status,
-POST /modal/login/start, POST /modal/token) and POST /enhance shells out to
-`modal run` on this repo: real enhancement through your own account, no public
-web endpoint involved.
+With --stub the server implements the same contract
+(POST /enhance -> {job}, GET /jobs/{id}, GET /jobs/{id}/result) with a fake
+walker that echoes the input, so the telemetry log can be exercised without
+spending GPU credits.
 
 This is a single-user local tool: it binds to 127.0.0.1 only.
 """
@@ -424,12 +424,14 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--stub", action="store_true",
+                    help="fake backend for UI work: no GPU, echoes the input")
     ap.add_argument("--modal", action="store_true",
-                    help="run real GPU jobs through the linked Modal account instead of the stub")
+                    help="(default) run real GPU jobs through the linked Modal account")
     ap.add_argument("--passthrough", type=str, default=None,
                     help="file returned by /jobs/{id}/result instead of echoing the input")
     args = ap.parse_args()
-    MODAL_MODE = args.modal
+    MODAL_MODE = not args.stub  # the real backend is the default
     if args.passthrough:
         PASSTHROUGH = Path(args.passthrough)
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

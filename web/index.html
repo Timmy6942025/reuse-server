@@ -1323,7 +1323,7 @@
     <span>GPU <b id="sbGpu">L40S</b></span>
     <span>SR <b id="sbSr">48 kHz</b></span>
     <span>RTF <b id="sbRtf">0.15</b></span>
-    <span>Host <a href="https://modal.com">Modal</a></span>
+    <span>Host <a href="https://modal.com" id="hostName">Modal</a></span>
   </span>
 </footer>
 
@@ -1376,6 +1376,7 @@
   let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
   let queue = [];  // [{file, status: 'queued' | 'running' | 'done' | 'error'}]
   let active = 'in', started = 0, tick = null, busy = false;
+  let stubBackend = false, stubNoticeShown = false;
 
   const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   let storageWarned = false;
@@ -1398,6 +1399,13 @@
   }
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
+
+  function notice(msg) {
+    toastEl.innerHTML = `<b>Heads up.</b> ${esc(msg)}`;
+    toastEl.classList.add('show');
+    clearTimeout(toast.hide);
+    toast.hide = setTimeout(() => { toastEl.classList.remove('show'); toastEl.textContent = ''; }, 9000);
+  }
 
   function toast(msg) {
     toastEl.innerHTML = `<b>That didn't work.</b> ${esc(msg)}`;
@@ -1887,7 +1895,7 @@
     document.querySelectorAll('#gpuList .gpu-opt').forEach((el) => { el.disabled = on; });
     progress.classList.toggle('busy', on);
     apiState.classList.toggle('busy', on);
-    apiState.textContent = on ? 'working' : 'ready';
+    apiState.textContent = on ? 'working' : stubBackend ? 'stub' : 'ready';
     runBtn.disabled = on;
     play.disabled = on;
     if (on) {
@@ -2038,6 +2046,10 @@
       if (file !== f) return;
       await applyResult(job, state, blob, f.name);
       finishQueueItem('done');
+      if (state.gpu === 'stub' && !stubNoticeShown) {
+        stubNoticeShown = true;
+        notice('Stub backend: the enhanced file is your input, unchanged. Use --modal or modal serve for real enhancement.');
+      }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       finishQueueItem('error');
@@ -2267,7 +2279,15 @@
       const r = await fetch('/modal/status');
       if (!r.ok) return;
       const st = await r.json();
-      if (st.mode !== 'modal') return;   // stub server or deployed app: nothing to link
+      if (st.mode === 'stub') {
+        stubBackend = true;
+        apiState.textContent = 'stub';
+        const host = $('#hostName');
+        host.textContent = 'local stub';
+        host.title = 'web/dev_server.py echoes your audio - start it with --modal, or use modal serve, for real enhancement';
+        return;
+      }
+      if (st.mode !== 'modal') return;   // deployed app: nothing to link
       $('#modalLink').hidden = !!st.connected;
     } catch { /* deployed app has no such endpoint */ }
   }
