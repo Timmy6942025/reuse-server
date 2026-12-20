@@ -486,23 +486,33 @@
   }
   .estimate .est-main i { font-style: normal; color: var(--faint); }
   .estimate .est-sub { font-size: 9.5px; color: var(--muted); }
-  .progress { display: none; gap: 8px; }
-  .progress.show { display: grid; }
+  /* activity console: fixed height, so live logs never reflow the page */
+  .console {
+    display: grid; grid-template-rows: auto auto 1fr; gap: 6px;
+    height: 106px; min-height: 106px;
+    padding: 8px 10px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+  .console-head {
+    display: flex; align-items: baseline; gap: 8px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .02em; text-transform: uppercase;
+    font-variant-numeric: tabular-nums; color: var(--muted);
+  }
+  .console-head .micro { flex: 1; }
+  .console-stage { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .console-clock { color: var(--text); font-weight: 500; }
+  .console.busy .console-stage { color: var(--amber); }
   .meter {
     height: 6px; border-radius: 2px; overflow: hidden;
     background: var(--bg-2); border: 1px solid var(--line-soft);
   }
   .meter i {
-    display: block; height: 100%; width: 40%;
+    display: block; height: 100%; width: 0;
     background: var(--amber);
+    transition: width .35s var(--ease);
   }
-  .progress .row {
-    display: flex; justify-content: space-between; gap: 8px;
-    font-family: var(--mono); font-size: 10px; letter-spacing: .02em; text-transform: uppercase;
-    font-variant-numeric: tabular-nums;
-    color: var(--muted);
-  }
-  .progress .row b { color: var(--text); font-weight: 500; }
+  .console .telemetry { height: 100%; max-height: none; }
 
   /* ================= monitor ================= */
   .monitor-body {
@@ -542,6 +552,11 @@
   }
   .scope:not(.has) { cursor: pointer; }
   #wave { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #spec { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+  .scope.spec-mode #spec { display: block; }
+  .scope.spec-mode #wave { display: none; }
+  .seg.mini button { padding: 3px 9px; font-size: 9px; letter-spacing: .06em; }
+  .seg button.on { background: var(--raise); color: var(--text); }
   .scope .empty {
     position: absolute; inset: 0; z-index: 1;
     display: grid; place-content: center; justify-items: center;
@@ -616,6 +631,7 @@
     font-family: var(--mono); font-size: 10.5px; line-height: 1.8; letter-spacing: 0;
     font-variant-numeric: tabular-nums;
     color: var(--muted);
+    min-height: 57px; /* 3 receipt rows: layout stays put when a job lands */
   }
   .receipt b { color: var(--text); font-weight: 500; }
 
@@ -989,11 +1005,6 @@
         <span id="chainFmt">FLAC · fp32</span>
       </div>
       <div class="estimate" id="estimate">cost <b>~$0.01</b> · time <b>~1 min</b><br>billed per GPU second, only while running</div>
-      <div class="progress" id="progress" role="status">
-        <div class="meter"><i></i></div>
-        <div class="row"><span id="stage">uploading…</span><b id="elapsed">0:00</b></div>
-        <ol class="telemetry" id="telemetry" aria-live="polite"></ol>
-      </div>
     </div>
   </aside>
 
@@ -1012,12 +1023,16 @@
     <div class="monitor-body">
       <div class="scope-frame">
         <div class="scope-top">
-          <span class="scope-top-label"><i class="led" aria-hidden="true"></i>Waveform</span>
+          <span class="scope-top-label"><i class="led" aria-hidden="true"></i><span id="scopeLabel">Waveform</span></span>
           <span>Input / enhanced</span>
-          <span>dBFS</span>
+          <div class="seg mini" role="tablist" aria-label="Scope mode">
+            <button id="modeWave" role="tab" aria-selected="true">Wave</button>
+            <button id="modeSpec" role="tab" aria-selected="false">Spec</button>
+          </div>
         </div>
         <div class="scope" id="scope" role="tabpanel" aria-label="Waveform scope">
           <canvas id="wave" height="296"></canvas>
+          <canvas id="spec"></canvas>
           <div class="empty" id="scopeEmpty">
             <div class="empty-inner">
               <span class="empty-glyph" aria-hidden="true">
@@ -1035,6 +1050,16 @@
       </div>
 
       <div class="stats" id="stats" aria-live="polite"></div>
+
+      <div class="console" id="progress" role="status">
+        <div class="console-head">
+          <span class="micro">Activity</span>
+          <span class="console-stage" id="stage">idle</span>
+          <b class="console-clock" id="elapsed">0:00</b>
+        </div>
+        <div class="meter" aria-hidden="true"><i></i></div>
+        <ol class="telemetry" id="telemetry" aria-live="polite"></ol>
+      </div>
 
       <div class="receipt-wrap">
         <div class="receipt-head">
@@ -1219,7 +1244,7 @@
     tabIn.setAttribute('aria-selected', active === 'in');
     tabOut.setAttribute('aria-selected', active === 'out');
     scope.classList.toggle('has', !!src);
-    drawWave(wave, src && src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);
+    renderScope();
     if (src && audio.src !== src.url) {
       const t = audio.currentTime || 0;
       audio.src = src.url;
@@ -1301,6 +1326,7 @@
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
+    specCache.clear();
     cropStartIn.value = ''; cropEndIn.value = '';
     audio.pause(); audio.removeAttribute('src'); audio.load();
     tabOut.disabled = true;
@@ -1399,14 +1425,16 @@
   /* ---------- run ---------- */
   function setBusy(on) {
     busy = on;
-    progress.classList.toggle('show', on);
+    progress.classList.toggle('busy', on);
     apiState.classList.toggle('busy', on);
     apiState.textContent = on ? 'working' : 'ready';
     runBtn.disabled = on;
     play.disabled = on;
     if (on) {
       started = Date.now();
+      stageEl.textContent = 'queued';
       elapsedEl.textContent = '0:00';
+      $('#progress .meter i').style.width = '0%';
       telemetry.innerHTML = '';
       tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
     } else clearInterval(tick);
@@ -1438,9 +1466,15 @@
       const proc = job.processed ?? (job.duration ? (job.windows_done / job.windows_total) * job.duration : 0);
       const rtf = proc > 0 ? (job.elapsed / proc).toFixed(2) : '–';
       logLine(`window <b>${job.windows_done}/${job.windows_total}</b> · ${proc.toFixed(1)} s audio · gpu <b>${job.elapsed.toFixed(1)} s</b> · rtf <b>${rtf}</b>`);
+      const pct = job.duration ? (proc / job.duration) * 100
+        : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
+      $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
     }
     else if (job.stage === 'encoding') logLine('encoding result');
-    else if (job.stage === 'done') logLine(`done · <b>${job.elapsed.toFixed(1)} s</b> gpu · ${fmtBytes(job.size || 0)}`);
+    else if (job.stage === 'done') {
+      logLine(`done · <b>${job.elapsed.toFixed(1)} s</b> gpu · ${fmtBytes(job.size || 0)}`);
+      $('#progress .meter i').style.width = '100%';
+    }
     else if (job.stage === 'error') logLine(`<b>error</b> · ${esc(job.message || 'unknown')}`);
     stageEl.textContent = job.stage;
   }
@@ -1482,7 +1516,7 @@
       const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
       const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
       const rows = [
-        ['job', job], ['gpu', state.gpu || 'L40S'], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
+        ['job', job], ['gpu', state.gpu === 'stub' ? 'stub · input echoed' : (state.gpu || 'L40S')], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
         ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
         ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
         ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
@@ -1496,7 +1530,6 @@
       active = 'out';
       renderMonitor();
       syncClock();
-      renderSpecs();
     } catch (err) {
       apiState.classList.add('err');
       setTimeout(() => apiState.classList.remove('err'), 4000);
@@ -1524,48 +1557,110 @@
   });
 
   /* ---------- spectrogram (fft.js) ---------- */
-  function drawSpec(canvas, samples, fftCtor) {
-    if (!canvas || !samples || !fftCtor) return;
-    const n = 512, hop = Math.floor(samples.length / 240) || 1;
-    const fft = new fftCtor(n);
-    const win = new Float32Array(n);
-    for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / n);
-    const frames = Math.max(1, Math.floor((samples.length - n) / hop));
-    const bins = n / 4;                       // show up to ~Nyquist/2 detail
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 400, h = canvas.clientHeight || 92;
-    canvas.width = frames * dpr; canvas.height = bins * dpr;
-    canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
-    const ctx = canvas.getContext('2d');
-    const img = ctx.createImageData(frames, bins);
-    const input = fft.toComplexArray ? new Array(n * 2) : new Float32Array(n * 2);
-    for (let t = 0; t < frames; t++) {
-      for (let i = 0; i < n; i++) input[i] = samples[t * hop + i] * win[i];
-      const out = fft.createComplexArray();
-      fft.realTransform(out, input);
-      for (let bin = 0; bin < bins; bin++) {
-        const re = out[2 * bin], im = out[2 * bin + 1];
-        const mag = Math.sqrt(re * re + im * im);
-        const db = Math.max(0, Math.min(1, (20 * Math.log10(mag + 1e-9) + 60) / 60));
-        const o = ((bins - 1 - bin) * frames + t) * 4;
-        img.data[o] = 30 + db * 202;
-        img.data[o + 1] = 24 + db * 139;
-        img.data[o + 2] = 16 + db * 45;
-        img.data[o + 3] = 255;
+  /* ---------- spectrogram (scope mode) ---------- */
+  const specCache = new Map();
+  const SPEC_STOPS = [
+    [0.00, [11, 11, 12]], [0.22, [42, 22, 44]], [0.45, [97, 39, 58]],
+    [0.65, [160, 69, 44]], [0.82, [214, 122, 45]], [0.94, [242, 169, 62]], [1.00, [255, 236, 190]],
+  ];
+  function specColor(v) {
+    for (let i = 1; i < SPEC_STOPS.length; i++) {
+      if (v <= SPEC_STOPS[i][0]) {
+        const [v0, c0] = SPEC_STOPS[i - 1], [v1, c1] = SPEC_STOPS[i];
+        const k = (v - v0) / (v1 - v0);
+        return [0, 1, 2].map((j) => Math.round(c0[j] + k * (c1[j] - c0[j])));
       }
     }
-    ctx.putImageData(img, 0, 0);
+    return SPEC_STOPS[SPEC_STOPS.length - 1][1];
   }
+  function specImage(url, fftCtor) {
+    if (specCache.has(url)) return specCache.get(url);
+    const p = (async () => {
+      const samples = await decodeSamples(url);
+      if (!samples || !fftCtor) return null;
+      const n = 1024;
+      const hop = Math.max(512, Math.ceil(samples.length / 1600)); // cap the columns
+      const fft = new fftCtor(n);
+      const win = new Float32Array(n);
+      for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / n);
+      const frames = Math.max(1, Math.floor((samples.length - n) / hop) + 1);
+      const bins = n / 2;
+      const db = new Float32Array(frames * bins);
+      const input = new Float32Array(n);
+      let maxDb = -120;
+      for (let t = 0; t < frames; t++) {
+        const off = t * hop;
+        for (let i = 0; i < n; i++) input[i] = (samples[off + i] || 0) * win[i];
+        const out = fft.createComplexArray();
+        fft.realTransform(out, input);
+        for (let b = 0; b < bins; b++) {
+          const re = out[2 * b], im = out[2 * b + 1];
+          const v = 20 * Math.log10(Math.sqrt(re * re + im * im) + 1e-9);
+          db[t * bins + b] = v;
+          if (v > maxDb) maxDb = v;
+        }
+      }
+      const range = 72, lo = maxDb - range;
+      const c = document.createElement('canvas');
+      c.width = frames; c.height = bins;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(frames, bins);
+      for (let t = 0; t < frames; t++) {
+        for (let b = 0; b < bins; b++) {
+          const v = Math.max(0, Math.min(1, (db[t * bins + b] - lo) / range));
+          const col = specColor(v);
+          const o = ((bins - 1 - b) * frames + t) * 4;
+          img.data[o] = col[0]; img.data[o + 1] = col[1]; img.data[o + 2] = col[2]; img.data[o + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return c;
+    })();
+    specCache.set(url, p);
+    return p;
+  }
+  async function renderScope() {
+    const src = sourceInfo();
+    const url = src && src.url;
+    scope.classList.toggle('spec-mode', scopeMode === 'spec' && !!url);
+    if (!url) return;
+    if (scopeMode === 'wave') {
+      drawWave(wave, src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);
+      return;
+    }
+    const img = await specImage(url, window.FFT);
+    if (!img || scopeMode !== 'spec') return;
+    const canvas = $('#spec');
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 600, h = canvas.clientHeight || 300;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    // frequency ticks
+    const maxF = (audioRate() || 48000) / 2;
+    ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+    ctx.fillStyle = 'rgba(255,255,255,.4)';
+    for (const khz of [4, 8, 12, 16, 20]) {
+      if (khz * 1000 >= maxF) continue;
+      const y = canvas.height * (1 - (khz * 1000) / maxF);
+      ctx.fillText(`${khz}k`, 6 * dpr, y - 3 * dpr);
+    }
+  }
+  let scopeMode = 'wave';
+  function setScopeMode(m) {
+    scopeMode = m;
+    $('#modeWave').classList.toggle('on', m === 'wave');
+    $('#modeSpec').classList.toggle('on', m === 'spec');
+    $('#modeWave').setAttribute('aria-selected', String(m === 'wave'));
+    $('#modeSpec').setAttribute('aria-selected', String(m === 'spec'));
+    $('#scopeLabel').textContent = m === 'wave' ? 'Waveform' : 'Spectrogram';
+    renderMonitor();
+  }
+  $('#modeWave').addEventListener('click', () => setScopeMode('wave'));
+  $('#modeSpec').addEventListener('click', () => setScopeMode('spec'));
 
-  async function renderSpecs() {
-    const FFT = window.FFT;
-    if (!FFT) return;
-    const wrap = $('#specWrap');
-    wrap.hidden = false;
-    const [bi, bo] = await Promise.all([decodeSamples(inURL), decodeSamples(outURL)]);
-    drawSpec($('#specIn'), bi, FFT);
-    drawSpec($('#specOut'), bo, FFT);
-  }
   async function decodeSamples(url) {
     if (!url) return null;
     try {
@@ -1608,7 +1703,7 @@
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
-  window.addEventListener('resize', () => { drawWave(wave, sourceInfo()?.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true); });
+  window.addEventListener('resize', () => renderMonitor());
 })();
 </script>
 </body>
