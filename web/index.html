@@ -1770,7 +1770,8 @@
 
   function updateRackFade() {
     const rb = document.querySelector('.rack-body');
-    rb.classList.toggle('can-scroll', rb.scrollHeight > rb.clientHeight + 1);
+    // fade only while there is something more below the fold
+    rb.classList.toggle('can-scroll', rb.scrollHeight - rb.scrollTop - rb.clientHeight > 2);
   }
 
   function estimateFor(gpu, secs) {
@@ -2524,6 +2525,8 @@
   window.addEventListener('beforeunload', (e) => {
     if (queue.some((q) => q.status === 'queued')) { e.preventDefault(); e.returnValue = ''; }
   });
+
+  document.querySelector('.rack-body').addEventListener('scroll', updateRackFade, { passive: true });
 
   /* ---------- init ---------- */
   drawWave(wave, null, WAVE_IN, true);
