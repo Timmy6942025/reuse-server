@@ -1764,14 +1764,32 @@
     ctx.imageSmoothingEnabled = true;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    // frequency ticks
+    // axes: frequency gridlines and time ticks, like the upstream demo
+    const W = canvas.width, H = canvas.height;
     const maxF = (audioRate() || 48000) / 2;
     ctx.font = `${9 * dpr}px ui-monospace, monospace`;
-    ctx.fillStyle = 'rgba(255,255,255,.4)';
+    ctx.textBaseline = 'middle';
     for (const khz of [4, 8, 12, 16, 20]) {
       if (khz * 1000 >= maxF) continue;
-      const y = canvas.height * (1 - (khz * 1000) / maxF);
-      ctx.fillText(`${khz}k`, 6 * dpr, y - 3 * dpr);
+      const y = H * (1 - (khz * 1000) / maxF);
+      ctx.fillStyle = 'rgba(255,255,255,.08)';
+      ctx.fillRect(0, y, W, 1);
+      ctx.fillStyle = 'rgba(255,255,255,.5)';
+      ctx.fillText(`${khz}k`, 6 * dpr, y - 6 * dpr);
+    }
+    const dur = audio.duration || 0;
+    if (dur > 0) {
+      const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+      const st = steps.find((x) => dur / x <= 7) || 900;
+      ctx.textBaseline = 'bottom';
+      for (let t = 0; t <= dur + 1e-6; t += st) {
+        const x = W * (t / dur);
+        ctx.fillStyle = 'rgba(255,255,255,.08)';
+        ctx.fillRect(x, 0, 1, H);
+        const label = fmtClock(t).replace(/\.\d$/, '');
+        ctx.fillStyle = 'rgba(255,255,255,.5)';
+        ctx.fillText(label, Math.max(4 * dpr, Math.min(x + 4 * dpr, W - ctx.measureText(label).width - 4 * dpr)), H - 4 * dpr);
+      }
     }
   }
   let scopeMode = 'wave';
