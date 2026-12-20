@@ -16,5 +16,8 @@ dependencies = [
     "huggingface_hub>=0.24",
 ]
 
+[project.scripts]
+reuse = "cli:main"
+
 [tool.setuptools]
-py-modules = ["server_cuda"]
+py-modules = ["cli", "modal_app", "pipeline", "server_cuda"]

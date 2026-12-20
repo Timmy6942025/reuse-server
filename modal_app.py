@@ -23,6 +23,8 @@ from pathlib import Path
 
 import modal
 
+ROOT = Path(__file__).resolve().parent
+
 from pipeline import process_audio
 
 app = modal.App("reuse-server")
@@ -37,7 +39,7 @@ results = modal.Volume.from_name("reuse-results", create_if_missing=True)
 def _ensure_weights() -> None:
     """Weights are gitignored; fetch them from HF so a fresh clone works with
     any Modal account. No-op inside the container (the image ships them)."""
-    wd = Path("weights")  # container cwd is /root, where the image ships them
+    wd = ROOT / "weights"  # in the container that is /root/weights
     if (wd / "model.safetensors").exists() and (wd / "config.json").exists():
         return
     from huggingface_hub import hf_hub_download
@@ -65,13 +67,13 @@ image = (
     .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
     # weights copied into the image layer (rarely change), before the per-run files
-    .add_local_file("weights/model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
-    .add_local_file("weights/config.json", remote_path="/root/weights/config.json", copy=True)
+    .add_local_file(ROOT / "weights/model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
+    .add_local_file(ROOT / "weights/config.json", remote_path="/root/weights/config.json", copy=True)
     .add_local_python_source("reusemac")
-    .add_local_file("pipeline.py", remote_path="/root/pipeline.py")
-    .add_local_file("server_cuda.py", remote_path="/root/server_cuda.py")
-    .add_local_file("experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
-    .add_local_file("web/index.html", remote_path="/root/web/index.html")
+    .add_local_file(ROOT / "pipeline.py", remote_path="/root/pipeline.py")
+    .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
+    .add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
+    .add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
 )
 
 
@@ -109,6 +111,44 @@ class Enhance:
         """Blocking variant for the CLI entrypoint."""
         return process_audio(self._enh(amp), audio, suffix, sr, window, hop,
                              silence_skip, mono=mono, start=start, end=end)
+
+    @modal.method()
+    def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+                   start: float = 0.0, end: float = 0.0):
+        """Yield JSON progress events, then the enhanced FLAC bytes as a final item."""
+        import json
+        import queue
+        import threading
+
+        q: queue.Queue = queue.Queue()
+        box: dict = {}
+
+        def report(stage: str, **info):
+            q.put(json.dumps({"stage": stage, **info}))
+
+        def work():
+            try:
+                box["data"] = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                                            silence_skip, report, "flac", mono=mono,
+                                            start=start, end=end)
+            except Exception as e:
+                box["error"] = f"{type(e).__name__}: {e}"
+            finally:
+                q.put(None)
+
+        th = threading.Thread(target=work)
+        th.start()
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield item
+        th.join()
+        if "error" in box:
+            yield json.dumps({"stage": "error", "message": box["error"][:300]})
+            return
+        yield box["data"]
 
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,

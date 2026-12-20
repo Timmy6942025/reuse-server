@@ -95,7 +95,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
         if report:
             report("enhancing", windows_total=len(windows), windows_done=0,
                    window=window, hop=hop, duration=round(n_region / sr, 1),
-                   channels=nch, sample_rate=sr)
+                   channels=nch, sample_rate=sr, progress=0.0)
         step = max(1, total_work // 20)  # ~20 telemetry updates per job
 
         raw_out = os.path.join(d, "out.raw")
@@ -115,6 +115,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                                windows_done=int(round(frac * len(windows))),
                                channel=c + 1, window=window, hop=hop, duration=round(n_region / sr, 1),
                                channels=nch, sample_rate=sr,
+                               progress=round((c + frac) / nch, 4),
                                processed=round((c + frac) * n_region / sr, 1))
 
                 run_ola_engine(col_in, col_out, sr, windows, enh, progress=progress)
@@ -130,7 +131,8 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 if report and (done % step == 0 or done == len(windows)):
                     report("enhancing", windows_total=len(windows), windows_done=done,
                            window=window, hop=hop, duration=round(n_region / sr, 1),
-                           channels=1, sample_rate=sr, processed=round(frac * n_region / sr, 1))
+                           channels=1, sample_rate=sr, progress=round(frac, 4),
+                           processed=round(frac * n_region / sr, 1))
 
             run_ola_engine(inp, out, sr, windows, enh, progress=progress)
             out.flush()

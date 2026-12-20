@@ -1,0 +1,174 @@
+"""reuse - the command line client for RE-USE on Modal.
+
+    reuse enhance in.wav out.wav
+    reuse enhance in.wav out.wav --preset fast
+    reuse enhance in.wav out.wav --start 12 --end 42
+    reuse analyze in.wav
+
+Needs a Modal account signed in on this machine (`modal setup`, or the web
+console's "Sign in with Modal" when running `web/dev_server.py --modal`).
+Jobs run on the GPU through your account and stop when the command exits.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PRESETS = {
+    # quality: the Mac `quality` preset's shape - adaptive rate, 24 s / 12 s windows
+    "quality": dict(sr=0, window=24.0, hop=12.0),
+    # fast: about 3x cheaper - 32 kHz keeps the audible bandwidth-extension band
+    "fast": dict(sr=32000, window=12.0, hop=6.0),
+}
+
+
+def _bar(frac: float, width: int = 24) -> str:
+    frac = max(0.0, min(1.0, frac))
+    n = int(frac * width)
+    return "\u2588" * n + "\u2591" * (width - n)
+
+
+def _fmt_s(x: float) -> str:
+    return f"{x:.0f} s" if x < 120 else f"{x / 60:.1f} min"
+
+
+def cmd_analyze(args) -> int:
+    from reusemac.audio import analyze, probe, recommend_sr
+
+    info = probe(args.input)
+    a = analyze(args.input)
+    sr, why = recommend_sr(a)
+    print(f"file:        {args.input}")
+    print(f"duration:    {info.duration_s:.1f} s")
+    print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch")
+    print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (99.5 % energy)")
+    print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
+    print(f"suggested:   {sr} Hz ({why})")
+    return 0
+
+
+def cmd_enhance(args) -> int:
+    src = Path(args.input)
+    if not src.is_file():
+        print(f"error: {src} not found", file=sys.stderr)
+        return 2
+    cfg = {"sr": 48000, "window": 0.0, "hop": 0.0}
+    if args.preset:
+        cfg.update(PRESETS[args.preset])
+    if args.sr is not None:
+        cfg["sr"] = args.sr
+    if args.window is not None:
+        cfg["window"] = args.window
+    if args.hop is not None:
+        cfg["hop"] = args.hop
+
+    from modal_app import Enhance, app
+
+    t0 = time.time()
+    result, err = None, None
+    try:
+        with app.run():
+            stream = Enhance.with_options(gpu=args.gpu)().run_stream.remote_gen(
+                audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
+                sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                silence_skip=not args.no_silence_skip, mono=args.mono,
+                amp=args.amp, start=args.start, end=args.end)
+            for item in stream:
+                if isinstance(item, bytes):
+                    result = item
+                    continue
+                ev = json.loads(item)
+                stage = ev.get("stage")
+                if stage == "enhancing":
+                    done, dur = ev.get("processed") or 0.0, ev.get("duration") or 0.0
+                    frac = ev.get("progress")
+                    if frac is None:
+                        frac = done / dur if dur else 0.0
+                    frac = max(0.0, min(1.0, frac))
+                    el = time.time() - t0
+                    eta = f"eta {_fmt_s(el / frac - el)}" if frac > 0.03 else ""
+                    rate = f"{ev.get('sample_rate', 0) / 1000:g} kHz"
+                    sys.stderr.write(
+                        f"\r  {_bar(frac)} {frac * 100:5.1f}%  {done:6.1f}/{dur:.1f} s  "
+                        f"{rate}  {_fmt_s(el)} {eta}   ")
+                    sys.stderr.flush()
+                elif stage == "error":
+                    err = ev.get("message")
+                elif stage == "decoding":
+                    ch = ev.get("channels")
+                    sys.stderr.write(f"\r  decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}\u2026"
+                                     f"{' ' * 30}")
+                    sys.stderr.flush()
+                elif stage == "encoding":
+                    sys.stderr.write("\r  encoding\u2026" + " " * 40)
+                    sys.stderr.flush()
+    except KeyboardInterrupt:
+        print("\ncancelled", file=sys.stderr)
+        return 130
+    except Exception as e:
+        msg = str(e)
+        print(file=sys.stderr)
+        if "token" in msg.lower() or "auth" in msg.lower() or "workspace" in msg.lower():
+            print("error: not signed in to Modal - run `modal setup` "
+                  "(or use the web console's Sign in with Modal)", file=sys.stderr)
+        else:
+            print(f"error: {type(e).__name__}: {msg[:300]}", file=sys.stderr)
+        return 1
+
+    print(file=sys.stderr)
+    if err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    if result is None:
+        print("error: the job returned no audio", file=sys.stderr)
+        return 1
+
+    dst = Path(args.output)
+    with tempfile.TemporaryDirectory(prefix="reuse_") as d:
+        tmp = Path(d) / "enhanced.flac"
+        tmp.write_bytes(result)
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
+            return 1
+    print(f"done in {_fmt_s(time.time() - t0)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="reuse", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    e = sub.add_parser("enhance", help="enhance an audio file on Modal GPUs")
+    e.add_argument("input")
+    e.add_argument("output")
+    e.add_argument("--preset", choices=list(PRESETS),
+                   help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
+    e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content; default 48000)")
+    e.add_argument("--window", type=float, help="window in seconds (default: auto, max 30)")
+    e.add_argument("--hop", type=float, help="hop in seconds (default: window / 2 = 50 %% overlap)")
+    e.add_argument("--amp", choices=["bf16", "none"], default="bf16", help="compute precision (default bf16)")
+    e.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
+    e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
+    e.add_argument("--no-silence-skip", action="store_true")
+    e.add_argument("--start", type=float, default=0.0, help="crop start in seconds")
+    e.add_argument("--end", type=float, default=0.0, help="crop end in seconds (0 = to the end)")
+    e.set_defaults(func=cmd_enhance)
+
+    a = sub.add_parser("analyze", help="inspect a file and suggest settings (local, no GPU)")
+    a.add_argument("input")
+    a.set_defaults(func=cmd_analyze)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

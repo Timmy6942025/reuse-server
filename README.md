@@ -9,20 +9,25 @@ peak memory bounded.
 
 ```bash
 pip install modal && modal setup            # your own Modal key
-pip install -e .                           # pulls reusemac from GitHub
+pip install -e .                           # installs the `reuse` command (pulls reusemac)
 
-modal run modal_app.py --input in.wav --output out.wav
-modal run modal_app.py --input in.wav --output out.wav --gpu A100-40GB --window 24 --hop 12
-modal run modal_app.py --input in.wav --output out.wav --amp bf16 --sr 0   # fastest useful run
-modal run modal_app.py --input in.wav --output out.wav --start 12 --end 42  # enhance only 12-42 s
+reuse enhance in.wav out.wav                # 48 kHz, stereo, bf16, 50 % overlap
+reuse enhance in.wav out.wav --preset quality   # adaptive rate + 24/12 s windows (the Mac preset's shape)
+reuse enhance in.wav out.wav --preset fast      # 32 kHz + 12/6 s windows, ~3x cheaper
+reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
+reuse analyze in.wav                       # inspect a file and suggest settings (local, free)
 ```
 
-Defaults match the Mac CLI's `quality` preset: stereo input is processed per
-channel (and stays stereo), bf16 compute, 50 %-overlapping Hann windows, and
-the output keeps the source sample rate. `--amp none` runs exact fp32 (~10 %
-slower), `--mono` forces a mono downmix, `--sr 0` picks the rate
-from the content (32 kHz for band-limited input, like the Mac preset), and
-`--start/--end` (or the Crop fields in the web UI) enhance only that range.
+`reuse enhance --help` lists every knob (`--sr/--window/--hop/--amp/--gpu/--mono/--start/--end`).
+Progress streams from the GPU job as it runs; the app stops when the command exits.
+The equivalent without installing anything is `modal run modal_app.py --input in.wav --output out.wav`.
+
+Defaults: stereo input is processed per channel (and stays stereo), bf16
+compute, 50 %-overlapping Hann windows, 48 kHz, and the output keeps the source
+sample rate. `--amp none` runs exact fp32 (~10 % slower), `--mono` forces a
+mono downmix, `--sr 0` picks the rate from the content (32 kHz for band-limited
+input), and `--start/--end` (or the Crop fields in the web UI) enhance only
+that range.
 
 The compressed source audio is shipped to the container (ffmpeg decodes it
 there); the result comes back as FLAC and is transcoded locally to the
