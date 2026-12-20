@@ -29,6 +29,9 @@
     --amber: #b26b00;
     --amber-hi: #f2a93e;
     --amber-deep: #7a4a00;
+    --on-amber: #231703;
+    --amber-border: #d9902c;
+    --amber-hover: #f6b452;
     --red: #a8342a;
 
     --sans: "Instrument Sans", system-ui, -apple-system, sans-serif;
@@ -61,6 +64,9 @@
     --amber: #d2a45c;
     --amber-hi: #e8a33d;
     --amber-deep: #a97b2c;
+    --on-amber: #1d1302;
+    --amber-border: #b3801f;
+    --amber-hover: #f2b25c;
     --red: #d96c5f;
   }
   [data-theme="dark"] ::selection { background: #3a2f1d; color: var(--text); }
@@ -278,13 +284,6 @@
     color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     max-width: 44%;
   }
-  .head-chip { display: none; }
-  .unused-head-chip {
-    font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
-    color: var(--muted); background: var(--bg);
-    border: 1px solid var(--line); border-radius: 3px; padding: 3px 8px;
-    white-space: nowrap;
-  }
 
   /* ================= session rack ================= */
   .rack-body {
@@ -298,6 +297,11 @@
   .rack-body::-webkit-scrollbar { width: 10px; }
   .rack-body::-webkit-scrollbar-thumb { background: var(--line); border: 3px solid var(--panel); border-radius: 6px; }
   .rack-body::-webkit-scrollbar-track { background: transparent; }
+  /* fade the bottom edge only while there is more to scroll */
+  .rack-body.can-scroll {
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
+  }
 
   /* drop zone */
   .drop {
@@ -329,12 +333,6 @@
   .drop-sub { font-size: 11px; color: var(--muted); }
   .drop-formats { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; margin-top: 8px; }
   .formats { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--muted); }
-  .chip { display: none; }
-  .unused-chip {
-    font-family: var(--mono); font-size: 9px; letter-spacing: .04em;
-    color: var(--muted); border: 1px solid var(--line); border-radius: 3px;
-    padding: 1px 6px; background: var(--panel);
-  }
 
   .drop-more { display: flex; justify-content: center; margin-top: -8px; }
   .linkish {
@@ -419,7 +417,6 @@
     font-size: 12.5px; font-weight: 500; color: var(--text);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .fileslot .queue { font-family: var(--mono); font-size: 9.5px; color: var(--amber); letter-spacing: .02em; }
   .fileslot .specs {
     font-family: var(--mono); font-size: 10px; letter-spacing: .01em;
     font-variant-numeric: tabular-nums;
@@ -502,11 +499,6 @@
   @media (max-width: 460px) { .receipt-grid { grid-template-columns: 52px minmax(0, 1fr); } }
   .receipt-grid span { color: var(--faint); }
   .receipt-grid b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .spec-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 640px) { .spec-wrap { grid-template-columns: 1fr; } }
-  .spec-cell { display: grid; gap: 5px; min-width: 0; }
-  .spec-cap { font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
-  .spec-cell canvas { width: 100%; height: 92px; display: block; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
   .gpu-list { display: grid; gap: 1px; padding: 2px 0 1px; }
   .gpu-opt {
     all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 10px;
@@ -595,12 +587,12 @@
     border-radius: var(--radius-sm);
     font-weight: 600; font-size: 13px;
     letter-spacing: .04em; text-transform: uppercase;
-    color: #231703;
+    color: var(--on-amber);
     background: var(--amber-hi);
-    border: 1px solid #d9902c;
+    border: 1px solid var(--amber-border);
     transition: background-color .15s var(--ease), opacity .15s var(--ease), transform .12s var(--ease);
   }
-  .btn:hover { background: #f6b452; }
+  .btn:hover { background: var(--amber-hover); }
   .btn:active { transform: translateY(1px); }
   .btn:focus-visible { outline: 2px solid var(--amber-deep); outline-offset: 3px; }
   .btn:disabled { cursor: default; opacity: .45; }
@@ -947,6 +939,9 @@
     .seg button { flex: 1; justify-content: center; }
     .panel-head h2 { font-size: 21px; }
     .head-sub { display: none; }
+  }
+  @media (max-width: 420px) {
+    .topbar-right .top-link:last-of-type { display: none; }  /* MODEL link: avoids a lone wrap */
   }
   @media (max-width: 480px) {
     .topbar { padding: 10px 12px; }
@@ -1307,7 +1302,7 @@
   <span class="right">
     <span>GPU <b id="sbGpu">L40S</b></span>
     <span>SR <b id="sbSr">48 kHz</b></span>
-    <span>RTF <b>0.13</b></span>
+    <span>RTF <b id="sbRtf">0.15</b></span>
     <span>Host <a href="https://modal.com">Modal</a></span>
   </span>
 </footer>
@@ -1347,15 +1342,22 @@
   // updateEstimate scales it by rate / channels / precision / overlap.
   // STARTUP_S is the measured cold-start overhead (container + model load +
   // kernel JIT: 30 s clips took 32 s fp32 / 22 s bf16 on L40S).
-  const GPU_RTF = { L40S: 0.151, H100: 0.13 };
-  const STARTUP_S = 15;
-  const GPU_PRICE = { L40S: 1.99, H100: 4.29 };
+  const GPU_RTF = { L40S: 0.151, H100: 0.13 };   // measured, mono bf16 25 % overlap
+  const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
+  const STARTUP_S = 15;                          // measured cold start on a CLI run
+  const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0, 0: 1.0 };
+  const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
+  const FP32_SCALE = 1.12;                       // measured fp32 vs bf16
+  const AUTO_COVERAGE = 1.5;                     // auto window/hop = 50 % overlap
+  const BASE_COVERAGE = 30 / 22.5;               // the RTF baseline was 30 s / 25 % overlap
+  const costOf = (gpu, seconds) => (seconds / 3600) * (GPU_PRICE[gpu] || GPU_PRICE.L40S);
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
 
   let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
   let queue = [];  // [{file, status: 'queued' | 'running' | 'done' | 'error'}]
   let active = 'in', started = 0, tick = null, busy = false;
 
+  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
 
@@ -1471,11 +1473,16 @@
     renderScope();
     if (src && audio.src !== src.url) {
       const t = audio.currentTime || 0;
-      audio.src = src.url;
-      audio.addEventListener('loadedmetadata', () => {
+      const wanted = src.url;
+      audio.src = wanted;
+      audio.removeEventListener('loadedmetadata', onAudioMeta);
+      audio.addEventListener('loadedmetadata', onAudioMeta);
+      function onAudioMeta() {
+        audio.removeEventListener('loadedmetadata', onAudioMeta);
+        if (audio.src !== wanted) return;  // another source won meanwhile
         if (t > 0) audio.currentTime = Math.min(t, audio.duration - 0.1);
         renderMonitor();  // duration is known now; no src change, so no loop
-      }, { once: true });
+      }
     }
     const parts = [];
     if (src) {
@@ -1545,7 +1552,7 @@
     inURL = URL.createObjectURL(f);
     updateEstimate();
     const info = await decode(inURL);
-    if (seq !== pickSeq) return;  // a newer pick won
+    if (seq !== pickSeq) return false;  // a newer pick won
     if (info) {
       inPeaks = info; inInfo = { rate: info.rate, ch: info.ch, duration: info.duration, edge: info.edge };
       fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch`;
@@ -1557,12 +1564,14 @@
     active = 'in';
     renderMonitor();
     updateEstimate();
+    return true;
   }
 
   function releaseOutURL() {
     if (!outURL) return;
     // detach the player first: loading a revoked blob logs a network error
     if (audio.src === outURL) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+    specCache.delete(outURL);
     URL.revokeObjectURL(outURL);
     outURL = null;
   }
@@ -1589,7 +1598,8 @@
       ? `${queue.filter((q) => q.status === 'done').length}/${queue.length}` : '';
     $('#queueList').innerHTML = queue.map((q, i) => {
       const cls = q.status === 'running' ? 'running' : q.status === 'error' ? 'error' : q.status === 'done' ? 'done' : '';
-      const bar = q.status === 'running' ? '<span class="q-bar"><i></i></span>' : '';
+      const bar = q.status === 'running'
+        ? `<span class="q-bar"><i style="width:${q.progress || 0}%"></i></span>` : '';
       const x = q.status === 'running' ? '' :
         `<button class="q-x" type="button" data-q="${i}" aria-label="Remove from queue">\u00d7</button>`;
       return `<li class="q-item ${cls}"><i class="q-dot"></i><span class="q-name" title="${esc(q.file.name)}">${esc(q.file.name)}</span>${bar}${x}</li>`;
@@ -1620,7 +1630,8 @@
     if (!item) return;
     item.status = 'running';
     renderQueue();
-    await pick(item.file);
+    const ok = await pick(item.file);
+    if (!ok) { item.status = 'error'; renderQueue(); startNext(); return; }
     runBtn.click();
   }
 
@@ -1682,7 +1693,10 @@
     if (ev === 'dragleave' && e.relatedTarget) return;
     drop.classList.remove('drag');
   }));
-  document.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+  document.addEventListener('drop', (e) => {
+    const files = [...e.dataTransfer.files];
+    if (files.length) enqueue(files, files.length > 1);
+  });
   // the idle scope is an affordance too: click it to browse
   scope.addEventListener('click', () => { if (!file) fileInput.click(); });
 
@@ -1696,28 +1710,37 @@
     return { dur, cs, ce, end, ok };
   }
 
+  function updateRackFade() {
+    const rb = document.querySelector('.rack-body');
+    rb.classList.toggle('can-scroll', rb.scrollHeight > rb.clientHeight + 1);
+  }
+
+  function estimateFor(gpu, secs) {
+    // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
+    const rateScale = RATE_SCALE[Number(srSel.value)] || 1;
+    const ch = Number(inInfo.ch) || 1;
+    const chScale = (ch > 1 && chanSel.value !== 'mono') ? 2 : 1;  // no batch gain: stereo = twice the work
+    const ampScale = ampSel.value === 'bf16' ? 1 : FP32_SCALE;
+    const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
+    const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : AUTO_COVERAGE;
+    return Math.max(3, STARTUP_S + secs * GPU_RTF[gpu] * rateScale * chScale * ampScale * coverage / BASE_COVERAGE);
+  }
+
   function updateEstimate() {
     const rate = Number(srSel.value);
-    // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
-    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0, 0: 1.0 }[rate] || 1;
     const gpu = gpuSel.value;
     const crop = cropInfo();
-    const full = inInfo.duration || audio.duration || (file ? file.size / 12000 : 60);
+    const full = inInfo.duration || audio.duration || (file ? file.size / BYTES_PER_SEC : 60);
     const secs = crop.dur && (crop.cs > 0 || crop.ce > 0) ? Math.max(0.1, crop.end - crop.cs) : full;
     const amp = ampSel.value, mono = chanSel.value === 'mono';
     const ch = Number(inInfo.ch) || 1;
-    const chScale = (ch > 1 && !mono) ? 2 : 1;          // no batch gain: stereo = twice the work
-    const ampScale = amp === 'bf16' ? 1 : 1.12;         // fp32 vs bf16 (measured)
     const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
-    const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : 1.5; // auto = 50 % overlap
-    const olaScale = coverage / (30 / 22.5);            // baseline was measured at 25 % overlap
-    const scale = rateScale * chScale * ampScale * olaScale;
     // compute readout: time and price per GPU, actual one marked (not a control)
     const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
     const known = inInfo.duration || file;
     $('#gpuList').innerHTML = Object.keys(GPU_RTF).map((g) => {
-      const est = Math.max(3, STARTUP_S + secs * GPU_RTF[g] * scale);
-      const cost = (est / 3600) * GPU_PRICE[g];
+      const est = estimateFor(g, secs);
+      const cost = costOf(g, est);
       const val = known ? `${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}` : '–';
       return `<button type="button" class="gpu-opt" role="radio" aria-checked="${g === gpu}" data-gpu="${g}"><span>${g}</span><span>${val}</span></button>`;
     }).join('');
@@ -1726,8 +1749,8 @@
       updateEstimate();
       $('#gpuList').querySelector(`[data-gpu="${gpuSel.value}"]`)?.focus();
     }));
-    const est = Math.max(3, STARTUP_S + secs * GPU_RTF[gpu] * scale);
-    const cost = (est / 3600) * GPU_PRICE[gpu];
+    const est = estimateFor(gpu, secs);
+    const cost = costOf(gpu, est);
     $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${gpu} · billed per GPU second, only while running</div>`;
     const edge = inInfo.edge;
     $('#srHint').textContent = edge == null ? (RATE_HINT[rate] || '')
@@ -1736,6 +1759,7 @@
       : edge >= 7000 && rate < 32000 ? `edge ${(edge / 1000).toFixed(1)} kHz · may cut real highs`
       : `edge ${(edge / 1000).toFixed(1)} kHz · matches content`;
     sbGpu.textContent = gpu;
+    $('#sbRtf').textContent = GPU_RTF[gpu].toFixed(2);
     sbSr.textContent = rate ? `${rate / 1000} kHz` : 'auto';
     $('#chainCh').textContent = file ? `${ch} ch${ch > 1 ? (mono ? ' · mono mix' : ' · per channel') : ''}` : 'Audio in';
     $('#chainSr').textContent = rate ? `${rate / 1000} kHz` : 'auto';
@@ -1761,6 +1785,7 @@
     advBadges.innerHTML = badges.length
       ? badges.map((b) => `<span class="adv-badge">${b}</span>`).join('')
       : '<span class="adv-badge is-default">defaults</span>';
+    updateRackFade();
   }
   [srSel, outfmtSel, ampSel, chanSel].forEach((el) => el.addEventListener('change', updateEstimate));
   [winIn, hopIn, cropStartIn, cropEndIn, endpointIn].forEach((el) => el.addEventListener('input', updateEstimate));
@@ -1784,7 +1809,6 @@
     } else clearInterval(tick);
   }
 
-  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   function logLine(html) {
     const li = document.createElement('li');
     const t = new Date().toLocaleTimeString([], { hour12: false });
@@ -1808,22 +1832,24 @@
     else if (job.stage === 'decoding') logLine('decoding audio');
     else if (job.stage === 'enhancing') {
       const proc = job.processed ?? (job.duration ? (job.windows_done / job.windows_total) * job.duration : 0);
-      const rtf = proc > 0 ? (job.elapsed / proc).toFixed(2) : '–';
-      logLine(`window <b>${job.windows_done}/${job.windows_total}</b> · ${proc.toFixed(1)} s audio · gpu <b>${job.elapsed.toFixed(1)} s</b> · rtf <b>${rtf}</b>`);
+      const rtf = proc > 0 ? (Number(job.elapsed || 0) / proc).toFixed(2) : '–';
+      logLine(`window <b>${esc(job.windows_done)}/${esc(job.windows_total)}</b> · ${proc.toFixed(1)} s audio · gpu <b>${Number(job.elapsed || 0).toFixed(1)} s</b> · rtf <b>${esc(rtf)}</b>`);
       const pct = job.progress != null ? job.progress * 100
         : job.duration ? (proc / job.duration) * 100
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
       $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
+      const qItem = queue.find((q) => q.status === 'running');
+      if (qItem) qItem.progress = Math.max(2, Math.min(100, pct));
       const qb = document.querySelector('#queueList .q-item.running .q-bar i');
       if (qb) qb.style.width = `${Math.max(2, Math.min(100, pct))}%`;
     }
     else if (job.stage === 'running') {
-      logLine(`running on <b>${job.gpu || 'GPU'}</b> · <b>${(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
+      logLine(`running on <b>${esc(job.gpu || 'GPU')}</b> · <b>${Number(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
       $('#progress .meter i').style.width = '45%';
     }
     else if (job.stage === 'encoding') logLine('encoding result');
     else if (job.stage === 'done') {
-      logLine(`done · <b>${job.elapsed.toFixed(1)} s</b> gpu · ${fmtBytes(job.size || 0)}`);
+      logLine(`done · <b>${Number(job.elapsed || 0).toFixed(1)} s</b> gpu · ${fmtBytes(Number(job.size) || 0)}`);
       $('#progress .meter i').style.width = '100%';
     }
     else if (job.stage === 'error') logLine(`<b>error</b> · ${esc(job.message || 'unknown')}`);
@@ -1835,15 +1861,17 @@
   let runs = [];          // newest first: {id, job, apiBase, endpoint, filename, savedAt, state}
   let activeRunId = null;
 
-  async function trackJob(job, apiBase) {
+  async function trackJob(job, apiBase, gen) {
     let state = {};
     const t0 = Date.now();
     for (;;) {
       await new Promise((r) => setTimeout(r, 400));
+      if (gen != null && gen !== runGen) return null;  // superseded: stop quietly
       if (Date.now() - t0 > 35 * 60 * 1000) throw new Error('job timed out');  // server timeout is 30 min
       const jr = await fetch(`${apiBase}/jobs/${job}`);
       if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
       state = await jr.json();
+      if (gen != null && gen !== runGen) return null;
       applyJob(state);
       if (state.stage === 'done' || state.stage === 'error' || state.stage === 'unknown') break;
     }
@@ -1864,10 +1892,10 @@
     download.href = outURL;
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
     download.setAttribute('aria-disabled', 'false');
-    const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
+    const cost = costOf(state.gpu, state.elapsed || 0);
     const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
     const rows = [
-      ['job', job], ['gpu', state.gpu === 'stub' ? 'stub · input echoed' : (state.gpu || 'L40S')], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
+      ['job', job], ['gpu', state.gpu === 'stub' ? 'stub · input echoed' : (state.gpu || 'L40S')], ['rate', `${((state.sample_rate || Number(srSel.value) || inInfo.rate || 48000) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
       ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
       ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
       ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
@@ -1909,8 +1937,10 @@
       activeRunId = job;
       upsertRun({ id: job, job, apiBase, endpoint, filename: f.name, savedAt: Date.now(), state: null });
       idbSet(`in:${job}`, f).catch(() => {});
-      const { state, blob } = await trackJob(job, apiBase);
-      if (gen !== runGen || file !== f) return;  // the input changed while the job ran
+      const res2 = await trackJob(job, apiBase, gen);
+      if (!res2) return;  // superseded while the job ran
+      const { state, blob } = res2;
+      if (file !== f) return;
       await applyResult(job, state, blob, f.name);
       finishQueueItem('done');
     } catch (err) {
@@ -2124,25 +2154,27 @@
     } catch { /* deployed app has no such endpoint */ }
   }
   let linkPoll = null, linkTries = 0;
-  async function pollLink() {
+  function pollLink() {
     if (linkPoll) return;
     linkTries = 0;
-    linkPoll = setInterval(async () => {
+    const tick = async () => {
+      linkPoll = null;
       if (++linkTries > 200) {  // 5 minutes, then stop polling
-        clearInterval(linkPoll); linkPoll = null;
         $('#modalWait').hidden = true;
         return;
       }
       try {
         const st = await (await fetch('/modal/status')).json();
         if (st.connected) {
-          clearInterval(linkPoll); linkPoll = null;
           $('#modalFlow').hidden = true;
           $('#modalWait').hidden = true;
           $('#modalLink').hidden = true;
+          return;
         }
       } catch { /* keep trying until the cap */ }
-    }, 1500);
+      linkPoll = setTimeout(tick, 1500);
+    };
+    tick();
   }
   $('#modalSignin').addEventListener('click', async () => {
     $('#modalSignin').disabled = true;
@@ -2265,13 +2297,13 @@
     $('#runEmpty').hidden = runs.length > 0;
     $('#runList').innerHTML = runs.map((e) => {
       const st = e.state || {};
-      const cost = st.elapsed ? `$${((st.elapsed / 3600) * (GPU_PRICE[st.gpu] || 1.99)).toFixed(3)}` : '';
+      const cost = st.elapsed ? `$${costOf(st.gpu, st.elapsed).toFixed(3)}` : '';
       const meta = [st.duration ? fmtClock(st.duration) : '', cost, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
       const cur = e.id === activeRunId;
       return `<li class="run-item${cur ? ' active' : ''}">
         <button type="button" class="run-open" data-id="${esc(e.id)}"${cur ? ' aria-current="true"' : ''}>
           <span class="run-name">${esc(e.filename || 'audio')}</span>
-          <span class="run-meta"><i class="run-dot${e.state ? ' done' : ''}"></i>${esc(meta)}</span>
+          <span class="run-meta"><i class="run-dot${e.state ? (e.state.stage === 'done' ? ' done' : ' err') : ''}"></i>${esc(meta)}</span>
         </button>
         <button type="button" class="run-del" data-del="${esc(e.id)}" aria-label="Delete run" title="Delete">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -2290,8 +2322,8 @@
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
     if (!inBlob) return toast("This run's audio is no longer stored.");
     endpointIn.value = e.endpoint || '';
-    await pick(new File([inBlob], e.filename || 'restored.wav'));
-    if (!file) return;
+    const ok = await pick(new File([inBlob], e.filename || 'restored.wav'));
+    if (!ok || !file) return;
     const gen = runGen;  // pick() just bumped it; anything later invalidates us
     activeRunId = e.id;
     saveRuns();
@@ -2305,9 +2337,9 @@
     if (!e.job || !e.apiBase) return;
     setBusy(true);
     try {
-      const { state, blob: out } = await trackJob(e.job, e.apiBase);
-      if (gen !== runGen) return;
-      await applyResult(e.job, state, out, e.filename || 'restored.wav');
+      const res2 = await trackJob(e.job, e.apiBase, gen);
+      if (!res2) return;
+      await applyResult(e.job, res2.state, res2.blob, e.filename || 'restored.wav');
     } catch {
       /* job gone (server restarted, result deleted) - the input is still restored */
     } finally {
@@ -2388,7 +2420,7 @@
     const e = runs.find((x) => x.id === restoreId);
     if (e && activeRunId === restoreId) openRun(e);
   })();
-  window.addEventListener('resize', () => renderMonitor());
+  window.addEventListener('resize', () => { renderMonitor(); updateRackFade(); });
 })();
 </script>
 </body>

@@ -39,6 +39,19 @@ MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
 MAX_BODY = 512 * 1048576
 MAX_JOBS = 50
+MAX_STORE = 1024 * 1048576  # keep at most 1 GiB of audio in memory
+
+
+def _evict_locked() -> None:
+    """Drop finished jobs (oldest first) until count and bytes are in budget."""
+    total = sum(len(v) for v in FILES.values())
+    for k in list(JOBS):
+        if len(JOBS) <= MAX_JOBS and total <= MAX_STORE:
+            break
+        if (JOBS.get(k) or {}).get("stage") not in ("done", "error", "unknown"):
+            continue  # never evict a live job
+        total -= len(FILES.pop(k, b""))
+        JOBS.pop(k, None)
 
 
 def _probe_duration(payload: bytes) -> float:
@@ -265,7 +278,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
         """Payload with single-range support (browsers' <audio> wants 206)."""
@@ -393,10 +407,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             FILES[job_id] = payload
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0}
-            while len(JOBS) > MAX_JOBS:  # bounded memory for a long-lived server
-                oldest = next(iter(JOBS))
-                JOBS.pop(oldest)
-                FILES.pop(oldest, None)
+            _evict_locked()
         if MODAL_MODE:
             params = {k: (q.get(k) or [None])[0] for k in
                       ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
