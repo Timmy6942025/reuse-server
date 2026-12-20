@@ -219,7 +219,8 @@ def cmd_enhance(args) -> int:
     if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
         # a preset hop must not outlive an explicit --window override
         cfg["hop"] = cfg["window"] / 2
-    if args.out_dir:
+    if args.out_dir or len(args.input) > 1 or any(Path(i).is_dir() for i in args.input):
+        # batch mode: a folder or several files; --out-dir defaults to ./enhanced
         if args.output:
             print("error: give either an output file or --out-dir, not both", file=sys.stderr)
             return 2
@@ -227,7 +228,7 @@ def cmd_enhance(args) -> int:
         if not files:
             print("error: no audio files found", file=sys.stderr)
             return 2
-        return _run_batch(files, Path(args.out_dir), cfg, args)
+        return _run_batch(files, Path(args.out_dir or "enhanced"), cfg, args)
     if len(args.input) != 1 or not args.output:
         print("error: reuse enhance INPUT OUTPUT (or INPUT... --out-dir DIR for batches)",
               file=sys.stderr)

@@ -75,9 +75,12 @@ reuse analyze in.wav                              # inspect a file, suggest sett
 
 ```bash
 reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recursively
-reuse enhance a.wav b.wav c.wav --out-dir enhanced/      # or a list of files
+reuse enhance a.wav b.wav c.wav                          # several files: batch to ./enhanced
 reuse enhance recordings/ --out-dir enhanced/ --out-ext wav
 ```
+
+Several inputs or a folder switch to batch mode automatically; `--out-dir`
+defaults to `./enhanced`.
 
 Every file in a batch shares **one container**: model load, CUDA init and
 kernel JIT are paid once instead of once per file - that is where the savings
