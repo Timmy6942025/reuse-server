@@ -335,6 +335,38 @@
     padding: 1px 6px; background: var(--panel);
   }
 
+  .drop-more { display: flex; justify-content: center; margin-top: -4px; }
+  .linkish {
+    all: unset; cursor: pointer;
+    font-size: 10.5px; letter-spacing: .01em; color: var(--muted);
+    border-bottom: 1px dotted var(--faint);
+    transition: color .15s var(--ease), border-color .15s var(--ease);
+  }
+  .linkish:hover { color: var(--text); border-bottom-color: var(--text); }
+  .linkish:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 2px; }
+  .queue-panel .sec-label b { color: var(--text-2); font-weight: 500; margin-left: 4px; }
+  .queue-panel .sec-label .linkish { text-transform: none; letter-spacing: .01em; }
+  .queue-list {
+    list-style: none; margin: 0; padding: 0;
+    display: grid; gap: 1px; max-height: 128px; overflow: auto; scrollbar-width: thin;
+  }
+  .q-item {
+    display: flex; align-items: center; gap: 7px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .01em;
+    color: var(--muted); padding: 2px 0; min-width: 0;
+  }
+  .q-dot { width: 5px; height: 5px; border-radius: 50%; flex: none; border: 1px solid var(--faint); }
+  .q-item.running .q-dot { border-color: var(--amber); background: var(--amber); }
+  .q-item.done .q-dot { border-color: var(--amber); background: var(--amber); }
+  .q-item.error .q-dot { border-color: var(--red); background: var(--red); }
+  .q-item.error .q-name { color: var(--red); }
+  .q-name { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .q-item.running .q-name { color: var(--text-2); }
+  .q-bar { flex: 1; height: 3px; min-width: 24px; border-radius: 2px; background: var(--bg-2); overflow: hidden; }
+  .q-bar i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .3s var(--ease); }
+  .q-x { all: unset; cursor: pointer; flex: none; width: 14px; height: 14px; display: grid; place-items: center; border-radius: 2px; color: var(--faint); font-size: 10px; }
+  .q-x:hover { color: var(--text); background: var(--raise); }
+
   .link-box {
     display: grid; gap: 10px;
     border: 1px solid var(--line); border-radius: var(--radius-sm);
@@ -1012,6 +1044,11 @@
         </div>
       </section>
 
+      <div class="drop-more">
+        <button class="linkish" id="pickFolder" type="button">or select a whole folder</button>
+        <input type="file" id="folder" webkitdirectory directory multiple hidden>
+      </div>
+
       <label class="drop" id="drop">
         <input type="file" id="file" multiple aria-label="Choose audio files" accept="audio/*,video/mp4,video/quicktime,.wav,.mp3,.m4a,.flac,.ogg,.opus,.mp4,.mov">
         <span class="drop-icon" aria-hidden="true">
@@ -1035,7 +1072,7 @@
         <div class="meta">
           <div class="name" id="fname">—</div>
           <div class="specs" id="fspecs">—</div>
-          <div class="queue" id="queueInfo" hidden></div>
+
         </div>
         <button class="icon-btn" id="clear" type="button" title="Remove file" aria-label="Remove file">
           <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2 2 12"/></svg>
@@ -1078,6 +1115,13 @@
             <span class="hint">download format</span>
           </div>
         </div>
+      </section>
+
+      <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
+        <div class="sec-label"><span>Queue <b id="queueCount"></b></span>
+          <button class="linkish" id="queueClear" type="button">clear</button>
+        </div>
+        <ol class="queue-list" id="queueList"></ol>
       </section>
 
       <details class="adv">
@@ -1308,7 +1352,7 @@
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
 
   let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
-  let pending = [];  // files queued by a multi-select
+  let queue = [];  // [{file, status: 'queued' | 'running' | 'done' | 'error'}]
   let active = 'in', started = 0, tick = null, busy = false;
 
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
@@ -1480,9 +1524,17 @@
     updateEstimate();
   }
 
+  function releaseOutURL() {
+    if (!outURL) return;
+    // detach the player first: loading a revoked blob logs a network error
+    if (audio.src === outURL) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+    URL.revokeObjectURL(outURL);
+    outURL = null;
+  }
+
   function resetResult() {
-    if (outURL) URL.revokeObjectURL(outURL);
-    outURL = null; outPeaks = null; outInfo = {};
+    releaseOutURL();
+    outPeaks = null; outInfo = {};
     tabOut.disabled = true;
     download.removeAttribute('href');
     download.setAttribute('aria-disabled', 'true');
@@ -1497,23 +1549,51 @@
   }
 
   function renderQueue() {
-    const el = $('#queueInfo');
-    el.hidden = !pending.length;
-    el.textContent = pending.length ? `+${pending.length} queued` : '';
+    $('#queuePanel').hidden = !queue.length;
+    $('#queueCount').textContent = queue.length
+      ? `${queue.filter((q) => q.status === 'done').length}/${queue.length}` : '';
+    $('#queueList').innerHTML = queue.map((q, i) => {
+      const cls = q.status === 'running' ? 'running' : q.status === 'error' ? 'error' : q.status === 'done' ? 'done' : '';
+      const bar = q.status === 'running' ? '<span class="q-bar"><i></i></span>' : '';
+      const x = q.status === 'running' ? '' :
+        `<button class="q-x" type="button" data-q="${i}" aria-label="Remove from queue">\u00d7</button>`;
+      return `<li class="q-item ${cls}"><i class="q-dot"></i><span class="q-name" title="${esc(q.file.name)}">${esc(q.file.name)}</span>${bar}${x}</li>`;
+    }).join('');
+    $('#queueList').querySelectorAll('.q-x').forEach((b) => b.addEventListener('click', () => {
+      const i = Number(b.dataset.q);
+      if (queue[i] && queue[i].status !== 'running') { queue.splice(i, 1); renderQueue(); }
+    }));
   }
 
-  async function advanceQueue() {
-    if (!pending.length || busy) return;
-    const f = pending.shift();
+  function enqueue(files) {
+    if (!files.length) return toast('No audio files in that selection.');
+    const items = files.map((f) => ({ file: f, status: 'queued' }));
+    // adding while a batch runs appends instead of clobbering it
+    queue = busy && queue.some((q) => q.status === 'running') ? queue.concat(items) : items;
     renderQueue();
-    await pick(f);
+    startNext();
+  }
+
+  async function startNext() {
+    if (busy) return;
+    const item = queue.find((q) => q.status === 'queued');
+    if (!item) return;
+    item.status = 'running';
+    renderQueue();
+    await pick(item.file);
     runBtn.click();
+  }
+
+  function finishQueueItem(status) {
+    const item = queue.find((q) => q.status === 'running');
+    if (item) item.status = status;
+    renderQueue();
   }
 
   function clearFile() {
     pickSeq++;
     runGen++;
-    pending = [];
+    queue = [];
     renderQueue();
     file = null; fileInput.value = '';
     slot.classList.remove('show');
@@ -1535,15 +1615,25 @@
     updateEstimate();
   }
   clearBtn.addEventListener('click', clearFile);
+  $('#queueClear').addEventListener('click', () => {
+    queue = queue.filter((q) => q.status === 'running');
+    renderQueue();
+  });
 
   drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  const folderInput = $('#folder');
+  const AUDIO_RE = /\.(wav|mp3|m4a|flac|ogg|opus|aac|wma|aiff?|mp4|mov|mkv|webm)$/i;
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
-    if (!files.length) return;
-    pending = files.slice(1);
-    renderQueue();
-    pick(files[0]);
+    fileInput.value = '';
+    enqueue(files);
+  });
+  $('#pickFolder').addEventListener('click', () => folderInput.click());
+  folderInput.addEventListener('change', () => {
+    const files = [...folderInput.files].filter((f) => AUDIO_RE.test(f.name) || (f.type || '').startsWith('audio/'));
+    folderInput.value = '';
+    enqueue(files);
   });
   ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => document.addEventListener(ev, (e) => {
@@ -1677,6 +1767,8 @@
         : job.duration ? (proc / job.duration) * 100
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
       $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
+      const qb = document.querySelector('#queueList .q-item.running .q-bar i');
+      if (qb) qb.style.width = `${Math.max(2, Math.min(100, pct))}%`;
     }
     else if (job.stage === 'running') {
       logLine(`running on <b>${job.gpu || 'GPU'}</b> · <b>${(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
@@ -1716,7 +1808,7 @@
   }
 
   async function applyResult(job, state, blob, fileName) {
-    if (outURL) URL.revokeObjectURL(outURL);
+    releaseOutURL();
     outURL = URL.createObjectURL(blob);
     const mine = outURL;
     idbSet(`out:${job}`, blob).catch(() => {});
@@ -1749,7 +1841,11 @@
     if (!file) { fileInput.click(); return; }
     if (busy) return;
     const crop = cropInfo();
-    if (!crop.ok) return toast('Crop range is outside the file.');
+    if (!crop.ok) {
+      finishQueueItem('error');
+      startNext();
+      return toast('Crop range is outside the file.');
+    }
     const f = file;  // the file this job belongs to
     const gen = runGen;
     const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
@@ -1769,13 +1865,15 @@
       const { state, blob } = await trackJob(job, apiBase);
       if (gen !== runGen || file !== f) return;  // the input changed while the job ran
       await applyResult(job, state, blob, f.name);
+      finishQueueItem('done');
     } catch (err) {
+      finishQueueItem('error');
       apiState.classList.add('err');
       setTimeout(() => apiState.classList.remove('err'), 4000);
       toast(err.message || 'Is the server deployed? Try `modal serve modal_app.py`.');
     } finally {
       setBusy(false);
-      advanceQueue();
+      startNext();
     }
   });
 
