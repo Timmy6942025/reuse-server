@@ -62,10 +62,11 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 ## Cost
 
 L40S is $1.99/h; H100 $4.29/h. Rule of thumb for the defaults: a 30 s clip is
-~1.5-3 cents including container startup, a 10-minute stereo file at 48 kHz is
-~$0.15 (~$0.10 at 32 kHz), a mono source half that. Startup is ~7 s on a
-snapshot-enabled deployment and dominates very short clips. If a run would be
-large or repeated, say what it will roughly cost before starting it.
+~1-2 cents including container startup, a 10-minute stereo file at 48 kHz is
+~$0.15 (~$0.10 at 32 kHz), a mono source half that. Startup (~15-20 s on a CLI
+run; ~7 s on a snapshot-enabled deployment) dominates very short clips. If a
+run would be large or repeated, say what it will roughly cost before starting
+it.
 
 ## Web console
 

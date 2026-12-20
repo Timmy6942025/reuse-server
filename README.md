@@ -160,8 +160,9 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 ## Deployment notes
 
-- Memory snapshots (halved cold start) only apply to deployed apps:
-  `modal deploy modal_app.py`, not `modal run`.
+- Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to ~7 s,
+  but only apply to deployed apps: `modal deploy modal_app.py`, not
+  `modal run`.
 - The image ships the `reusemac` package from your local Python environment
   (`.add_local_python_source("reusemac")`), so fixes made in a `reusemac`
   checkout must be in the installed copy - push them upstream or
