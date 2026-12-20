@@ -1662,6 +1662,7 @@
     if (!busy) {
       stageEl.textContent = 'idle';
       $('#progress .meter i').style.width = '0%';
+      telemetry.innerHTML = '';  // a new session starts with an empty activity log
     }
   }
 
@@ -1918,6 +1919,7 @@
       elapsedEl.textContent = '0:00';
       $('#progress .meter i').style.width = '0%';
       telemetry.innerHTML = '';
+      telemetry.dataset.n = 0;
       clearInterval(tick);
       tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
     } else clearInterval(tick);
@@ -1935,19 +1937,26 @@
   let lastKey = '';
   function applyJob(job) {
     if (!job) return;
-    const key = `${job.stage}|${job.windows_done ?? ''}|${job.window ?? ''}`;
+    const key = `${job.stage}|${job.windows_done ?? ''}|${job.window ?? ''}|${job.log ? job.log.length : ''}`;
     if (key === lastKey) return;
     lastKey = key;
     if (job.window) {
       $('#chainWin').textContent = `${job.window} / ${job.hop} s`;
       $('#winAuto').textContent = `chose ${job.window} s / ${job.hop} s hop`;
     }
+    if (Array.isArray(job.log) && job.log.length) {
+      // real CLI output streamed by the local server: append what is new
+      const shown = Number(telemetry.dataset.n || 0);
+      if (job.log.length < shown) telemetry.innerHTML = '';
+      job.log.slice(job.log.length < shown ? 0 : shown).forEach((ln) => logLine(esc(ln)));
+      telemetry.dataset.n = job.log.length;
+    }
     if (job.stage === 'submitted' || job.stage === 'queued') logLine('job queued');
     else if (job.stage === 'decoding') logLine('decoding audio');
     else if (job.stage === 'enhancing') {
       const proc = job.processed ?? (job.duration ? (job.windows_done / job.windows_total) * job.duration : 0);
       const rtf = proc > 0 ? (Number(job.elapsed || 0) / proc).toFixed(2) : '–';
-      logLine(`window <b>${esc(job.windows_done)}/${esc(job.windows_total)}</b> · ${proc.toFixed(1)} s audio · gpu <b>${Number(job.elapsed || 0).toFixed(1)} s</b> · rtf <b>${esc(rtf)}</b>`);
+      logLine(`${job.files > 1 ? `[${(job.index || 0) + 1}/${job.files}] ` : ''}window <b>${esc(job.windows_done)}/${esc(job.windows_total)}</b> · ${proc.toFixed(1)} s audio${job.sample_rate ? ` · ${job.sample_rate / 1000} kHz` : ''} · gpu <b>${Number(job.elapsed || 0).toFixed(1)} s</b> · rtf <b>${esc(rtf)}</b>`);
       const pct = job.progress != null ? job.progress * 100
         : job.duration ? (proc / job.duration) * 100
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
@@ -2162,7 +2171,14 @@
     const src = sourceInfo();
     const url = src && src.url;
     scope.classList.toggle('spec-mode', scopeMode === 'spec' && !!url);
-    if (!url) return;
+    if (!url) {
+      // no source: wipe both canvases, or the last file's drawing shows under
+      // the 'Nothing uploaded' overlay
+      drawWave(wave, null, WAVE_IN, true);
+      const c = $('#spec');
+      c.getContext('2d').clearRect(0, 0, c.width, c.height);
+      return;
+    }
     if (scopeMode === 'wave') {
       wave.setAttribute('aria-label', `Waveform of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(audio.duration || 0)}`);
       drawWave(wave, src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);

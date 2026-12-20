@@ -236,19 +236,31 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         killer = threading.Timer(1800, proc.kill)  # never wedge a thread forever
         killer.start()
         try:
-            tail: list[str] = []
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    tail = (tail + [line])[-4:]
-                with LOCK:
-                    JOBS[job_id] = {**JOBS[job_id], "stage": "running",
-                                    "elapsed": round(time.time() - t0, 1), "tail": tail}
+            log: list[str] = []
+            last = ""
+            buf = ""
+            for chunk in iter(lambda: proc.stdout.read(512), ""):
+                buf += chunk
+                parts = re.split(r"[\r\n]", buf)
+                buf = parts.pop()  # keep the unfinished line for the next chunk
+                # the CLI redraws its progress bar with \r: keep every distinct state
+                for line in parts:
+                    line = line.strip()
+                    if not line or line == last:
+                        continue
+                    last = line
+                    log = (log + [line])[-300:]
+                    m = re.search(r"(\d{1,3}(?:\.\d)?)%", line)
+                    upd = {"log": log, "elapsed": round(time.time() - t0, 1)}
+                    if m:
+                        upd["progress"] = min(100.0, float(m.group(1))) / 100
+                    with LOCK:
+                        JOBS[job_id] = {**JOBS[job_id], "stage": "running", **upd}
             proc.wait()
         finally:
             killer.cancel()
         if proc.returncode != 0:
-            raise RuntimeError("modal run failed: " + (" | ".join(tail[-3:]) or f"exit {proc.returncode}"))
+            raise RuntimeError("modal run failed: " + (" | ".join(log[-3:]) or f"exit {proc.returncode}"))
         data = dst.read_bytes()
         with LOCK:
             FILES[job_id] = data
