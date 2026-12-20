@@ -2142,10 +2142,12 @@
       return;
     }
     if (!window.FFT) return;  // the CDN module has not arrived yet
-    const img = await specImage(url, window.FFT);
-    if (scopeMode !== 'spec' || sourceInfo()?.url !== url) return;
     const canvas = $('#spec');
     canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(audio.duration || 0)}`);
+    // never leave the previous file's spectrogram on screen while this one computes
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    const img = await specImage(url, window.FFT);
+    if (scopeMode !== 'spec' || sourceInfo()?.url !== url) return;
     if (!img) {
       specCache.delete(url);  // retry next time instead of caching the failure
       canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
