@@ -81,6 +81,7 @@
   html { -webkit-text-size-adjust: 100%; }
   html, body { margin: 0; }
   body {
+    -webkit-tap-highlight-color: transparent;
     min-height: 100dvh;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr) auto auto;
@@ -180,6 +181,7 @@
   }
   .drawer-scrim.show { opacity: 1; }
   .drawer {
+    overscroll-behavior: contain;
     position: fixed; top: 0; bottom: 0; left: 0; z-index: 50;
     width: min(320px, 86vw);
     display: flex; flex-direction: column; gap: 10px;
@@ -204,7 +206,7 @@
     scrollbar-width: thin;
   }
   .run-item { display: flex; align-items: center; border-radius: var(--radius-sm); }
-  .run-item:hover { background: var(--raise); }
+  @media (hover: hover) { .run-item:hover { background: var(--raise); } }
   .run-item.active { background: var(--raise); box-shadow: inset 2px 0 0 var(--amber); }
   .run-open {
     all: unset; flex: 1; min-width: 0;
@@ -233,8 +235,9 @@
     opacity: 0;
     transition: opacity .12s var(--ease), color .12s var(--ease), background-color .12s var(--ease);
   }
-  .run-item:hover .run-del, .run-del:focus-visible { opacity: 1; }
-  .run-del:hover { color: var(--red); background: var(--bg-2); }
+  @media (hover: hover) { .run-item:hover .run-del { opacity: 1; } }
+  .run-del:focus-visible { opacity: 1; }
+  @media (hover: hover) { .run-del:hover { color: var(--red); background: var(--bg-2); } }
   .run-del:focus-visible { outline: 2px solid var(--amber); }
   .drawer-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: 11px; color: var(--faint); }
 
@@ -366,7 +369,7 @@
   .q-bar { flex: 1; height: 3px; min-width: 24px; border-radius: 2px; background: var(--bg-2); overflow: hidden; }
   .q-bar i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .3s var(--ease); }
   .q-x { all: unset; cursor: pointer; flex: none; width: 14px; height: 14px; display: grid; place-items: center; border-radius: 2px; color: var(--faint); font-size: 10px; }
-  .q-x:hover { color: var(--text); background: var(--raise); }
+  @media (hover: hover) { .q-x:hover { color: var(--text); background: var(--raise); } }
   .q-x:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
 
   .link-box {
@@ -516,7 +519,7 @@
     border-radius: 4px; color: var(--faint); font-variant-numeric: tabular-nums;
     transition: color .15s var(--ease), background-color .15s var(--ease);
   }
-  .gpu-opt:hover { color: var(--text-2); background: var(--raise); }
+  @media (hover: hover) { .gpu-opt:hover { color: var(--text-2); background: var(--raise); } }
   .gpu-opt:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
   .gpu-opt[aria-checked="true"] { color: var(--text-2); }
   .gpu-opt[aria-checked="true"] span:first-child::before { content: "● "; color: var(--amber); font-size: 7px; vertical-align: 1px; }
@@ -602,7 +605,7 @@
     border: 1px solid var(--amber-border);
     transition: background-color .15s var(--ease), opacity .15s var(--ease), transform .12s var(--ease);
   }
-  .btn:hover { background: var(--amber-hover); }
+  @media (hover: hover) { .btn:hover { background: var(--amber-hover); } }
   .btn:active { transform: translateY(1px); }
   .btn:focus-visible { outline: 2px solid var(--amber-deep); outline-offset: 3px; }
   .btn:disabled { cursor: default; opacity: .45; }
@@ -682,7 +685,7 @@
   @media (max-width: 420px) { .scope-top > span:nth-child(2) { display: none; } }
   .led {
     width: 5px; height: 5px; border-radius: 50%;
-    background: var(--faint);
+    background: var(--faint); flex: none;
   }
   .scope {
     position: relative; flex: 1; min-height: 220px; overflow: hidden;
@@ -787,7 +790,7 @@
     color: var(--text-2);
     transition: color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease);
   }
-  .btn.ghost:hover { color: var(--text); border-color: var(--faint); background: var(--bg); }
+  @media (hover: hover) { .btn.ghost:hover { color: var(--text); border-color: var(--faint); background: var(--bg); } }
   .btn.ghost:active { transform: translateY(1px); }
   .btn.ghost:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .btn.ghost[aria-disabled="true"] { opacity: .4; pointer-events: none; }
