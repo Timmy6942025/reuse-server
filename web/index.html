@@ -1086,6 +1086,7 @@
             <label for="sr">Rate</label>
             <select id="sr">
               <option value="48000" selected>48 kHz</option>
+              <option value="0">Auto · content</option>
               <option value="32000">32 kHz</option>
               <option value="24000">24 kHz</option>
               <option value="16000">16 kHz</option>
@@ -1398,6 +1399,37 @@
     ctx.globalAlpha = 1;
   }
 
+  function contentEdge(samples, rate) {
+    const FFT = window.FFT;
+    if (!FFT || !samples || samples.length < 4096) return null;
+    const n = 4096, fft = new FFT(n);
+    const win = new Float32Array(n);
+    for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / n);
+    const avg = new Float64Array(n / 2);
+    const frames = 8, step = Math.max(n, Math.floor(samples.length / frames));
+    const input = new Float32Array(n);
+    const out = fft.createComplexArray();
+    for (let k = 0; k < frames; k++) {
+      const off = Math.min(k * step, samples.length - n);
+      for (let i = 0; i < n; i++) input[i] = samples[off + i] * win[i];
+      fft.realTransform(out, input);
+      for (let b = 0; b < n / 2; b++) avg[b] += out[2 * b] ** 2 + out[2 * b + 1] ** 2;
+    }
+    // 1/12-octave band density, edge = highest band within 55 dB of the peak
+    const binHz = rate / n, edges = [];
+    for (let f = 50; f < rate / 2; f *= Math.pow(2, 1 / 12)) edges.push(f);
+    const dens = edges.map((f, i) => {
+      const lo = Math.floor(f / binHz), hi = Math.max(lo + 1, Math.floor((edges[i + 1] || rate / 2) / binHz));
+      let acc = 0, cnt = 0;
+      for (let b = lo; b < hi && b < avg.length; b++) { acc += avg[b]; cnt++; }
+      return cnt ? acc / cnt : 0;
+    });
+    const peak = Math.max(Math.max(...dens), 1e-30);
+    let last = -1;
+    dens.forEach((d, i) => { if (d > peak * Math.pow(10, -5.5)) last = i; });
+    return last >= 0 ? Math.min(edges[last + 1] || rate / 2, rate / 2) : 0;
+  }
+
   async function decode(url) {
     let ac = null;
     try {
@@ -1417,7 +1449,8 @@
         }
         pmin[i] = lo; pmax[i] = hi;
       }
-      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate, ch: data.numberOfChannels };
+      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate,
+               ch: data.numberOfChannels, edge: contentEdge(d, data.sampleRate) };
     } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
   }
 
@@ -1512,7 +1545,7 @@
     const info = await decode(inURL);
     if (seq !== pickSeq) return;  // a newer pick won
     if (info) {
-      inPeaks = info; inInfo = { rate: info.rate, ch: info.ch, duration: info.duration };
+      inPeaks = info; inInfo = { rate: info.rate, ch: info.ch, duration: info.duration, edge: info.edge };
       fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch`;
       drawWave($('#filewave'), info, WAVE_FILE);
     } else {
@@ -1565,8 +1598,13 @@
     }));
   }
 
-  function enqueue(files) {
+  function enqueue(files, autorun) {
     if (!files.length) return toast('No audio files in that selection.');
+    if (!autorun) {  // a single file: load it, let the user pick settings first
+      if (!busy) { queue = []; renderQueue(); }
+      pick(files[0]);
+      return;
+    }
     const items = files.map((f) => ({ file: f, status: 'queued' }));
     // adding while a batch runs appends instead of clobbering it
     queue = busy && queue.some((q) => q.status === 'running') ? queue.concat(items) : items;
@@ -1627,13 +1665,13 @@
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
     fileInput.value = '';
-    enqueue(files);
+    enqueue(files, files.length > 1);
   });
   $('#pickFolder').addEventListener('click', () => folderInput.click());
   folderInput.addEventListener('change', () => {
     const files = [...folderInput.files].filter((f) => AUDIO_RE.test(f.name) || (f.type || '').startsWith('audio/'));
     folderInput.value = '';
-    enqueue(files);
+    enqueue(files, true);  // a folder is a batch even when it holds one file
   });
   ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => document.addEventListener(ev, (e) => {
@@ -1657,7 +1695,8 @@
 
   function updateEstimate() {
     const rate = Number(srSel.value);
-    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0 }[rate] || 1;
+    // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
+    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0, 0: 1.0 }[rate] || 1;
     const gpu = gpuSel.value;
     const crop = cropInfo();
     const full = inInfo.duration || audio.duration || (file ? file.size / 12000 : 60);
@@ -1687,11 +1726,16 @@
     const est = Math.max(3, STARTUP_S + secs * GPU_RTF[gpu] * scale);
     const cost = (est / 3600) * GPU_PRICE[gpu];
     $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${gpu} · billed per GPU second, only while running</div>`;
-    $('#srHint').textContent = RATE_HINT[rate];
+    const edge = inInfo.edge;
+    $('#srHint').textContent = edge == null ? (RATE_HINT[rate] || '')
+      : rate === 0 ? `auto · edge ${(edge / 1000).toFixed(1)} kHz -> ${edge < 7000 ? '32 kHz' : 'native'}`
+      : edge < 7000 && rate > 32000 ? `edge ${(edge / 1000).toFixed(1)} kHz · 32 kHz is enough`
+      : edge >= 7000 && rate < 32000 ? `edge ${(edge / 1000).toFixed(1)} kHz · may cut real highs`
+      : `edge ${(edge / 1000).toFixed(1)} kHz · matches content`;
     sbGpu.textContent = gpu;
-    sbSr.textContent = `${rate / 1000} kHz`;
+    sbSr.textContent = rate ? `${rate / 1000} kHz` : 'auto';
     $('#chainCh').textContent = file ? `${ch} ch${ch > 1 ? (mono ? ' · mono mix' : ' · per channel') : ''}` : 'Audio in';
-    $('#chainSr').textContent = `${rate / 1000} kHz`;
+    $('#chainSr').textContent = rate ? `${rate / 1000} kHz` : 'auto';
     $('#chainWin').textContent = win ? `${win} / ${hop || win / 2} s` : 'auto';
     $('#chainFmt').textContent = `${outfmtSel.value.toUpperCase()} · ${amp === 'bf16' ? 'bf16' : 'fp32'}`;
     // crop hint + input bounds
