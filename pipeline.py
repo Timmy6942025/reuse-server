@@ -1,7 +1,7 @@
 """Audio pipeline shared by the Modal CLI and web paths (no `modal` import).
 
-Mirrors the Mac CLI (`reusemac enhance`, see reusemac/cli.py) so the same
-settings produce the same kind of output:
+Mirrors the offline `reusemac` engine so the same settings produce the same
+kind of output:
 
 - multichannel input is processed per channel (upstream behaviour) and stays
   multichannel; `mono=True` forces a mean mixdown instead,
@@ -44,8 +44,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                   mono: bool = False, start: float = 0.0, end: float = 0.0) -> bytes:
     """Compressed audio in, enhanced FLAC/WAV out (shared by the CLI and web paths).
 
-    sr <= 0 picks the rate from the content (reusemac.audio.recommend_sr, the
-    Mac `quality` preset's adaptive choice). window/hop <= 0 select
+    sr <= 0 picks the rate from the content (reusemac.audio.recommend_sr). window/hop <= 0 select
     automatically. start/end (seconds, end=0 = to the end of the file) crop the
     input: only that range is enhanced and returned, like the upstream demo's
     trim. `report(stage, **info)` receives real progress events (used by the

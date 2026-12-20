@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 PRESETS = {
-    # quality: the Mac `quality` preset's shape - adaptive rate, 24 s / 12 s windows
+    # quality: best-fidelity shape - adaptive rate, 24 s / 12 s windows
     "quality": dict(sr=0, window=24.0, hop=12.0),
     # fast: about 3x cheaper - 32 kHz keeps the audible bandwidth-extension band
     "fast": dict(sr=32000, window=12.0, hop=6.0),

@@ -2,7 +2,7 @@
 
 Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
 `mamba_ssm` kernel. Local side: send the compressed audio; GPU side: decode,
-run the model, encode (the `reusemac` engine is shared with the Mac path).
+run the model, encode (the `reusemac` engine handles decode/encode).
 
 ```bash
 modal run modal_app.py --input in.wav --output out.wav                  # L40S, 48 kHz, stereo, bf16
@@ -126,15 +126,15 @@ apply to deployed apps: `modal deploy modal_app.py`, not `modal run`.
 
 - Whole-file single pass when it fits in VRAM → exactly the HF Space behaviour.
 - Same STFT scaling, mean downmix, sweep-artifact fix, and overlap-add engine
-  as the Mac path (shared `reusemac` package).
-- The Mac port is numerically verified against NVIDIA's ONNX export
+  as the offline engine (shared `reusemac` package).
+- The port is numerically verified against NVIDIA's ONNX export
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
 - Defaults: per-channel stereo (`mono=False`), bf16 compute, 50 % overlap,
   output restored to the source rate. `--amp none` switches to exact fp32
   (~10 % slower; 44.3 dB SI-SDR apart, and listening tests on the sermon
   found no difference), `--mono`/`--window`/`--hop` override the rest.
 
-### Cost of quality parity (extrapolated, not re-measured)
+### Cost of the default settings (extrapolated, not re-measured)
 
 Each factor comes from a measured row above: fp32 is ×1.12 over bf16
 (0.515 → 0.461 single pass), 50 % overlap is ×1.5 over 25 % (2 passes per
@@ -149,9 +149,6 @@ state-bound), and 32 kHz instead of 48 kHz is ×2/3.
 | same, mono source | ~0.15 | ~1.5 min | ~$0.05 |
 | exact fp32 (`--amp none`), stereo, 48 k, 50 % | ~0.51 | ~5 min | ~$0.17 |
 
-The Mac's own `quality` preset already picks 32 kHz for band-limited input
-(`recommend_sr`), so `--sr 0` is the closest match to how the Mac actually runs
-- and its BWE analysis showed 32 kHz vs 48 kHz is not audibly different. For
-reference the Mac runs at RTF 0.77 at 48 kHz (and ~2.2 on the sermon with 12 s
-windows), so even the parity configuration is several times faster and
-cheaper on Modal.
+`--sr 0` sends band-limited input to 32 kHz (`recommend_sr`), which the BWE
+analysis showed is not audibly different from 48 kHz - so it is the cheapest
+configuration with no audible loss.

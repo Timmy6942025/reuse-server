@@ -6,8 +6,9 @@ Runs the RE-USE pipeline on server GPUs with NVIDIA's fused mamba_ssm kernel.
     modal run modal_app.py --input in.wav --output out.wav --gpu L40S --window 24 --hop 12
     modal run modal_app.py --input in.wav --output out.wav --amp bf16 --sr 0
 
-Defaults match the Mac CLI's `quality` preset: per-channel (stereo stays
-stereo), bf16 compute (--amp none for exact fp32, ~10 % slower), 50 %-overlapping Hann windows, and the output keeps the source rate.
+Defaults: per-channel (stereo stays stereo), bf16 compute (--amp none for
+exact fp32, ~10 % slower), 50 %-overlapping Hann windows, and the output
+keeps the source rate.
 
 Transport: the *compressed* source audio is shipped to the container (ffmpeg
 decodes it there), and the result comes back as FLAC (transcoded locally to the
