@@ -34,6 +34,7 @@
     --amber-border: #d9902c;
     --amber-hover: #f6b452;
     --red: #a8342a;
+    --ok: #3f7d4e;
 
     --sans: "Instrument Sans", system-ui, -apple-system, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", monospace;
@@ -70,6 +71,8 @@
     --amber-border: #b3801f;
     --amber-hover: #f2b25c;
     --red: #d96c5f;
+    --ok: #82b894;
+    --ok: #82b894;
   }
   [data-theme="dark"] ::selection { background: #3a2f1d; color: var(--text); }
   [data-theme="dark"] .drop.drag { background: #1c1811; }
@@ -159,10 +162,13 @@
   }
   .api::before {
     content: ""; width: 6px; height: 6px; border-radius: 50%;
-    background: var(--faint);
+    background: var(--ok);
   }
-  .api.busy::before { background: var(--amber); }
+  .api.busy::before { background: var(--amber); animation: pulse 1.2s var(--ease) infinite; }
+  .api.stub::before { background: var(--amber-hi); }
   .api.err::before { background: var(--red); }
+  @keyframes pulse { 50 % { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .api.busy::before { animation: none; } }
   .top-sep { width: 1px; height: 14px; background: var(--line); }
   .top-link {
     font-size: 11px; letter-spacing: .06em; text-transform: uppercase;
@@ -198,7 +204,8 @@
     padding: 0 2px 10px;
     border-bottom: 1px solid var(--line-soft);
   }
-  .drawer-title { flex: 1; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .drawer-title { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .drawer-count { flex: 1; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
   .drawer .btn.ghost { min-height: 28px; padding: 0 10px; font-size: 10px; }
   .run-list {
     list-style: none; margin: 0; padding: 0; flex: 1;
@@ -207,7 +214,8 @@
   }
   .run-item { display: flex; align-items: center; border-radius: var(--radius-sm); }
   @media (hover: hover) { .run-item:hover { background: var(--raise); } }
-  .run-item.active { background: var(--raise); box-shadow: inset 2px 0 0 var(--amber); }
+  .run-item.active { background: var(--raise); }
+  .run-item.active .run-open { padding-left: 9px; }
   .run-open {
     all: unset; flex: 1; min-width: 0;
     display: grid; gap: 3px;
@@ -225,8 +233,9 @@
     font-family: var(--mono); font-size: 9.5px; letter-spacing: .01em;
     color: var(--muted); font-variant-numeric: tabular-nums;
   }
-  .run-dot { width: 5px; height: 5px; border-radius: 50%; border: 1px solid var(--faint); flex: none; }
+  .run-dot { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--faint); flex: none; }
   .run-dot.done { background: var(--amber); border-color: var(--amber); }
+  .run-dot.err { background: var(--red); border-color: var(--red); }
   .run-del {
     all: unset; flex: none; cursor: pointer;
     display: grid; place-items: center;
@@ -1006,6 +1015,7 @@
 <aside class="drawer" id="drawerHistory" aria-label="Previous runs" aria-hidden="true" inert>
   <div class="drawer-head">
     <span class="drawer-title">Runs</span>
+    <span class="drawer-count" id="runCount"></span>
     <button class="btn ghost" id="newRun" type="button">
       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       New
@@ -1323,7 +1333,7 @@
     <span>GPU <b id="sbGpu">L40S</b></span>
     <span>SR <b id="sbSr">48 kHz</b></span>
     <span>RTF <b id="sbRtf">0.15</b></span>
-    <span>Host <a href="https://modal.com" id="hostName">Modal</a></span>
+    <span>Powered by <a href="https://modal.com">Modal</a></span>
   </span>
 </footer>
 
@@ -1535,6 +1545,7 @@
       parts.push(`<span>dur <b>${fmtClock(audio.duration || 0)}</b></span>`);
       parts.push(`<span>sr <b>${audioRate() ? `${(audioRate() / 1000).toFixed(1)} kHz` : '–'}</b></span>`);
       parts.push(`<span>ch <b>${audioChannels()}</b></span>`);
+      parts.push(`<span>amp <b id="statAmp">${ampSel.value === 'bf16' ? 'bf16' : 'fp32'}</b></span>`);
     }
     stats.innerHTML = parts.join('');
   }
@@ -1841,6 +1852,8 @@
     $('#chainSr').textContent = rate ? `${rate / 1000} kHz` : 'auto';
     $('#chainWin').textContent = win ? `${win} / ${hop || win / 2} s` : 'auto';
     $('#chainFmt').textContent = `${outfmtSel.value.toUpperCase()} · ${amp === 'bf16' ? 'bf16' : 'fp32'}`;
+    const statAmp = $('#statAmp');
+    if (statAmp) statAmp.textContent = amp === 'bf16' ? 'bf16' : 'fp32';
     // crop hint + input bounds
     cropStartIn.max = cropEndIn.max = crop.dur || '';
     $('#cropHint').textContent = !crop.dur
@@ -1887,6 +1900,7 @@
   /* ---------- run ---------- */
   function setBusy(on) {
     busy = on;
+    if (on) apiState.classList.remove('err');
     if (on && document.activeElement === runBtn) stageEl.focus({ preventScroll: true });
     ['#sr', '#window', '#hop', '#amp', '#chan', '#cropStart', '#cropEnd', '#outfmt'].forEach((sel) => {
       const el = $(sel);
@@ -2282,9 +2296,7 @@
       if (st.mode === 'stub') {
         stubBackend = true;
         apiState.textContent = 'stub';
-        const host = $('#hostName');
-        host.textContent = 'local stub';
-        host.title = 'web/dev_server.py echoes your audio - start it with --modal, or use modal serve, for real enhancement';
+        apiState.classList.add('stub');
         return;
       }
       if (st.mode !== 'modal') return;   // deployed app: nothing to link
@@ -2458,6 +2470,7 @@
   let savedRunsFocus = -1;
   function renderRuns() {
     $('#runEmpty').hidden = runs.length > 0;
+    $('#runCount').textContent = runs.length ? `${runs.length} run${runs.length > 1 ? 's' : ''}` : '';
     $('#runList').innerHTML = runs.map((e) => {
       const st = e.state || {};
       const cost = st.elapsed ? `$${costOf(st.gpu, st.elapsed).toFixed(3)}` : '';
