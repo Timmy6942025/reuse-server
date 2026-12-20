@@ -84,8 +84,39 @@ image = (
 
 
 
+def _gc(max_age_h: float = 24 * 7) -> None:
+    """Best-effort expiry: finished jobs and result files older than max_age_h."""
+    import time
+
+    cutoff = time.time() - max_age_h * 3600
+    n_jobs = n_files = 0
+    try:
+        for k, v in list(jobs.items()):
+            if (v or {}).get("updated_at", 0) < cutoff:
+                jobs.pop(k, None)
+                n_jobs += 1
+    except Exception:
+        pass
+    try:
+        results.reload()
+        for f in Path("/results").iterdir():
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    n_files += 1
+            except OSError:
+                pass
+        if n_files:
+            results.commit()
+    except Exception:
+        pass
+    if n_jobs or n_files:
+        print(f"[gc] removed {n_jobs} jobs, {n_files} result files", flush=True)
+
+
 @app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
+         experimental_options={"enable_gpu_snapshot": True},  # alpha: captures CUDA state
          max_containers=1)  # caps each GPU config; the web endpoint is the only door
 class Enhance:
     """One enhancer per warm container; weights load once in @modal.enter.
@@ -96,13 +127,12 @@ class Enhance:
     """
 
     @modal.enter(snap=True)
-    def load_cpu(self):
+    def load(self):
         from server_cuda import CudaEnhancer
-        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", device="cpu")
-
-    @modal.enter()
-    def load_gpu(self):
-        self.enh.to("cuda")
+        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
+        # warm up so the snapshot captures the CUDA context and compiled kernels
+        import numpy as np
+        self.enh(np.zeros(48000, np.float32), 48000)
 
     def _enh(self, amp: str):
         # one input per container by default (no @modal.concurrent), so setting
@@ -182,11 +212,13 @@ class Enhance:
                 if k in info:
                     meta[k] = info[k]
             try:
-                jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **meta, **info}
+                jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1),
+                                **base, **meta, **info, "updated_at": round(time.time())}
             except Exception:
                 pass  # telemetry is best effort; never abort the enhancement
 
         meta: dict = {}
+        _gc()
         report("queued")
         try:
             data = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
@@ -229,14 +261,15 @@ def web():
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         amp = amp if amp in AMP_CHOICES else "none"
         job_id = uuid.uuid4().hex[:16]
-        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu}
+        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu, "updated_at": round(time.time())}
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
                 silence_skip=True, out_fmt="wav" if fmt == "wav" else "flac",
                 mono=mono, amp=amp, start=start, end=end)
         except Exception as e:
-            jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300], "gpu": gpu}
+            jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
+                            "gpu": gpu, "updated_at": round(time.time())}
             raise
         return {"job": job_id, "gpu": gpu}
 

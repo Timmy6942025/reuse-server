@@ -113,14 +113,18 @@ Measured, 30 s stereo clip at 48 kHz, fp32:
 |---|---|---|
 | `modal run` before (two-model load) | 32.2 s | ~20 s |
 | `modal run` after (single enhancer; snapshots off for ephemeral apps) | 29.4 s | ~17 s |
-| deployed web endpoint, first hit (creates the snapshot) | 36.1 s | ~20.5 s |
-| deployed web endpoint, restored hits | 26.9 / 25.7 s | ~11-12 s |
+| deployed, CPU snapshot only: first hit | 36.1 s | ~20.5 s |
+| deployed, CPU snapshot only: restored hits | 26.9 / 25.7 s | ~11-12 s |
+| deployed, **GPU snapshot** (alpha): first hit | 31.5 s | ~21 s |
+| deployed, GPU snapshot: restored hits | 14.6 / 14.6 s | ~7 s |
 
-So the snapshot roughly halves per-cold-start initialization (~20 s → ~11 s).
-The rest is CUDA context init + kernel JIT, which only a GPU memory snapshot
-would capture - `experimental_options={"enable_gpu_snapshot": True}` (alpha)
-is the documented next step if that latency matters. Memory snapshots only
-apply to deployed apps: `modal deploy modal_app.py`, not `modal run`.
+GPU memory snapshots capture the CUDA context and compiled kernels as well, so
+restored containers start in ~7 s instead of ~11-20 s - and the first window
+itself is faster too (cudnn autotune and kernel JIT already happened inside the
+snapshot): the 30 s clip's job time dropped from ~15 s to ~7.8 s. Memory
+snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
+`modal run`. The jobs Dict and the results Volume expire entries older than
+7 days on each run.
 
 ## Quality notes for the server path
 

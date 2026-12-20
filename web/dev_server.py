@@ -267,6 +267,36 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
+        """Payload with single-range support (browsers' <audio> wants 206)."""
+        n = len(payload)
+        rng = self.headers.get("Range") or ""
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+        start, end = 0, n - 1
+        status = 200
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), n - 1) if m.group(2) else n - 1
+            else:  # suffix range
+                start, end = max(0, n - int(m.group(2))), n - 1
+            if start > end or start >= n:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{n}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{n}")
+        self.end_headers()
+        if not head:
+            self.wfile.write(payload[start:end + 1])
+
     def _body(self) -> bytes | None:
         """Validated request body; sends the error response itself and returns None."""
         if self.headers.get("Transfer-Encoding"):
@@ -282,6 +312,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.rfile.read(n)
 
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
@@ -290,7 +323,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
             return
         if path.startswith("/media/"):
             # containment: no .. escapes, no absolute-path override, no symlink tricks
@@ -301,12 +335,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read_bytes()
             except OSError:
                 return self.send_error(404)
-            self.send_response(200)
-            self.send_header("Content-Type", mimetypes.guess_type(f.name)[0] or "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+            return self._send_media(data, mimetypes.guess_type(f.name)[0] or "application/octet-stream",
+                                    head=self.command == "HEAD")
         if path == "/modal/status":
             return self._json(modal_status())
         if path.startswith("/jobs/"):
@@ -327,12 +357,7 @@ class Handler(BaseHTTPRequestHandler):
                         ctype = mimetypes.guess_type(PASSTHROUGH.name)[0] or ctype
                     except OSError:
                         pass
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
+                return self._send_media(payload, ctype, head=self.command == "HEAD")
             return self._json(st or {"stage": "unknown"})
         self.send_error(404)
 
