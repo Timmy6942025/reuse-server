@@ -1,11 +1,13 @@
 # Server GPU deployment (Modal)
 
 Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
-`mamba_ssm` kernel. Local side: decode/encode on the Mac; GPU side: model only.
+`mamba_ssm` kernel. Local side: send the compressed audio; GPU side: decode,
+run the model, encode (the `reusemac` engine is shared with the Mac path).
 
 ```bash
-modal run modal_app.py --input in.wav --output out.wav                  # L4, 48 kHz
-modal run modal_app.py --input in.wav --output out.wav --gpu A100-40GB --window 36 --hop 36
+modal run modal_app.py --input in.wav --output out.wav                  # L40S, 48 kHz, stereo, fp32
+modal run modal_app.py --input in.wav --output out.wav --sr 0           # adaptive rate (cheaper)
+modal run modal_app.py --input in.wav --output out.wav --amp bf16 --window 30 --hop 30
 ```
 
 ## Modal pricing (Dec 2026)
@@ -91,6 +93,35 @@ For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
 ≈0.11 (~70 s); H100 or a 50 %-cheaper config gets under a minute.
 For 1-minute inputs it is already comfortably achieved.
 
+## Startup / cold start
+
+What the container does before it can enhance anything: import torch + mamba_ssm,
+load the 38 MB checkpoint, initialize CUDA, JIT the fused kernels, autotune cudnn.
+Changes made to cut that down:
+
+| change | why |
+|---|---|
+| one enhancer for all precisions (`amp` is per-call, not per-model) | the bf16 path used to load a **second** copy of the model |
+| CPU memory snapshot: build the model on CPU in `@modal.enter(snap=True)`, move it to GPU after restore | imports + weight load are skipped on most boots |
+| weights `copy=True` in the image | no per-boot upload of the checkpoint |
+| `cpu=2.0` on the GPU class | default grant is 0.125 cores; ffmpeg decode/encode + OLA run on CPU |
+| `scaledown_window=10` | the default 60 s idle window bills an L40S at full rate between requests |
+
+Measured, 30 s stereo clip at 48 kHz, fp32:
+
+| path | wall | of which startup |
+|---|---|---|
+| `modal run` before (two-model load) | 32.2 s | ~20 s |
+| `modal run` after (single enhancer; snapshots off for ephemeral apps) | 29.4 s | ~17 s |
+| deployed web endpoint, first hit (creates the snapshot) | 36.1 s | ~20.5 s |
+| deployed web endpoint, restored hits | 26.9 / 25.7 s | ~11-12 s |
+
+So the snapshot roughly halves per-cold-start initialization (~20 s → ~11 s).
+The rest is CUDA context init + kernel JIT, which only a GPU memory snapshot
+would capture - `experimental_options={"enable_gpu_snapshot": True}` (alpha)
+is the documented next step if that latency matters. Memory snapshots only
+apply to deployed apps: `modal deploy modal_app.py`, not `modal run`.
+
 ## Quality notes for the server path
 
 - Whole-file single pass when it fits in VRAM → exactly the HF Space behaviour.
@@ -98,3 +129,28 @@ For 1-minute inputs it is already comfortably achieved.
   as the Mac path (shared `reusemac` package).
 - The Mac port is numerically verified against NVIDIA's ONNX export
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
+- Defaults now match the Mac CLI `quality` preset: per-channel stereo
+  (`mono=False`), fp32 (`amp="none"`), 50 % overlap, output restored to the
+  source rate. `--amp bf16`, `--mono` and `--window/--hop` reproduce the older
+  faster/lower-precision behaviour.
+
+### Cost of quality parity (extrapolated, not re-measured)
+
+Each factor comes from a measured row above: fp32 is ×1.12 over bf16
+(0.515 → 0.461 single pass), 50 % overlap is ×1.5 over 25 % (2 passes per
+sample vs 4/3), stereo is ×2 (batching windows gave no gain: the scan is
+state-bound), and 32 kHz instead of 48 kHz is ×2/3.
+
+| config | RTF (est.) | 10-min file | cost (est.) |
+|---|---|---|---|
+| old default: mono, 48 k, bf16, 25 % overlap | 0.151 | 93 s | $0.05 |
+| Mac-parity: stereo, 48 k, fp32, 50 % overlap | ~0.51 | ~5 min | ~$0.17 |
+| Mac-parity + `--sr 0` (32 k for band-limited input) | ~0.34 | ~3.4 min | ~$0.11 |
+| same, mono source | ~0.17 | ~1.7 min | ~$0.06 |
+
+The Mac's own `quality` preset already picks 32 kHz for band-limited input
+(`recommend_sr`), so `--sr 0` is the closest match to how the Mac actually runs
+- and its BWE analysis showed 32 kHz vs 48 kHz is not audibly different. For
+reference the Mac runs at RTF 0.77 at 48 kHz (and ~2.2 on the sermon with 12 s
+windows), so even the parity configuration is several times faster and
+cheaper on Modal.

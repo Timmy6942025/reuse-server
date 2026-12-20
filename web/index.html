@@ -218,8 +218,8 @@
   .rack-body {
     flex: 1; min-height: 0;
     overflow: auto;
-    padding: 16px;
-    display: flex; flex-direction: column; gap: 16px;
+    padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 10px;
     scrollbar-width: thin;
     scrollbar-color: var(--line) transparent;
   }
@@ -312,7 +312,7 @@
   }
   .sec-label::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }
 
-  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
   @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
   .field { display: grid; gap: 5px; min-width: 0; }
   .field label {
@@ -341,6 +341,9 @@
     background-position: right 10px center;
     cursor: pointer;
   }
+  [data-theme="dark"] .field select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' fill='none'%3E%3Cpath d='M1 1l3.5 3.5L8 1' stroke='%23938e82' stroke-width='1.3'/%3E%3C/svg%3E");
+  }
   .field select:hover, .field input:hover { border-color: var(--faint); }
   .field select:focus-visible, .field input:focus-visible {
     outline: 2px solid var(--amber); outline-offset: 1px;
@@ -358,9 +361,11 @@
   .telemetry li time { color: var(--faint); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
   .telemetry li b { color: var(--text-2); font-weight: 500; }
   .receipt-grid {
-    display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 0 10px;
-    font-family: var(--mono); font-size: 10px; line-height: 1.8; letter-spacing: .02em;
+    display: grid; grid-template-columns: repeat(3, 52px minmax(0, 1fr)); gap: 0 10px;
+    font-family: var(--mono); font-size: 10px; line-height: 1.9; letter-spacing: .02em;
   }
+  @media (max-width: 760px) { .receipt-grid { grid-template-columns: repeat(2, 52px minmax(0, 1fr)); } }
+  @media (max-width: 460px) { .receipt-grid { grid-template-columns: 52px minmax(0, 1fr); } }
   .receipt-grid span { color: var(--faint); }
   .receipt-grid b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .spec-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -382,53 +387,57 @@
   .field .hint {
     font-size: 10.5px; letter-spacing: .01em;
     color: var(--faint); line-height: 1.45; min-height: 11px; text-wrap: pretty;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .field.wide { grid-column: 1 / -1; }
 
-  /* signal chain readout */
-  .chain-grid {
-    display: grid; grid-template-columns: 1fr 1fr;
-    border: 1px solid var(--line); border-radius: var(--radius-sm);
-    background: var(--panel);
-    overflow: hidden;
+  /* signal chain readout (compact strip in the run dock) */
+  .chain-line {
+    display: flex; flex-wrap: wrap; align-items: baseline;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em;
+    color: var(--muted);
   }
-  .chain-cell {
-    display: grid; gap: 2px; padding: 8px 10px;
-    min-width: 0;
-  }
-  .chain-cell:nth-child(odd) { border-right: 1px solid var(--line-soft); }
-  .chain-cell:nth-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
-  .chain-cell b {
-    font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0;
-    font-variant-numeric: tabular-nums;
-    color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
+  .chain-line span + span::before { content: "·"; margin: 0 7px; color: var(--faint); }
   .micro {
     font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--muted);
   }
 
-  details.adv { border-top: 1px solid var(--line-soft); padding-top: 12px; }
+  details.adv { border-top: 1px solid var(--line-soft); padding-top: 10px; }
   details.adv summary {
     list-style: none; cursor: pointer; user-select: none;
-    display: inline-flex; align-items: center; gap: 8px;
+    display: flex; align-items: center; gap: 8px;
+    margin: -3px -6px; padding: 3px 6px; border-radius: 3px;
     font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--muted);
-    transition: color .15s var(--ease);
+    transition: color .15s var(--ease), background-color .15s var(--ease);
   }
   details.adv summary::-webkit-details-marker { display: none; }
-  details.adv summary::before {
-    content: "+"; display: grid; place-items: center;
-    width: 16px; height: 16px;
-    border: 1px solid var(--line); border-radius: 3px;
-    color: var(--text); font-size: 12px; line-height: 1;
-    background: var(--panel);
-  }
-  details.adv[open] summary::before { content: "−"; }
-  details.adv summary:hover { color: var(--text); }
+  details.adv summary:hover { color: var(--text); background: var(--raise); }
   details.adv summary:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 3px; }
+  .adv-caret {
+    display: grid; place-items: center; width: 12px; height: 12px; flex: none;
+    color: var(--faint);
+    transition: transform .18s var(--ease), color .15s var(--ease);
+  }
+  details.adv[open] .adv-caret { transform: rotate(90deg); color: var(--amber); }
+  .adv-badges {
+    flex: 1; display: flex; justify-content: flex-end; align-items: center; gap: 4px;
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em;
+    text-transform: none; color: var(--faint);
+    white-space: nowrap; overflow: hidden;
+  }
+  .adv-badge {
+    border: 1px solid var(--line); border-radius: 3px;
+    padding: 0 5px; line-height: 15px;
+    color: var(--text-2); background: var(--panel);
+  }
+  .adv-badge.is-default { border-color: transparent; background: none; color: var(--faint); }
+  details.adv[open] .adv-badges { display: none; }
   details.adv .fields { margin-top: 12px; }
+  .pair { display: flex; align-items: center; gap: 6px; }
+  .pair input { flex: 1; min-width: 0; }
+  .pair-dash { color: var(--faint); font-family: var(--mono); font-size: 11px; flex: none; }
+  .field .hint.err { color: var(--red); }
 
   /* run dock */
   .run-row {
@@ -471,6 +480,12 @@
     padding: 8px 10px;
   }
   .estimate b { color: var(--text); font-weight: 500; }
+  .estimate .est-main {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 12px; color: var(--text);
+  }
+  .estimate .est-main i { font-style: normal; color: var(--faint); }
+  .estimate .est-sub { font-size: 9.5px; color: var(--muted); }
   .progress { display: none; gap: 8px; }
   .progress.show { display: grid; }
   .meter {
@@ -520,39 +535,57 @@
   }
   .scope {
     position: relative; flex: 1; min-height: 220px; overflow: hidden;
-    background: var(--bg-2);
+    /* instrument grid: quarter lines, the 25/50/75 % rows */
+    background:
+      linear-gradient(var(--line-soft) 1px, transparent 1px) 0 0 / 100% 25%,
+      var(--bg-2);
   }
-  .scope::before {
-    content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px;
-    background: var(--line); pointer-events: none; z-index: 0;
-  }
-  .scope::after {
-    content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px;
-    background: var(--line-soft); pointer-events: none; z-index: 0; opacity: .7;
-  }
+  .scope:not(.has) { cursor: pointer; }
   #wave { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .scope .empty {
     position: absolute; inset: 0; z-index: 1;
-    display: grid; place-content: center; justify-items: center; gap: 8px;
+    display: grid; place-content: center; justify-items: center;
     text-align: center; padding: 20px;
     pointer-events: none;
     transition: opacity .2s var(--ease);
   }
   .scope.has .empty { opacity: 0; }
+  .empty-inner {
+    display: grid; justify-items: center; gap: 7px;
+    padding: 20px 30px 18px;
+    background: var(--bg-2);           /* hides the grid lines behind the text */
+    border-radius: var(--radius);
+  }
   .empty-glyph {
-    width: 54px; height: 34px;
+    width: 96px; height: 30px;
     display: grid; place-items: center;
     color: var(--amber);
+    margin-bottom: 2px;
+  }
+  .empty-glyph svg { overflow: visible; }
+  .empty-glyph .trace { stroke: currentColor; stroke-width: 1.2; }
+  .empty-glyph .sweep {
+    stroke: var(--amber-hi); stroke-width: 1.5;
+    stroke-dasharray: 12 88;
+    animation: scope-sweep 2.8s linear infinite;
+  }
+  @keyframes scope-sweep { from { stroke-dashoffset: 12; } to { stroke-dashoffset: -88; } }
+  @media (prefers-reduced-motion: reduce) {
+    .empty-glyph .sweep { animation: none; stroke-dasharray: none; stroke: var(--amber); }
   }
   .empty-title {
     font-weight: 600; font-size: 15px; line-height: 1.2;
     letter-spacing: -.01em; color: var(--text-2);
+    transition: color .15s var(--ease);
   }
+  .scope:not(.has):hover .empty-title { color: var(--text); }
   .empty-sub { font-size: 11.5px; color: var(--muted); text-wrap: pretty; }
   .empty-tag {
+    margin-top: 3px;
     font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--faint);
   }
+  .scope-frame:has(.scope.has) .led { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
 
   .stats {
     display: flex; flex-wrap: wrap; align-items: stretch;
@@ -576,16 +609,13 @@
   .stats span + span { border-left: 1px solid var(--line-soft); }
   .stats b { font-size: 11px; font-weight: 500; color: var(--text); letter-spacing: .01em; }
 
-  .receipt-row {
-    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    border-top: 1px solid var(--line-soft);
-    padding-top: 12px;
-  }
-  .receipt-wrap { flex: 1; min-width: 200px; display: grid; gap: 4px; }
+  .receipt-wrap { display: grid; gap: 6px; border-top: 1px solid var(--line-soft); padding-top: 12px; }
+  .receipt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .receipt-actions { display: flex; gap: 8px; }
   .receipt {
     font-family: var(--mono); font-size: 10.5px; line-height: 1.8; letter-spacing: 0;
     font-variant-numeric: tabular-nums;
-    color: var(--muted); min-height: 53px;
+    color: var(--muted);
   }
   .receipt b { color: var(--text); font-weight: 500; }
 
@@ -892,7 +922,13 @@
       </section>
 
       <details class="adv">
-        <summary>Fine tuning</summary>
+        <summary>
+          <span class="adv-caret" aria-hidden="true">
+            <svg width="6" height="8" viewBox="0 0 6 8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1.2 4.5 4 1 6.8"/></svg>
+          </span>
+          <span>Fine tuning</span>
+          <span class="adv-badges" id="advBadges"></span>
+        </summary>
         <div class="fields">
           <div class="field">
             <label for="window">Window (s)</label>
@@ -902,6 +938,31 @@
             <label for="hop">Hop (s)</label>
             <input id="hop" type="number" min="0.5" max="120" step="0.5" placeholder="window / 2">
           </div>
+          <div class="field">
+            <label for="amp">Precision</label>
+            <select id="amp">
+              <option value="none" selected>Full · fp32</option>
+              <option value="bf16">Fast · bf16</option>
+            </select>
+            <span class="hint">≈10 % faster, small loss</span>
+          </div>
+          <div class="field">
+            <label for="chan">Channels</label>
+            <select id="chan">
+              <option value="auto" selected>Keep · per channel</option>
+              <option value="mono">Mono mixdown</option>
+            </select>
+            <span class="hint">stereo stays stereo</span>
+          </div>
+          <div class="field wide">
+            <label for="cropStart">Crop (s)</label>
+            <div class="pair">
+              <input id="cropStart" type="number" min="0" step="0.1" placeholder="0" aria-label="Crop start in seconds">
+              <span class="pair-dash" aria-hidden="true">–</span>
+              <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" aria-label="Crop end in seconds">
+            </div>
+            <span class="hint" id="cropHint">full file · only the selected range is enhanced</span>
+          </div>
           <div class="field wide">
             <label for="endpoint">API endpoint</label>
             <input id="endpoint" type="text" placeholder="/enhance" autocomplete="off">
@@ -909,16 +970,6 @@
           </div>
         </div>
       </details>
-
-      <section class="rack-sec" aria-label="Signal chain">
-        <div class="sec-label"><span>Signal chain</span></div>
-        <div class="chain-grid">
-          <div class="chain-cell"><span class="micro">Source</span><b>Audio in</b></div>
-          <div class="chain-cell"><span class="micro">Rate</span><b id="chainSr">48 kHz</b></div>
-          <div class="chain-cell"><span class="micro">Window / hop</span><b id="chainWin">24 / 12 s</b></div>
-          <div class="chain-cell"><span class="micro">Format</span><b id="chainFmt">FLAC</b></div>
-        </div>
-      </section>
 
     </div>
 
@@ -931,6 +982,12 @@
         <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
         Enhance
       </button>
+      <div class="chain-line" aria-label="Signal chain">
+        <span id="chainSr">48 kHz</span>
+        <span id="chainCh">1 ch</span>
+        <span id="chainWin">auto / auto s</span>
+        <span id="chainFmt">FLAC · fp32</span>
+      </div>
       <div class="estimate" id="estimate">cost <b>~$0.01</b> · time <b>~1 min</b><br>billed per GPU second, only while running</div>
       <div class="progress" id="progress" role="status">
         <div class="meter"><i></i></div>
@@ -962,34 +1019,38 @@
         <div class="scope" id="scope" role="tabpanel" aria-label="Waveform scope">
           <canvas id="wave" height="296"></canvas>
           <div class="empty" id="scopeEmpty">
-            <span class="empty-tag">Scope idle</span>
-            <span class="empty-glyph" aria-hidden="true">
-              <svg width="34" height="18" viewBox="0 0 48 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M1 12h8l3-7 4 14 4-11 3 7 3-3h8"/>
-                <path d="M41 12h6" opacity=".35"/>
-              </svg>
-            </span>
-            <span class="empty-title">No signal</span>
-            <span class="empty-sub">Drop a file into the rack to arm the scope</span>
+            <div class="empty-inner">
+              <span class="empty-glyph" aria-hidden="true">
+                <svg width="96" height="28" viewBox="0 0 96 28" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                  <path class="trace" pathLength="100" d="M0 14h30l5-10 7 20 6-14 4 7 4-3h36" opacity=".3"/>
+                  <path class="sweep" pathLength="100" d="M0 14h30l5-10 7 20 6-14 4 7 4-3h36"/>
+                </svg>
+              </span>
+              <span class="empty-title">No signal</span>
+              <span class="empty-sub">Drop audio anywhere, or click to browse</span>
+              <span class="empty-tag">Scope idle · awaiting input</span>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="stats" id="stats" aria-live="polite"></div>
 
-      <div class="receipt-row">
-        <div class="receipt-wrap">
+      <div class="receipt-wrap">
+        <div class="receipt-head">
           <span class="micro">Job receipt</span>
-          <div class="receipt" id="receipt" aria-live="polite">no job yet · drop a file to begin</div>
+          <div class="receipt-actions">
+            <button class="btn ghost" id="copyReceipt" aria-disabled="true" title="Copy receipt">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+              Copy
+            </button>
+            <a class="btn ghost" id="download" aria-disabled="true" download>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
+              Download
+            </a>
+          </div>
         </div>
-        <button class="btn ghost" id="copyReceipt" aria-disabled="true" title="Copy receipt">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
-          Copy
-        </button>
-        <a class="btn ghost" id="download" aria-disabled="true" download>
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
-          Download
-        </a>
+        <div class="receipt" id="receipt" aria-live="polite">no job yet · drop a file to begin</div>
       </div>
     </div>
   </section>
@@ -1054,6 +1115,8 @@
   const fname = $('#fname'), fspecs = $('#fspecs'), clearBtn = $('#clear');
   const runBtn = $('#run'), srSel = $('#sr'), gpuSel = $('#gpu');
   const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
+  const ampSel = $('#amp'), chanSel = $('#chan');
+  const cropStartIn = $('#cropStart'), cropEndIn = $('#cropEnd'), advBadges = $('#advBadges');
   const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
   const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
   const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
@@ -1064,8 +1127,12 @@
     48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
   };
-  // end-to-end RTF at 48 kHz (measured on the full sermon where available)
+  // end-to-end RTF at 48 kHz, mono, bf16, 25 % overlap (measured);
+  // updateEstimate scales it by rate / channels / precision / overlap.
+  // STARTUP_S is the measured cold-start overhead (container + model load +
+  // kernel JIT: 30 s clips took 32 s fp32 / 22 s bf16 on L40S).
   const GPU_RTF = { L40S: 0.151, H100: 0.13 };
+  const STARTUP_S = 15;
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
 
@@ -1134,7 +1201,7 @@
         pmin[i] = lo; pmax[i] = hi;
       }
       ac.close();
-      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate };
+      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate, ch: data.numberOfChannels };
     } catch { return null; }
   }
 
@@ -1215,8 +1282,8 @@
     inURL = URL.createObjectURL(f);
     const info = await decode(inURL);
     if (info) {
-      inPeaks = info; inInfo = { rate: info.rate, ch: 1 };
-      fspecs.textContent = `${fmtBytes(f.size)} · ${fmtClock(info.duration)} · ${(info.rate / 1000).toFixed(1)} kHz`;
+      inPeaks = info; inInfo = { rate: info.rate, ch: info.ch, duration: info.duration };
+      fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch`;
       drawWave($('#filewave'), info, WAVE_FILE);
     } else {
       fspecs.textContent = fmtBytes(f.size);
@@ -1234,10 +1301,12 @@
     sessionMeta.textContent = 'no file';
     if (inURL) URL.revokeObjectURL(inURL);
     inURL = null; inPeaks = null; inInfo = {};
+    cropStartIn.value = ''; cropEndIn.value = '';
     audio.pause(); audio.removeAttribute('src'); audio.load();
     tabOut.disabled = true;
     active = 'in';
     renderMonitor(); syncClock();
+    updateEstimate();
   }
   clearBtn.addEventListener('click', clearFile);
 
@@ -1251,18 +1320,39 @@
     drop.classList.remove('drag');
   }));
   document.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+  // the idle scope is an affordance too: click it to browse
+  scope.addEventListener('click', () => { if (!file) fileInput.click(); });
 
   /* ---------- estimate ---------- */
+  function cropInfo() {
+    const dur = inInfo.duration || 0;
+    const cs = Math.max(0, Number(cropStartIn.value) || 0);
+    const ce = Math.max(0, Number(cropEndIn.value) || 0);
+    const end = ce || dur;
+    const ok = !dur || (end > cs && end <= dur + 0.01);
+    return { dur, cs, ce, end, ok };
+  }
+
   function updateEstimate() {
     const rate = Number(srSel.value);
-    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0 }[rate];
+    const rateScale = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0 }[rate] || 1;
     const gpu = gpuSel.value;
-    const secs = audio.duration || (file ? file.size / 12000 : 60);
+    const crop = cropInfo();
+    const full = inInfo.duration || audio.duration || (file ? file.size / 12000 : 60);
+    const secs = crop.dur && (crop.cs > 0 || crop.ce > 0) ? Math.max(0.1, crop.end - crop.cs) : full;
+    const amp = ampSel.value, mono = chanSel.value === 'mono';
+    const ch = Number(inInfo.ch) || 1;
+    const chScale = (ch > 1 && !mono) ? 2 : 1;          // no batch gain: stereo = twice the work
+    const ampScale = amp === 'bf16' ? 1 : 1.12;         // fp32 vs bf16 (measured)
+    const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
+    const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : 1.5; // auto = 50 % overlap
+    const olaScale = coverage / (30 / 22.5);            // baseline was measured at 25 % overlap
+    const scale = rateScale * chScale * ampScale * olaScale;
     // compute readout: time and price per GPU, actual one marked (not a control)
     const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
     const known = audio.duration || file;
     $('#gpuList').innerHTML = Object.keys(GPU_RTF).map((g) => {
-      const est = Math.max(3, secs * GPU_RTF[g] * rateScale);
+      const est = Math.max(3, STARTUP_S + secs * GPU_RTF[g] * scale);
       const cost = (est / 3600) * GPU_PRICE[g];
       const val = known ? `${short(est)} · $${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}` : '–';
       return `<button type="button" class="gpu-opt" role="radio" aria-checked="${g === gpu}" data-gpu="${g}"><span>${g}</span><span>${val}</span></button>`;
@@ -1272,17 +1362,39 @@
       updateEstimate();
       el.focus();
     }));
-    const est = Math.max(3, secs * GPU_RTF[gpu] * rateScale);
+    const est = Math.max(3, STARTUP_S + secs * GPU_RTF[gpu] * scale);
     const cost = (est / 3600) * GPU_PRICE[gpu];
-    $('#estimate').innerHTML = `≈ <b>${short(est)}</b> · <b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b> on <b>${gpu}</b><br>billed per GPU second, only while running`;
+    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${gpu} · billed per GPU second, only while running</div>`;
     $('#srHint').textContent = RATE_HINT[rate];
     sbGpu.textContent = gpu;
     sbSr.textContent = `${rate / 1000} kHz`;
+    $('#chainCh').textContent = file ? `${ch} ch${ch > 1 ? (mono ? ' · mono mix' : ' · per channel') : ''}` : 'Audio in';
     $('#chainSr').textContent = `${rate / 1000} kHz`;
-    $('#chainWin').textContent = `${winIn.value || 'auto'} / ${hopIn.value || 'auto'} s`;
-    $('#chainFmt').textContent = outfmtSel.value.toUpperCase();
+    $('#chainWin').textContent = win ? `${win} / ${hop || win / 2} s` : 'auto';
+    $('#chainFmt').textContent = `${outfmtSel.value.toUpperCase()} · ${amp === 'bf16' ? 'bf16' : 'fp32'}`;
+    // crop hint + input bounds
+    cropStartIn.max = cropEndIn.max = crop.dur || '';
+    $('#cropHint').textContent = !crop.dur
+      ? 'full file · only the selected range is enhanced'
+      : !crop.ok
+        ? `invalid range · file is ${crop.dur.toFixed(1)} s`
+        : (crop.cs > 0 || crop.ce > 0)
+          ? `crop ${crop.cs.toFixed(1)}-${crop.end.toFixed(1)} s · ${(crop.end - crop.cs).toFixed(1)} s enhanced`
+          : `full file · ${crop.dur.toFixed(1)} s`;
+    $('#cropHint').classList.toggle('err', !crop.ok);
+    // collapsed fine-tuning summary: only non-default settings
+    const badges = [];
+    if (amp === 'bf16') badges.push('bf16');
+    if (mono) badges.push('mono');
+    if (win) badges.push(`${win}/${hop || win / 2} s`);
+    if (crop.cs > 0 || crop.ce > 0) badges.push(`crop ${crop.cs || 0}-${crop.ce || 'end'} s`);
+    if (endpointIn.value.trim()) badges.push('custom api');
+    advBadges.innerHTML = badges.length
+      ? badges.map((b) => `<span class="adv-badge">${b}</span>`).join('')
+      : '<span class="adv-badge is-default">defaults</span>';
   }
-  [srSel, outfmtSel, winIn, hopIn].forEach((el) => el.addEventListener('change', updateEstimate));
+  [srSel, outfmtSel, ampSel, chanSel].forEach((el) => el.addEventListener('change', updateEstimate));
+  [winIn, hopIn, cropStartIn, cropEndIn, endpointIn].forEach((el) => el.addEventListener('input', updateEstimate));
 
   /* ---------- run ---------- */
   function setBusy(on) {
@@ -1336,9 +1448,11 @@
   let receiptText = '';
   runBtn.addEventListener('click', async () => {
     if (!file) { fileInput.click(); return; }
+    const crop = cropInfo();
+    if (!crop.ok) return toast('Crop range is outside the file.');
     const endpoint = endpointIn.value.trim() || '/enhance';
     const apiBase = endpoint.replace(/\/enhance$/, '');
-    const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: file.name, fmt: outfmtSel.value, gpu: gpuSel.value });
+    const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: file.name, fmt: outfmtSel.value, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono', start: crop.cs, end: crop.ce });
     setBusy(true);
     lastKey = '';
     try {
@@ -1368,7 +1482,7 @@
       const cost = ((state.elapsed || 0) / 3600) * (GPU_PRICE[state.gpu] || 1.99);
       const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
       const rows = [
-        ['job', job], ['gpu', state.gpu || 'L40S'], ['rate', `${srSel.value / 1000} kHz`],
+        ['job', job], ['gpu', state.gpu || 'L40S'], ['rate', `${((state.sample_rate || Number(srSel.value)) / 1000).toFixed(1)} kHz${state.channels ? ` · ${state.channels} ch` : ''}`],
         ['window', state.window ? `${state.window} / ${state.hop} s` : 'auto'],
         ['audio', fmtClock(state.duration || 0)], ['gpu time', `${(state.elapsed || 0).toFixed(1)} s`],
         ['rtf', rtf], ['cost', `$${cost.toFixed(3)}`], ['output', fmtBytes(blob.size)],
@@ -1377,7 +1491,7 @@
       receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
       copyReceipt.setAttribute('aria-disabled', 'false');
       const info = await decode(outURL);
-      if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: 1 }; }
+      if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: info.ch }; }
       tabOut.disabled = false;
       active = 'out';
       renderMonitor();

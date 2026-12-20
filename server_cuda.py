@@ -32,9 +32,14 @@ def _weights_dir() -> Path:
 
 class CudaEnhancer:
     def __init__(self, weights_dir: str | None = None, use_fused: bool = True, amp: str = "none",
-                 compile: bool = False, graphs: bool = False, pad_mode: int = 0):
+                 compile: bool = False, graphs: bool = False, pad_mode: int = 0,
+                 device: str = "cuda"):
         # amp: "none" | "bf16" | "fp16". bf16 keeps fp32's exponent range, which
         # the state recurrence needs; fp16 can overflow (all-NaN output observed).
+        # amp only affects __call__, not the loaded model, so one enhancer can
+        # serve every precision (set .amp per request).
+        # device: "cpu" builds without touching CUDA (memory-snapshot phase),
+        # then .to("cuda") moves it.
         self.amp = amp
         self.use_compile = compile
         self._compiled_fwd = None
@@ -63,18 +68,29 @@ class CudaEnhancer:
                         setattr(mb, attr, new)
         from safetensors.torch import load_file
         model.load_state_dict(load_file(str(wd / "model.safetensors")), strict=True)
-        self.device = torch.device("cuda")
-        if torch.cuda.is_available():
-            torch.backends.cudnn.benchmark = True
         if pad_mode:
             for blk in model.TSMamba:
                 blk.pad_mode = pad_mode
-        self.model = model.to(self.device).eval()
-        # conv-heavy stages only (the Mamba path is channel-first by design)
-        for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
-            mod.to(memory_format=torch.channels_last)
+        self.model = model.to(torch.device(device)).eval()
+        self.device = torch.device(device)
+        if self.device.type == "cuda":
+            if torch.cuda.is_available():
+                torch.backends.cudnn.benchmark = True
+            # conv-heavy stages only (the Mamba path is channel-first by design)
+            for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
+                mod.to(memory_format=torch.channels_last)
         self.n_chunks = 0
         self.seconds_done = 0.0
+
+    def to(self, device: str):
+        """Move the model to a device (used after a memory-snapshot restore)."""
+        self.device = torch.device(device)
+        self.model = self.model.to(self.device)
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
+            for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
+                mod.to(memory_format=torch.channels_last)
+        return self
 
     def _forward_graphed(self, mag: torch.Tensor, pha: torch.Tensor):
         """Manual CUDA-graph capture of the whole forward, per input shape.
@@ -83,7 +99,7 @@ class CudaEnhancer:
         manual capture works: warm up, capture, then replay with copied inputs.
         Removes ~120 Mamba launches + all elementwise dispatches per window.
         """
-        key = (tuple(mag.shape), mag.dtype)
+        key = (tuple(mag.shape), mag.dtype, self.amp)
         entry = self._graph_cache.get(key)
         if entry is None:
             side = torch.cuda.Stream()
@@ -104,6 +120,15 @@ class CudaEnhancer:
         g.replay()
         return samp, spha_out
 
+    def _post(self, amp: torch.Tensor, ph: torch.Tensor, sr: int, length: int) -> torch.Tensor:
+        """Sweep-artifact suppression (upstream fix) + iSTFT, shared by all paths."""
+        amp, ph = amp.float(), ph.float()
+        m = torch.expm1(torch.relu(amp))
+        zp = (m == 0).float().mean(dim=1)
+        # keep the mask on the GPU: boolean-index assignment forces a host sync
+        amp = amp * (~(zp > 0.5)[0])[None, None, :]
+        return mag_phase_istft(amp, ph, sr, length=length)
+
     @torch.no_grad()
     def __call__(self, wav: np.ndarray, sr: int) -> np.ndarray:
         t = torch.tensor(np.ascontiguousarray(wav, dtype=np.float32)[None, :], device=self.device)
@@ -111,8 +136,7 @@ class CudaEnhancer:
         if self.use_graphs:
             with torch.autocast("cuda", dtype=torch.bfloat16) if self.amp == "bf16" else torch.no_grad():
                 amp, ph = self._forward_graphed(mag, pha)
-            amp, ph = amp.float(), ph.float()
-            out = mag_phase_istft(amp, ph, sr, length=t.shape[1])
+            out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr
             return out[0].cpu().numpy().astype(np.float32)
@@ -122,7 +146,7 @@ class CudaEnhancer:
                 self._compiled_fwd = torch.compile(
                     lambda m, p: self.model(m, p), mode="reduce-overhead")
             amp, ph, _ = self._compiled_fwd(mag, pha)
-            out = mag_phase_istft(amp, ph, sr, length=t.shape[1])
+            out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr
             return out[0].cpu().numpy().astype(np.float32)
@@ -136,10 +160,7 @@ class CudaEnhancer:
                 amp, ph, _ = self.model(mag.float(), pha.float())
         else:
             amp, ph, _ = self.model(mag, pha)
-        m = torch.expm1(torch.relu(amp))
-        zp = (m == 0).float().mean(dim=1)
-        amp[:, :, (zp > 0.5)[0]] = 0
-        out = mag_phase_istft(amp, ph, sr, length=t.shape[1])
+        out = self._post(amp, ph, sr, t.shape[1])
         self.n_chunks += 1
         self.seconds_done += len(wav) / sr
         return out[0].cpu().numpy().astype(np.float32)

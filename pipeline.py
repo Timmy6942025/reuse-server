@@ -1,0 +1,150 @@
+"""Audio pipeline shared by the Modal CLI and web paths (no `modal` import).
+
+Mirrors the Mac CLI (`reusemac enhance`, see reusemac/cli.py) so the same
+settings produce the same kind of output:
+
+- multichannel input is processed per channel (upstream behaviour) and stays
+  multichannel; `mono=True` forces a mean mixdown instead,
+- silence-skipping windows pass through untouched,
+- 50 %-overlapping Hann windows are averaged by the shared OLA engine,
+- the output is resampled back to the source sample rate and trimmed to the
+  source length, so the file keeps its original rate/channel layout.
+
+Everything here runs in the Modal container; only the enhancer is platform
+specific (`server_cuda.CudaEnhancer` on the GPU path).
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from reusemac.audio import (
+    analyze,
+    decode_to_raw,
+    encode_from_raw,
+    probe,
+    recommend_sr,
+)
+from reusemac.chunking import plan_windows, run_ola_engine
+
+
+def auto_window(duration_s: float) -> tuple[float, float]:
+    """Best window for a file: the largest the GPU handles safely (30 s at
+    48 kHz on L40S), but never more than the file needs - so short clips run as
+    one exact pass and long files get maximal context per pass. 50 % overlap."""
+    w = min(max(6.0, float(duration_s)), 30.0)
+    return w, w / 2
+
+
+def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+                  silence_skip: bool, report=None, out_fmt: str = "flac",
+                  mono: bool = False, start: float = 0.0, end: float = 0.0) -> bytes:
+    """Compressed audio in, enhanced FLAC/WAV out (shared by the CLI and web paths).
+
+    sr <= 0 picks the rate from the content (reusemac.audio.recommend_sr, the
+    Mac `quality` preset's adaptive choice). window/hop <= 0 select
+    automatically. start/end (seconds, end=0 = to the end of the file) crop the
+    input: only that range is enhanced and returned, like the upstream demo's
+    trim. `report(stage, **info)` receives real progress events (used by the
+    web job telemetry).
+    """
+    d = tempfile.mkdtemp(prefix="reusemac_")
+    try:
+        src = os.path.join(d, "input" + suffix)
+        Path(src).write_bytes(audio)
+        info = probe(src)
+        if sr <= 0:
+            sr, why = recommend_sr(analyze(src))
+            if report:
+                report("analyzing", sample_rate=sr, reason=why)
+        nch = 1 if mono else info.channels
+        if report:
+            report("decoding", sample_rate=sr, channels=nch)
+        raw = os.path.join(d, "in.raw")
+        _, env, n = decode_to_raw(src, raw, sr, channels=nch)
+        n0, n1 = 0, n
+        if start > 0 or end > 0:
+            n0 = max(0, min(n, int(round(start * sr))))
+            n1 = n if end <= 0 else max(n0, min(n, int(round(end * sr))))
+            if n1 - n0 < 1:
+                raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
+            if report:
+                report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
+        n_region = n1 - n0
+        if window <= 0:
+            window, hop = auto_window(n_region / sr)
+        if hop <= 0:
+            hop = window / 2
+        f = int(0.1 * sr)
+        if len(env):
+            env = env[n0 // f: max(n0 // f + 1, -(-n1 // f))]
+        else:
+            m = n_region // f
+            if m:
+                x = np.memmap(raw, dtype=np.float32, mode="r")
+                x = x.reshape(n, nch)[n0:n0 + m * f] if nch > 1 else x[n0:n0 + m * f]
+                if nch > 1:
+                    x = x.mean(axis=1)
+                env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
+        windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
+                               silence_dbfs=-55.0 if silence_skip else -200.0)
+        total_work = max(len(windows) * nch, 1)
+        if report:
+            report("enhancing", windows_total=len(windows), windows_done=0,
+                   window=window, hop=hop, duration=round(n_region / sr, 1),
+                   channels=nch, sample_rate=sr)
+        step = max(1, total_work // 20)  # ~20 telemetry updates per job
+
+        raw_out = os.path.join(d, "out.raw")
+        inp = np.memmap(raw, dtype=np.float32, mode="r")
+        if nch > 1:
+            inp = inp.reshape(n, nch)[n0:n1]
+            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
+            for c in range(nch):
+                col_in = np.array(inp[:, c], dtype=np.float32)
+                col_tmp = os.path.join(d, f"out_c{c}.raw")
+                col_out = np.memmap(col_tmp, dtype=np.float32, mode="w+", shape=n_region)
+
+                def progress(frac, c=c):
+                    overall = int(round((c + frac) * len(windows)))
+                    if report and (overall % step == 0 or overall == total_work):
+                        report("enhancing", windows_total=len(windows),
+                               windows_done=int(round(frac * len(windows))),
+                               channel=c + 1, window=window, hop=hop, duration=round(n_region / sr, 1),
+                               channels=nch, sample_rate=sr,
+                               processed=round((c + frac) * n_region / sr, 1))
+
+                run_ola_engine(col_in, col_out, sr, windows, enh, progress=progress)
+                out[:, c] = col_out
+                del col_out
+            out.flush()
+            del out
+        else:
+            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
+
+            def progress(frac):
+                done = int(round(frac * len(windows)))
+                if report and (done % step == 0 or done == len(windows)):
+                    report("enhancing", windows_total=len(windows), windows_done=done,
+                           window=window, hop=hop, duration=round(n_region / sr, 1),
+                           channels=1, sample_rate=sr, processed=round(frac * n_region / sr, 1))
+
+            run_ola_engine(inp, out, sr, windows, enh, progress=progress)
+            out.flush()
+            del out
+        del inp
+        if report:
+            report("encoding", channels=nch, sample_rate=info.sample_rate)
+        ext = "wav" if out_fmt == "wav" else "flac"
+        dst = os.path.join(d, f"out.{ext}")
+        encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch, n_frames=n_region,
+                        out_sample_rate=info.sample_rate,
+                        expected_out_frames=int(round(n_region * info.sample_rate / sr))
+                        if info.sample_rate != sr else None)
+        return Path(dst).read_bytes()
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)

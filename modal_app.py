@@ -3,7 +3,12 @@
 Runs the RE-USE pipeline on server GPUs with NVIDIA's fused mamba_ssm kernel.
 
     modal run modal_app.py --input in.wav --output out.wav
-    modal run modal_app.py --input in.wav --output out.wav --gpu L40S --window 30 --hop 22.5
+    modal run modal_app.py --input in.wav --output out.wav --gpu L40S --window 24 --hop 12
+    modal run modal_app.py --input in.wav --output out.wav --amp bf16 --sr 0
+
+Defaults match the Mac CLI's `quality` preset: per-channel (stereo stays
+stereo), fp32 weights (--amp bf16 trades ~10 % speed for a small accuracy
+loss), 50 %-overlapping Hann windows, and the output keeps the source rate.
 
 Transport: the *compressed* source audio is shipped to the container (ffmpeg
 decodes it there), and the result comes back as FLAC (transcoded locally to the
@@ -14,13 +19,16 @@ container via @modal.enter (scale-to-zero friendly: scaledown_window=10).
 The first run builds the image (~10 min, cached afterwards).
 """
 
-import os
 import shutil
 from pathlib import Path
 
 import modal
 
+from pipeline import process_audio
+
 app = modal.App("reuse-server")
+
+AMP_CHOICES = ("none", "bf16", "fp16")
 
 # live job telemetry (Dict) + result audio (Volume), shared by web and GPU functions
 jobs = modal.Dict.from_name("reuse-jobs", create_if_missing=True)
@@ -57,100 +65,56 @@ image = (
     )
     .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
+    # weights copied into the image layer (rarely change), before the per-run files
+    .add_local_file("weights/model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
+    .add_local_file("weights/config.json", remote_path="/root/weights/config.json", copy=True)
     .add_local_python_source("reusemac")
+    .add_local_file("pipeline.py", remote_path="/root/pipeline.py")
     .add_local_file("server_cuda.py", remote_path="/root/server_cuda.py")
     .add_local_file("experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
     .add_local_file("web/index.html", remote_path="/root/web/index.html")
-    .add_local_file("weights/model.safetensors", remote_path="/root/weights/model.safetensors")
-    .add_local_file("weights/config.json", remote_path="/root/weights/config.json")
 )
 
 
-def _auto_window(duration_s: float) -> tuple[float, float]:
-    """Best window for a file: the largest the GPU handles safely (30 s at
-    48 kHz on L40S), but never more than the file needs - so short clips run as
-    one exact pass and long files get maximal context per pass."""
-    w = min(max(6.0, float(duration_s)), 30.0)
-    return w, w / 2
 
-
-def _process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-                   silence_skip: bool, report=None, out_fmt: str = "flac") -> bytes:
-    """Compressed audio in, enhanced FLAC out (shared by the CLI and web paths).
-
-    window <= 0 selects automatically. `report(stage, **info)` receives real
-    progress events (used by the web job telemetry)."""
-    import tempfile
-
-    import numpy as np
-
-    from reusemac.audio import decode_to_raw, encode_from_raw
-    from reusemac.chunking import plan_windows, run_ola_engine
-
-    d = tempfile.mkdtemp(prefix="reusemac_")
-    try:
-        src = os.path.join(d, "input" + suffix)
-        Path(src).write_bytes(audio)
-        if report:
-            report("decoding")
-        raw = os.path.join(d, "in.raw")
-        _, env, n = decode_to_raw(src, raw, sr, channels=1)
-        if window <= 0:
-            window, hop = _auto_window(n / sr)
-        f = int(0.1 * sr)
-        m = n // f
-        if not len(env) and m:
-            x = np.memmap(raw, dtype=np.float32, mode="r")
-            env = np.sqrt((np.asarray(x[: m * f]).reshape(m, f) ** 2).mean(axis=1))
-        windows = plan_windows(env, sr, n, window_s=window, hop_s=hop,
-                               silence_dbfs=-55.0 if silence_skip else -200.0)
-        if report:
-            report("enhancing", windows_total=len(windows), windows_done=0,
-                   window=window, hop=hop, duration=round(n / sr, 1))
-        out = np.empty(n, dtype=np.float32)
-        total = max(len(windows), 1)
-        step = max(1, total // 20)  # ~20 telemetry updates per job
-
-        def progress(frac):
-            done = int(round(frac * total))
-            if report and (done % step == 0 or done == total):
-                report("enhancing", windows_total=total, windows_done=done,
-                       window=window, hop=hop, duration=round(n / sr, 1),
-                       processed=round(frac * n / sr, 1))
-
-        run_ola_engine(np.memmap(raw, dtype=np.float32, mode="r"), out, sr, windows, enh,
-                       progress=progress)
-        if report:
-            report("encoding")
-        raw_out = os.path.join(d, "out.raw")
-        out.tofile(raw_out)
-        ext = "wav" if out_fmt == "wav" else "flac"
-        dst = os.path.join(d, f"out.{ext}")
-        encode_from_raw(raw_out, dst, sample_rate=sr, channels=1)
-        return Path(dst).read_bytes()
-    finally:
-        import shutil
-        shutil.rmtree(d, ignore_errors=True)
-
-
-@app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results})
+@app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results},
+         cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
+         max_containers=1)  # cap worst-case spend: one L40S at a time
 class Enhance:
-    """One enhancer per warm container; weights load once in @modal.enter."""
+    """One enhancer per warm container; weights load once in @modal.enter.
+
+    The model is built on CPU inside snap=True so the memory snapshot can
+    capture imports + weight loading; moving it to the GPU happens after the
+    restore. One enhancer serves all precisions: `amp` only changes __call__.
+    """
+
+    @modal.enter(snap=True)
+    def load_cpu(self):
+        from server_cuda import CudaEnhancer
+        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="none", device="cpu")
 
     @modal.enter()
-    def load(self):
-        from server_cuda import CudaEnhancer
-        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
+    def load_gpu(self):
+        self.enh.to("cuda")
+
+    def _enh(self, amp: str):
+        # one input per container by default (no @modal.concurrent), so setting
+        # the precision on the shared enhancer is safe
+        self.enh.amp = amp if amp in AMP_CHOICES else "none"
+        return self.enh
 
     @modal.method()
     def run_sync(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-                 silence_skip: bool = True) -> bytes:
+                 silence_skip: bool = True, mono: bool = False, amp: str = "none",
+                 start: float = 0.0, end: float = 0.0) -> bytes:
         """Blocking variant for the CLI entrypoint."""
-        return _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip)
+        return process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                             silence_skip, mono=mono, start=start, end=end)
 
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
-            silence_skip: bool = True, out_fmt: str = "flac") -> None:
+            silence_skip: bool = True, out_fmt: str = "flac", mono: bool = False,
+            amp: str = "none", start: float = 0.0, end: float = 0.0) -> None:
         import time
 
         import torch
@@ -160,11 +124,16 @@ class Enhance:
         base = {"gpu": gpu_name}
 
         def report(stage: str, **info):
-            jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **info}
+            for k in ("window", "hop", "duration", "sample_rate", "channels"):
+                if k in info:
+                    meta[k] = info[k]
+            jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1), **base, **meta, **info}
 
+        meta: dict = {}
         report("queued")
         try:
-            data = _process_audio(self.enh, audio, suffix, sr, window, hop, silence_skip, report, out_fmt)
+            data = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                                 silence_skip, report, out_fmt, mono=mono, start=start, end=end)
             ext = "wav" if out_fmt == "wav" else "flac"
             Path(f"/results/{job_id}.{ext}").write_bytes(data)
             results.commit()
@@ -192,15 +161,19 @@ def web():
     @api.post("/enhance")
     async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
                       hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac",
-                      gpu: str = "L40S"):
+                      gpu: str = "L40S", mono: bool = False, amp: str = "none",
+                      start: float = 0.0, end: float = 0.0):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
         data = await request.body()
         suffix = Path(filename).suffix.lower() or ".wav"
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
+        amp = amp if amp in AMP_CHOICES else "none"
         job_id = uuid.uuid4().hex[:12]
         jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu}
         Enhance.with_options(gpu=gpu)().run.spawn(
-            job_id, data, suffix, sr, window, hop, True, "wav" if fmt == "wav" else "flac")
+            job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
+            silence_skip=True, out_fmt="wav" if fmt == "wav" else "flac",
+            mono=mono, amp=amp, start=start, end=end)
         return {"job": job_id, "gpu": gpu}
 
     @api.get("/jobs/{job_id}")
@@ -288,6 +261,10 @@ def main(
     hop: float = 0.0,
     gpu: str = "L40S",
     silence_skip: bool = True,
+    mono: bool = False,
+    amp: str = "none",
+    start: float = 0.0,
+    end: float = 0.0,
     quiet: bool = False,
 ):
     import subprocess
@@ -298,7 +275,10 @@ def main(
     src = Path(input)
     data = src.read_bytes()
     fn = Enhance.with_options(gpu=gpu)() if gpu != "L40S" else Enhance()
-    flac = fn.run_sync.remote(data, src.suffix.lower() or ".wav", sr, window, hop, silence_skip)
+    flac = fn.run_sync.remote(audio=data, suffix=src.suffix.lower() or ".wav",
+                             sr=sr, window=window, hop=hop,
+                             silence_skip=silence_skip, mono=mono, amp=amp,
+                             start=start, end=end)
     with tempfile.TemporaryDirectory(prefix="reusemac_local_") as d:
         tmp = Path(d) / "enhanced.flac"
         tmp.write_bytes(flac)
