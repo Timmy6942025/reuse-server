@@ -1662,7 +1662,14 @@
     }).join('');
     $('#queueList').querySelectorAll('.q-x').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
-      if (queue[i] && queue[i].status !== 'running') { queue.splice(i, 1); renderQueue(); }
+      if (!queue[i] || queue[i].status === 'running') return;
+      const hadFocus = document.activeElement === b;
+      queue.splice(i, 1);
+      renderQueue();
+      if (hadFocus) {
+        const btns = $('#queueList').querySelectorAll('.q-x');
+        (btns[Math.min(i, btns.length - 1)] || $('#queueClear')).focus();
+      }
     }));
   }
 
@@ -1946,6 +1953,7 @@
   const HISTORY_KEY = 'reuseHistory', ACTIVE_KEY = 'reuseActive';
   let runs = [];          // newest first: {id, job, apiBase, endpoint, filename, savedAt, state}
   let activeRunId = null;
+  const deletedRuns = new Set();  // ids removed here: the merge must not resurrect them
 
   async function trackJob(job, apiBase, gen) {
     let state = {};
@@ -2362,7 +2370,7 @@
     try { stored = JSON.parse(lsGet(HISTORY_KEY) || '[]'); } catch { stored = []; }
     const byId = new Map();
     for (const e of [...(Array.isArray(stored) ? stored : []), ...runs]) {
-      if (!e || !e.id) continue;
+      if (!e || !e.id || deletedRuns.has(e.id)) continue;
       const prev = byId.get(e.id);
       byId.set(e.id, prev ? { ...prev, ...e } : e);
     }
@@ -2390,6 +2398,9 @@
   }
 
   function deleteRun(id) {
+    const i = runs.findIndex((x) => x.id === id);
+    deletedRuns.add(id);
+    const hadFocus = document.activeElement?.dataset?.del === id;
     runs = runs.filter((x) => x.id !== id);
     dropRunFiles(id);
     if (activeRunId === id) {
@@ -2397,6 +2408,7 @@
       saveRuns();
       clearFile();
     } else {
+      savedRunsFocus = hadFocus ? i : -1;
       saveRuns();
       renderRuns();
     }
@@ -2410,6 +2422,7 @@
     return `${Math.round(s / 86400)} d ago`;
   }
 
+  let savedRunsFocus = -1;
   function renderRuns() {
     $('#runEmpty').hidden = runs.length > 0;
     $('#runList').innerHTML = runs.map((e) => {
@@ -2431,6 +2444,11 @@
       el.addEventListener('click', () => openRun(runs.find((x) => x.id === el.dataset.id))));
     $('#runList').querySelectorAll('.run-del').forEach((el) =>
       el.addEventListener('click', () => deleteRun(el.dataset.del)));
+    if (savedRunsFocus >= 0) {
+      const opens = $('#runList').querySelectorAll('.run-open');
+      (opens[Math.min(savedRunsFocus, opens.length - 1)] || $('#newRun')).focus();
+      savedRunsFocus = -1;
+    }
   }
 
   async function openRun(e) {
