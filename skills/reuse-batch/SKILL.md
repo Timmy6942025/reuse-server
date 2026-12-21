@@ -92,10 +92,12 @@ archives.
 
 The Starter plan includes $30/month of compute, about 15 L40S GPU hours. If
 the estimate approaches or exceeds that, say so before launching. If the user
-cares, the repo also ships `server_cuda.py` for raw GPU hosts: a rented L40S
-(e.g. RunPod at roughly $0.79/h, check current pricing) can be about 60 %
-cheaper per hour for overflow, though it loses Modal's managed startup and
-snapshot convenience.
+cares, there is an escape hatch: the engine itself (`server_cuda.py` +
+`pipeline.py`) runs on any CUDA GPU, so a rented L40S (e.g. RunPod, far
+cheaper per hour than Modal, check current pricing) can cut overflow cost by
+roughly 60 %. There is no ready-made CLI for that, so treat it as a project
+for the user, not a flag you add, and only raise it when the bill actually
+matters.
 
 Always show the estimate (GPU hours, wall time, dollars) and get a yes before
 starting the full batch.
