@@ -135,6 +135,25 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 - A/B at least the canary file again. Enhancement is not gain-invariant, so
   also make sure the level matches the input.
 
+## Cost that is free, and cost that is not
+
+Only three savings cost nothing: batching (startup paid once), `--mono` on
+dual mono (the channels are identical), and `--sr 0` on band-limited speech
+(the restored band fits below 16 kHz, measured as not audibly different).
+Everything else trades something: `--parallel` buys wall time with extra
+startups, m4a/mp3 buys disk and egress with lossy encoding, `--amp none` buys
+exact fp32 with ~12 % more time. If a saving is not in that list, do not
+invent it.
+
+Two format cases deserve a look before launching:
+
+- More than two channels are processed per channel by default, so a 5.1 file
+  costs 6x. If the user only needs a mono deliverable, `--mono`; otherwise
+  check whether the extra channels carry anything before paying for them.
+- Video inputs in a batch produce audio-only outputs, because batch
+  `--out-ext` has no mp4. Use single-file mode with an mp4 output when the
+  picture has to survive.
+
 ## Pitfalls
 
 - Exactly two paths mean IN OUT. Two files without `--out-dir` are not a
