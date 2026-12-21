@@ -422,8 +422,9 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 proc = PROCS.get(job_id)
                 CANCELED.add(job_id)
-                if proc is not None and proc.poll() is None:
-                    proc.kill()
+            if proc is not None and proc.poll() is None:
+                proc.terminate()  # SIGTERM: the Modal client stops its app
+                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
             return self._json({"cancelled": proc is not None})
         if path != "/enhance":
             return self.send_error(404)
