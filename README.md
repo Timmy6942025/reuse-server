@@ -17,11 +17,15 @@ Starter plan includes $30/month of free compute):
 pip install modal && modal setup
 ```
 
-Then run it - either without installing anything, or from a clone:
+Then run it - without installing anything, with one global install, or from a
+clone:
 
 ```bash
 # no checkout or environment to manage (uvx runs it isolated)
 uvx --from git+https://github.com/Timmy6942025/reuse-server reuse enhance in.wav out.wav
+
+# or keep `reuse` on PATH, isolated, without managing a venv
+uv tool install git+https://github.com/Timmy6942025/reuse-server
 
 # or from a clone
 pip install -e .
@@ -41,6 +45,8 @@ This project ships continuously from `main`:
 
 - `uvx --from git+...` resolves the repository's `main` branch, so it picks up
   new commits on the next run - nothing to update by hand.
+- A `uv tool install` updates with `uv tool upgrade reuse-server` (an editable
+  install reflects the checkout's changes directly).
 - A clone or editable install updates with `reuse update` (fast-forward
   only - it refuses when there are local changes; `reuse update --check`
   reports staleness without touching anything: exit 0 current, 1 behind,
@@ -78,6 +84,7 @@ reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
+reuse web                                         # local web console (from a checkout)
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 ```
 
@@ -143,8 +150,9 @@ runs are kept in the browser (last 8) in a drawer behind the logo button, so a
 reload - even mid-run - reattaches instead of losing the job.
 
 ```bash
-python web/dev_server.py          # local console, real GPU jobs through your account
-python web/dev_server.py --stub   # UI preview, fake backend (free, instant)
+reuse web                         # local console, real GPU jobs through your account
+reuse web --stub                  # UI preview, fake backend (free, instant)
+reuse web --port 9000 --passthrough out.flac  # other knobs
 modal serve modal_app.py          # the console served by Modal (while it runs)
 modal deploy modal_app.py         # same, persistent (enables memory snapshots)
 ```

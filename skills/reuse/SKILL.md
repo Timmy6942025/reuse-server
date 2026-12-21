@@ -17,7 +17,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
   running locally, click **Sign in with Modal**.
 - The project installed: `pip install -e .` (this puts the `reuse` command on
   PATH; `pip install modal` first if needed) - or nothing installed at all:
-  `uvx --from git+https://github.com/Timmy6942025/reuse-server reuse ...`
+  `uvx --from git+https://github.com/Timmy6942025/reuse-server reuse ...` -
+  or one global install with no venv to manage:
+  `uv tool install git+https://github.com/Timmy6942025/reuse-server`.
 - An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
   video's audio track).
 - Stuck on setup rather than audio? `reuse doctor` checks ffmpeg, the Modal
@@ -109,9 +111,9 @@ will roughly cost before starting it.
 From the repo root:
 
 ```bash
-python web/dev_server.py          # the console running real GPU jobs
-python web/dev_server.py --stub   # UI preview with a fake backend (free, instant)
-python web/dev_server.py --port 9000 --passthrough out.flac   # other knobs
+reuse web                        # the console running real GPU jobs
+reuse web --stub                 # UI preview with a fake backend (free, instant)
+reuse web --port 9000 --passthrough out.flac   # other knobs
 ```
 
 `--passthrough FILE` makes every finished job return that file as its result -

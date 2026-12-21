@@ -5,6 +5,7 @@
     reuse enhance in.wav out.wav --start 12 --end 42
     reuse analyze in.wav
     reuse doctor
+    reuse web
 
 Needs a Modal account signed in on this machine (`modal setup`, or the web
 console's "Sign in with Modal" when running `web/dev_server.py --modal`).
@@ -375,6 +376,24 @@ def cmd_doctor(args) -> int:
         return 1
     print("\nall checks passed")
     return 0
+
+
+def cmd_web(args) -> int:
+    """Serve the local web console (web/dev_server.py) with this interpreter."""
+    dev = Path(__file__).resolve().parent / "web" / "dev_server.py"
+    if not dev.is_file():
+        print("error: the web console ships with the repo, not the installed package - "
+              "run this from a checkout (or use the CLI)", file=sys.stderr)
+        return 2
+    cmd = [sys.executable, str(dev), "--port", str(args.port)]
+    if args.stub:
+        cmd.append("--stub")
+    if args.passthrough:
+        cmd += ["--passthrough", args.passthrough]
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        return 130
 
 
 def _settings_hash(cfg: dict, args, ext: str) -> str:
@@ -916,6 +935,12 @@ def main(argv=None) -> int:
 
     d = sub.add_parser("doctor", help="check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it")
     d.set_defaults(func=cmd_doctor)
+
+    w = sub.add_parser("web", help="serve the local web console (needs a checkout)")
+    w.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765)")
+    w.add_argument("--stub", action="store_true", help="fake backend: no GPU, echoes the input")
+    w.add_argument("--passthrough", help="file every finished job returns (handy with --stub)")
+    w.set_defaults(func=cmd_web)
 
     args = ap.parse_args(argv)
     return args.func(args)

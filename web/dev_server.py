@@ -115,6 +115,16 @@ def _modal_cmd(*args: str) -> list[str]:
     return [exe, *args] if exe else [sys.executable, "-m", "modal", *args]
 
 
+def _reuse_cmd(*args: str) -> list[str]:
+    """The reuse CLI: the `reuse` binary if installed, else this interpreter.
+
+    Same rule as _modal_cmd: a console installed elsewhere on PATH still works
+    when this server runs under a bare python.
+    """
+    exe = shutil.which("reuse")
+    return [exe, *args] if exe else [sys.executable, "-m", "cli", *args]
+
+
 def _modal_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(_modal_cmd(*args),
                           capture_output=True, text=True, timeout=timeout)
@@ -234,14 +244,14 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         dst = Path(d) / f"out.{fmt}"
         # the streaming CLI (not `modal run`): its progress bar carries the real
         # percentage and per-window state into the activity log
-        cmd = [sys.executable, "-m", "cli", "enhance", str(src), str(dst),
-               "--sr", str(int(params.get("sr") or 48000)),
-               "--window", str(float(params.get("window") or 0)),
-               "--hop", str(float(params.get("hop") or 0)),
-               "--amp", str(params.get("amp") or "bf16"),
-               "--start", str(float(params.get("start") or 0)),
-               "--end", str(float(params.get("end") or 0)),
-               "--gpu", gpu]
+        cmd = _reuse_cmd("enhance", str(src), str(dst),
+                         "--sr", str(int(params.get("sr") or 48000)),
+                         "--window", str(float(params.get("window") or 0)),
+                         "--hop", str(float(params.get("hop") or 0)),
+                         "--amp", str(params.get("amp") or "bf16"),
+                         "--start", str(float(params.get("start") or 0)),
+                         "--end", str(float(params.get("end") or 0)),
+                         "--gpu", gpu)
         if str(params.get("mono")).lower() == "true":
             cmd.append("--mono")
         with LOCK:

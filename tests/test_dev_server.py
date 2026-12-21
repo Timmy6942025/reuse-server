@@ -212,3 +212,16 @@ def test_modal_cmd_prefers_the_cli_binary(monkeypatch):
     monkeypatch.setattr(dev_server.shutil, "which", lambda name: None)
     cmd = dev_server._modal_cmd("token", "new")
     assert cmd[1:] == ["-m", "modal", "token", "new"]
+
+
+def test_reuse_cmd_prefers_the_cli_binary(monkeypatch):
+    import sys
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "web"))
+    import dev_server
+
+    monkeypatch.setattr(dev_server.shutil, "which", lambda name: "/usr/local/bin/reuse")
+    assert dev_server._reuse_cmd("enhance") == ["/usr/local/bin/reuse", "enhance"]
+
+    monkeypatch.setattr(dev_server.shutil, "which", lambda name: None)
+    cmd = dev_server._reuse_cmd("enhance")
+    assert cmd[1:] == ["-m", "cli", "enhance"]

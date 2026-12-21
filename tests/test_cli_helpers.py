@@ -243,6 +243,27 @@ def test_doctor_reports_failures_with_a_fix(monkeypatch, capsys):
     assert "signed in (ws1)" in out       # the workspace name, not the account id
 
 
+# ---------------------------------------------------------------- web
+def test_web_forwards_flags(monkeypatch):
+    seen = {}
+
+    class R:
+        returncode = 0
+
+    def fake_run(cmd, **k):
+        seen["cmd"] = cmd
+        return R()
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    rc = cli.main(["web", "--stub", "--port", "9999", "--passthrough", "x.flac"])
+    assert rc == 0
+    cmd = seen["cmd"]
+    assert cmd[0] == sys.executable
+    assert cmd[1].endswith("web/dev_server.py")
+    assert cmd[cmd.index("--port") + 1] == "9999"
+    assert "--stub" in cmd and "--passthrough" in cmd and "x.flac" in cmd
+
+
 def test_dry_run_batch_prints_plan_without_launching(tmp_path, capsys):
     d = tmp_path / "in"
     d.mkdir()
