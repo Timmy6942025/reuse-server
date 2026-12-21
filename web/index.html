@@ -1481,13 +1481,15 @@
   // updateEstimate scales it by rate / channels / precision / overlap.
   // STARTUP_S is the measured cold-start overhead (container + model load +
   // kernel JIT: 30 s clips took 32 s fp32 / 22 s bf16 on L40S).
-  const GPU_RTF = { L40S: 0.151, H100: 0.13 };   // measured, mono bf16 25 % overlap
+  // steady-state cost per mono audio-second at 48 kHz, bf16, 25 % overlap (fitted
+  // from the docs' measurements with startup removed - the old 0.151 included it)
+  const GPU_RTF = { L40S: 0.132, H100: 0.127 };
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
-  const STARTUP_S = 15;                          // measured cold start on a CLI run
-  const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0, 0: 1.0 };
+  const STARTUP_S = 16;                          // fitted cold start of `modal run`
+  const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.67, 48000: 1.0, 0: 1.0 };  // ~linear in bins; 32 k unmeasured
   const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
   const FP32_SCALE = 1.12;                       // measured fp32 vs bf16
-  const AUTO_COVERAGE = 1.5;                     // auto window/hop = 50 % overlap
+  const AUTO_COVERAGE = 2.0;                     // auto window/hop = 50 % overlap
   const BASE_COVERAGE = 30 / 22.5;               // the RTF baseline was 30 s / 25 % overlap
   const costOf = (gpu, seconds) => (seconds / 3600) * (GPU_PRICE[gpu] || GPU_PRICE.L40S);
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
