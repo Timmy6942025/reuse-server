@@ -84,6 +84,8 @@ has no video). Two paths mean INPUT OUTPUT; a folder, more than two paths, or
 reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recursively
 reuse enhance a.wav b.wav c.wav                          # several files: batch to ./enhanced
 reuse enhance recordings/ --out-dir enhanced/ --out-ext wav   # or mp3 / m4a
+reuse enhance recordings/ --out-dir enhanced/ --skip-existing  # resume a batch
+reuse enhance recordings/ --out-dir enhanced/ --parallel 4     # 4 files at once
 ```
 
 Several inputs or a folder switch to batch mode automatically; `--out-dir`
@@ -103,10 +105,10 @@ stays flat however big the folder is. The container stays warm across chunks.
 The web console's file picker also accepts multiple files: they run one after
 another on the same warm container, each landing in the run history.
 
-For wall-clock throughput on huge folders, Modal can fan out across many
-containers (`.map` / `spawn_map`); that parallelises but does not reduce cost
-per file, because every container pays its own startup. GPU choice does not
-change with batching: L40S stays cheapest per audio-hour.
+`--parallel N` fans the batch out across up to N containers: faster wall time,
+but not cheaper per file, since every extra container pays its own startup.
+`--skip-existing` resumes an interrupted batch. GPU choice does not change
+with batching: L40S stays cheapest per audio-hour.
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.

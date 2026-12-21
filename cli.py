@@ -134,6 +134,20 @@ def _groups(files: list[Path], max_bytes: int):
         yield cur
 
 
+def _save_result(f: Path, data: bytes, out_dir: Path, names: dict) -> bool:
+    dst = out_dir / names[f]
+    tmp = dst.with_suffix(".tmp.flac")
+    tmp.write_bytes(data)
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
+                       capture_output=True, text=True)
+    tmp.unlink(missing_ok=True)
+    if r.returncode != 0:
+        print(f"\n  {f.name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
+        return False
+    print(f"\n  {f.name} -> {dst}", file=sys.stderr)
+    return True
+
+
 def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
     """Enhance a whole list on Modal, in bounded chunks.
 
@@ -156,6 +170,30 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
             for group in _groups(files, max_bytes):
                 # the path is the item id (names alone can collide)
                 items = [(str(f), f.suffix.lower(), f.read_bytes()) for f in group]
+                if getattr(args, "parallel", 1) > 1:
+                    # fan out across containers (faster wall time, one startup each);
+                    # spawn+get avoids the map/async-merge teardown race
+                    pool = Enhance.with_options(gpu=args.gpu, max_containers=args.parallel)()
+                    calls = [
+                        pool.run_sync.spawn(data, suffix, sr=cfg["sr"], window=cfg["window"],
+                                            hop=cfg["hop"], silence_skip=not args.no_silence_skip,
+                                            mono=args.mono, amp=args.amp, start=args.start,
+                                            end=args.end, out_fmt=ext)
+                        for _, suffix, data in items
+                    ]
+                    for f, call in zip(group, calls):
+                        try:
+                            data = call.get()
+                        except Exception as e:
+                            failed += 1
+                            print(f"\n  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
+                            continue
+                        if _save_result(f, data, out_dir, names):
+                            done += 1
+                        else:
+                            failed += 1
+                    offset += len(group)
+                    continue
                 stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
                     items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                     silence_skip=not args.no_silence_skip, mono=args.mono,
@@ -164,18 +202,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
                     if isinstance(item, tuple) and item and item[0] == "result":
                         _, name, data = item
                         src = next(f for f in group if str(f) == name)
-                        dst = out_dir / names[src]
-                        tmp = dst.with_suffix(".tmp.flac")
-                        tmp.write_bytes(data)
-                        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
-                                           capture_output=True, text=True)
-                        tmp.unlink(missing_ok=True)
-                        if r.returncode != 0:
-                            failed += 1
-                            print(f"\n  {Path(name).name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
-                        else:
+                        if _save_result(src, data, out_dir, names):
                             done += 1
-                            print(f"\n  {Path(name).name} -> {dst}", file=sys.stderr)
+                        else:
+                            failed += 1
                         continue
                     ev = json.loads(item)
                     if ev.get("stage") == "error":
@@ -217,8 +247,8 @@ def cmd_enhance(args) -> int:
         cfg["hop"] = args.hop
 
     # validate locally: a bad config must not cost a GPU startup first
-    if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 192000:
-        print("error: --sr must be 0 (auto) or between 8000 and 192000", file=sys.stderr)
+    if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 48000:
+        print("error: --sr must be 0 (auto) or between 8000 and 48000", file=sys.stderr)
         return 2
     if cfg["window"] > 30:
         print("error: --window max is 30 s (GPU memory)", file=sys.stderr)
@@ -370,6 +400,9 @@ def main(argv=None) -> int:
                    help="batch output format (default flac, lossless)")
     e.add_argument("--skip-existing", action="store_true",
                    help="batch mode: skip files whose output already exists")
+    e.add_argument("--parallel", type=int, default=1, metavar="N",
+                   help="batch mode: run up to N files at once on N containers "
+                        "(faster, not cheaper - each pays its own startup)")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)

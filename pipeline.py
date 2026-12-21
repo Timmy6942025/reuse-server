@@ -67,6 +67,12 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             sr, why = recommend_sr(analyze(src))
             if report:
                 report("analyzing", sample_rate=sr, reason=why)
+        if not 8000 <= sr <= 48000:
+            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
+        if window > 30:
+            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
+        if hop > 0 and window > 0 and hop > window:
+            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
         nch = 1 if mono else info.channels
         if report:
             report("decoding", sample_rate=sr, channels=nch)

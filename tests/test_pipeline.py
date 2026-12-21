@@ -104,15 +104,11 @@ def probe_audio(path: Path):
     return len(frames) / sr, sr, ch
 
 
-def decode(path: Path) -> np.ndarray:
-    """Decode a WAV to float32, shape (frames, channels)."""
-    return read_wav(path)[2]
-
-
 def dominant_hz(path: Path) -> float:
-    x = decode(path).mean(axis=1)
+    sr, _, frames = read_wav(path)
+    x = frames.mean(axis=1)
     spec = np.abs(np.fft.rfft(x))
-    return float(np.fft.rfftfreq(len(x), 1 / SR)[np.argmax(spec)])
+    return float(np.fft.rfftfreq(len(x), 1 / sr)[np.argmax(spec)])
 
 
 def _process(src: Path, out: Path, **kw) -> bytes:
