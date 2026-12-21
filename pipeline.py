@@ -119,7 +119,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
                    window=window, hop=hop, duration=round(n_region / sr, 1),
                    channels=nch, sample_rate=sr, progress=0.0)
-        step = max(1, total_work // 20)  # ~20 telemetry updates per job
+        step = max(1, total_work // 50)  # ~50 telemetry updates per job: a smooth meter
 
         raw_out = os.path.join(d, "out.raw")
         raw_in = np.memmap(raw, dtype=np.float32, mode="r")
