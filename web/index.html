@@ -1955,6 +1955,7 @@
     pickSeq++;
     runGen++;
     try { runAbort.abort(); } catch { /* already aborted */ }
+    if (busy) cancelRemote();  // never leave a GPU job running behind a cleared UI
     runAbort = new AbortController();
     dropQueueItems(queue);
     queue = [];
@@ -2309,10 +2310,14 @@
     window.addEventListener('focus', () => { document.title = titleBase; }, { once: true });
   }
 
+  function cancelRemote() {
+    if (activeRunId) fetch(`${lastApiBase}/jobs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+  }
+
   function stopRun() {
     try { runAbort.abort(); } catch { /* already aborted */ }
     runGen++;  // the poll loop and any pending result stop here
-    if (activeRunId) fetch(`${lastApiBase}/jobs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+    cancelRemote();
     dropQueueItems(queue.filter((q) => q.status === 'queued'));  // drop the rest of the batch
     queue = queue.filter((q) => q.status !== 'queued');
     saveQueue();
