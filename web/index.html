@@ -1616,10 +1616,16 @@
     return last >= 0 ? Math.min(edges[last + 1] || rate / 2, rate / 2) : 0;
   }
 
+  // Browser-side decoding is only for the waveform/spectrogram: cap it so a
+  // multi-hour file (which the backend handles fine) cannot OOM the tab.
+  const DECODE_CAP = 96 * 1048576;
+  const tooBig = (bytes) => bytes > DECODE_CAP;
+
   async function decode(url) {
     let ac = null;
     try {
       const buf = await (await fetch(url)).arrayBuffer();
+      if (tooBig(buf.byteLength)) return null;
       ac = new (window.AudioContext || window.webkitAudioContext)();
       const data = await ac.decodeAudioData(buf);
       const d = data.getChannelData(0);
@@ -2677,6 +2683,7 @@
     try {
       ac = new (window.AudioContext || window.webkitAudioContext)();
       const buf = await (await fetch(url)).arrayBuffer();
+      if (tooBig(buf.byteLength)) return null;
       const data = await ac.decodeAudioData(buf);
       return data.getChannelData(0);
     } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }

@@ -58,7 +58,7 @@ _WEIGHTS = _local_weights()
 CUDA_VERSION = "12.4.1"
 TORCH_VERSION = "2.5.1"
 
-image = (
+_base_image = (
     modal.Image.from_registry(f"nvidia/cuda:{CUDA_VERSION}-devel-ubuntu22.04", add_python="3.11")
     .apt_install("git", "ffmpeg")
     .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
@@ -73,10 +73,12 @@ image = (
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
 )
 
+onnx_image = _base_image.pip_install("onnxruntime-gpu")
+
 # local files go last (Modal's build-cache rule); optional ones only if present,
 # so an installed wheel (which ships only the Python modules) still works
 image = (
-    image
+    _base_image
     .add_local_file(_WEIGHTS / "model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
     .add_local_file(_WEIGHTS / "config.json", remote_path="/root/weights/config.json", copy=True)
     .add_local_python_source("reusemac")
@@ -412,6 +414,21 @@ def probe_pad() -> None:
 
 
 @app.local_entrypoint()
+def parity(input: str = ""):
+    """Feed verify_parity: a 5 s 16 kHz chunk (from `input`, or synthetic)."""
+    import numpy as np
+    if input:
+        import subprocess
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", input, "-t", "5",
+                              "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                             capture_output=True, check=True).stdout
+        x = np.frombuffer(raw, dtype=np.float32)[:80000]
+    else:
+        x = (np.random.randn(80000) * 0.05).astype(np.float32)
+    verify_parity.remote(x.tobytes(), 16000)
+
+
+@app.local_entrypoint()
 def main(
     input: str,
     output: str,
@@ -452,6 +469,48 @@ def main(
     dt = time.time() - t0
     if not quiet:
         print(f"done in {dt:.1f}s on {gpu} -> {output}")
+
+
+@app.function(image=onnx_image, gpu="L40S", timeout=900)
+def verify_parity(raw: bytes, sr: int = 16000) -> None:
+    """Our CUDA path vs NVIDIA's official ONNX export, identical STFT input.
+
+    The ONNX file is downloaded at runtime (kept out of the image). Prints
+    SI-SDR for the magnitude output and for the reconstructed waveform.
+    """
+    import numpy as np
+    import onnxruntime as ort
+    import torch
+    from huggingface_hub import hf_hub_download
+
+    from reusemac.stft import mag_phase_istft_np, mag_phase_stft_np
+    from server_cuda import CudaEnhancer
+
+    x = np.frombuffer(raw, dtype=np.float32)
+    mag, pha = mag_phase_stft_np(x, sr)
+    path = hf_hub_download("trishtan/re-use-onnx", "reuse.onnx")
+    sess = ort.InferenceSession(path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+    print("ort providers:", sess.get_providers(), flush=True)
+    amp_g, pha_g = sess.run(None, {"mag": mag[None].astype(np.float32), "pha": pha[None].astype(np.float32)})
+
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
+    from reusemac.stft import mag_phase_stft
+    with torch.no_grad():
+        t = torch.tensor(x[None, :], device="cuda")
+        m2, p2 = mag_phase_stft(t, sr)
+        amp, ph, _ = enh.model(m2, p2)
+        amp, ph = amp.float().cpu().numpy()[0], ph.float().cpu().numpy()[0]
+
+    def si_sdr(a, r):
+        a, r = np.asarray(a, np.float64).ravel(), np.asarray(r, np.float64).ravel()
+        al = np.dot(a, r) / max(np.dot(r, r), 1e-12)
+        e = a - al * r
+        return 10 * np.log10(max(np.sum((al * r) ** 2), 1e-12) / max(np.sum(e ** 2), 1e-12))
+
+    print(f"magnitude SI-SDR: {si_sdr(amp, amp_g[0]):.2f} dB", flush=True)
+    w1 = mag_phase_istft_np(amp, ph, sr, length=len(x))
+    w2 = mag_phase_istft_np(amp_g[0], pha_g[0], sr, length=len(x))
+    print(f"waveform SI-SDR: {si_sdr(w1, w2):.2f} dB", flush=True)
 
 
 @app.function(image=image, gpu="L40S", timeout=900)

@@ -23,6 +23,9 @@ dependencies = [
     "huggingface_hub>=0.24",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest", "soundfile", "scipy"]
+
 [project.urls]
 Homepage = "https://github.com/Timmy6942025/reuse-server"
 Issues = "https://github.com/Timmy6942025/reuse-server/issues"
