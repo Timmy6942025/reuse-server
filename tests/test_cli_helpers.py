@@ -129,7 +129,7 @@ def test_preset_hop_is_clamped_to_explicit_window(tmp_path, monkeypatch):
     _wav(folder / "a.wav")
     captured = {}
 
-    def fake_run_batch(files, out_dir, cfg, args):
+    def fake_run_batch(files, out_dir, cfg, args, names=None):
         captured.update(cfg)
         captured["files"] = files
         return 0
@@ -150,7 +150,7 @@ def test_skip_existing_returns_without_running_modal(tmp_path, monkeypatch):
     _wav(folder / "a.wav")
     out = tmp_path / "out"
     out.mkdir()
-    (out / "a.enhanced.flac").write_bytes(b"")
+    (out / "a.enhanced.flac").write_bytes(b"done")
 
     monkeypatch.setattr(cli, "_run_batch",
                         lambda *a: pytest.fail("_run_batch must not run when all outputs exist"))

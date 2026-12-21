@@ -134,21 +134,31 @@ def _groups(files: list[Path], max_bytes: int):
         yield cur
 
 
-def _save_result(f: Path, data: bytes, out_dir: Path, names: dict) -> bool:
+def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool = True) -> bool:
+    """Atomic write: a failed encode never leaves a file that resume trusts."""
     dst = out_dir / names[f]
-    tmp = dst.with_suffix(".tmp.flac")
-    tmp.write_bytes(data)
-    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
-                       capture_output=True, text=True)
-    tmp.unlink(missing_ok=True)
-    if r.returncode != 0:
-        print(f"\n  {f.name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
+    part = dst.with_suffix(dst.suffix + ".part")
+    part.write_bytes(data)
+    if encoded:  # the server already produced the requested format
+        ok = part.stat().st_size > 0
+        if ok:
+            part.replace(dst)
+    else:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(part), str(dst)],
+                           capture_output=True, text=True)
+        part.unlink(missing_ok=True)
+        ok = r.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+        if not ok:
+            dst.unlink(missing_ok=True)
+            print(f"\n  {f.name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
+    if not ok:
+        part.unlink(missing_ok=True)
         return False
     print(f"\n  {f.name} -> {dst}", file=sys.stderr)
     return True
 
 
-def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
+def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | None = None) -> int:
     """Enhance a whole list on Modal, in bounded chunks.
 
     Every chunk reuses the same warm container, so startup is paid once for
@@ -157,8 +167,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
     from modal_app import Enhance, app
 
     ext = args.out_ext
-    names = _batch_names(files, ext)
+    names = names or _batch_names(files, ext)
     max_bytes = int(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576
+    # Starter allows 10 concurrent GPUs, Team 50: never promise more than 10.
+    parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     done = failed = 0
@@ -170,10 +182,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
             for group in _groups(files, max_bytes):
                 # the path is the item id (names alone can collide)
                 items = [(str(f), f.suffix.lower(), f.read_bytes()) for f in group]
-                if getattr(args, "parallel", 1) > 1:
+                if parallel > 1:
                     # fan out across containers (faster wall time, one startup each);
                     # spawn+get avoids the map/async-merge teardown race
-                    pool = Enhance.with_options(gpu=args.gpu, max_containers=args.parallel)()
+                    pool = Enhance.with_options(gpu=args.gpu, max_containers=parallel)()
                     calls = [
                         pool.run_sync.spawn(data, suffix, sr=cfg["sr"], window=cfg["window"],
                                             hop=cfg["hop"], silence_skip=not args.no_silence_skip,
@@ -197,7 +209,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args) -> int:
                 stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
                     items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                     silence_skip=not args.no_silence_skip, mono=args.mono,
-                    amp=args.amp, start=args.start, end=args.end)
+                    amp=args.amp, start=args.start, end=args.end, out_fmt=ext)
                 for item in stream:
                     if isinstance(item, tuple) and item and item[0] == "result":
                         _, name, data = item
@@ -269,16 +281,18 @@ def cmd_enhance(args) -> int:
             print("error: no audio files found", file=sys.stderr)
             return 2
         out_dir = Path(args.out_dir or "enhanced")
+        names = _batch_names(files, args.out_ext)  # once: a resumed run must not renumber
         if args.skip_existing:
-            names = _batch_names(files, args.out_ext)
-            keep = [f for f in files if not (out_dir / names[f]).exists()]
+            def finished(f: Path) -> bool:
+                dst = out_dir / names[f]
+                return dst.exists() and dst.stat().st_size > 0
+            keep = [f for f in files if not finished(f)]
             if len(keep) != len(files):
-                print(f"skipping {len(files) - len(keep)} files that already exist in {out_dir}",
-                      file=sys.stderr)
+                print(f"skipping {len(files) - len(keep)} finished files in {out_dir}", file=sys.stderr)
             files = keep
             if not files:
                 return 0
-        return _run_batch(files, out_dir, cfg, args)
+        return _run_batch(files, out_dir, cfg, args, names)
     if len(paths) != 2:
         print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
               file=sys.stderr)
@@ -300,13 +314,17 @@ def cmd_enhance(args) -> int:
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
     want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
 
+    from modal import Retries
+
     from modal_app import Enhance, app
 
+    # one file is idempotent: a crashed container may be retried (never batches)
+    retry = dict(retries=Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0))
     t0 = time.time()
     result, err = None, None
     try:
         with app.run():
-            stream = Enhance.with_options(gpu=args.gpu)().run_stream.remote_gen(
+            stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
                 audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
                 sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=not args.no_silence_skip, mono=args.mono,

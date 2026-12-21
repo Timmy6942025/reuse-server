@@ -120,7 +120,7 @@ def _gc(max_age_h: float = 24 * 7) -> None:
         print(f"[gc] removed {n_jobs} jobs, {n_files} result files", flush=True)
 
 
-@app.cls(image=image, gpu="L40S", timeout=1800, volumes={"/results": results},
+@app.cls(image=image, gpu="L40S", timeout=1800, startup_timeout=900, volumes={"/results": results},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
          experimental_options={"enable_gpu_snapshot": True},  # alpha: captures CUDA state
          max_containers=1)  # caps each GPU config; the web endpoint is the only door
