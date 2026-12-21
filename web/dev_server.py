@@ -276,7 +276,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                     continue
                 last = line
                 log = (log + [line])[-300:]
-                m = re.search(r"(\d{1,3}(?:\.\d)?)%", line)
+                m = re.search(r"(\d{1,3}(?:\.\d)?)%", line) if ("█" in line or "░" in line) else None
                 upd = {"log": log, "elapsed": round(time.time() - t0, 1)}
                 if m:
                     upd["progress"] = min(100.0, float(m.group(1))) / 100

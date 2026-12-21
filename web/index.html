@@ -2125,7 +2125,7 @@
   let lastKey = '';
   function applyJob(job) {
     if (!job) return;
-    const key = `${job.stage}|${job.windows_done ?? ''}|${job.window ?? ''}|${job.log ? job.log.length : ''}`;
+    const key = `${job.stage}|${job.windows_done ?? ''}|${job.window ?? ''}|${job.progress ?? ''}|${job.log ? job.log.length + ':' + (job.log[job.log.length - 1] || '') : ''}`;
     if (key === lastKey) return;
     lastKey = key;
     if (job.window) {
@@ -2133,11 +2133,15 @@
       $('#winAuto').textContent = `chose ${job.window} s / ${job.hop} s hop`;
     }
     if (Array.isArray(job.log) && job.log.length) {
-      // real CLI output streamed by the local server: append what is new
+      // real CLI output streamed by the local server: append what is new,
+      // re-render when the capped ring buffer shifted (same length, new tail)
       const shown = Number(telemetry.dataset.n || 0);
-      if (job.log.length < shown) telemetry.innerHTML = '';
-      job.log.slice(job.log.length < shown ? 0 : shown).forEach((ln) => logLine(esc(ln)));
+      const tail = job.log[job.log.length - 1] || '';
+      const shifted = job.log.length < shown || (job.log.length === shown && telemetry.dataset.tail !== tail);
+      if (shifted) { telemetry.innerHTML = ''; telemetry.dataset.n = 0; }
+      job.log.slice(shifted ? 0 : shown).forEach((ln) => logLine(esc(ln)));
       telemetry.dataset.n = job.log.length;
+      telemetry.dataset.tail = tail;
     }
     if (job.stage === 'submitted' || job.stage === 'queued') logLine('job queued');
     else if (job.stage === 'decoding') logLine('decoding audio');
@@ -2156,7 +2160,12 @@
     }
     else if (job.stage === 'running') {
       logLine(`running on <b>${esc(job.gpu || 'GPU')}</b> · <b>${Number(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
-      $('#progress .meter i').style.width = '45%';
+      const rpct = job.progress != null ? Math.max(2, Math.min(100, job.progress * 100)) : 45;
+      $('#progress .meter i').style.width = `${rpct}%`;
+      const rItem = queue.find((q) => q.status === 'running');
+      if (rItem) rItem.progress = rpct;
+      const rq = document.querySelector('#queueList .q-item.running .q-bar i');
+      if (rq) rq.style.width = `${rpct}%`;
     }
     else if (job.stage === 'encoding') logLine('encoding result');
     else if (job.stage === 'done') {
