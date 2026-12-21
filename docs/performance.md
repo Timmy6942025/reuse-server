@@ -156,12 +156,14 @@ snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
 
 ### Estimate model
 
-`wall = startup + audio_s * k(gpu) * rate * channels * precision * (window / hop)`
+`wall = startup + fixed_file + audio_s * k(gpu) * rate * channels * precision * (window / hop)`
 
 - `k(L40S) = 0.115` s per mono audio-second at 48 kHz, bf16, 25 % overlap,
   measured directly on a 60 s stereo file processed twice in one batch
   (steady state, no autotune): 23.2 s at 50 % overlap, 12.9 s with no overlap
   -> 10.35 s per full pass plus ~2.5 s fixed per file. H100 `0.11`.
+- `fixed_file = 2.5` s per file (decode + encode + per-file overhead, from the
+  same runs) - the UI adds it on top of the per-audio-second cost.
 - `startup = 16` s for a `modal run` (fitted), ~7 s for a snapshot-restored
   deployment.
 - `fp32 = 1.117x` (measured), overlap is linear in `window / hop` (measured on
@@ -169,6 +171,10 @@ snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
 - `rate = 0.7` at 32 kHz, measured on the same file (16.4 / 23.2 = 0.71).
 - **Assumed, not measured**: channels scale linearly (per-channel processing,
   no batching gain).
+- **Not in the model**: a cold single-file run also pays a one-off cudnn
+  autotune / kernel JIT (~5-8 s), which disappears once the kernels are warm -
+  batch runs and later files don't pay it. The estimate is a steady-state
+  figure, so the very first file of a cold run can take that much longer.
 
 Validation on 8 measured points: mean absolute error 3.5 s (was 5.7 s with the
 old constants), RMSE 4.1 s (was 8.1 s).
