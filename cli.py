@@ -111,6 +111,72 @@ def _fmt_s(x: float) -> str:
     return f"{x:.0f} s" if x < 120 else f"{x / 60:.1f} min"
 
 
+# end-to-end GPU seconds per audio second on L40S, bf16, 50 % overlap, stereo
+_RTF_48K = {48000: 0.38, 32000: 0.27, 24000: 0.20, 16000: 0.13}
+_GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
+_STARTUP_S = 16.0
+_PER_FILE_S = 2.5
+
+
+def _dual_mono(path: Path, threshold_db: float = -50.0) -> bool | None:
+    """True when L-R is near silence (two channels carrying one signal)."""
+    r = subprocess.run(
+        ["ffmpeg", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0",
+         "-af", "pan=mono|c0=c0-c1,volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True)
+    for line in r.stderr.splitlines():
+        if "max_volume" not in line:
+            continue
+        value = line.split("max_volume:")[-1].strip().split(" ")[0]
+        try:
+            db = float(value)
+        except ValueError:  # "-inf": channels cancel exactly
+            return True
+        return db <= threshold_db
+    return None
+
+
+def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None) -> int:
+    """Dry run: what a batch would cost, without launching anything."""
+    from reusemac.audio import probe
+
+    bad: list[Path] = []
+    if durations is None:
+        durations = {}
+        for f in files:
+            try:
+                durations[f] = probe(f).duration_s
+            except Exception:
+                bad.append(f)
+    audio_s = sum(durations.values())
+    rate = cfg["sr"] or 48000
+    rtf = _RTF_48K.get(min(_RTF_48K, key=lambda r: abs(r - rate)), 0.38)
+    overlap = (cfg["window"] / cfg["hop"]) if cfg["window"] > 0 and cfg["hop"] > 0 else 2.0
+    factor = min(1.0, max(0.85, overlap / 2))
+    rtf *= factor
+    if args.mono:
+        rtf *= 0.55          # measured 13.6 s vs 23.0 s
+    if args.amp == "none":
+        rtf *= 1.12
+    gpu_s = audio_s * rtf
+    parallel = max(1, getattr(args, "parallel", 1) or 1)
+    wall = gpu_s / parallel + _STARTUP_S + _PER_FILE_S * len(files)
+    price = _GPU_PRICE.get(args.gpu, 1.99)
+    cost = gpu_s / 3600 * price * 1.08  # + CPU/RAM while the container runs
+    h, rem = divmod(int(audio_s), 3600)
+    print(f"dry run: {len(files)} file(s) · {h} h {rem // 60:02d} min audio"
+          + (f" · {len(bad)} unreadable" if bad else ""))
+    print(f"settings: {rate} Hz · {'mono' if args.mono else 'per channel'}"
+          f" · amp {args.amp} · window/hop "
+          f"{cfg['window'] or 'auto'}/{cfg['hop'] or 'auto'} s · {args.gpu}")
+    print(f"estimate: ~{gpu_s / 60:.1f} GPU-min ≈ ${cost:.2f} · wall ~{wall / 60:.1f} min"
+          f" (parallel {parallel})")
+    if not cfg["sr"]:
+        print("note: --sr 0 picks the rate from content; band-limited speech runs at 32 kHz = 0.71x")
+    print("nothing was launched (remove --dry-run to run)")
+    return 0
+
+
 def cmd_analyze(args) -> int:
     from reusemac.audio import analyze, probe, recommend_sr
 
@@ -119,6 +185,7 @@ def cmd_analyze(args) -> int:
         print("error: no audio files found", file=sys.stderr)
         return 2
     rc = 0
+    rows = []
     for i, f in enumerate(files):
         try:
             info = probe(f)
@@ -128,14 +195,41 @@ def cmd_analyze(args) -> int:
             rc = 2
             continue
         sr, why = recommend_sr(a)
+        dm = _dual_mono(f) if info.channels == 2 else None
+        rows.append(dict(file=str(f), duration_s=round(info.duration_s, 2),
+                         sample_rate=info.sample_rate, channels=info.channels,
+                         dual_mono=dm, bandwidth_hz=round(a["bandwidth_hz"]),
+                         noise_floor_dbfs=round(a["noise_floor_dbfs"], 1),
+                         suggested_sr=sr, why=why))
+        if args.json:
+            continue
         if i:
             print()
         print(f"file:        {f}")
         print(f"duration:    {info.duration_s:.1f} s")
-        print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch")
-        print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (99.5 % energy)")
+        print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch"
+              + (" \u00b7 dual mono (--mono saves ~40 %)" if dm else ""))
+        print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (content edge)")
         print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
         print(f"suggested:   {sr} Hz ({why})")
+
+    if rows and len(rows) > 1 and not args.json:
+        buckets: dict[tuple, dict] = {}
+        for r in rows:
+            k = (r["sample_rate"], r["channels"], bool(r["dual_mono"]), r["suggested_sr"])
+            bkt = buckets.setdefault(k, {"n": 0, "s": 0.0})
+            bkt["n"] += 1
+            bkt["s"] += r["duration_s"]
+        total = sum(r["duration_s"] for r in rows)
+        print(f"\nsummary: {len(rows)} file(s) \u00b7 {int(total // 3600)} h {int(total % 3600 // 60):02d} min")
+        for (rate, ch, dm, sr), v in sorted(buckets.items(), key=lambda kv: -kv[1]["s"]):
+            flags = [f"--sr {sr}" if sr != rate else "", "--mono" if dm else ""]
+            flags = " ".join(f for f in flags if f)
+            kind = "dual mono" if dm else f"{ch} ch"
+            print(f"  {rate / 1000:g} kHz \u00b7 {kind:9s} {v['n']:3d} file(s) \u00b7 "
+                  f"{v['s'] / 60:5.1f} min" + (f" \u00b7 {flags}" if flags else ""))
+    if args.json:
+        print(json.dumps(rows, indent=2))
     return rc
 
 
@@ -562,6 +656,8 @@ def cmd_enhance(args) -> int:
             files = keep
             if not files:
                 return 0
+        if getattr(args, "dry_run", False):
+            return _estimate(files, cfg, args)
         return _run_batch(files, out_dir, cfg, args, names)
     if len(paths) != 2:
         print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
@@ -580,6 +676,9 @@ def cmd_enhance(args) -> int:
     if args.start >= dur or (args.end > 0 and args.end <= args.start):
         print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
         return 2
+    if getattr(args, "dry_run", False):
+        eff = (args.end if args.end > 0 else dur) - args.start
+        return _estimate([src], cfg, args, durations={src: eff})
 
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
     want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
@@ -691,12 +790,15 @@ def main(argv=None) -> int:
     e.add_argument("--parallel", type=int, default=1, metavar="N",
                    help="batch mode: run up to N files at once on N containers "
                         "(faster, not cheaper - each pays its own startup)")
+    e.add_argument("--dry-run", action="store_true",
+                   help="print the plan and cost estimate without launching anything")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
     a.add_argument("input", nargs="+")
+    a.add_argument("--json", action="store_true", help="machine-readable output")
     a.set_defaults(func=cmd_analyze)
 
     u = sub.add_parser("update", help="update a git checkout to the latest main (fast-forward only)")

@@ -63,6 +63,16 @@ wastes money or costs quality on part of the archive.
 
 ## Estimate, show, confirm
 
+The CLI can do the arithmetic for you without launching anything:
+
+```bash
+reuse enhance recordings/ --out-dir enhanced/ --mono --sr 0 --dry-run
+```
+
+It prints the file count, audio hours, the settings it would use, the estimated
+GPU minutes, dollars and wall time - and exits. Show that output to the user
+and get a yes before dropping `--dry-run`.
+
 Convert audio hours to GPU hours with the RTF (GPU seconds per audio second),
 then to dollars at $1.99/h for L40S:
 

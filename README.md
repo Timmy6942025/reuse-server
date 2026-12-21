@@ -74,6 +74,8 @@ reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
+reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
+reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 ```
 
 | option | default | |

@@ -198,3 +198,46 @@ def test_update_checkout_checks_and_fast_forwards(tmp_path, capsys):
     assert "updated" in capsys.readouterr().out
     assert (clone / "f.txt").read_text() == "two\n"
     assert cli._update_checkout(clone, check=True) == 0
+
+
+def test_dry_run_batch_prints_plan_without_launching(tmp_path, capsys):
+    d = tmp_path / "in"
+    d.mkdir()
+    _wav(d / "a.wav", 2.0)
+    _wav(d / "b.wav", 3.0)
+    out = tmp_path / "out"
+    rc = cli.main(["enhance", str(d), "--out-dir", str(out), "--dry-run"])
+    captured = capsys.readouterr().out
+    assert rc == 0
+    assert "dry run: 2 file(s)" in captured
+    assert "estimate:" in captured
+    assert "nothing was launched" in captured
+    assert not out.exists()  # nothing was created
+
+
+def test_dry_run_single_file(tmp_path, capsys):
+    w = _wav(tmp_path / "a.wav", 2.0)
+    rc = cli.main(["enhance", str(w), str(tmp_path / "o.wav"), "--dry-run"])
+    captured = capsys.readouterr().out
+    assert rc == 0
+    assert "dry run: 1 file(s)" in captured
+    assert "estimate:" in captured
+
+
+def test_analyze_summary_and_json(tmp_path, capsys):
+    d = tmp_path / "in"
+    d.mkdir()
+    _wav(d / "a.wav", 1.0)
+    _wav(d / "b.wav", 1.0)
+    rc = cli.main(["analyze", str(d)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "summary: 2 file(s)" in out
+
+    rc = cli.main(["analyze", str(d), "--json"])
+    out = capsys.readouterr().out
+    import json as _json
+    rows = _json.loads(out)
+    assert rc == 0
+    assert len(rows) == 2
+    assert {"file", "sample_rate", "channels", "suggested_sr"} <= set(rows[0])
