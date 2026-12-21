@@ -12,6 +12,7 @@ Jobs run on the GPU through your account and stop when the command exits.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from importlib.metadata import PackageNotFoundError, version
@@ -79,6 +80,34 @@ def cmd_analyze(args) -> int:
     print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
     print(f"suggested:   {sr} Hz ({why})")
     return 0
+
+
+MANIFEST = ".reuse-batch.json"
+
+
+def _settings_hash(cfg: dict, args, ext: str) -> str:
+    """What a result depends on: same hash means the stored file is current."""
+    payload = json.dumps({"sr": cfg["sr"], "window": cfg["window"], "hop": cfg["hop"],
+                          "amp": args.amp, "mono": bool(args.mono), "start": args.start,
+                          "end": args.end, "ext": ext,
+                          "silence": not args.no_silence_skip}, sort_keys=True)
+    return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+
+def _load_manifest(out_dir: Path) -> dict:
+    try:
+        man = json.loads((out_dir / MANIFEST).read_text())
+        if isinstance(man, dict) and isinstance(man.get("files"), dict):
+            return man
+    except Exception:
+        pass
+    return {"version": 1, "files": {}}
+
+
+def _save_manifest(out_dir: Path, man: dict) -> None:
+    tmp = out_dir / (MANIFEST + ".tmp")
+    tmp.write_text(json.dumps(man, indent=1, sort_keys=True))
+    tmp.replace(out_dir / MANIFEST)
 
 
 AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma",
@@ -168,6 +197,21 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     ext = args.out_ext
     names = names or _batch_names(files, ext)
+    sh = _settings_hash(cfg, args, ext)
+    man = _load_manifest(out_dir)
+    failures: list[tuple[str, str]] = []
+
+    def record(f: Path, status: str, error: str = "") -> None:
+        try:
+            st = f.stat()
+        except OSError:
+            st = None
+        man["files"][str(f)] = {
+            "input": str(f), "output": names[f], "settings": sh, "status": status,
+            "size": st.st_size if st else 0, "mtime": int(st.st_mtime) if st else 0,
+            "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        _save_manifest(out_dir, man)
     max_bytes = int(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576
     # Starter allows 10 concurrent GPUs, Team 50: never promise more than 10.
     parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
@@ -202,8 +246,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             continue
                         if _save_result(f, data, out_dir, names):
                             done += 1
+                            record(f, "done")
                         else:
                             failed += 1
+                            failures.append((f.name, "encode failed"))
+                            record(f, "failed", "encode failed")
                     offset += len(group)
                     continue
                 stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
@@ -216,13 +263,20 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         src = next(f for f in group if str(f) == name)
                         if _save_result(src, data, out_dir, names):
                             done += 1
+                            record(src, "done")
                         else:
                             failed += 1
+                            failures.append((src.name, "encode failed"))
+                            record(src, "failed", "encode failed")
                         continue
                     ev = json.loads(item)
                     if ev.get("stage") == "error":
                         failed += 1
-                        print(f"\n  {Path(ev.get('file') or '?').name}: {ev.get('message')}", file=sys.stderr)
+                        msg = str(ev.get("message") or "unknown error")
+                        failed_path = Path(str(ev.get("file") or "?"))
+                        failures.append((failed_path.name, msg))
+                        record(failed_path, "failed", msg) if failed_path.exists() else None
+                        print(f"\n  {failed_path.name}: {msg[:160]}", file=sys.stderr)
                         continue
                     if ev.get("stage") != "enhancing":
                         continue
@@ -244,6 +298,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     wall = time.time() - t0
     print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
           file=sys.stderr)
+    if failures:
+        print("failed files:", file=sys.stderr)
+        for name, err in failures:
+            print(f"  {name}: {err[:160]}", file=sys.stderr)
     return 0 if failed == 0 else 1
 
 
@@ -283,9 +341,22 @@ def cmd_enhance(args) -> int:
         out_dir = Path(args.out_dir or "enhanced")
         names = _batch_names(files, args.out_ext)  # once: a resumed run must not renumber
         if args.skip_existing:
+            man = _load_manifest(out_dir)
+            sh = _settings_hash(cfg, args, args.out_ext)
+
             def finished(f: Path) -> bool:
                 dst = out_dir / names[f]
-                return dst.exists() and dst.stat().st_size > 0
+                if not (dst.exists() and dst.stat().st_size > 0):
+                    return False
+                ent = man["files"].get(str(f))
+                if ent is None:
+                    return True  # legacy batch without a manifest: name-only
+                st = f.stat()
+                return (ent.get("status") == "done" and ent.get("settings") == sh
+                        and ent.get("size") == st.st_size
+                        and ent.get("mtime") == int(st.st_mtime)
+                        and ent.get("output") == names[f])
+
             keep = [f for f in files if not finished(f)]
             if len(keep) != len(files):
                 print(f"skipping {len(files) - len(keep)} finished files in {out_dir}", file=sys.stderr)

@@ -1,0 +1,126 @@
+"""Batch-mode tests: manifest, resume and failure recording (no GPU, no Modal)."""
+import argparse
+import json
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import cli  # noqa: E402
+
+pytestmark = pytest.mark.skipif(subprocess.run(["which", "ffmpeg"], capture_output=True).returncode != 0,
+                                reason="ffmpeg not installed")
+
+
+def _wav(path: Path, seconds: float = 1.0) -> Path:
+    raw = (0.2 * np.sin(2 * np.pi * 440 * np.arange(int(44100 * seconds)) / 44100)).astype(np.float32)
+    tmp = path.with_suffix(".raw")
+    raw.tofile(tmp)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ac", "1", "-ar", "44100",
+                    "-i", str(tmp), str(path)], check=True)
+    tmp.unlink()
+    return path
+
+
+def _args(**kw):
+    base = dict(amp="bf16", mono=False, start=0.0, end=0.0, no_silence_skip=False)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_manifest_round_trip(tmp_path):
+    man = cli._load_manifest(tmp_path)  # missing file -> empty
+    assert man["files"] == {}
+    man["files"]["x"] = {"status": "done"}
+    cli._save_manifest(tmp_path, man)
+    assert cli._load_manifest(tmp_path)["files"]["x"]["status"] == "done"
+    (tmp_path / cli.MANIFEST).write_text("not json")
+    assert cli._load_manifest(tmp_path)["files"] == {}  # corrupt -> empty, no crash
+
+
+def test_settings_hash_tracks_every_input():
+    a = _args()
+    base = cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, a, "flac")
+    assert base == cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, _args(), "flac")
+    for changed in (_args(amp="none"), _args(mono=True), _args(start=1.0),
+                    _args(no_silence_skip=True)):
+        assert cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, changed, "flac") != base
+    assert cli._settings_hash({"sr": 32000, "window": 0.0, "hop": 0.0}, a, "flac") != base
+    assert cli._settings_hash({"sr": 48000, "window": 24.0, "hop": 12.0}, a, "flac") != base
+    assert cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, a, "mp3") != base
+
+
+def test_skip_existing_trusts_only_a_matching_manifest(tmp_path, monkeypatch):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    f = _wav(folder / "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.enhanced.flac").write_bytes(b"done")
+    calls = []
+    monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: calls.append(a) or 0)
+    sh = cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, _args(), "flac")
+
+    def write_manifest(settings):
+        st = f.stat()
+        cli._save_manifest(out, {"version": 1, "files": {str(f): {
+            "status": "done", "settings": settings, "size": st.st_size,
+            "mtime": int(st.st_mtime), "output": "a.enhanced.flac"}}})
+
+    write_manifest(sh)
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"]) == 0
+    assert calls == []  # current result: skipped
+
+    write_manifest("stale-hash")  # made with other settings
+    cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"])
+    assert len(calls) == 1  # must re-run
+
+
+def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
+    good = _wav(tmp_path / "good.wav")
+    bad = _wav(tmp_path / "bad.wav")
+    out = tmp_path / "out"
+    flac = tmp_path / "x.flac"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    str(flac)], check=True)
+    payload = flac.read_bytes()
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_batch(self):
+            return self
+
+        def remote_gen(self, **kw):
+            for name, _suffix, _data in kw["items"]:
+                if "bad" in name:
+                    yield json.dumps({"stage": "error", "file": name, "message": "boom"})
+                else:
+                    yield ("result", name, payload)
+
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+
+    rc = cli.main(["enhance", str(good), str(bad), "--out-dir", str(out)])
+    assert rc == 1  # one file failed
+    man = cli._load_manifest(out)["files"]
+    assert man[str(good)]["status"] == "done"
+    assert man[str(bad)]["status"] == "failed"
+    assert man[str(bad)]["error"] == "boom"
+    assert (out / "good.enhanced.flac").exists()
+    assert not (out / "bad.enhanced.flac").exists()
+    assert "boom" in capsys.readouterr().err
