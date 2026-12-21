@@ -2987,10 +2987,6 @@
     fileInput.focus();
   });
 
-  window.addEventListener('beforeunload', (e) => {
-    if (queue.some((q) => q.status === 'queued')) { e.preventDefault(); e.returnValue = ''; }
-  });
-
   document.querySelector('.rack-body').addEventListener('scroll', updateRackFade, { passive: true });
 
   /* ---------- init ---------- */
