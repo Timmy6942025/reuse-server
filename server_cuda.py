@@ -142,7 +142,7 @@ class CudaEnhancer:
         amp = amp * (~(zp > 0.5))[:, None, :]          # per batch element, on the GPU
         return mag_phase_istft(amp, ph, sr, length=length)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def __call__(self, wav: np.ndarray, sr: int) -> np.ndarray:
         t = torch.tensor(np.ascontiguousarray(wav, dtype=np.float32)[None, :], device=self.device)
         mag, pha = mag_phase_stft(t, sr)
