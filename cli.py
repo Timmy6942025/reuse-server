@@ -83,20 +83,29 @@ def _fmt_s(x: float) -> str:
 def cmd_analyze(args) -> int:
     from reusemac.audio import analyze, probe, recommend_sr
 
-    try:
-        info = probe(args.input)
-        a = analyze(args.input)
-    except Exception as e:
-        print(f"error: cannot read {args.input}: {_short_err(e)}", file=sys.stderr)
+    files = _collect(args.input)
+    if not files:
+        print("error: no audio files found", file=sys.stderr)
         return 2
-    sr, why = recommend_sr(a)
-    print(f"file:        {args.input}")
-    print(f"duration:    {info.duration_s:.1f} s")
-    print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch")
-    print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (99.5 % energy)")
-    print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
-    print(f"suggested:   {sr} Hz ({why})")
-    return 0
+    rc = 0
+    for i, f in enumerate(files):
+        try:
+            info = probe(f)
+            a = analyze(f)
+        except Exception as e:
+            print(f"error: cannot read {f}: {_short_err(e)}", file=sys.stderr)
+            rc = 2
+            continue
+        sr, why = recommend_sr(a)
+        if i:
+            print()
+        print(f"file:        {f}")
+        print(f"duration:    {info.duration_s:.1f} s")
+        print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch")
+        print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (99.5 % energy)")
+        print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
+        print(f"suggested:   {sr} Hz ({why})")
+    return rc
 
 
 MANIFEST = ".reuse-batch.json"
@@ -588,8 +597,8 @@ def main(argv=None) -> int:
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)
 
-    a = sub.add_parser("analyze", help="inspect a file and suggest settings (local, no GPU)")
-    a.add_argument("input")
+    a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
+    a.add_argument("input", nargs="+")
     a.set_defaults(func=cmd_analyze)
 
     args = ap.parse_args(argv)
