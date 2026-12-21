@@ -142,6 +142,65 @@ def cmd_analyze(args) -> int:
 MANIFEST = ".reuse-batch.json"
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args],
+                          capture_output=True, text=True, timeout=60)
+
+
+def _update_checkout(root: Path, check: bool = False) -> int:
+    """Bring a checkout to its upstream (fast-forward only).
+
+    --check changes nothing: exit 0 when current, 1 when behind, so an
+    agent can decide whether to update. Local changes are never touched.
+    """
+    upstream = _git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if upstream.returncode:
+        print("no upstream branch: git branch --set-upstream-to=origin/main",
+              file=sys.stderr)
+        return 2 if check else 1
+    up = upstream.stdout.strip()
+    r = _git(root, "fetch", "--quiet")
+    if r.returncode:
+        print(f"error: git fetch failed: {r.stderr.strip()}", file=sys.stderr)
+        return 2 if check else 1
+    old = _git(root, "rev-parse", "HEAD").stdout.strip()
+    behind = int(_git(root, "rev-list", "--count", "HEAD..@{u}").stdout.strip() or 0)
+    if check:
+        if behind:
+            print(f"{behind} commit(s) behind {up} ({old[:7]})")
+            return 1
+        print(f"up to date ({old[:7]})")
+        return 0
+    if behind == 0:
+        print(f"already up to date ({old[:7]})")
+        return 0
+    dirty = _git(root, "status", "--porcelain").stdout.strip()
+    if dirty:
+        print("local changes - commit or stash them first:", file=sys.stderr)
+        for line in dirty.splitlines()[:5]:
+            print("  " + line, file=sys.stderr)
+        return 1
+    r = _git(root, "pull", "--ff-only", "--quiet")
+    if r.returncode:
+        print(f"error: git pull failed: {r.stderr.strip()}", file=sys.stderr)
+        return 1
+    new = _git(root, "rev-parse", "HEAD").stdout.strip()
+    print(f"updated {old[:7]} -> {new[:7]} ({behind} commit(s) from {up})")
+    if _git(root, "diff", "--name-only", old, new, "--", "pyproject.toml").stdout.strip():
+        print("pyproject.toml changed - run: pip install -e .")
+    return 0
+
+
+def cmd_update(args) -> int:
+    root = Path(__file__).resolve().parent
+    if not (root / ".git").exists():
+        print("not a git checkout - nothing to pull here.")
+        print("uvx installs resolve main on each run; for anything else:")
+        print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
+        return 0
+    return _update_checkout(root, check=args.check)
+
+
 def _settings_hash(cfg: dict, args, ext: str) -> str:
     """What a result depends on: same hash means the stored file is current."""
     payload = json.dumps({"sr": cfg["sr"], "window": cfg["window"], "hop": cfg["hop"],
@@ -639,6 +698,11 @@ def main(argv=None) -> int:
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
     a.add_argument("input", nargs="+")
     a.set_defaults(func=cmd_analyze)
+
+    u = sub.add_parser("update", help="update a git checkout to the latest main (fast-forward only)")
+    u.add_argument("--check", action="store_true",
+                   help="report only: exit 0 when current, 1 when behind, 2 on error")
+    u.set_defaults(func=cmd_update)
 
     args = ap.parse_args(argv)
     return args.func(args)

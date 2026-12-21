@@ -5,6 +5,7 @@ Nothing here may reach Modal: the validation paths return exit code 2 before
 _run_batch.
 """
 import argparse
+import subprocess
 import shutil
 import sys
 import wave
@@ -161,3 +162,39 @@ def test_secs_rejects_negative():
     with pytest.raises(argparse.ArgumentTypeError):
         cli._secs("-1")
     assert cli._secs("2.5") == 2.5
+
+
+# ---------------------------------------------------------------- _update_checkout
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    *args], check=True, capture_output=True)
+
+
+def test_update_checkout_checks_and_fast_forwards(tmp_path, capsys):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+    (origin / "f.txt").write_text("one\n")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "one")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+
+    assert cli._update_checkout(clone, check=True) == 0          # current
+    (origin / "f.txt").write_text("two\n")
+    _git(origin, "commit", "-qam", "two")
+
+    assert cli._update_checkout(clone, check=True) == 1          # behind: reported only
+    assert "behind" in capsys.readouterr().out
+    assert (clone / "f.txt").read_text() == "one\n"              # check changed nothing
+
+    (clone / "f.txt").write_text("local work\n")                 # never clobber it
+    assert cli._update_checkout(clone, check=False) == 1
+    assert "local changes" in capsys.readouterr().err
+    assert (clone / "f.txt").read_text() == "local work\n"
+
+    _git(clone, "checkout", "--", "f.txt")
+    assert cli._update_checkout(clone, check=False) == 0
+    assert "updated" in capsys.readouterr().out
+    assert (clone / "f.txt").read_text() == "two\n"
+    assert cli._update_checkout(clone, check=True) == 0

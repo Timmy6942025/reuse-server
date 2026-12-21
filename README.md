@@ -41,8 +41,10 @@ This project ships continuously from `main`:
 
 - `uvx --from git+...` resolves the repository's `main` branch, so it picks up
   new commits on the next run - nothing to update by hand.
-- A clone or editable install updates with `git pull` (then
-  `pip install -e .` if dependencies changed).
+- A clone or editable install updates with `reuse update` (fast-forward
+  only - it refuses when there are local changes; `reuse update --check`
+  reports staleness without touching anything: exit 0 current, 1 behind,
+  2 error). Then `pip install -e .` if dependencies changed.
 - `reuse --version` prints the package version plus the checkout's commit
   (`0.1.0+dcd118b`, or `.dirty` with local changes) - compare it with the
   latest commit on GitHub to know whether you are current.

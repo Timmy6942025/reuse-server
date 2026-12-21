@@ -20,6 +20,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
   `uvx --from git+https://github.com/Timmy6942025/reuse-server reuse ...`
 - An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
   video's audio track).
+- Keep a checkout current before trusting its behaviour: `reuse update --check`
+  (exit 0 current, 1 behind, 2 error) and `reuse update` to fast-forward -
+  it refuses when there are local changes. `reuse --version` prints the
+  commit. `uvx` installs need nothing: they resolve `main` on each run.
 
 ## Workflow
 
