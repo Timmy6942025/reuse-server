@@ -1658,6 +1658,8 @@
     tabOut.classList.toggle('on', active === 'out');
     tabIn.setAttribute('aria-selected', active === 'in');
     tabOut.setAttribute('aria-selected', active === 'out');
+    tabIn.tabIndex = active === 'in' ? 0 : -1;
+    tabOut.tabIndex = active === 'out' ? 0 : -1;
     scope.classList.toggle('has', !!src);
     renderScope();
     if (src && audio.src !== src.url) {
@@ -1737,6 +1739,20 @@
   }
   tabIn.addEventListener('click', () => switchTab('in'));
   tabOut.addEventListener('click', () => switchTab('out'));
+  document.querySelector('.ab .seg').addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = [tabIn, tabOut].filter((t) => !t.disabled);
+    if (!tabs.length) return;
+    e.preventDefault();
+    const cur = tabs.findIndex((t) => t.classList.contains('on'));
+    let next = cur;
+    if (e.key === 'ArrowRight') next = (cur + 1) % tabs.length;
+    if (e.key === 'ArrowLeft') next = (cur - 1 + tabs.length) % tabs.length;
+    if (e.key === 'Home') next = 0;
+    if (e.key === 'End') next = tabs.length - 1;
+    tabs[next].click();
+    tabs[next].focus();
+  });
 
   /* ---------- file handling ---------- */
   let pickSeq = 0, runGen = 0;
