@@ -61,15 +61,17 @@ agent:
 > 3. Make sure the `modal` CLI is signed in with `modal setup` - if I don't have a Modal account, stop and ask me.
 > 4. From now on use the `reuse` skill: ask me for an audio file, run `reuse analyze` on it, suggest settings, and enhance it once I confirm. Tell me the estimated cost before starting anything that spends GPU time.
 
-The skill lives in this repo at [`skills/reuse/SKILL.md`](skills/reuse/SKILL.md) -
-it teaches any agent the CLI, the web console, the API, cost rules and pitfalls.
+The skill lives in this repo at [`skills/reuse/SKILL.md`](skills/reuse/SKILL.md)
+(with a batch companion at [`skills/reuse-batch/SKILL.md`](skills/reuse-batch/SKILL.md)) -
+it teaches any agent the CLI, the web console, the API, batch planning, cost
+rules and pitfalls.
 
 ## The `reuse` CLI
 
 ```bash
-reuse enhance in.wav out.wav                       # 48 kHz, stereo, bf16, 50 % overlap
+reuse enhance in.wav out.wav                       # adaptive rate, stereo, bf16, 50 % overlap
 reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24/12 s windows
-reuse enhance in.wav out.wav --preset fast         # 32 kHz + 12/6 s, ~3x cheaper
+reuse enhance in.wav out.wav --preset fast         # 32 kHz + 12/6 s, ~1.4x cheaper
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
@@ -81,7 +83,7 @@ reuse enhance recordings/ --dry-run                # plan + cost estimate, launc
 | option | default | |
 |---|---|---|
 | `--preset quality\|fast` | - | shortcut for rate + window + hop |
-| `--sr` | 48000 | processing rate; `0` picks it from the content |
+| `--sr` | 0 | processing rate; `0` (default) picks it from the content: the file's rate, or 32 kHz for band-limited input |
 | `--window` / `--hop` | auto / window/2 | context per pass, 50 % overlap by default |
 | `--amp` | bf16 | `bf16` (fast) or `none` (exact fp32) |
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
@@ -111,7 +113,7 @@ defaults to `./enhanced`.
 Every file in a batch shares **one container**: model load, CUDA init and
 kernel JIT are paid once instead of once per file - that is where the savings
 come from, and they matter most for short files (startup is 15-20 s of a CLI
-run; a 10-minute file is ~5 min of processing). Outputs are
+run; a 10-minute file is ~4 min of processing). Outputs are
 `<stem>.enhanced.<ext>` (lossless FLAC by default), de-duplicated with `-1`
 suffixes, and one bad file does not stop the batch.
 
@@ -146,9 +148,9 @@ modal deploy modal_app.py         # same, persistent (enables memory snapshots)
 ```
 
 The console offers **Sign in with Modal** - one browser authorization, no token
-copying - and runs jobs through `modal run` on this repo. Signing in there
-writes the normal Modal config, so your terminal is signed in too. `--stub`
-swaps the GPU for a fake backend while you work on the UI.
+copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
+there writes the normal Modal config, so your terminal is signed in too.
+`--stub` swaps the GPU for a fake backend while you work on the UI.
 
 > **A Modal web endpoint is public by default.** Anyone with the URL can submit
 > jobs on your account. The GPU class is capped at one container
@@ -204,9 +206,9 @@ Measured on this project at 48 kHz (see [docs/performance.md](docs/performance.m
 
 The default settings (stereo, bf16, 50 % overlap) cost more than the
 single-channel baseline: measured RTF ≈ 0.38 at 48 kHz - a 10-min stereo file
-in ~3.8 min for ~$0.13, or ~$0.09 with `--sr 0` on band-limited input. Mono
-input is ~0.6x that (measured 13.6 s vs 23.0 s for the same file); `--amp none`
-adds ~10 %.
+in ~3.8 min for ~$0.13, or ~$0.09 at 32 kHz, where band-limited input runs by
+default. Mono input is ~0.6x that (measured 13.6 s vs 23.0 s for the same
+file); `--amp none` adds ~10 %.
 
 ## Pricing (Modal, Dec 2026)
 
@@ -219,8 +221,9 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 - Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to ~7 s,
   but only apply to deployed apps: `modal deploy modal_app.py`, not
-  `modal run`. GPU snapshots (`experimental_options={"enable_gpu_snapshot": True}`)
-  are left off deliberately: deploying re-exposes the public web endpoint.
+  `modal run`. The GPU class enables GPU snapshots
+  (`experimental_options={"enable_gpu_snapshot": True}`); deploying is what
+  re-exposes the public web endpoint, so stop deployments you don't need.
 - The image ships the `reusemac` package from your local Python environment
   (`.add_local_python_source("reusemac")`), so fixes made in a `reusemac`
   checkout must be in the installed copy - push them upstream or
@@ -236,7 +239,7 @@ modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
 web/              console frontend + local dev server
-skills/reuse/     agent skill: how to use this project (npx skills add ...)
+skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 experiments/      kernel/serving research and measurements
 docs/             performance log and engineering log
 ```

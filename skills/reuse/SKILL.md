@@ -29,21 +29,22 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 
 1. **Inspect** the file first:
    ```bash
-   reuse analyze in.wav          # files or whole folders: reuse analyze recordings/
+   reuse analyze in.wav          # files or whole folders; --json for scripting
    ```
    It prints duration, rate, channels, bandwidth, noise floor and a suggested
    processing rate per file. Cheap and local - no GPU.
 
 2. **Pick settings.** Defaults are good for most speech:
-   - `reuse enhance in.wav out.wav` - 48 kHz, auto window (up to 30 s), 50 %
-     overlap, stereo per channel, bf16.
+   - `reuse enhance in.wav out.wav` - adaptive rate (the file's own rate; 32 kHz
+     for band-limited input), auto window (up to 30 s), 50 % overlap, stereo
+     per channel, bf16.
    - `--preset quality` - adaptive rate + 24/12 s windows (best fidelity).
    - `--preset fast` - 32 kHz + 12/6 s windows, ~1.4x cheaper (32 kHz measured
      at 0.71x the GPU time of 48 kHz).
    - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
-     process at 32 kHz (`--sr 0` or either preset picks it). The model
-     synthesises the missing high band; above ~12 kHz nothing is audible, so
-     48 kHz buys nothing there. Keep the native rate for genuinely wideband
+     process at 32 kHz (`--sr 0` - the default - or either preset picks it). The
+     model synthesises the missing high band; above ~12 kHz nothing is audible,
+     so 48 kHz buys nothing there. Keep the native rate for genuinely wideband
      sources.
    - **Long files**: no flags needed - it streams window by window (a 5-hour
      file runs with well under 1 GB of RAM).
@@ -62,6 +63,8 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      free audit script, bucketing, a cost table and launch hygiene.
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
+   - `--dry-run` prints the plan, settings and cost estimate for any enhance
+     (a single file or a batch) and launches nothing.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
      processing each channel.
    - **GPU**: `--gpu H100` exists, but the workload is not GPU-bound at this
@@ -87,9 +90,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 
 ## Cost
 
-L40S is $1.99/h; H100 $4.29/h. Rule of thumb for the defaults: a 30 s clip is
-~1-2 cents including container startup, a 10-minute stereo file at 48 kHz is
-~$0.13 (~$0.09 at 32 kHz), and a mono source is ~0.6x that (measured).
+L40S is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
+including container startup, a 10-minute stereo file is ~$0.13 at 48 kHz
+(~$0.09 at 32 kHz - where band-limited speech runs by default), and a mono
+source is ~0.6x that (measured).
 Startup (~15-20 s on a CLI run; ~7 s on a snapshot-enabled deployment)
 dominates very short clips. If a run would be large or repeated, say what it
 will roughly cost before starting it.

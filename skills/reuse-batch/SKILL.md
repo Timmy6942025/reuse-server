@@ -24,10 +24,11 @@ It needs only ffprobe and ffmpeg, and per bucket of files sharing the same
 rate/channel/codec spread, and unreadable files (which would otherwise burn a
 GPU startup before failing). `--json` gives the same data for scripting.
 
-Then run `reuse analyze` on one or two representative files per bucket. It is
-also local and free, and it is the only thing that measures the content edge
-(bandwidth), which is what decides the sample rate. The audit gives the shape;
-analyze gives the bandwidth.
+Then run `reuse analyze` on one or two representative files per bucket (it
+takes whole folders too and prints a per-bucket summary; `--json` for
+scripting). It is also local and free, and it is the only thing that measures
+the content edge (bandwidth), which is what decides the sample rate. The audit
+gives the shape; analyze gives the bandwidth.
 
 ### What the audit decides
 
@@ -80,16 +81,19 @@ then to dollars at $1.99/h for L40S:
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| default: stereo, 48 kHz, 50 % overlap | ~0.38 | ~3.8 GPU-h, ~$8 | ~19 GPU-h, ~$38 |
+| wideband, stereo, 48 kHz, 50 % overlap | ~0.38 | ~3.8 GPU-h, ~$8 | ~19 GPU-h, ~$38 |
 | `--mono` | ~0.23 | ~2.3 GPU-h, ~$5 | ~11.5 GPU-h, ~$23 |
-| `--sr 0` or `--preset fast` (32 kHz), stereo | ~0.27 | ~2.7 GPU-h, ~$5 | ~14 GPU-h, ~$27 |
+| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo | ~0.27 | ~2.7 GPU-h, ~$5 | ~14 GPU-h, ~$27 |
 | `--mono --sr 0` (typical speech archive) | ~0.16 | ~1.6 GPU-h, ~$3 | ~8 GPU-h, ~$16 |
 | `--amp none` (fp32), stereo | ~0.43 | ~4.3 GPU-h, ~$9 | ~21.5 GPU-h, ~$43 |
 
 These come from the measured rows in `docs/performance.md`: stereo 48 kHz is
-the baseline, 32 kHz is 0.71x, fp32 is 1.12x, and mono is 0.55x of stereo (not
-exactly half: 13.6 s vs 23.0 s measured on the same file). H100 is not faster
-for this model and costs about twice as much, so stay on the L40S default.
+the baseline, 32 kHz is 0.71x, fp32 is 1.12x, and mono is ~0.6x of stereo (13.6 s
+vs 23.0 s measured on the same file; the dry-run estimator is slightly
+conservative at 0.55x). `--sr 0` is the default - the rate comes from the
+content, so wideband files run at their own rate (the estimate assumes 48 kHz)
+and band-limited ones at 32 kHz. H100 is not faster for this model and costs
+about twice as much, so stay on the L40S default.
 
 Wall-clock time is not the GPU time. Add the startup (about 16 s per container
 on `modal run`) plus about 2.5 s per file, and divide the GPU time by
