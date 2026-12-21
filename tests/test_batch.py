@@ -220,3 +220,44 @@ def test_a_failed_group_is_retried_once(tmp_path, monkeypatch):
     man = cli._load_manifest(out)["files"]
     assert man[str(f1)]["status"] == "done" and man[str(f2)]["status"] == "done"
     assert (out / "one.enhanced.flac").exists() and (out / "two.enhanced.flac").exists()
+
+
+def test_preserve_tree_mirrors_the_input_folders(tmp_path, monkeypatch):
+    a = tmp_path / "in" / "a"
+    b = tmp_path / "in" / "b"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    fa = _wav(a / "same.wav")
+    fb = _wav(b / "same.wav")
+    out = tmp_path / "out"
+    flac = tmp_path / "x.flac"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    str(flac)], check=True)
+    payload = flac.read_bytes()
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_batch(self):
+            return self
+
+        def remote_gen(self, **kw):
+            for name, _suffix, _data in kw["items"]:
+                yield ("result", name, payload)
+
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+
+    rc = cli.main(["enhance", str(tmp_path / "in"), "--out-dir", str(out), "--preserve-tree"])
+    assert rc == 0
+    assert (out / "a" / "same.enhanced.flac").exists()
+    assert (out / "b" / "same.enhanced.flac").exists()
+    assert not (out / "same.enhanced-1.flac").exists()

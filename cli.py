@@ -150,18 +150,39 @@ def _collect(inputs: list[str]) -> list[Path]:
     return uniq
 
 
-def _batch_names(files: list[Path], ext: str) -> dict[Path, str]:
-    """<stem>.enhanced.<ext>, de-duplicated within the batch."""
+def _batch_names(files: list[Path], ext: str, rel: dict[Path, Path] | None = None) -> dict[Path, str]:
+    """<stem>.enhanced.<ext> (optionally under the input's relative folder),
+    de-duplicated within the batch."""
     used: set[str] = set()
     names = {}
     for f in files:
-        base = f.stem + ".enhanced"
+        folder = (rel or {}).get(f, Path()).parent
+        prefix = "" if str(folder) in ("", ".") else f"{folder}/"
+        base = prefix + f.stem + ".enhanced"
         name, i = f"{base}.{ext}", 1
         while name in used:
             name, i = f"{base}-{i}.{ext}", i + 1
         used.add(name)
         names[f] = name
     return names
+
+
+def _rel_paths(inputs: list[str], files: list[Path]) -> dict[Path, Path]:
+    """Each file's path relative to the input root it came from."""
+    roots = [Path(r) for r in inputs if Path(r).exists()]
+    out: dict[Path, Path] = {}
+    for f in files:
+        best: Path | None = None
+        for r in roots:
+            if r.is_file() and r.resolve() == f.resolve():
+                best = Path(f.name)
+                break
+            if r.is_dir() and f.is_relative_to(r):
+                cand = f.relative_to(r)
+                if best is None or len(cand.parts) < len(best.parts):
+                    best = cand
+        out[f] = best or Path(f.name)
+    return out
 
 
 def _groups(files: list[Path], max_bytes: int):
@@ -183,6 +204,7 @@ def _groups(files: list[Path], max_bytes: int):
 def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool = True) -> bool:
     """Atomic write: a failed encode never leaves a file that resume trusts."""
     dst = out_dir / names[f]
+    dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(dst.suffix + ".part")
     part.write_bytes(data)
     if encoded:  # the server already produced the requested format
@@ -395,7 +417,8 @@ def cmd_enhance(args) -> int:
             print("error: no audio files found", file=sys.stderr)
             return 2
         out_dir = Path(args.out_dir or "enhanced")
-        names = _batch_names(files, args.out_ext)  # once: a resumed run must not renumber
+        rel = _rel_paths(paths, files) if args.preserve_tree else None
+        names = _batch_names(files, args.out_ext, rel)  # once: a resumed run must not renumber
         if args.skip_existing:
             man = _load_manifest(out_dir)
             sh = _settings_hash(cfg, args, args.out_ext)
@@ -541,6 +564,8 @@ def main(argv=None) -> int:
     e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
     e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a"], default="flac",
                    help="batch output format (default flac, lossless)")
+    e.add_argument("--preserve-tree", action="store_true",
+                   help="batch mode: mirror the input folders in the output folder")
     e.add_argument("--skip-existing", action="store_true",
                    help="batch mode: skip files whose output already exists")
     e.add_argument("--parallel", type=int, default=1, metavar="N",

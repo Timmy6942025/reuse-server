@@ -85,6 +85,7 @@ reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recur
 reuse enhance a.wav b.wav c.wav                          # several files: batch to ./enhanced
 reuse enhance recordings/ --out-dir enhanced/ --out-ext wav   # or mp3 / m4a
 reuse enhance recordings/ --out-dir enhanced/ --skip-existing  # resume a batch
+reuse enhance recordings/ --out-dir enhanced/ --preserve-tree  # mirror sub-folders
 reuse enhance recordings/ --out-dir enhanced/ --parallel 4     # 4 files at once
 ```
 
