@@ -43,6 +43,15 @@ def _secs(s: str) -> float:
     return v
 
 
+def _retry_policy() -> dict:
+    """Idempotent one-file calls may retry a transient container failure."""
+    try:
+        from modal import Retries
+    except ImportError:  # tests / tooling without the SDK: nothing to configure
+        return {}
+    return dict(retries=Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0))
+
+
 def _short_err(e: Exception) -> str:
     stderr = getattr(e, "stderr", None)
     if stderr:
@@ -200,6 +209,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     sh = _settings_hash(cfg, args, ext)
     man = _load_manifest(out_dir)
     failures: list[tuple[str, str]] = []
+    retryable: list[Path] = []  # infrastructure failures only: worth one more try
 
     def record(f: Path, status: str, error: str = "") -> None:
         try:
@@ -242,6 +252,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             data = call.get()
                         except Exception as e:
                             failed += 1
+                            retryable.append(f)
+                            failures.append((f.name, f"{type(e).__name__}: {str(e)[:120]}"))
                             print(f"\n  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
                             continue
                         if _save_result(f, data, out_dir, names):
@@ -297,9 +309,27 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         if (man["files"].get(str(f)) or {}).get("status") == "done":
                             continue
                         failed += 1
+                        retryable.append(f)
                         failures.append((f.name, msg))
                         record(f, "failed", msg)
                 offset += len(group)
+            if retryable:
+                print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
+                pool1 = Enhance.with_options(gpu=args.gpu, **_retry_policy())()
+                for f in retryable:
+                    try:
+                        data = pool1.run_sync.remote(
+                            f.read_bytes(), f.suffix.lower(), sr=cfg["sr"], window=cfg["window"],
+                            hop=cfg["hop"], silence_skip=not args.no_silence_skip,
+                            mono=args.mono, amp=args.amp, start=args.start, end=args.end,
+                            out_fmt=ext)
+                    except Exception:
+                        continue  # stays failed, already recorded
+                    if _save_result(f, data, out_dir, names):
+                        done += 1
+                        failed -= 1
+                        failures = [x for x in failures if x[0] != f.name]
+                        record(f, "done")
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
         return 130
@@ -396,12 +426,10 @@ def cmd_enhance(args) -> int:
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
     want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
 
-    from modal import Retries
-
     from modal_app import Enhance, app
 
     # one file is idempotent: a crashed container may be retried (never batches)
-    retry = dict(retries=Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0))
+    retry = _retry_policy()
     t0 = time.time()
     result, err = None, None
     try:
