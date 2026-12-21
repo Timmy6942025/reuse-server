@@ -14,12 +14,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from importlib.metadata import PackageNotFoundError, version
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    __version__ = version("reuse-server")
+except PackageNotFoundError:  # running from a checkout without an install
+    __version__ = "0.1.0"
 
 PRESETS = {
     # quality: best-fidelity shape - adaptive rate, 24 s / 12 s windows
@@ -232,7 +238,17 @@ def cmd_enhance(args) -> int:
         if not files:
             print("error: no audio files found", file=sys.stderr)
             return 2
-        return _run_batch(files, Path(args.out_dir or "enhanced"), cfg, args)
+        out_dir = Path(args.out_dir or "enhanced")
+        if args.skip_existing:
+            names = _batch_names(files, args.out_ext)
+            keep = [f for f in files if not (out_dir / names[f]).exists()]
+            if len(keep) != len(files):
+                print(f"skipping {len(files) - len(keep)} files that already exist in {out_dir}",
+                      file=sys.stderr)
+            files = keep
+            if not files:
+                return 0
+        return _run_batch(files, out_dir, cfg, args)
     if len(paths) != 2:
         print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
               file=sys.stderr)
@@ -334,6 +350,7 @@ def cmd_enhance(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="reuse", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"reuse {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("enhance", help="enhance an audio file on Modal GPUs")
@@ -351,6 +368,8 @@ def main(argv=None) -> int:
     e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
     e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a"], default="flac",
                    help="batch output format (default flac, lossless)")
+    e.add_argument("--skip-existing", action="store_true",
+                   help="batch mode: skip files whose output already exists")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.set_defaults(func=cmd_enhance)

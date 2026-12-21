@@ -1,0 +1,163 @@
+"""cli.py helpers and the local argument validation in cmd_enhance.
+
+Nothing here may reach Modal: the validation paths return exit code 2 before
+`from modal_app import ...` runs, and the one batch-logic test monkeypatches
+_run_batch.
+"""
+import argparse
+import shutil
+import sys
+import wave
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import cli  # noqa: E402
+
+
+def _wav(path: Path, seconds: float = 1.0, sr: int = 8000) -> Path:
+    """Tiny silent WAV written with the stdlib (no ffmpeg needed)."""
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"\x00\x00" * int(sr * seconds))
+    return path
+
+
+# ---------------------------------------------------------------- _collect
+def test_collect_recurses_filters_and_dedupes(tmp_path, capsys):
+    (tmp_path / "a" / "deep").mkdir(parents=True)
+    wav = tmp_path / "a" / "x.wav"
+    mp3 = tmp_path / "a" / "deep" / "y.MP3"     # extension match is case-insensitive
+    txt = tmp_path / "a" / "notes.txt"
+    flac = tmp_path / "z.flac"
+    for p in (wav, mp3, txt, flac):
+        p.write_bytes(b"")
+
+    out = cli._collect([str(tmp_path), str(wav)])  # wav given twice -> deduped
+
+    assert out == sorted([wav, mp3, flac])
+    assert txt not in out
+    assert "not found" not in capsys.readouterr().err
+
+
+def test_collect_warns_and_skips_missing_paths(tmp_path, capsys):
+    missing = tmp_path / "nope.wav"
+    assert cli._collect([str(missing)]) == []
+    assert "not found" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- _batch_names
+def test_batch_names_dedupes_collisions():
+    files = [Path("/x/a.wav"), Path("/y/a.wav"), Path("/z/a.mp3"), Path("/q/b.wav")]
+    names = cli._batch_names(files, "flac")
+
+    assert [names[f] for f in files] == [
+        "a.enhanced.flac", "a.enhanced-1.flac", "a.enhanced-2.flac", "b.enhanced.flac",
+    ]
+
+
+def test_batch_names_respects_output_extension():
+    files = [Path("/x/a.wav")]
+    assert cli._batch_names(files, "wav") == {files[0]: "a.enhanced.wav"}
+
+
+# ---------------------------------------------------------------- _groups
+def test_groups_chunk_by_byte_budget(tmp_path):
+    files = []
+    for i in range(5):
+        p = tmp_path / f"f{i}"
+        p.write_bytes(b"x" * 4)
+        files.append(p)
+
+    groups = [[p.name for p in g] for g in cli._groups(files, 10)]
+
+    assert groups == [["f0", "f1"], ["f2", "f3"], ["f4"]]
+
+
+def test_groups_keep_oversized_file_alone_and_handle_empty(tmp_path):
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * 25)
+    small = tmp_path / "small"
+    small.write_bytes(b"x" * 3)
+
+    assert [[p.name for p in g] for g in cli._groups([big, small], 10)] == [["big"], ["small"]]
+    assert list(cli._groups([], 10)) == []
+
+
+# ---------------------------------------------------------------- cmd_enhance validation
+def test_enhance_rejects_window_over_30(tmp_path):
+    # window is validated before any file access, so the paths need not exist
+    rc = cli.main(["enhance", str(tmp_path / "in.wav"), str(tmp_path / "out.wav"),
+                   "--window", "31"])
+    assert rc == 2
+
+
+def test_enhance_rejects_out_of_range_sr(tmp_path):
+    rc = cli.main(["enhance", str(tmp_path / "in.wav"), str(tmp_path / "out.wav"),
+                   "--sr", "100"])
+    assert rc == 2
+
+
+def test_enhance_missing_input_file(tmp_path):
+    rc = cli.main(["enhance", str(tmp_path / "nope.wav"), str(tmp_path / "out.wav")])
+    assert rc == 2
+
+
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
+def test_enhance_rejects_invalid_crop(tmp_path):
+    src = _wav(tmp_path / "in.wav", seconds=1.0)
+    out = tmp_path / "out.wav"
+
+    assert cli.main(["enhance", str(src), str(out), "--start", "2"]) == 2
+    assert cli.main(["enhance", str(src), str(out), "--start", "0.5", "--end", "0.4"]) == 2
+    assert not out.exists()
+
+
+def test_enhance_batch_mode_without_audio_files(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli.main(["enhance", str(empty), "--out-dir", str(tmp_path / "out")]) == 2
+
+
+def test_preset_hop_is_clamped_to_explicit_window(tmp_path, monkeypatch):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav")
+    captured = {}
+
+    def fake_run_batch(files, out_dir, cfg, args):
+        captured.update(cfg)
+        captured["files"] = files
+        return 0
+
+    monkeypatch.setattr(cli, "_run_batch", fake_run_batch)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(tmp_path / "out"),
+                   "--preset", "quality", "--window", "10", "--hop", "12"])
+
+    assert rc == 0
+    assert captured["window"] == 10.0
+    assert captured["hop"] == 5.0  # preset hop 12 would outlive --window 10
+    assert len(captured["files"]) == 1
+
+
+def test_skip_existing_returns_without_running_modal(tmp_path, monkeypatch):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.enhanced.flac").write_bytes(b"")
+
+    monkeypatch.setattr(cli, "_run_batch",
+                        lambda *a: pytest.fail("_run_batch must not run when all outputs exist"))
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"]) == 0
+
+
+def test_secs_rejects_negative():
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._secs("-1")
+    assert cli._secs("2.5") == 2.5

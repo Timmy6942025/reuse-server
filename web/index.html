@@ -721,6 +721,22 @@
   .scope:not(.has) { cursor: pointer; }
   #wave { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   #spec { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+  .zoom-ctl {
+    position: absolute; right: 8px; bottom: 8px; z-index: 2;
+    display: flex; align-items: center; gap: 2px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm);
+    padding: 1px;
+  }
+  .zoom-ctl button {
+    all: unset; cursor: pointer; width: 20px; height: 20px; display: grid; place-items: center;
+    border-radius: 2px; color: var(--muted); font-family: var(--mono); font-size: 12px;
+  }
+  .zoom-ctl button:hover { background: var(--raise); color: var(--text); }
+  .zoom-ctl button:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
+  .zoom-ctl button:disabled { opacity: .35; cursor: default; }
+  .zoom-ctl b { font-family: var(--mono); font-size: 9px; font-weight: 500; color: var(--text-2); min-width: 22px; text-align: center; }
+  .scope.zoomed { cursor: grab; }
+  .scope.zoomed:active { cursor: grabbing; }
   .scope.spec-mode #spec { display: block; }
   .scope.spec-mode #wave { display: none; }
   .seg.mini button { padding: 3px 9px; font-size: 9px; letter-spacing: .06em; }
@@ -862,6 +878,27 @@
     white-space: nowrap;
   }
   .scrub-wrap { flex: 1; min-width: 160px; display: grid; gap: 2px; }
+  .vol { display: grid; gap: 2px; flex: none; }
+  .vol-row { display: flex; align-items: center; gap: 8px; }
+  .vol-btn {
+    all: unset; cursor: pointer; display: grid; place-items: center;
+    width: 24px; height: 22px; border-radius: 3px; color: var(--muted);
+    transition: color .15s var(--ease);
+  }
+  .vol-btn:hover { color: var(--text); }
+  .vol-btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
+  .vol-btn[aria-pressed="true"] { color: var(--red); }
+  .vol-btn[aria-pressed="true"] .vw { opacity: 0; }
+  .vol-slider {
+    -webkit-appearance: none; appearance: none;
+    width: 74px; height: 22px; background: transparent; cursor: pointer;
+  }
+  .vol-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; border: 1px solid var(--line); background: var(--bg-2); }
+  .vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 12px; height: 12px; margin-top: -5px;
+    border-radius: 50%; border: 1px solid var(--text); background: var(--panel);
+  }
+  .vol-slider:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .scrub {
     -webkit-appearance: none; appearance: none;
     width: 100%; height: 22px;
@@ -935,6 +972,16 @@
   .statusbar a:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
 
   /* ================= toast ================= */
+  .confirm {
+    border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--panel); color: var(--text);
+    padding: 18px 20px 16px; max-width: 360px; width: calc(100vw - 40px);
+    font-family: var(--sans);
+  }
+  .confirm::backdrop { background: rgba(0, 0, 0, .35); }
+  .confirm p { margin: 10px 0 16px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .confirm .btn { min-height: 36px; padding: 0 14px; font-size: 11px; }
   .toast {
     max-height: 40vh; overflow: auto;
     position: fixed; left: 50%; bottom: 96px;
@@ -1261,6 +1308,11 @@
         <div class="scope" id="scope" role="tabpanel" aria-label="Waveform scope">
           <canvas id="wave" height="296" role="img" aria-label="Waveform"></canvas>
           <canvas id="spec" role="img" aria-label="Spectrogram"></canvas>
+          <div class="zoom-ctl" id="zoomCtl" hidden>
+            <button id="zoomOut" type="button" aria-label="Zoom out">−</button>
+            <b id="zoomLabel">1×</b>
+            <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
+          </div>
           <div class="empty" id="scopeEmpty">
             <div class="empty-inner">
               <span class="empty-glyph" aria-hidden="true">
@@ -1297,6 +1349,7 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
               <span id="copyLabel">Copy</span>
             </button>
+            <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip every stored result">All</button>
             <a class="btn ghost" id="download" aria-disabled="true" download>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
               Download
@@ -1329,6 +1382,16 @@
     <input class="scrub" id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
   </div>
 
+  <div class="vol">
+    <span class="micro">Level</span>
+    <div class="vol-row">
+      <button class="vol-btn" id="mute" type="button" aria-label="Mute" aria-pressed="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="vw" d="M15.5 8.5a5 5 0 0 1 0 7"/><path class="vw" d="M18 6a8.5 8.5 0 0 1 0 12"/></svg>
+      </button>
+      <input id="volume" class="vol-slider" type="range" min="0" max="100" value="100" aria-label="Volume">
+    </div>
+  </div>
+
   <div class="ab">
     <span class="micro">Monitor A/B</span>
     <div class="seg" role="tablist" aria-label="Monitor source">
@@ -1351,6 +1414,15 @@
     <span>Powered by <a href="https://modal.com">Modal</a></span>
   </span>
 </footer>
+
+<dialog class="confirm" id="confirmDlg" aria-labelledby="confirmText">
+  <span class="micro">Confirm run</span>
+  <p id="confirmText"></p>
+  <div class="confirm-actions">
+    <button class="btn ghost" id="confirmCancel" type="button">Cancel</button>
+    <button class="btn" id="confirmOk" type="button">Continue</button>
+  </div>
+</dialog>
 
 <div class="toast" id="toast" role="alert"></div>
 <audio id="audio" preload="metadata"></audio>
@@ -1375,10 +1447,32 @@
   const cropStartIn = $('#cropStart'), cropEndIn = $('#cropEnd'), advBadges = $('#advBadges');
   const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
   const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
-  const stats = $('#stats'), receipt = $('#receipt'), download = $('#download');
+  const stats = $('#stats'), receipt = $('#receipt'), download = $('#download'), downloadAllBtn = $('#downloadAll');
   const toastEl = $('#toast'), audio = $('#audio'), progress = $('#progress');
   const stageEl = $('#stage'), elapsedEl = $('#elapsed'), sessionMeta = $('#sessionMeta'), telemetry = $('#telemetry');
   const apiState = $('#apiState'), sbGpu = $('#sbGpu'), sbSr = $('#sbSr'), copyReceipt = $('#copyReceipt');
+  const SETTINGS_KEY = 'reuseSettings';
+  function saveSettings() {
+    lsSet(SETTINGS_KEY, JSON.stringify({
+      sr: srSel.value, amp: ampSel.value, chan: chanSel.value, outfmt: outfmtSel.value,
+      gpu: gpuSel.value, window: winIn.value, hop: hopIn.value,
+    }));
+  }
+  function loadSettings() {
+    let saved = null;
+    try { saved = JSON.parse(lsGet(SETTINGS_KEY) || 'null'); } catch { saved = null; }
+    if (!saved || typeof saved !== 'object') return;
+    const set = (el, v) => {
+      if (v == null) return;
+      if (el.tagName === 'SELECT') {
+        if ([...el.options].some((o) => o.value === String(v))) el.value = String(v);
+      } else el.value = v;
+    };
+    set(srSel, saved.sr); set(ampSel, saved.amp); set(chanSel, saved.chan);
+    set(outfmtSel, saved.outfmt); set(gpuSel, saved.gpu);
+    set(winIn, saved.window); set(hopIn, saved.hop);
+  }
+
   const RATE_HINT = {
     48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
@@ -1440,6 +1534,7 @@
   }
 
   /* ---------- waveform ---------- */
+  let waveZoom = 1, wavePan = 0;
   function drawWave(canvas, env, color, big = false) {
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
@@ -1449,16 +1544,29 @@
     ctx.clearRect(0, 0, w, h);
     ctx.globalAlpha = 1;
     ctx.fillStyle = color;
-    ctx.fillRect(0, Math.round(h / 2), w, 1);
-    if (env && env.min && env.min.length) {
+    const lanes = big && env && env.lanes && env.lanes.length ? env.lanes
+      : env && env.min ? [{ min: env.min, max: env.max }] : [];
+    const nLanes = Math.max(1, lanes.length);
+    const laneH = h / nLanes;
+    const zoom = big ? waveZoom : 1;
+    const pan = big ? wavePan : 0;
+    lanes.forEach((lane, li) => {
+      const mid = laneH * (li + 0.5);
+      ctx.globalAlpha = nLanes > 1 ? .85 : 1;
+      ctx.fillRect(0, Math.round(mid), w, 1);
+      const total = lane.min.length;
+      if (!total) return;
+      const vis = Math.max(1, Math.floor(total / zoom));
+      const start = Math.min(total - vis, Math.floor(pan * (total - vis)));
       const bars = Math.max(20, Math.floor(w / (big ? 3 : 2.5)));
-      const step = Math.max(1, Math.floor(env.min.length / bars));
-      const mid = h / 2, half = (h - 6) / 2;
+      const step = Math.max(1, Math.floor(vis / bars));
+      const half = (laneH - 6) / 2;
       for (let i = 0; i < bars; i++) {
         let lo = 0, hi = 0;
-        for (let j = i * step; j < (i + 1) * step && j < env.min.length; j++) {
-          if (env.min[j] < lo) lo = env.min[j];
-          if (env.max[j] > hi) hi = env.max[j];
+        const j0 = start + i * step, j1 = Math.min(start + vis, j0 + step);
+        for (let j = j0; j < j1; j++) {
+          if (lane.min[j] < lo) lo = lane.min[j];
+          if (lane.max[j] > hi) hi = lane.max[j];
         }
         const top = mid - hi * half, bot = mid - lo * half;
         const bh = Math.max(big ? 1.5 : 1, bot - top);
@@ -1468,9 +1576,10 @@
         else ctx.rect(x, top, bw, bh);
         ctx.fill();
       }
-    }
+    });
     ctx.globalAlpha = 1;
   }
+
 
   function contentEdge(samples, rate) {
     const FFT = window.FFT;
@@ -1510,20 +1619,26 @@
       ac = new (window.AudioContext || window.webkitAudioContext)();
       const data = await ac.decodeAudioData(buf);
       const d = data.getChannelData(0);
-      const stride = Math.max(1, Math.floor(d.length / 4000));
-      const cnt = Math.floor(d.length / stride);
-      const pmin = new Float32Array(cnt), pmax = new Float32Array(cnt);
-      for (let i = 0; i < cnt; i++) {
-        let lo = 0, hi = 0;
-        for (let j = i * stride; j < (i + 1) * stride; j++) {
-          const v = d[j];
-          if (v < lo) lo = v;
-          if (v > hi) hi = v;
+      const lanes = [];
+      for (let c = 0; c < data.numberOfChannels; c++) {
+        const src = data.getChannelData(c);
+        const stride = Math.max(1, Math.floor(src.length / 4000));
+        const cnt = Math.floor(src.length / stride);
+        const pmin = new Float32Array(cnt), pmax = new Float32Array(cnt);
+        for (let i = 0; i < cnt; i++) {
+          let lo = 0, hi = 0;
+          for (let j = i * stride; j < (i + 1) * stride; j++) {
+            const v = src[j];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+          pmin[i] = lo; pmax[i] = hi;
         }
-        pmin[i] = lo; pmax[i] = hi;
+        lanes.push({ min: pmin, max: pmax });
       }
-      return { min: pmin, max: pmax, duration: data.duration, rate: data.sampleRate,
-               ch: data.numberOfChannels, edge: contentEdge(d, data.sampleRate) };
+      return { min: lanes[0].min, max: lanes[0].max, lanes, duration: data.duration,
+               rate: data.sampleRate, ch: data.numberOfChannels,
+               edge: contentEdge(d, data.sampleRate) };
     } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
   }
 
@@ -1568,6 +1683,27 @@
   const audioChannels = () => (active === 'out' ? outInfo.ch : inInfo.ch) || '–';
   let inInfo = {}, outInfo = {};
 
+  const volSlider = $('#volume'), muteBtn = $('#mute');
+  let lastVol = 1;
+  function applyVolume() {
+    audio.volume = Math.max(0, Math.min(1, Number(volSlider.value) / 100));
+    muteBtn.setAttribute('aria-pressed', String(audio.volume === 0));
+    muteBtn.setAttribute('aria-label', audio.volume === 0 ? 'Unmute' : 'Mute');
+  }
+  volSlider.addEventListener('input', () => {
+    if (audio.volume > 0) lastVol = audio.volume;
+    applyVolume();
+    lsSet('reuseVolume', volSlider.value);
+  });
+  muteBtn.addEventListener('click', () => {
+    if (audio.volume > 0) { lastVol = audio.volume; volSlider.value = 0; }
+    else volSlider.value = Math.round(lastVol * 100);
+    applyVolume();
+    lsSet('reuseVolume', volSlider.value);
+  });
+  if (lsGet('reuseVolume') != null) volSlider.value = lsGet('reuseVolume');
+  applyVolume();
+
   function syncClock() {
     const d = audio.duration || 0, t = audio.currentTime || 0;
     clock.textContent = `${fmtClock(t)} / ${fmtClock(d)}`;
@@ -1611,6 +1747,7 @@
     }
     const seq = ++pickSeq;
     runGen++;  // any in-flight run or history open is now stale
+    waveZoom = 1; wavePan = 0;
     file = f;
     fileInput.value = '';  // the same file can be picked again
     // MP4 output re-uses the video: only offered when the input has one
@@ -1829,6 +1966,25 @@
     rb.classList.toggle('can-scroll', rb.scrollHeight - rb.scrollTop - rb.clientHeight > 2);
   }
 
+  function jobSecs() {
+    const crop = cropInfo();
+    const full = inInfo.duration || audio.duration || (file ? file.size / BYTES_PER_SEC : 60);
+    return crop.dur && (crop.cs > 0 || crop.ce > 0) ? Math.max(0.1, crop.end - crop.cs) : full;
+  }
+
+  function confirmCost(estSec, cost) {
+    return new Promise((resolve) => {
+      const dlg = $('#confirmDlg');
+      $('#confirmText').textContent =
+        `≈ ${Math.ceil(estSec)} s on ${gpuSel.value} · about $${cost.toFixed(2)}. Start it?`;
+      $('#confirmOk').onclick = () => { dlg.returnValue = 'ok'; dlg.close(); };
+      $('#confirmCancel').onclick = () => dlg.close();
+      dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
+      dlg.returnValue = '';
+      dlg.showModal();
+    });
+  }
+
   function estimateFor(gpu, secs) {
     // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
     const rateScale = RATE_SCALE[Number(srSel.value)] || 1;
@@ -1844,8 +2000,7 @@
     const rate = Number(srSel.value);
     const gpu = gpuSel.value;
     const crop = cropInfo();
-    const full = inInfo.duration || audio.duration || (file ? file.size / BYTES_PER_SEC : 60);
-    const secs = crop.dur && (crop.cs > 0 || crop.ce > 0) ? Math.max(0.1, crop.end - crop.cs) : full;
+    const secs = jobSecs();
     const amp = ampSel.value, mono = chanSel.value === 'mono';
     const ch = Number(inInfo.ch) || 1;
     const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
@@ -1904,6 +2059,7 @@
     if (win) badges.push(`${win}/${hop || win / 2} s`);
     if (crop.cs > 0 || crop.ce > 0) badges.push(`crop ${crop.cs || 0}-${crop.ce || 'end'} s`);
     if (endpointIn.value.trim()) badges.push('custom api');
+    saveSettings();
     advBadges.innerHTML = badges.length
       ? badges.map((b) => `<span class="adv-badge">${b}</span>`).join('')
       : '<span class="adv-badge is-default">defaults</span>';
@@ -2068,6 +2224,10 @@
     active = 'out';
     renderMonitor();
     syncClock();
+    // long jobs finish while you are elsewhere: say so in the title
+    const titleBase = document.title.replace(/^✓ done · /, '');
+    document.title = '✓ done · ' + titleBase;
+    window.addEventListener('focus', () => { document.title = titleBase; }, { once: true });
   }
 
   function stopRun() {
@@ -2088,6 +2248,8 @@
       startNext();
       return toast('Crop range is outside the file.');
     }
+    const est = estimateFor(gpuSel.value, jobSecs());
+    if (costOf(gpuSel.value, est) >= 0.25 && !(await confirmCost(est, costOf(gpuSel.value, est)))) return;
     const f = file;  // the file this job belongs to
     const gen = runGen;
     const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
@@ -2128,6 +2290,11 @@
     }
   });
 
+  downloadAllBtn.addEventListener('click', () => {
+    if (downloadAllBtn.getAttribute('aria-disabled') === 'true') return;
+    downloadAll();
+  });
+
   copyReceipt.addEventListener('click', async () => {
     if (!receiptText) return;
     try {
@@ -2147,6 +2314,64 @@
   });
 
   /* ---------- spectrogram (fft.js) ---------- */
+  /* ---------- download all (stored zip, no dependency) ---------- */
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  const crc32 = (buf) => {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  };
+  function zipStore(entries) {  // [{name, data: Uint8Array}] - stored, no compression
+    const enc = new TextEncoder();
+    const chunks = [], central = [];
+    const u16 = (n) => [n & 255, (n >> 8) & 255];
+    const u32 = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255];
+    let offset = 0;
+    for (const e of entries) {
+      const name = enc.encode(e.name), data = e.data, crc = crc32(data);
+      const local = new Uint8Array([...u32(0x04034b50), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+        ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0)]);
+      chunks.push(local, name, data);
+      central.push({ name, crc, size: data.length, offset });
+      offset += local.length + name.length + data.length;
+    }
+    const cdStart = offset;
+    for (const c of central) {
+      const h = new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+        ...u32(c.crc), ...u32(c.size), ...u32(c.size), ...u16(c.name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+        ...u32(0), ...u32(c.offset)]);
+      chunks.push(h, c.name);
+      offset += h.length + c.name.length;
+    }
+    chunks.push(new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(central.length), ...u16(central.length),
+      ...u32(offset - cdStart), ...u32(cdStart), ...u16(0)]));
+    return new Blob(chunks, { type: 'application/zip' });
+  }
+  async function downloadAll() {
+    const done = runs.filter((r) => r.state);
+    if (done.length < 2) return;
+    const entries = [];
+    for (const r of done) {
+      const blob = await idbGet(`out:${r.id}`).catch(() => null);
+      if (!blob) continue;
+      const stem = (r.filename || r.id).replace(/\.[^.]+$/, '');
+      entries.push({ name: `${stem}.enhanced.${r.state.fmt || 'flac'}`, data: new Uint8Array(await blob.arrayBuffer()) });
+    }
+    if (!entries.length) return toast('No stored results to zip.');
+    const url = URL.createObjectURL(zipStore(entries));
+    const a = document.createElement('a');
+    a.href = url; a.download = 'reuse-results.zip'; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
   /* ---------- spectrogram (scope mode) ---------- */
   const specCache = new Map();
   // classic magma on black, the way spectrograms are normally shown
@@ -2210,6 +2435,41 @@
     specCache.set(url, p);
     return p;
   }
+  function setZoom() {
+    const active = scopeMode === 'wave' && !!sourceInfo();
+    $('#zoomCtl').hidden = !active;
+    $('#zoomLabel').textContent = `${waveZoom}×`;
+    $('#zoomIn').disabled = waveZoom >= 32;
+    $('#zoomOut').disabled = waveZoom <= 1;
+    scope.classList.toggle('zoomed', active && waveZoom > 1);
+  }
+  const zoomBy = (k) => {
+    waveZoom = Math.max(1, Math.min(32, waveZoom * k));
+    if (waveZoom === 1) wavePan = 0;
+    setZoom();
+    renderMonitor();
+  };
+  $('#zoomIn').addEventListener('click', () => zoomBy(1.5));
+  $('#zoomOut').addEventListener('click', () => zoomBy(1 / 1.5));
+  wave.addEventListener('wheel', (e) => {
+    if (scopeMode !== 'wave' || !sourceInfo()) return;
+    e.preventDefault();
+    zoomBy(e.deltaY < 0 ? 1.4 : 1 / 1.4);
+  }, { passive: false });
+  let panDrag = null;
+  wave.addEventListener('pointerdown', (e) => {
+    if (waveZoom <= 1) return;
+    panDrag = { x: e.clientX, pan: wavePan };
+    wave.setPointerCapture(e.pointerId);
+  });
+  wave.addEventListener('pointermove', (e) => {
+    if (!panDrag) return;
+    const w = wave.clientWidth || 1;
+    wavePan = Math.max(0, Math.min(1, panDrag.pan - (e.clientX - panDrag.x) / w));
+    renderMonitor();
+  });
+  wave.addEventListener('pointerup', () => { panDrag = null; });
+
   async function renderScope() {
     const src = sourceInfo();
     const url = src && src.url;
@@ -2225,8 +2485,10 @@
     if (scopeMode === 'wave') {
       wave.setAttribute('aria-label', `Waveform of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(audio.duration || 0)}`);
       drawWave(wave, src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);
+      setZoom();
       return;
     }
+    setZoom();
     if (!window.FFT) return;  // the CDN module has not arrived yet
     const canvas = $('#spec');
     const duration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
@@ -2557,6 +2819,7 @@
         </button>
       </li>`;
     }).join('');
+    downloadAllBtn.setAttribute('aria-disabled', String(runs.filter((x) => x.state).length < 2));
     $('#runList').querySelectorAll('.run-open').forEach((el) =>
       el.addEventListener('click', () => openRun(runs.find((x) => x.id === el.dataset.id))));
     $('#runList').querySelectorAll('.run-del').forEach((el) =>
@@ -2666,6 +2929,7 @@
   document.querySelector('.rack-body').addEventListener('scroll', updateRackFade, { passive: true });
 
   /* ---------- init ---------- */
+  loadSettings();
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
