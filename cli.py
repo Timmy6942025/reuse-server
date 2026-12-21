@@ -285,8 +285,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         except Exception as e:
                             failed += 1
                             retryable.append(f)
-                            failures.append((f.name, f"{type(e).__name__}: {str(e)[:120]}"))
-                            print(f"\n  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
+                            msg = f"{type(e).__name__}: {str(e)[:160]}"
+                            failures.append((f.name, msg))
+                            record(f, "failed", msg)  # resume/retry must know about it
+                            print(f"\n  {f.name}: {msg}", file=sys.stderr)
                             continue
                         if _save_result(f, data, out_dir, names):
                             done += 1

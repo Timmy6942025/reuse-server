@@ -261,3 +261,56 @@ def test_preserve_tree_mirrors_the_input_folders(tmp_path, monkeypatch):
     assert (out / "a" / "same.enhanced.flac").exists()
     assert (out / "b" / "same.enhanced.flac").exists()
     assert not (out / "same.enhanced-1.flac").exists()
+
+
+def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch):
+    files = [_wav(tmp_path / f"f{i}.wav") for i in range(3)]
+    out = tmp_path / "out"
+    flac = tmp_path / "x.flac"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    str(flac)], check=True)
+    payload = flac.read_bytes()
+    spawned, opts = [], {}
+
+    class Handle:
+        def __init__(self, name):
+            self.name = name
+
+        def get(self):
+            if self.name.endswith("f1.wav"):
+                raise RuntimeError("container died")
+            return payload
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            opts.update(k)
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_sync(self):
+            return self
+
+        def spawn(self, data, suffix, **kw):
+            spawned.append(suffix)
+            return Handle(next(n for n in ["f0.wav", "f1.wav", "f2.wav"]
+                               if len(spawned) - 1 == int(n[1])))
+
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")  # one file per group
+
+    rc = cli.main(["enhance", *[str(f) for f in files], "--out-dir", str(out), "--parallel", "2"])
+    assert rc == 1  # f1 failed, the rest went on
+    assert len(spawned) == 3 and opts.get("max_containers") == 2
+    assert (out / "f0.enhanced.flac").exists()
+    assert not (out / "f1.enhanced.flac").exists()
+    assert (out / "f2.enhanced.flac").exists()
+    man = cli._load_manifest(out)["files"]
+    assert man[str(files[1])]["status"] == "failed"
+    assert man[str(files[2])]["status"] == "done"
