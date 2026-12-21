@@ -124,3 +124,47 @@ def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
     assert (out / "good.enhanced.flac").exists()
     assert not (out / "bad.enhanced.flac").exists()
     assert "boom" in capsys.readouterr().err
+
+
+def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
+    f1 = _wav(tmp_path / "one.wav")
+    f2 = _wav(tmp_path / "two.wav")
+    out = tmp_path / "out"
+    flac = tmp_path / "x.flac"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    str(flac)], check=True)
+    payload = flac.read_bytes()
+    calls = {"n": 0}
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_batch(self):
+            return self
+
+        def remote_gen(self, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("container died")
+            for name, _suffix, _data in kw["items"]:
+                yield ("result", name, payload)
+
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")  # one file per group
+
+    rc = cli.main(["enhance", str(f1), str(f2), "--out-dir", str(out)])
+    assert rc == 1  # one file failed, the batch went on
+    man = cli._load_manifest(out)["files"]
+    assert man[str(f1)]["status"] == "failed"
+    assert "container died" in man[str(f1)]["error"]
+    assert man[str(f2)]["status"] == "done"
+    assert (out / "two.enhanced.flac").exists()

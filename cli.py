@@ -253,41 +253,52 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             record(f, "failed", "encode failed")
                     offset += len(group)
                     continue
-                stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
-                    items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
-                    silence_skip=not args.no_silence_skip, mono=args.mono,
-                    amp=args.amp, start=args.start, end=args.end, out_fmt=ext)
-                for item in stream:
-                    if isinstance(item, tuple) and item and item[0] == "result":
-                        _, name, data = item
-                        src = next(f for f in group if str(f) == name)
-                        if _save_result(src, data, out_dir, names):
-                            done += 1
-                            record(src, "done")
-                        else:
+                try:
+                    stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
+                        items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                        silence_skip=not args.no_silence_skip, mono=args.mono,
+                        amp=args.amp, start=args.start, end=args.end, out_fmt=ext)
+                    for item in stream:
+                        if isinstance(item, tuple) and item and item[0] == "result":
+                            _, name, data = item
+                            src = next(f for f in group if str(f) == name)
+                            if _save_result(src, data, out_dir, names):
+                                done += 1
+                                record(src, "done")
+                            else:
+                                failed += 1
+                                failures.append((src.name, "encode failed"))
+                                record(src, "failed", "encode failed")
+                            continue
+                        ev = json.loads(item)
+                        if ev.get("stage") == "error":
                             failed += 1
-                            failures.append((src.name, "encode failed"))
-                            record(src, "failed", "encode failed")
-                        continue
-                    ev = json.loads(item)
-                    if ev.get("stage") == "error":
+                            msg = str(ev.get("message") or "unknown error")
+                            failed_path = Path(str(ev.get("file") or "?"))
+                            failures.append((failed_path.name, msg))
+                            record(failed_path, "failed", msg) if failed_path.exists() else None
+                            print(f"\n  {failed_path.name}: {msg[:160]}", file=sys.stderr)
+                            continue
+                        if ev.get("stage") != "enhancing":
+                            continue
+                        tag = f"[{offset + ev.get('index', 0) + 1}/{total}]"
+                        if tag != cur:
+                            cur = tag
+                            sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
+                        frac = ev.get("progress") or 0.0
+                        sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
+                                         f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
+                        sys.stderr.flush()
+                except Exception as e:
+                    # a crashed or timed-out group costs only its own files
+                    msg = f"{type(e).__name__}: {str(e)[:160]}"
+                    print(f"\n  group failed: {msg}", file=sys.stderr)
+                    for f in group:
+                        if (man["files"].get(str(f)) or {}).get("status") == "done":
+                            continue
                         failed += 1
-                        msg = str(ev.get("message") or "unknown error")
-                        failed_path = Path(str(ev.get("file") or "?"))
-                        failures.append((failed_path.name, msg))
-                        record(failed_path, "failed", msg) if failed_path.exists() else None
-                        print(f"\n  {failed_path.name}: {msg[:160]}", file=sys.stderr)
-                        continue
-                    if ev.get("stage") != "enhancing":
-                        continue
-                    tag = f"[{offset + ev.get('index', 0) + 1}/{total}]"
-                    if tag != cur:
-                        cur = tag
-                        sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
-                    frac = ev.get("progress") or 0.0
-                    sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
-                                     f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
-                    sys.stderr.flush()
+                        failures.append((f.name, msg))
+                        record(f, "failed", msg)
                 offset += len(group)
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
