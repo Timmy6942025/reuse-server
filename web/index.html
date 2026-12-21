@@ -2061,7 +2061,10 @@
     // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
     const rateScale = RATE_SCALE[Number(srSel.value)] || 1;
     const ch = Number(inInfo.ch) || 1;
-    const chScale = (ch > 1 && chanSel.value !== 'mono') ? 2 : 1;  // no batch gain: stereo = twice the work
+    // per-channel is not exactly linear: measured 23.0 s stereo vs 13.6 s mono
+    // for the same 60 s file, so mono is 0.55x of stereo, not 0.5x; beyond
+    // stereo the channels run one after another, so cost stays linear in ch
+    const chScale = (ch === 1 || chanSel.value === 'mono') ? 1.1 : Math.max(2, ch);
     const ampScale = ampSel.value === 'bf16' ? 1 : FP32_SCALE;
     const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
     const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : AUTO_COVERAGE;

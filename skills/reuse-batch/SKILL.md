@@ -32,8 +32,9 @@ analyze gives the bandwidth.
 ### What the audit decides
 
 - **Dual mono** (2 channels carrying the same signal): use `--mono`. The model
-  would otherwise process two identical channels, so this halves the compute
-  with zero quality loss. The audit flags files whose L-R difference peaks
+  would otherwise process two identical channels, so this cuts GPU time by
+  ~40 % (measured 13.6 s vs 23.0 s for the same 60 s file) with zero quality
+  loss. The audit flags files whose L-R difference peaks
   below -50 dB; on real files the margin is huge (dual-mono MP3s measure
   around -91 dB, true stereo well above -20), but spot-check music.
 - **Band-limited speech** (content edge below ~7 kHz: phones, old recordings,
@@ -69,16 +70,16 @@ then to dollars at $1.99/h for L40S:
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| default: stereo, 48 kHz, 50 % overlap | ~0.40 | ~4 GPU-h, ~$8 | ~20 GPU-h, ~$40 |
-| `--mono` | ~0.20 | ~2 GPU-h, ~$4 | ~10 GPU-h, ~$20 |
+| default: stereo, 48 kHz, 50 % overlap | ~0.38 | ~3.8 GPU-h, ~$8 | ~19 GPU-h, ~$38 |
+| `--mono` | ~0.23 | ~2.3 GPU-h, ~$5 | ~11.5 GPU-h, ~$23 |
 | `--sr 0` or `--preset fast` (32 kHz), stereo | ~0.27 | ~2.7 GPU-h, ~$5 | ~14 GPU-h, ~$27 |
-| `--mono --sr 0` (typical speech archive) | ~0.15 | ~1.5 GPU-h, ~$3 | ~7.5 GPU-h, ~$15 |
-| `--amp none` (fp32), stereo | ~0.45 | ~4.5 GPU-h, ~$9 | ~22 GPU-h, ~$45 |
+| `--mono --sr 0` (typical speech archive) | ~0.16 | ~1.6 GPU-h, ~$3 | ~8 GPU-h, ~$16 |
+| `--amp none` (fp32), stereo | ~0.43 | ~4.3 GPU-h, ~$9 | ~21.5 GPU-h, ~$43 |
 
 These come from the measured rows in `docs/performance.md`: stereo 48 kHz is
-the baseline, 32 kHz is 0.71x, fp32 is 1.12x, and mono simply halves the work.
-H100 is not faster for this model and costs about twice as much, so stay on the
-L40S default.
+the baseline, 32 kHz is 0.71x, fp32 is 1.12x, and mono is 0.55x of stereo (not
+exactly half: 13.6 s vs 23.0 s measured on the same file). H100 is not faster
+for this model and costs about twice as much, so stay on the L40S default.
 
 Wall-clock time is not the GPU time. Add the startup (about 16 s per container
 on `modal run`) plus about 2.5 s per file, and divide the GPU time by

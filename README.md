@@ -201,9 +201,10 @@ Measured on this project at 48 kHz (see [docs/performance.md](docs/performance.m
 | A100 40 GB | single pass | 0.564 | ~6 min | ~$0.21 |
 
 The default settings (stereo, bf16, 50 % overlap) cost more than the
-single-channel baseline: extrapolated from the measured components, RTF ≈ 0.45
-at 48 kHz - a 10-min stereo file in ~4.5 min for ~$0.15, or ~$0.10 with
-`--sr 0` on band-limited input. Mono input halves that; `--amp none` adds ~10 %.
+single-channel baseline: measured RTF ≈ 0.38 at 48 kHz - a 10-min stereo file
+in ~3.8 min for ~$0.13, or ~$0.09 with `--sr 0` on band-limited input. Mono
+input is ~0.6x that (measured 13.6 s vs 23.0 s for the same file); `--amp none`
+adds ~10 %.
 
 ## Pricing (Modal, Dec 2026)
 

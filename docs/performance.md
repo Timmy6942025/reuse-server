@@ -169,8 +169,10 @@ snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
 - `fp32 = 1.117x` (measured), overlap is linear in `window / hop` (measured on
   L4: 0.84 -> 1.68), auto window/hop is 50 % overlap.
 - `rate = 0.7` at 32 kHz, measured on the same file (16.4 / 23.2 = 0.71).
-- **Assumed, not measured**: channels scale linearly (per-channel processing,
-  no batching gain).
+- Channels: measured 23.0 s stereo vs 13.6 s mono for the same 60 s file, so
+  stereo is ~1.7x mono rather than exactly 2x; the UI prices mono at 0.55x of
+  stereo. Beyond two channels the per-channel loop is assumed linear (one
+  channel after another), untested above stereo.
 - **Not in the model**: a cold single-file run also pays a one-off cudnn
   autotune / kernel JIT (~5-8 s), which disappears once the kernels are warm -
   batch runs and later files don't pay it. The estimate is a steady-state
@@ -183,16 +185,16 @@ old constants), RMSE 4.1 s (was 8.1 s).
 
 Each factor comes from a measured row above: fp32 is ×1.12 over bf16
 (0.515 → 0.461 single pass), 50 % overlap is ×1.5 over 25 % (2 passes per
-sample vs 4/3), stereo is ×2 (batching windows gave no gain: the scan is
-state-bound), and 32 kHz instead of 48 kHz is ×2/3.
+sample vs 4/3), stereo is ×1.7 (measured: 23.0 s vs 13.6 s for the same 60 s
+file), and 32 kHz instead of 48 kHz is ×2/3.
 
 | config | RTF (est.) | 10-min file | cost (est.) |
 |---|---|---|---|
 | old default: mono, 48 k, bf16, 25 % overlap | 0.151 | 93 s | $0.05 |
-| new default: stereo, 48 k, bf16, 50 % overlap | ~0.40 | ~4.2 min | ~$0.14 |
-| new default + `--sr 0` (32 k for band-limited input) | ~0.27 | ~2.9 min | ~$0.10 |
-| same, mono source | ~0.15 | ~1.5 min | ~$0.05 |
-| exact fp32 (`--amp none`), stereo, 48 k, 50 % | ~0.45 | ~4.7 min | ~$0.16 |
+| new default: stereo, 48 k, bf16, 50 % overlap | ~0.38 | ~3.8 min | ~$0.13 |
+| new default + `--sr 0` (32 k for band-limited input) | ~0.27 | ~2.7 min | ~$0.09 |
+| same, mono source | ~0.16 | ~1.6 min | ~$0.05 |
+| exact fp32 (`--amp none`), stereo, 48 k, 50 % | ~0.43 | ~4.3 min | ~$0.14 |
 
 `--sr 0` sends band-limited input to 32 kHz (`recommend_sr`), which the BWE
 analysis showed is not audibly different from 48 kHz - so it is the cheapest
