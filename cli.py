@@ -272,14 +272,23 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     # fan out across containers (faster wall time, one startup each);
                     # spawn+get avoids the map/async-merge teardown race
                     pool = Enhance.with_options(gpu=args.gpu, max_containers=parallel)()
-                    calls = [
-                        pool.run_sync.spawn(data, suffix, sr=cfg["sr"], window=cfg["window"],
-                                            hop=cfg["hop"], silence_skip=not args.no_silence_skip,
-                                            mono=args.mono, amp=args.amp, start=args.start,
-                                            end=args.end, out_fmt=ext)
-                        for _, suffix, data in items
-                    ]
-                    for f, call in zip(group, calls):
+                    by_name = {str(f): f for f in group}
+                    it = iter(items)
+                    inflight: list = []  # (file, call): at most `parallel` at a time
+
+                    def spawn_one() -> None:
+                        for name, suffix, data in it:
+                            inflight.append((by_name[name], pool.run_sync.spawn(
+                                data, suffix, sr=cfg["sr"], window=cfg["window"],
+                                hop=cfg["hop"], silence_skip=not args.no_silence_skip,
+                                mono=args.mono, amp=args.amp, start=args.start,
+                                end=args.end, out_fmt=ext)))
+                            return
+
+                    for _ in range(parallel):
+                        spawn_one()
+                    while inflight:
+                        f, call = inflight.pop(0)
                         try:
                             data = call.get()
                         except Exception as e:
@@ -289,6 +298,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             failures.append((f.name, msg))
                             record(f, "failed", msg)  # resume/retry must know about it
                             print(f"\n  {f.name}: {msg}", file=sys.stderr)
+                            spawn_one()
                             continue
                         if _save_result(f, data, out_dir, names):
                             done += 1
@@ -297,6 +307,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             failed += 1
                             failures.append((f.name, "encode failed"))
                             record(f, "failed", "encode failed")
+                        spawn_one()
                     offset += len(group)
                     continue
                 try:

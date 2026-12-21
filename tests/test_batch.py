@@ -270,13 +270,14 @@ def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch)
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
                     str(flac)], check=True)
     payload = flac.read_bytes()
-    spawned, opts = [], {}
+    spawned, opts, seq = [], {}, []
 
     class Handle:
         def __init__(self, name):
             self.name = name
 
         def get(self):
+            seq.append("get")
             if self.name.endswith("f1.wav"):
                 raise RuntimeError("container died")
             return payload
@@ -295,6 +296,7 @@ def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch)
             return self
 
         def spawn(self, data, suffix, **kw):
+            seq.append("spawn")
             spawned.append(suffix)
             return Handle(next(n for n in ["f0.wav", "f1.wav", "f2.wav"]
                                if len(spawned) - 1 == int(n[1])))
@@ -303,11 +305,12 @@ def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch)
     fake.Enhance = FakeEnhance
     fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
     monkeypatch.setitem(sys.modules, "modal_app", fake)
-    monkeypatch.setenv("REUSE_BATCH_MB", "0")  # one file per group
 
     rc = cli.main(["enhance", *[str(f) for f in files], "--out-dir", str(out), "--parallel", "2"])
     assert rc == 1  # f1 failed, the rest went on
     assert len(spawned) == 3 and opts.get("max_containers") == 2
+    # sliding window: only `parallel` spawns are in flight before the first get
+    assert seq == ["spawn", "spawn", "get", "spawn", "get", "get"], seq
     assert (out / "f0.enhanced.flac").exists()
     assert not (out / "f1.enhanced.flac").exists()
     assert (out / "f2.enhanced.flac").exists()
