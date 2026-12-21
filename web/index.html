@@ -248,7 +248,19 @@
   .run-del:focus-visible { opacity: 1; }
   @media (hover: hover) { .run-del:hover { color: var(--red); background: var(--bg-2); } }
   .run-del:focus-visible { outline: 2px solid var(--amber); }
-  .drawer-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: 11px; color: var(--faint); }
+  .drawer-empty { margin: 0; padding: 26px 12px; text-align: center; font-size: 11px; line-height: 1.7; color: var(--faint); }
+  .drawer-foot {
+    margin-top: auto; padding-top: 10px;
+    border-top: 1px solid var(--line-soft);
+    font-family: var(--mono); font-size: 9px; letter-spacing: .02em;
+    color: var(--faint);
+  }
+  .run-group {
+    padding: 10px 8px 4px;
+    font-family: var(--mono); font-size: 9px; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--faint);
+  }
+  .run-group:first-child { padding-top: 0; }
 
   /* ================= workspace ================= */
   .workspace {
@@ -467,7 +479,7 @@
   }
   @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
   .field { display: grid; gap: 5px; min-width: 0; }
-  .field label {
+  .field label, .field .label {
     font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
@@ -1022,7 +1034,8 @@
     </button>
   </div>
   <ol class="run-list" id="runList"></ol>
-  <p class="drawer-empty" id="runEmpty">No runs yet - enhance something.</p>
+  <p class="drawer-empty" id="runEmpty">Nothing yet.<br>Enhanced runs appear here - and survive a reload.</p>
+  <div class="drawer-foot">stays in this browser · up to 8 runs</div>
 </aside>
 
 <main class="workspace">
@@ -1104,7 +1117,7 @@
         </button>
       </div>
 
-      <section class="rack-sec" aria-label="Parameters">
+      <section class="rack-sec" id="paramsSec" aria-label="Parameters" hidden>
         <div class="sec-label"><span>Parameters</span></div>
         <div class="fields">
           <div class="field">
@@ -1117,58 +1130,6 @@
               <option value="16000">16 kHz</option>
             </select>
             <span class="hint" id="srHint">bandwidth extension to 20 kHz</span>
-          </div>
-          <div class="field">
-            <label id="winLabel">Context window</label>
-            <div class="auto-readout" aria-labelledby="winLabel">
-              <span class="auto-val">Auto</span>
-              <span class="auto-sub" id="winAuto">best per file · up to 30 s</span>
-            </div>
-            <span class="hint">audio the model sees per pass</span>
-          </div>
-          <div class="field">
-            <label id="computeLabel">Compute</label>
-            <div class="gpu-list" id="gpuList" role="radiogroup" aria-labelledby="computeLabel"></div>
-            <input type="hidden" id="gpu" value="L40S">
-            <span class="hint" id="gpuHint">time / price for this file</span>
-          </div>
-          <div class="field">
-            <label for="outfmt">Output</label>
-            <select id="outfmt">
-              <option value="flac" selected>FLAC · lossless</option>
-              <option value="wav">WAV · f32</option>
-              <option value="mp3">MP3 · 192k</option>
-              <option value="m4a">M4A · AAC</option>
-              <option value="mp4" id="optMp4" disabled>MP4 · video</option>
-            </select>
-            <span class="hint">download format</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
-        <div class="sec-label"><span>Queue <b id="queueCount"></b></span>
-          <button class="linkish" id="queueClear" type="button">clear</button>
-        </div>
-        <ol class="queue-list" id="queueList"></ol>
-      </section>
-
-      <details class="adv">
-        <summary>
-          <span class="adv-caret" aria-hidden="true">
-            <svg width="6" height="8" viewBox="0 0 6 8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1.2 4.5 4 1 6.8"/></svg>
-          </span>
-          <span>Fine tuning</span>
-          <span class="adv-badges" id="advBadges"></span>
-        </summary>
-        <div class="fields">
-          <div class="field">
-            <label for="window">Window (s)</label>
-            <input id="window" type="number" min="1" max="30" step="1" placeholder="from preset">
-          </div>
-          <div class="field">
-            <label for="hop">Hop (s)</label>
-            <input id="hop" type="number" min="0.5" max="120" step="0.5" placeholder="window / 2">
           </div>
           <div class="field">
             <label for="amp">Precision</label>
@@ -1184,7 +1145,24 @@
               <option value="auto" selected>Keep · per channel</option>
               <option value="mono">Mono mixdown</option>
             </select>
-            <span class="hint">stereo stays stereo</span>
+
+          </div>
+          <div class="field">
+            <label for="outfmt">Output</label>
+            <select id="outfmt">
+              <option value="flac" selected>FLAC · lossless</option>
+              <option value="wav">WAV · f32</option>
+              <option value="mp3">MP3 · 192k</option>
+              <option value="m4a">M4A · AAC</option>
+              <option value="mp4" id="optMp4" disabled>MP4 · video</option>
+            </select>
+
+          </div>
+          <div class="field wide">
+            <label id="computeLabel">Compute</label>
+            <div class="gpu-list" id="gpuList" role="radiogroup" aria-labelledby="computeLabel"></div>
+            <input type="hidden" id="gpu" value="L40S">
+
           </div>
           <div class="field wide">
             <label for="cropStart">Crop (s)</label>
@@ -1194,6 +1172,37 @@
               <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" inputmode="decimal" aria-label="Crop end in seconds" aria-describedby="cropHint">
             </div>
             <span class="hint" id="cropHint">full file · only the selected range is enhanced</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
+        <div class="sec-label"><span>Queue <b id="queueCount"></b></span>
+          <button class="linkish" id="queueClear" type="button">clear</button>
+        </div>
+        <ol class="queue-list" id="queueList"></ol>
+      </section>
+
+      <details class="adv" id="advSec" hidden>
+        <summary>
+          <span class="adv-caret" aria-hidden="true">
+            <svg width="6" height="8" viewBox="0 0 6 8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1.2 4.5 4 1 6.8"/></svg>
+          </span>
+          <span>Fine tuning</span>
+          <span class="adv-badges" id="advBadges"></span>
+        </summary>
+        <div class="fields">
+          <div class="field wide">
+            <span class="label">Context window</span>
+            <div class="auto-readout"><span class="auto-val">Auto</span><span class="auto-sub" id="winAuto">best per file · up to 30 s</span></div>
+          </div>
+          <div class="field">
+            <label for="window">Window (s)</label>
+            <input id="window" type="number" min="1" max="30" step="1" placeholder="from preset">
+          </div>
+          <div class="field">
+            <label for="hop">Hop (s)</label>
+            <input id="hop" type="number" min="0.5" max="30" step="0.5" placeholder="window / 2">
           </div>
           <div class="field wide">
             <label for="endpoint">API endpoint</label>
@@ -1616,6 +1625,8 @@
     const hadFocus = drop.contains(document.activeElement) || $('.drop-more').contains(document.activeElement);
     slot.classList.add('show');
     drop.style.display = 'none';
+    $('#paramsSec').hidden = false;
+    $('#advSec').hidden = false;
     $('.drop-more').style.display = 'none';
     drawWave($('#filewave'), null, WAVE_FILE);  // baseline while decoding
     runBtn.disabled = true;
@@ -1741,6 +1752,8 @@
     file = null; fileInput.value = '';
     slot.classList.remove('show');
     drop.style.display = '';
+    $('#paramsSec').hidden = true;
+    $('#advSec').hidden = true;
     $('.drop-more').style.display = '';
     $('#optMp4').disabled = true;
     if (outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
@@ -1848,7 +1861,9 @@
     }));
     const est = estimateFor(gpu, secs);
     const cost = costOf(gpu, est);
-    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${gpu} · billed per GPU second, only while running</div>`;
+    $('#estimate').innerHTML = known
+      ? `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${gpu} · billed per GPU second, only while running</div>`
+      : `<div class="est-main"><b>–</b></div><div class="est-sub">pick a file to estimate</div>`;
     const edge = inInfo.edge;
     $('#srHint').textContent = edge == null ? (RATE_HINT[rate] || '')
       : rate === 0 ? `auto · edge ${(edge / 1000).toFixed(1)} kHz -> ${edge < 7000 ? '32 kHz' : 'native'}`
@@ -2496,12 +2511,24 @@
   function renderRuns() {
     $('#runEmpty').hidden = runs.length > 0;
     $('#runCount').textContent = runs.length ? `${runs.length} run${runs.length > 1 ? 's' : ''}` : '';
+    const dayLabel = (ts) => {
+      const d = new Date(ts || 0), now = new Date();
+      const same = (a, b) => a.toDateString() === b.toDateString();
+      if (same(d, now)) return 'Today';
+      const y = new Date(now); y.setDate(now.getDate() - 1);
+      if (same(d, y)) return 'Yesterday';
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    };
+    let lastDay = '';
     $('#runList').innerHTML = runs.map((e) => {
       const st = e.state || {};
+      const day = dayLabel(e.savedAt);
+      const group = day !== lastDay ? `<li class="run-group" role="presentation">${esc(day)}</li>` : '';
+      lastDay = day;
       const cost = st.elapsed ? `$${costOf(st.gpu, st.elapsed).toFixed(3)}` : '';
       const meta = [st.duration ? fmtClock(st.duration) : '', cost, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
       const cur = e.id === activeRunId;
-      return `<li class="run-item${cur ? ' active' : ''}">
+      return group + `<li class="run-item${cur ? ' active' : ''}">
         <button type="button" class="run-open" data-id="${esc(e.id)}"${cur ? ' aria-current="true"' : ''}>
           <span class="run-name">${esc(e.filename || 'audio')}</span>
           <span class="run-meta"><i class="run-dot${e.state ? (e.state.stage === 'done' ? ' done' : ' err') : ''}"></i>${esc(meta)}</span>
