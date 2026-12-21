@@ -389,6 +389,7 @@
   .q-item.running .q-name { color: var(--text-2); }
   .q-bar { flex: 1; height: 3px; min-width: 24px; border-radius: 2px; background: var(--bg-2); overflow: hidden; }
   .q-bar i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .3s var(--ease); }
+  .q-retry { color: var(--amber); }
   .q-x { all: unset; cursor: pointer; flex: none; width: 14px; height: 14px; display: grid; place-items: center; border-radius: 2px; color: var(--faint); font-size: 10px; }
   @media (hover: hover) { .q-x:hover { color: var(--text); background: var(--raise); } }
   .q-x:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
@@ -1861,15 +1862,26 @@
       ? `${queue.filter((q) => q.status === 'done').length}/${queue.length}` : '';
     $('#queueList').innerHTML = queue.map((q, i) => {
       const cls = q.status === 'running' ? 'running' : q.status === 'error' ? 'error' : q.status === 'done' ? 'done' : '';
-      const x = q.status === 'running' ? '' :
-        `<button class="q-x" type="button" data-q="${i}" aria-label="Remove ${esc(q.file.name)} from queue">\u00d7</button>`;
+      const x = q.status === 'running' ? ''
+        : q.status === 'error'
+          ? `<button class="q-x q-retry" type="button" data-q="${i}" aria-label="Retry ${esc(q.file.name)}">\u21bb</button>`
+          : `<button class="q-x" type="button" data-q="${i}" aria-label="Remove ${esc(q.file.name)} from queue">\u00d7</button>`;
       const status = q.status === 'running' ? 'processing' : q.status;
       const bar2 = q.status === 'running'
         ? `<span class="q-bar" role="progressbar" aria-label="${esc(q.file.name)} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(q.progress || 0)}"><i style="width:${q.progress || 0}%"></i></span>`
         : '';
       return `<li class="q-item ${cls}" aria-label="${esc(q.file.name)}: ${status}"><i class="q-dot" aria-hidden="true"></i><span class="q-name" title="${esc(q.file.name)}">${esc(q.file.name)}</span>${bar2}${x}</li>`;
     }).join('');
-    $('#queueList').querySelectorAll('.q-x').forEach((b) => b.addEventListener('click', () => {
+    $('#queueList').querySelectorAll('.q-retry').forEach((b) => b.addEventListener('click', () => {
+      const q = queue[Number(b.dataset.q)];
+      if (!q) return;
+      q.status = 'queued';
+      q.progress = 0;
+      renderQueue();
+      saveQueue();
+      if (!busy) startNext();
+    }));
+    $('#queueList').querySelectorAll('.q-x:not(.q-retry)').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
       if (!queue[i] || queue[i].status === 'running') return;
       const hadFocus = document.activeElement === b;
