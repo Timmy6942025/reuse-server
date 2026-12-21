@@ -630,6 +630,9 @@
   .btn:active { transform: translateY(1px); }
   .btn:focus-visible { outline: 2px solid var(--amber-deep); outline-offset: 3px; }
   .btn:disabled { cursor: default; opacity: .45; }
+  .btn.stop { background: var(--panel); color: var(--text); border-color: var(--control-line); }
+  @media (hover: hover) { .btn.stop:hover { background: var(--raise); } }
+  .stop-mark { width: 9px; height: 9px; background: currentColor; border-radius: 1px; }
   .btn svg { flex: none; }
   .estimate {
     font-family: var(--mono); font-size: 10px; letter-spacing: .01em; line-height: 1.7;
@@ -1643,7 +1646,7 @@
       fspecs.textContent = `${fmtBytes(f.size)} · no preview`;
       toast('Could not preview this file in the browser - the server may still decode it.');
     }
-    runBtn.disabled = busy;
+    runBtn.disabled = false;  // busy shows 'Stop', it never disables
     if (hadFocus) runBtn.focus();
     active = 'in';
     renderMonitor();
@@ -1760,7 +1763,7 @@
     $('.drop-more').style.display = '';
     $('#optMp4').disabled = true;
     if (outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
-    runBtn.disabled = busy;
+    runBtn.disabled = false;  // busy shows 'Stop', it never disables
     sessionMeta.textContent = 'no file';
     releaseInURL();
     inPeaks = null; inInfo = {};
@@ -1929,7 +1932,6 @@
   function setBusy(on) {
     busy = on;
     if (on) apiState.classList.remove('err');
-    if (on && document.activeElement === runBtn) stageEl.focus({ preventScroll: true });
     ['#sr', '#window', '#hop', '#amp', '#chan', '#cropStart', '#cropEnd', '#outfmt'].forEach((sel) => {
       const el = $(sel);
       if (el) el.disabled = on;
@@ -1938,7 +1940,10 @@
     progress.classList.toggle('busy', on);
     apiState.classList.toggle('busy', on);
     apiState.textContent = on ? 'working' : stubBackend ? 'stub' : 'ready';
-    runBtn.disabled = on;
+    runBtn.classList.toggle('stop', on);
+    runBtn.innerHTML = on
+      ? '<span class="stop-mark" aria-hidden="true"></span> Stop'
+      : '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg> Enhance';
     play.disabled = on;
     if (on) {
       started = Date.now();
@@ -2008,6 +2013,7 @@
 
   let receiptText = '';
   let runAbort = new AbortController();
+  let lastApiBase = '';
   const HISTORY_KEY = 'reuseHistory', ACTIVE_KEY = 'reuseActive';
   let runs = [];          // newest first: {id, job, apiBase, endpoint, filename, savedAt, state}
   let activeRunId = null;
@@ -2064,9 +2070,18 @@
     syncClock();
   }
 
+  function stopRun() {
+    try { runAbort.abort(); } catch { /* already aborted */ }
+    runGen++;  // the poll loop and any pending result stop here
+    if (activeRunId) fetch(`${lastApiBase}/jobs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+    queue = queue.filter((q) => q.status !== 'queued');  // drop the rest of the batch
+    finishQueueItem('error');
+    logLine('stopped by user');
+  }
+
   runBtn.addEventListener('click', async () => {
+    if (busy) { stopRun(); return; }
     if (!file) { fileInput.click(); return; }
-    if (busy) return;
     const crop = cropInfo();
     if (!crop.ok) {
       finishQueueItem('error');
@@ -2077,6 +2092,7 @@
     const gen = runGen;
     const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
     const apiBase = endpoint.replace(/\/enhance$/, '');
+    lastApiBase = apiBase;
     const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: f.name, fmt: outfmtSel.value, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono', start: crop.cs, end: crop.ce });
     resetResult();  // the old receipt must not look like this run's result
     setBusy(true);

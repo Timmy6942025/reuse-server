@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parent
 JOBS: dict[str, dict] = {}
 FILES: dict[str, bytes] = {}
 PASSTHROUGH: Path | None = None
+PROCS: dict[str, subprocess.Popen] = {}   # live `modal run` processes, for cancel
+CANCELED: set[str] = set()
 LOCK = threading.Lock()
 MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
@@ -233,6 +235,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
             JOBS[job_id] = {**JOBS[job_id], "stage": "running", "elapsed": 0.0, "gpu": gpu}
         proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
+        with LOCK:
+            PROCS[job_id] = proc
         killer = threading.Timer(1800, proc.kill)  # never wedge a thread forever
         killer.start()
         try:
@@ -274,9 +278,12 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                             "size": len(data), "fmt": fmt}
     except Exception as e:
         with LOCK:
+            cancelled = job_id in CANCELED
             JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                            "message": f"{type(e).__name__}: {e}"[:300]}
+                            "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:300]}
     finally:
+        with LOCK:
+            PROCS.pop(job_id, None)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -410,6 +417,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"connected": False, "detail": str(e)[:300]}, 400)
             return self._json(st)
+        if path.startswith("/jobs/") and path.endswith("/cancel"):
+            job_id = path.strip("/").split("/")[1]
+            with LOCK:
+                proc = PROCS.get(job_id)
+                CANCELED.add(job_id)
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+            return self._json({"cancelled": proc is not None})
         if path != "/enhance":
             return self.send_error(404)
         q = parse_qs(urlparse(self.path).query)
