@@ -210,7 +210,8 @@ def _groups(files: list[Path], max_bytes: int):
         yield cur
 
 
-def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool = True) -> bool:
+def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool = True,
+                 suffix: str = "") -> bool:
     """Atomic write: a failed encode never leaves a file that resume trusts."""
     dst = out_dir / names[f]
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -231,7 +232,7 @@ def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool
     if not ok:
         part.unlink(missing_ok=True)
         return False
-    print(f"\n  {f.name} -> {dst}", file=sys.stderr)
+    print(f"\n  {f.name} -> {dst}{suffix}", file=sys.stderr)
     return True
 
 
@@ -269,6 +270,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     done = failed = 0
     audio_s = 0.0      # summed from the server's per-file reports, never guessed
     cur_audio = 0.0
+    last_gpu = 0.0     # cumulative GPU seconds at the end of the previous file
+    cur_gpu = 0.0
     offset = 0
     cur = ""
     total = len(files)
@@ -328,10 +331,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         if isinstance(item, tuple) and item and item[0] == "result":
                             _, name, data = item
                             src = next(f for f in group if str(f) == name)
-                            if _save_result(src, data, out_dir, names):
+                            gpu_s = max(0.0, cur_gpu - last_gpu)
+                            last_gpu = max(last_gpu, cur_gpu)
+                            suffix = f"  ({cur_audio:.1f} s audio · {gpu_s:.1f} s gpu)" if cur_gpu else ""
+                            if _save_result(src, data, out_dir, names, suffix=suffix):
                                 done += 1
                                 audio_s += cur_audio
                                 cur_audio = 0.0
+                                cur_gpu = 0.0
                                 record(src, "done")
                             else:
                                 failed += 1
@@ -354,6 +361,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             cur = tag
                             sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
                         cur_audio = max(cur_audio, float(ev.get("duration") or 0))
+                        cur_gpu = max(cur_gpu, float(ev.get("elapsed") or 0))
                         frac = ev.get("progress") or 0.0
                         sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
                                          f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
