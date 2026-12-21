@@ -1025,8 +1025,8 @@
     .time { min-width: 0; }
     .clock { font-size: 16px; }
     .ab { justify-items: stretch; width: 100%; }
-    .seg { width: 100%; }
-    .seg button { flex: 1; justify-content: center; }
+    .ab .seg { width: 100%; }  /* the transport only: the scope's Wave/Spec must not stretch */
+    .ab .seg button { flex: 1; justify-content: center; }
     .panel-head h2 { font-size: 21px; }
     .head-sub { display: none; }
   }
