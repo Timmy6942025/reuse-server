@@ -43,6 +43,14 @@ def _secs(s: str) -> float:
     return v
 
 
+def _throughput(audio_s: float, wall: float) -> str:
+    """' · 4.2 audio-min in 40 s (6.3x realtime)', only from real numbers."""
+    if not audio_s or wall <= 0:
+        return ""
+    span = f"{audio_s / 60:.1f} audio-min" if audio_s >= 120 else f"{audio_s:.0f} s audio"
+    return f" · {span} in {_fmt_s(wall)} ({audio_s / wall:.1f}x realtime)"
+
+
 def _retry_policy() -> dict:
     """Idempotent one-file calls may retry a transient container failure."""
     try:
@@ -228,6 +236,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     done = failed = 0
+    audio_s = 0.0      # summed from the server's per-file reports, never guessed
+    cur_audio = 0.0
     offset = 0
     cur = ""
     total = len(files)
@@ -276,6 +286,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             src = next(f for f in group if str(f) == name)
                             if _save_result(src, data, out_dir, names):
                                 done += 1
+                                audio_s += cur_audio
+                                cur_audio = 0.0
                                 record(src, "done")
                             else:
                                 failed += 1
@@ -297,6 +309,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         if tag != cur:
                             cur = tag
                             sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
+                        cur_audio = max(cur_audio, float(ev.get("duration") or 0))
                         frac = ev.get("progress") or 0.0
                         sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
                                          f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
@@ -337,7 +350,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         print(f"\nerror: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
         return 1
     wall = time.time() - t0
-    print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
+    price = {"L40S": 1.99, "H100": 4.29}.get(getattr(args, "gpu", "L40S"), 1.99)
+    print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
+          f"{_throughput(audio_s, wall)} · {getattr(args, 'gpu', 'L40S')} ~${wall / 3600 * price:.2f}",
           file=sys.stderr)
     if failures:
         print("failed files:", file=sys.stderr)

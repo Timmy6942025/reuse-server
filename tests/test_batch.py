@@ -108,6 +108,8 @@ def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
                 if "bad" in name:
                     yield json.dumps({"stage": "error", "file": name, "message": "boom"})
                 else:
+                    yield json.dumps({"stage": "enhancing", "file": name, "index": 0, "files": 2,
+                                      "progress": 1.0, "processed": 30.0, "duration": 30.0})
                     yield ("result", name, payload)
 
     fake = types.ModuleType("modal_app")
@@ -123,7 +125,9 @@ def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
     assert man[str(bad)]["error"] == "boom"
     assert (out / "good.enhanced.flac").exists()
     assert not (out / "bad.enhanced.flac").exists()
-    assert "boom" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "boom" in err
+    assert "realtime" in err and "L40S" in err  # the summary reports real throughput + cost
 
 
 def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
