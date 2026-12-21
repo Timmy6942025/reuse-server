@@ -59,7 +59,8 @@ CUDA_VERSION = "12.4.1"
 TORCH_VERSION = "2.5.1"
 
 _base_image = (
-    modal.Image.from_registry(f"nvidia/cuda:{CUDA_VERSION}-devel-ubuntu22.04", add_python="3.11")
+    # slim base: prebuilt wheels need no nvcc; torch bundles the CUDA runtime
+    modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "ffmpeg")
     .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
     .pip_install("numpy<2", "safetensors", "huggingface_hub", "soundfile", "scipy", "einops", "ninja", "packaging", "wheel", "setuptools")
