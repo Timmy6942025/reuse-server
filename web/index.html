@@ -1711,18 +1711,21 @@
     }));
   }
 
-  function enqueue(files, autorun) {
+  async function enqueue(files) {
     if (!files.length) return toast('No audio files in that selection.');
-    if (!autorun) {  // a single file: load it, let the user pick settings first
-      if (!busy) { queue = []; renderQueue(); }
-      pick(files[0]);
+    const items = files.map((f) => ({ file: f, status: 'queued' }));
+    if (busy) {  // adding while a batch runs appends instead of clobbering it
+      queue = queue.concat(items);
+      renderQueue();
       return;
     }
-    const items = files.map((f) => ({ file: f, status: 'queued' }));
-    // adding while a batch runs appends instead of clobbering it
-    queue = busy && queue.some((q) => q.status === 'running') ? queue.concat(items) : items;
+    // upload only queues: nothing runs until Enhance is pressed, then the
+    // queue continues by itself after each file
+    queue = items;
+    queue[0].status = 'running';
     renderQueue();
-    startNext();
+    const ok = await pick(files[0]);
+    if (!ok) { queue[0].status = 'error'; renderQueue(); }
   }
 
   async function startNext() {
@@ -1786,13 +1789,13 @@
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
     fileInput.value = '';
-    enqueue(files, files.length > 1);
+    enqueue(files);
   });
   $('#pickFolder').addEventListener('click', () => folderInput.click());
   folderInput.addEventListener('change', () => {
     const files = [...folderInput.files].filter((f) => AUDIO_RE.test(f.name) || (f.type || '').startsWith('audio/'));
     folderInput.value = '';
-    enqueue(files, true);  // a folder is a batch even when it holds one file
+    enqueue(files);
   });
   ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => document.addEventListener(ev, (e) => {
