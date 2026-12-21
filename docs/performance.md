@@ -158,17 +158,17 @@ snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
 
 `wall = startup + audio_s * k(gpu) * rate * channels * precision * (window / hop)`
 
-- `k(L40S) = 0.132` s per mono audio-second at 48 kHz, bf16, 25 % overlap
-  (fitted from the measurements above with startup removed; the old UI figure
-  0.151 already included startup and double-counted it). H100 `0.127` - the
-  measured difference between the two GPUs is small.
+- `k(L40S) = 0.115` s per mono audio-second at 48 kHz, bf16, 25 % overlap,
+  measured directly on a 60 s stereo file processed twice in one batch
+  (steady state, no autotune): 23.2 s at 50 % overlap, 12.9 s with no overlap
+  -> 10.35 s per full pass plus ~2.5 s fixed per file. H100 `0.11`.
 - `startup = 16` s for a `modal run` (fitted), ~7 s for a snapshot-restored
   deployment.
 - `fp32 = 1.117x` (measured), overlap is linear in `window / hop` (measured on
   L4: 0.84 -> 1.68), auto window/hop is 50 % overlap.
+- `rate = 0.7` at 32 kHz, measured on the same file (16.4 / 23.2 = 0.71).
 - **Assumed, not measured**: channels scale linearly (per-channel processing,
-  no batching gain) and rate scales with the frequency bins (~linear). Both
-  need long-file A/B runs to pin down.
+  no batching gain).
 
 Validation on 8 measured points: mean absolute error 3.5 s (was 5.7 s with the
 old constants), RMSE 4.1 s (was 8.1 s).
