@@ -28,8 +28,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 - Keep a checkout current before trusting its behaviour: `reuse update --check`
   (exit 0 current, 1 behind, 2 error; add `--json` for a machine-readable
   result) and `reuse update` to fast-forward - it refuses when there are local
-  changes. `reuse --version` prints the commit. `uvx` installs need nothing:
-  they resolve `main` on each run.
+  changes. `reuse --version` prints the commit. `uvx` installs need nothing
+  (they resolve `main` on each run); a `uv tool install` updates with
+  `uv tool upgrade reuse-server`.
 
 ## Workflow
 
@@ -108,7 +109,7 @@ will roughly cost before starting it.
 
 ## Web console
 
-From the repo root:
+From a checkout (any directory):
 
 ```bash
 reuse web                        # the console running real GPU jobs
