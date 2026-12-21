@@ -35,6 +35,18 @@ Requirements: `ffmpeg` on PATH and a Modal account; Python 3.11+ (or `uv`, which
 manages it for you). The model weights (~38 MB) download from Hugging Face on
 first use.
 
+### Staying up to date
+
+This project ships continuously from `main`:
+
+- `uvx --from git+...` resolves the repository's `main` branch, so it picks up
+  new commits on the next run - nothing to update by hand.
+- A clone or editable install updates with `git pull` (then
+  `pip install -e .` if dependencies changed).
+- `reuse --version` prints the package version plus the checkout's commit
+  (`0.1.0+dcd118b`, or `.dirty` with local changes) - compare it with the
+  latest commit on GitHub to know whether you are current.
+
 ### Or let your agent do it
 
 Most people don't set this up by hand anymore. Paste this into your coding

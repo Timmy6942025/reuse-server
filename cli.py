@@ -23,10 +23,41 @@ import tempfile
 import time
 from pathlib import Path
 
-try:
-    __version__ = version("reuse-server")
-except PackageNotFoundError:  # running from a checkout without an install
-    __version__ = "0.1.0"
+def _version_string() -> str:
+    """Package version, plus the commit when running from a checkout.
+
+    This project ships continuously from main, so a bare "0.1.0" cannot
+    answer "am I up to date?" - the commit can (git pull when it is not).
+    """
+    try:
+        v = version("reuse-server")
+    except PackageNotFoundError:  # running from a checkout without an install
+        v = "0.1.0"
+    root = Path(__file__).resolve().parent
+    try:
+        rev = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+        if rev.returncode == 0 and rev.stdout.strip():
+            v += "+" + rev.stdout.strip()
+            dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                                   capture_output=True, text=True, timeout=5)
+            if dirty.stdout.strip():
+                v += ".dirty"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return v
+
+
+class _VersionAction(argparse.Action):
+    """--version stays lazy: the git lookup only runs when asked for."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS,
+                 default=argparse.SUPPRESS, help="show the version and exit"):
+        super().__init__(option_strings, dest, nargs=0, default=default, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"reuse {_version_string()}")
+        parser.exit()
 
 PRESETS = {
     # quality: best-fidelity shape - adaptive rate, 24 s / 12 s windows
@@ -576,7 +607,7 @@ def cmd_enhance(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="reuse", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version=f"reuse {__version__}")
+    ap.add_argument("--version", action=_VersionAction)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("enhance", help="enhance an audio file on Modal GPUs")
