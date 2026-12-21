@@ -29,16 +29,17 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 
 1. **Inspect** the file first:
    ```bash
-   reuse analyze in.wav
+   reuse analyze in.wav          # files or whole folders: reuse analyze recordings/
    ```
    It prints duration, rate, channels, bandwidth, noise floor and a suggested
-   processing rate. Cheap and local - no GPU.
+   processing rate per file. Cheap and local - no GPU.
 
 2. **Pick settings.** Defaults are good for most speech:
    - `reuse enhance in.wav out.wav` - 48 kHz, auto window (up to 30 s), 50 %
      overlap, stereo per channel, bf16.
    - `--preset quality` - adaptive rate + 24/12 s windows (best fidelity).
-   - `--preset fast` - 32 kHz + 12/6 s windows, roughly 3x cheaper.
+   - `--preset fast` - 32 kHz + 12/6 s windows, ~1.4x cheaper (32 kHz measured
+     at 0.71x the GPU time of 48 kHz).
    - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
      process at 32 kHz (`--sr 0` or either preset picks it). The model
      synthesises the missing high band; above ~12 kHz nothing is audible, so
@@ -48,13 +49,24 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      file runs with well under 1 GB of RAM).
    - **Folders / many files**: `reuse enhance <folder-or-files...> [--out-dir OUT]`
      processes them in ONE container, so startup is paid once (a folder or
-     several files switches to batch automatically; OUT defaults to ./enhanced). Multi-GB folders
-     are fine - it streams in chunks - and outputs are
-     `<stem>.enhanced.<ext>` (lossless FLAC by default).
+     three-plus paths switches to batch automatically; exactly two files need
+     `--out-dir`, otherwise they read as IN OUT; OUT defaults to ./enhanced).
+     Multi-GB folders are fine - it streams in bounded chunks - and outputs are
+     `<stem>.enhanced.<ext>` (lossless FLAC by default, `--out-ext wav|mp3|m4a`).
+     `--skip-existing` resumes an interrupted batch: the `.reuse-batch.json`
+     manifest records settings and file sizes, so changed settings re-run
+     instead of silently reusing stale output. `--preserve-tree` mirrors the
+     input sub-folders. `--parallel N` runs up to N files at once on N
+     containers (faster wall time, not cheaper - each pays its own startup).
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
      processing each channel.
+   - **GPU**: `--gpu H100` exists, but the workload is not GPU-bound at this
+     model size - H100 measured no faster at ~2x the price. Stay on the L40S
+     default.
+   - Near-silent stretches (windows under -55 dBFS) pass through untouched
+     instead of hitting the model; `--no-silence-skip` disables that.
    - **Output format follows the output extension**: flac (default), wav, mp3,
      m4a - and mp4, which puts the enhanced audio back into a video input
      (picture copied, sound replaced; needs a video input).
@@ -90,6 +102,9 @@ python web/dev_server.py --stub   # UI preview with a fake backend (free, instan
 python web/dev_server.py --port 9000 --passthrough out.flac   # other knobs
 ```
 
+`--passthrough FILE` makes every finished job return that file as its result -
+handy with `--stub` for UI work without a GPU.
+
 The command blocks, so start it in the background and then open
 http://127.0.0.1:8765 in a browser. The console does A/B playback, waveform and
 spectrogram views, crop, precision/channel choice and a run-history drawer.
@@ -108,8 +123,8 @@ has a public URL while it runs - stop it when done).
 - **A Modal web endpoint is public by default.** Never leave `modal serve` or
   `modal deploy` running without telling the user; stop it when done
   (`modal app stop reuse-server`). CLI runs are ephemeral and private.
-- Window is capped at 30 s and hop must not exceed the window - bigger windows
-  can OOM the GPU.
+- Window is capped at 30 s - bigger windows can OOM the GPU; a hop larger
+  than the window is clamped to window/2.
 - The model is not gain-invariant: enhance at the original level. Don't
   normalize, limit or compress first, and don't power-normalize a downmix
   (the tool mean-mixes on purpose).
