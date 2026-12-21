@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import mimetypes
 import re
 import os
@@ -108,9 +109,14 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
         JOBS[job_id] = st
 
 
+def _modal_cmd(*args: str) -> list[str]:
+    """The Modal CLI: the `modal` binary if installed, else this interpreter."""
+    exe = shutil.which("modal")
+    return [exe, *args] if exe else [sys.executable, "-m", "modal", *args]
+
+
 def _modal_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
-    """Run the Modal CLI from this interpreter (no PATH assumptions)."""
-    return subprocess.run([sys.executable, "-m", "modal", *args],
+    return subprocess.run(_modal_cmd(*args),
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -149,7 +155,7 @@ def modal_login_start() -> dict:
             return {"url": "", "state": "starting"}
         LINK.update(url="", state="starting", error="")
     try:
-        proc = subprocess.Popen([sys.executable, "-m", "modal", "token", "new"],
+        proc = subprocess.Popen(_modal_cmd("token", "new"),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     except Exception as e:
         with LOCK:
@@ -159,7 +165,9 @@ def modal_login_start() -> dict:
         LINK["proc"] = proc
 
     def watch() -> None:
+        tail: list[str] = []
         for line in proc.stdout:
+            tail.append(line.rstrip())
             m = re.search(r"https://modal\.com/\S+", line)
             if m:
                 with LOCK:
@@ -172,8 +180,10 @@ def modal_login_start() -> dict:
             if LINK["proc"] is not proc:
                 return
             LINK["state"] = "connected" if rc == 0 else "failed"
-            if rc != 0:
-                LINK["error"] = "sign-in was cancelled or timed out"
+            if rc != 0 and not LINK["url"]:
+                # the real reason, not a guess (e.g. "No module named modal")
+                msg = " ".join(t for t in tail[-3:] if t.strip())
+                LINK["error"] = msg[:300] or "sign-in was cancelled or timed out"
 
     threading.Thread(target=watch, daemon=True).start()
     for _ in range(50):  # wait briefly for the URL to be printed

@@ -63,7 +63,7 @@ _base_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "ffmpeg")
     .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
-    .pip_install("numpy<2", "safetensors", "huggingface_hub", "soundfile", "scipy", "einops", "ninja", "packaging", "wheel", "setuptools")
+    .pip_install("numpy<2", "safetensors", "huggingface_hub", "packaging", "setuptools")
     # Prebuilt wheels (pip-installed torch -> cxx11abiFALSE). Compiling from
     # source in the image failed repeatedly; these match cu124/torch2.5/cp311.
     .pip_install(

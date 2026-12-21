@@ -65,7 +65,7 @@ def test_skip_existing_trusts_only_a_matching_manifest(tmp_path, monkeypatch):
     (out / "a.enhanced.flac").write_bytes(b"done")
     calls = []
     monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: calls.append(a) or 0)
-    sh = cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, _args(), "flac")
+    sh = cli._settings_hash({"sr": 0, "window": 0.0, "hop": 0.0}, _args(), "flac")
 
     def write_manifest(settings):
         st = f.stat()

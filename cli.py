@@ -598,7 +598,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
 
 def cmd_enhance(args) -> int:
-    cfg = {"sr": 48000, "window": 0.0, "hop": 0.0}
+    cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
     if args.preset:
         cfg.update(PRESETS[args.preset])
     if args.sr is not None:
@@ -773,7 +773,7 @@ def main(argv=None) -> int:
     e.add_argument("output", nargs="?", help="output file (single-file mode)")
     e.add_argument("--preset", choices=list(PRESETS),
                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
-    e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content; default 48000)")
+    e.add_argument("--sr", type=int, default=0, help="processing rate in Hz (default 0 = pick from content: native rate, or 32 kHz for band-limited input)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
     e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default="bf16", help="compute precision (default bf16)")

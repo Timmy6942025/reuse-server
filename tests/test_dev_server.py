@@ -199,3 +199,16 @@ def test_media_serves_files_inside_web_root_with_ranges(http_server):
     assert status == 206
     assert part == data[:10]
     assert headers["Content-Range"] == f"bytes 0-9/{len(data)}"
+
+
+def test_modal_cmd_prefers_the_cli_binary(monkeypatch):
+    import sys
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "web"))
+    import dev_server
+
+    monkeypatch.setattr(dev_server.shutil, "which", lambda name: "/usr/local/bin/modal")
+    assert dev_server._modal_cmd("token", "new") == ["/usr/local/bin/modal", "token", "new"]
+
+    monkeypatch.setattr(dev_server.shutil, "which", lambda name: None)
+    cmd = dev_server._modal_cmd("token", "new")
+    assert cmd[1:] == ["-m", "modal", "token", "new"]
