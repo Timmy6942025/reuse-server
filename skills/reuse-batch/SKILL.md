@@ -1,6 +1,6 @@
 ---
 name: reuse-batch
-description: How to audit, split, cost-estimate and safely run multi-file or folder batches with reuse-server (the `reuse` CLI on Modal GPUs) without wasting GPU money or wall-clock time. Use this whenever a user points at a directory, an archive of recordings, a playlist of sermons/podcasts/interviews, or any long file list to enhance or clean up; whenever they ask how much a batch will cost or how long it will take; whenever they want it faster or cheaper; and before any `reuse enhance` with `--out-dir`, `--parallel`, `--preserve-tree` or more than a couple of files. Also use it for questions about dual-mono detection, `--mono`, `--sr 0`, `--preset fast`, band-limited input, `REUSE_BATCH_MB` streaming, or running the engine on a non-Modal GPU.
+description: How to audit, split, cost-estimate and safely run multi-file or folder batches with reuse-server (the `reuse` CLI on Modal GPUs) without wasting GPU money or wall-clock time. Use this whenever a user points at a directory, an archive of recordings, a playlist of sermons/podcasts/interviews, or any long file list to enhance or clean up; whenever they ask how much a batch will cost or how long it will take; whenever they want it faster or cheaper; and before any `reuse enhance` with `--out-dir`, `--parallel`, `--preserve-tree` or more than a couple of files. Also use it for questions about dual-mono detection, `--mono`, `--sr 0`, `--preset fast`, band-limited input, `REUSE_BATCH_MB` streaming.
 ---
 
 # Running RE-USE on folders and file lists
@@ -91,13 +91,7 @@ noise for a normal run and worth mentioning for multi-dozen-hour lossless
 archives.
 
 The Starter plan includes $30/month of compute, about 15 L40S GPU hours. If
-the estimate approaches or exceeds that, say so before launching. If the user
-cares, there is an escape hatch: the engine itself (`server_cuda.py` +
-`pipeline.py`) runs on any CUDA GPU, so a rented L40S (e.g. RunPod, far
-cheaper per hour than Modal, check current pricing) can cut overflow cost by
-roughly 60 %. There is no ready-made CLI for that, so treat it as a project
-for the user, not a flag you add, and only raise it when the bill actually
-matters.
+the estimate approaches or exceeds that, say so before launching.
 
 Always show the estimate (GPU hours, wall time, dollars) and get a yes before
 starting the full batch.
