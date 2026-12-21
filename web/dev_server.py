@@ -22,6 +22,8 @@ import argparse
 import json
 import mimetypes
 import re
+import os
+import queue
 import subprocess
 import sys
 import threading
@@ -220,8 +222,9 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         src.write_bytes(payload)
         fmt = "wav" if params.get("fmt") == "wav" else "flac"
         dst = Path(d) / f"out.{fmt}"
-        cmd = [sys.executable, "-m", "modal", "run", str(ROOT.parent / "modal_app.py"),
-               "--input", str(src), "--output", str(dst),
+        # the streaming CLI (not `modal run`): its progress bar carries the real
+        # percentage and per-window state into the activity log
+        cmd = [sys.executable, "-m", "cli", "enhance", str(src), str(dst),
                "--sr", str(int(params.get("sr") or 48000)),
                "--window", str(float(params.get("window") or 0)),
                "--hop", str(float(params.get("hop") or 0)),
@@ -232,9 +235,11 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         if str(params.get("mono")).lower() == "true":
             cmd.append("--mono")
         with LOCK:
-            JOBS[job_id] = {**JOBS[job_id], "stage": "running", "elapsed": 0.0, "gpu": gpu}
+            JOBS[job_id] = {**JOBS[job_id], "stage": "running", "elapsed": 0.0, "gpu": gpu,
+                            "log": ["$ " + " ".join(cmd[1:])]}
         proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
+                                stderr=subprocess.STDOUT, text=True,
+                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
         with LOCK:
             PROCS[job_id] = proc
         killer = threading.Timer(1800, proc.kill)  # never wedge a thread forever
@@ -242,24 +247,41 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         try:
             log: list[str] = []
             last = ""
-            buf = ""
-            for chunk in iter(lambda: proc.stdout.read(512), ""):
-                buf += chunk
-                parts = re.split(r"[\r\n]", buf)
-                buf = parts.pop()  # keep the unfinished line for the next chunk
-                # the CLI redraws its progress bar with \r: keep every distinct state
-                for line in parts:
-                    line = line.strip()
-                    if not line or line == last:
-                        continue
-                    last = line
-                    log = (log + [line])[-300:]
-                    m = re.search(r"(\d{1,3}(?:\.\d)?)%", line)
-                    upd = {"log": log, "elapsed": round(time.time() - t0, 1)}
-                    if m:
-                        upd["progress"] = min(100.0, float(m.group(1))) / 100
-                    with LOCK:
-                        JOBS[job_id] = {**JOBS[job_id], "stage": "running", **upd}
+            lines: queue.Queue = queue.Queue()
+
+            def reader():
+                # read(1) returns as soon as a character arrives: real-time even
+                # when the only output is a progress-bar redraw
+                buf = ""
+                while True:
+                    ch = proc.stdout.read(1)
+                    if not ch:
+                        break
+                    buf += ch
+                    parts = re.split(r"[\r\n]", buf)
+                    buf = parts.pop()  # keep the unfinished line
+                    for ln in parts:
+                        lines.put(ln)
+                if buf:
+                    lines.put(buf)
+                lines.put(None)
+
+            threading.Thread(target=reader, daemon=True).start()
+            while True:
+                line = lines.get()
+                if line is None:
+                    break
+                line = line.strip()
+                if not line or line == last:
+                    continue
+                last = line
+                log = (log + [line])[-300:]
+                m = re.search(r"(\d{1,3}(?:\.\d)?)%", line)
+                upd = {"log": log, "elapsed": round(time.time() - t0, 1)}
+                if m:
+                    upd["progress"] = min(100.0, float(m.group(1))) / 100
+                with LOCK:
+                    JOBS[job_id] = {**JOBS[job_id], "stage": "running", **upd}
             proc.wait()
         finally:
             killer.cancel()
