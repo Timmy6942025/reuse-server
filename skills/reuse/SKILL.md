@@ -58,6 +58,8 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      instead of silently reusing stale output. `--preserve-tree` mirrors the
      input sub-folders. `--parallel N` runs up to N files at once on N
      containers (faster wall time, not cheaper - each pays its own startup).
+     For a big or mixed folder, read the `reuse-batch` skill first: it has the
+     free audit script, bucketing, a cost table and launch hygiene.
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
