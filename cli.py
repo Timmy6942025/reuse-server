@@ -4,6 +4,7 @@
     reuse enhance in.wav out.wav --preset fast
     reuse enhance in.wav out.wav --start 12 --end 42
     reuse analyze in.wav
+    reuse doctor
 
 Needs a Modal account signed in on this machine (`modal setup`, or the web
 console's "Sign in with Modal" when running `web/dev_server.py --modal`).
@@ -163,6 +164,16 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None)
     wall = gpu_s / parallel + _STARTUP_S + _PER_FILE_S * len(files)
     price = _GPU_PRICE.get(args.gpu, 1.99)
     cost = gpu_s / 3600 * price * 1.08  # + CPU/RAM while the container runs
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "dry_run": True, "files": len(files), "unreadable": [str(f) for f in bad],
+            "audio_seconds": round(audio_s, 1),
+            "settings": {"sr": rate, "mono": bool(args.mono), "amp": args.amp,
+                         "window": cfg["window"], "hop": cfg["hop"], "gpu": args.gpu},
+            "gpu_seconds": round(gpu_s, 1), "cost_usd": round(cost, 3),
+            "wall_seconds": round(wall, 1), "parallel": parallel,
+        }))
+        return 0
     h, rem = divmod(int(audio_s), 3600)
     print(f"dry run: {len(files)} file(s) · {h} h {rem // 60:02d} min audio"
           + (f" · {len(bad)} unreadable" if bad else ""))
@@ -241,58 +252,129 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=60)
 
 
-def _update_checkout(root: Path, check: bool = False) -> int:
+def _update_checkout(root: Path, check: bool = False, as_json: bool = False) -> int:
     """Bring a checkout to its upstream (fast-forward only).
 
     --check changes nothing: exit 0 when current, 1 when behind, so an
     agent can decide whether to update. Local changes are never touched.
+    --json prints one machine-readable object on stdout instead of prose.
     """
+    result: dict = {"status": "error", "upstream": None, "current": None,
+                    "behind": 0, "updated": False, "error": None}
+
+    def done(rc: int, human: str = "", err: str = "") -> int:
+        if as_json:
+            print(json.dumps(result, sort_keys=True))
+        elif human:
+            print(human)
+        if err:
+            print(err, file=sys.stderr)
+        return rc
+
     upstream = _git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     if upstream.returncode:
-        print("no upstream branch: git branch --set-upstream-to=origin/main",
-              file=sys.stderr)
-        return 2 if check else 1
+        result["error"] = "no upstream branch"
+        return done(2 if check else 1,
+                    err="no upstream branch: git branch --set-upstream-to=origin/main")
     up = upstream.stdout.strip()
+    result["upstream"] = up
     r = _git(root, "fetch", "--quiet")
     if r.returncode:
-        print(f"error: git fetch failed: {r.stderr.strip()}", file=sys.stderr)
-        return 2 if check else 1
+        result["error"] = "git fetch failed"
+        return done(2 if check else 1, err=f"error: git fetch failed: {r.stderr.strip()}")
     old = _git(root, "rev-parse", "HEAD").stdout.strip()
     behind = int(_git(root, "rev-list", "--count", "HEAD..@{u}").stdout.strip() or 0)
+    result.update(current=old[:7], behind=behind)
     if check:
         if behind:
-            print(f"{behind} commit(s) behind {up} ({old[:7]})")
-            return 1
-        print(f"up to date ({old[:7]})")
-        return 0
+            result["status"] = "behind"
+            return done(1, human=f"{behind} commit(s) behind {up} ({old[:7]})")
+        result["status"] = "current"
+        return done(0, human=f"up to date ({old[:7]})")
     if behind == 0:
-        print(f"already up to date ({old[:7]})")
-        return 0
+        result["status"] = "current"
+        return done(0, human=f"already up to date ({old[:7]})")
     dirty = _git(root, "status", "--porcelain").stdout.strip()
     if dirty:
-        print("local changes - commit or stash them first:", file=sys.stderr)
-        for line in dirty.splitlines()[:5]:
-            print("  " + line, file=sys.stderr)
-        return 1
+        result.update(status="dirty", error="local changes")
+        lines = "\n".join("  " + line for line in dirty.splitlines()[:5])
+        return done(1, err="local changes - commit or stash them first:\n" + lines)
     r = _git(root, "pull", "--ff-only", "--quiet")
     if r.returncode:
-        print(f"error: git pull failed: {r.stderr.strip()}", file=sys.stderr)
-        return 1
+        result["error"] = "git pull failed"
+        return done(1, err=f"error: git pull failed: {r.stderr.strip()}")
     new = _git(root, "rev-parse", "HEAD").stdout.strip()
-    print(f"updated {old[:7]} -> {new[:7]} ({behind} commit(s) from {up})")
+    result.update(status="updated", current=new[:7], updated=True)
+    human = f"updated {old[:7]} -> {new[:7]} ({behind} commit(s) from {up})"
     if _git(root, "diff", "--name-only", old, new, "--", "pyproject.toml").stdout.strip():
-        print("pyproject.toml changed - run: pip install -e .")
-    return 0
+        human += "\npyproject.toml changed - run: pip install -e ."
+    return done(0, human=human)
 
 
 def cmd_update(args) -> int:
     root = Path(__file__).resolve().parent
     if not (root / ".git").exists():
-        print("not a git checkout - nothing to pull here.")
-        print("uvx installs resolve main on each run; for anything else:")
-        print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
+        if args.json:
+            print(json.dumps({"status": "no-checkout", "updated": False,
+                              "error": "not a git checkout"}, sort_keys=True))
+        else:
+            print("not a git checkout - nothing to pull here.")
+            print("uvx installs resolve main on each run; for anything else:")
+            print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
         return 0
-    return _update_checkout(root, check=args.check)
+    return _update_checkout(root, check=args.check, as_json=args.json)
+
+
+def cmd_doctor(args) -> int:
+    """Check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it."""
+    import importlib.metadata
+    import importlib.util
+
+    checks: list[tuple[str, bool, str]] = []  # (name, ok, detail or the exact fix)
+
+    for tool in ("ffmpeg", "ffprobe"):
+        path = shutil.which(tool)
+        checks.append((tool, bool(path), path or "not on PATH -> install ffmpeg"))
+
+    exe = shutil.which("modal")
+    cmd = [exe] if exe else [sys.executable, "-m", "modal"]
+    try:
+        r = subprocess.run([*cmd, "token", "info"], capture_output=True,
+                           text=True, timeout=30)
+        err = (r.stderr or r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        r, err = None, str(e)
+    if r is not None and r.returncode == 0:
+        ws = next((ln.split(":", 1)[1].strip().split(" ")[0] for ln in r.stdout.splitlines()
+                   if ln.startswith("Workspace:")), "")
+        checks.append(("modal", True, f"signed in ({ws})" if ws else "signed in"))
+    elif "No module named" in err:
+        checks.append(("modal", False,
+                       "not installed for this python -> pip install modal (or run in the env that has it)"))
+    elif Path.home().joinpath(".modal.toml").exists():
+        checks.append(("modal", False, "credentials on disk but the CLI fails -> check `modal token info`"))
+    else:
+        checks.append(("modal", False, "not signed in -> modal setup (or modal token new)"))
+
+    spec = importlib.util.find_spec("reusemac")
+    try:
+        ver = importlib.metadata.version("reusemac")
+    except importlib.metadata.PackageNotFoundError:
+        ver = ""
+    if spec is not None:
+        checks.append(("reusemac", True, ver or "importable"))
+    else:
+        checks.append(("reusemac", False, "not importable -> pip install -e ."))
+
+    width = max(len(name) for name, _, _ in checks)
+    for name, ok, detail in checks:
+        print(f"  {name:<{width}}  {'ok  ' if ok else 'FAIL'}  {detail}")
+    bad = sum(not ok for _, ok, _ in checks)
+    if bad:
+        print(f"\n{bad} check(s) need attention")
+        return 1
+    print("\nall checks passed")
+    return 0
 
 
 def _settings_hash(cfg: dict, args, ext: str) -> str:
@@ -451,6 +533,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    live = sys.stderr.isatty()  # a progress bar is for terminals; logs get result lines
     done = failed = 0
     audio_s = 0.0      # summed from the server's per-file reports, never guessed
     cur_audio = 0.0
@@ -540,12 +623,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             continue
                         if ev.get("stage") != "enhancing":
                             continue
+                        cur_audio = max(cur_audio, float(ev.get("duration") or 0))
+                        cur_gpu = max(cur_gpu, float(ev.get("elapsed") or 0))
+                        if not live:
+                            continue  # the per-file result lines are the progress
                         tag = f"[{offset + ev.get('index', 0) + 1}/{total}]"
                         if tag != cur:
                             cur = tag
                             sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
-                        cur_audio = max(cur_audio, float(ev.get("duration") or 0))
-                        cur_gpu = max(cur_gpu, float(ev.get("elapsed") or 0))
                         frac = ev.get("progress") or 0.0
                         sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
                                          f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
@@ -590,6 +675,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
           f"{_throughput(audio_s, wall)} · {getattr(args, 'gpu', 'L40S')} ~${wall / 3600 * price:.2f}",
           file=sys.stderr)
+    if getattr(args, "json", False):
+        print(json.dumps({"out_dir": str(out_dir), "done": done, "failed": failed,
+                          "seconds": round(wall, 1), "gpu": getattr(args, "gpu", "L40S"),
+                          "cost_usd": round(wall / 3600 * price, 4)}))
     if failures:
         print("failed files:", file=sys.stderr)
         for name, err in failures:
@@ -688,7 +777,17 @@ def cmd_enhance(args) -> int:
     # one file is idempotent: a crashed container may be retried (never batches)
     retry = _retry_policy()
     t0 = time.time()
-    result, err = None, None
+    live = sys.stderr.isatty()
+
+    def status(msg: str) -> None:
+        """Stage line: redrawn in place on a terminal, plain lines otherwise."""
+        if live:
+            sys.stderr.write(f"\r  {msg}\u2026" + " " * 30)
+        else:
+            sys.stderr.write(f"  {msg}\u2026\n")
+        sys.stderr.flush()
+
+    result, err, dur = None, None, 0.0
     try:
         with app.run():
             stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
@@ -704,6 +803,8 @@ def cmd_enhance(args) -> int:
                 stage = ev.get("stage")
                 if stage == "enhancing":
                     done, dur = ev.get("processed") or 0.0, ev.get("duration") or 0.0
+                    if not live:
+                        continue  # the stream stays machine-readable without a bar
                     frac = ev.get("progress")
                     if frac is None:
                         frac = done / dur if dur else 0.0
@@ -719,12 +820,9 @@ def cmd_enhance(args) -> int:
                     err = ev.get("message")
                 elif stage == "decoding":
                     ch = ev.get("channels")
-                    sys.stderr.write(f"\r  decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}\u2026"
-                                     f"{' ' * 30}")
-                    sys.stderr.flush()
+                    status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")
                 elif stage == "encoding":
-                    sys.stderr.write("\r  encoding\u2026" + " " * 40)
-                    sys.stderr.flush()
+                    status("encoding")
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
         return 130
@@ -758,7 +856,14 @@ def cmd_enhance(args) -> int:
             if r.returncode != 0:
                 print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
                 return 1
-    print(f"done in {_fmt_s(time.time() - t0)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
+    wall = time.time() - t0
+    if args.json:
+        price = _GPU_PRICE.get(args.gpu, 1.99)
+        print(json.dumps({"output": str(dst), "seconds": round(wall, 1),
+                          "audio_seconds": round(dur, 1), "gpu": args.gpu,
+                          "cost_usd": round(wall / 3600 * price, 4)}))
+    else:
+        print(f"done in {_fmt_s(wall)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
     return 0
 
 
@@ -794,6 +899,8 @@ def main(argv=None) -> int:
                    help="print the plan and cost estimate without launching anything")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
+    e.add_argument("--json", action="store_true",
+                   help="machine-readable result on stdout (progress stays on stderr)")
     e.set_defaults(func=cmd_enhance)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
@@ -804,7 +911,11 @@ def main(argv=None) -> int:
     u = sub.add_parser("update", help="update a git checkout to the latest main (fast-forward only)")
     u.add_argument("--check", action="store_true",
                    help="report only: exit 0 when current, 1 when behind, 2 on error")
+    u.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     u.set_defaults(func=cmd_update)
+
+    d = sub.add_parser("doctor", help="check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it")
+    d.set_defaults(func=cmd_doctor)
 
     args = ap.parse_args(argv)
     return args.func(args)

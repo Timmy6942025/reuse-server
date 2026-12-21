@@ -5,6 +5,7 @@ Nothing here may reach Modal: the validation paths return exit code 2 before
 _run_batch.
 """
 import argparse
+import json
 import subprocess
 import shutil
 import sys
@@ -198,6 +199,48 @@ def test_update_checkout_checks_and_fast_forwards(tmp_path, capsys):
     assert "updated" in capsys.readouterr().out
     assert (clone / "f.txt").read_text() == "two\n"
     assert cli._update_checkout(clone, check=True) == 0
+
+
+def test_update_checkout_json(tmp_path, capsys):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+    (origin / "f.txt").write_text("one\n")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "one")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+
+    rc = cli._update_checkout(clone, check=True, as_json=True)
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["status"] == "current" and data["behind"] == 0
+
+    (origin / "f.txt").write_text("two\n")
+    _git(origin, "commit", "-qam", "two")
+    rc = cli._update_checkout(clone, check=True, as_json=True)
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 1 and data["status"] == "behind" and data["behind"] == 1
+
+    rc = cli._update_checkout(clone, as_json=True)
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["updated"] is True and data["status"] == "updated"
+
+
+# ---------------------------------------------------------------- doctor
+def test_doctor_reports_failures_with_a_fix(monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which",
+                        lambda name: None if name == "ffmpeg" else f"/usr/bin/{name}")
+
+    class R:
+        returncode, stdout, stderr = 0, "Workspace: ws1 (ac-1)\n", ""
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: R())
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1                       # a missing tool is a failed check
+    assert "ffmpeg" in out and "FAIL" in out
+    assert "install ffmpeg" in out        # the message names the fix
+    assert "signed in (ws1)" in out       # the workspace name, not the account id
 
 
 def test_dry_run_batch_prints_plan_without_launching(tmp_path, capsys):

@@ -128,6 +128,7 @@ def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "boom" in err
     assert "realtime" in err and "L40S" in err  # the summary reports real throughput + cost
+    assert "\u2588" not in err  # not a terminal: no progress bar, just result lines
 
 
 def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
@@ -317,3 +318,41 @@ def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch)
     man = cli._load_manifest(out)["files"]
     assert man[str(files[1])]["status"] == "failed"
     assert man[str(files[2])]["status"] == "done"
+
+
+def test_single_file_json_result(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    dst = tmp_path / "out.wav"
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_stream(self):
+            return self
+
+        def remote_gen(self, **kw):
+            yield json.dumps({"stage": "decoding", "channels": 1})
+            yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 0.5,
+                              "duration": 1.0, "sample_rate": 44100})
+            yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
+                              "duration": 1.0, "sample_rate": 44100})
+            yield b"RIFF-fake-wav"
+
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+
+    rc = cli.main(["enhance", str(src), str(dst), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["output"] == str(dst)
+    assert data["audio_seconds"] == 1.0
+    assert data["gpu"] == "L40S" and data["cost_usd"] >= 0
+    assert dst.read_bytes() == b"RIFF-fake-wav"
