@@ -1826,6 +1826,35 @@
     }
   }
 
+  const QUEUE_KEY = 'reuseQueue';
+  const qid = () => Math.random().toString(36).slice(2, 10);
+  function saveQueue() {
+    lsSet(QUEUE_KEY, JSON.stringify(queue.map((q) => ({ id: q.id, name: q.file.name, status: q.status }))));
+  }
+  async function dropQueueItems(items) {
+    for (const q of items) idbSet(`q:${q.id}`, null).catch(() => {});
+  }
+  async function restoreQueue() {
+    let saved = [];
+    try { saved = JSON.parse(lsGet(QUEUE_KEY) || '[]'); } catch { saved = []; }
+    if (!Array.isArray(saved) || !saved.length) return false;
+    const items = [];
+    for (const e of saved.slice(0, 50)) {
+      const f = await idbGet(`q:${e.id}`).catch(() => null);
+      if (f) items.push({ id: e.id, file: f, status: e.status === 'running' ? 'queued' : e.status });
+    }
+    queue = items;
+    renderQueue();
+    if (!queue.length) return false;
+    const ok = await pick(queue[0].file);
+    if (ok && queue.length) {  // the loaded file is this queue's first item
+      queue[0].status = 'running';
+      renderQueue();
+      saveQueue();
+    }
+    return true;
+  }
+
   function renderQueue() {
     $('#queuePanel').hidden = !queue.length;
     $('#queueCount').textContent = queue.length
@@ -1844,8 +1873,10 @@
       const i = Number(b.dataset.q);
       if (!queue[i] || queue[i].status === 'running') return;
       const hadFocus = document.activeElement === b;
+      dropQueueItems([queue[i]]);
       queue.splice(i, 1);
       renderQueue();
+      saveQueue();
       if (hadFocus) {
         const btns = $('#queueList').querySelectorAll('.q-x');
         (btns[Math.min(i, btns.length - 1)] || $('#queueClear')).focus();
@@ -1855,10 +1886,12 @@
 
   async function enqueue(files) {
     if (!files.length) return toast('No audio files in that selection.');
-    const items = files.map((f) => ({ file: f, status: 'queued' }));
+    const items = files.map((f) => ({ id: qid(), file: f, status: 'queued' }));
+    items.forEach((q) => idbSet(`q:${q.id}`, q.file).catch(() => {}));
     if (busy) {  // adding while a batch runs appends instead of clobbering it
       queue = queue.concat(items);
       renderQueue();
+      saveQueue();
       return;
     }
     // upload only queues: nothing runs until Enhance is pressed, then the
@@ -1866,6 +1899,7 @@
     queue = items;
     queue[0].status = 'running';
     renderQueue();
+    saveQueue();
     const ok = await pick(files[0]);
     if (!ok) { queue[0].status = 'error'; renderQueue(); }
   }
@@ -1876,6 +1910,7 @@
     if (!item) return;
     item.status = 'running';
     renderQueue();
+    saveQueue();
     const ok = await pick(item.file);
     if (!ok) { item.status = 'error'; renderQueue(); startNext(); return; }
     runBtn.click();
@@ -1885,6 +1920,7 @@
     const item = queue.find((q) => q.status === 'running');
     if (item) item.status = status;
     renderQueue();
+    saveQueue();
   }
 
   function clearFile() {
@@ -1892,8 +1928,10 @@
     runGen++;
     try { runAbort.abort(); } catch { /* already aborted */ }
     runAbort = new AbortController();
+    dropQueueItems(queue);
     queue = [];
     renderQueue();
+    lsDel(QUEUE_KEY);
     file = null; fileInput.value = '';
     slot.classList.remove('show');
     drop.style.display = '';
@@ -1920,8 +1958,10 @@
   }
   clearBtn.addEventListener('click', clearFile);
   $('#queueClear').addEventListener('click', () => {
+    dropQueueItems(queue.filter((q) => q.status !== 'running'));
     queue = queue.filter((q) => q.status === 'running');
     renderQueue();
+    saveQueue();
   });
 
   drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
@@ -2245,7 +2285,9 @@
     try { runAbort.abort(); } catch { /* already aborted */ }
     runGen++;  // the poll loop and any pending result stop here
     if (activeRunId) fetch(`${lastApiBase}/jobs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
-    queue = queue.filter((q) => q.status !== 'queued');  // drop the rest of the batch
+    dropQueueItems(queue.filter((q) => q.status === 'queued'));  // drop the rest of the batch
+    queue = queue.filter((q) => q.status !== 'queued');
+    saveQueue();
     finishQueueItem('error');
     logLine('stopped by user');
   }
@@ -2954,6 +2996,7 @@
     await migrateRuns();
     renderRuns();
     if (qDemo || busy || file) return;  // the user already did something
+    if (await restoreQueue()) return;  // a queued batch was waiting
     const restoreId = activeRunId;
     const e = runs.find((x) => x.id === restoreId);
     if (e && activeRunId === restoreId) openRun(e);
