@@ -316,7 +316,7 @@
     flex: 1; min-height: 0;
     overflow: auto;
     padding: 14px 16px;
-    display: flex; flex-direction: column; gap: 10px;
+    display: flex; flex-direction: column; gap: 8px;
     scrollbar-width: thin;
     scrollbar-color: var(--line) transparent;
   }
@@ -424,7 +424,7 @@
 
   /* loaded file */
   .fileslot {
-    display: none; gap: 12px; align-items: center; padding: 10px;
+    display: none; gap: 12px; align-items: center; padding: 8px;
     border: 1px solid var(--line); border-radius: var(--radius-sm);
     background: var(--panel-2);
   }
@@ -470,7 +470,7 @@
   }
   .sec-label::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }
 
-  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
   @media (hover: none), (pointer: coarse) {
     .run-del { opacity: 1; width: 32px; height: 32px; }
     .q-x { width: 24px; height: 24px; }
@@ -485,7 +485,7 @@
   }
   .field select, .field input {
     appearance: none; -webkit-appearance: none;
-    width: 100%; min-height: 34px;
+    width: 100%; min-height: 32px;
     font-family: var(--sans); font-size: 12.5px; font-weight: 500; letter-spacing: 0;
     font-variant-numeric: tabular-nums;
     color: var(--text);
@@ -533,7 +533,7 @@
   @container monitor (max-width: 380px) { .receipt-grid { grid-template-columns: 52px minmax(0, 1fr); } }
   .receipt-grid span { color: var(--faint); }
   .receipt-grid b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .gpu-list { display: grid; gap: 1px; padding: 2px 0 1px; }
+  .gpu-list { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 12px; padding: 2px 0 1px; }
   .gpu-opt {
     all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 10px;
     font-family: var(--mono); font-size: 10px; letter-spacing: .02em; padding: 2px 4px; margin-inline: -4px;
@@ -562,7 +562,7 @@
     color: var(--muted);
   }
 
-  details.adv { border-top: 1px solid var(--line-soft); padding-top: 10px; }
+  details.adv { border-top: 1px solid var(--line-soft); padding-top: 8px; }
   details.adv summary {
     list-style: none; cursor: pointer; user-select: none;
     display: flex; align-items: center; gap: 8px;
@@ -601,7 +601,7 @@
 
   /* run dock */
   .run-row {
-    display: grid; gap: 10px;
+    display: grid; gap: 8px;
     padding: 14px 16px 16px;
     border-top: 1px solid var(--line);
     background: var(--panel);
@@ -637,7 +637,7 @@
     color: var(--muted);
     border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
     background: var(--bg);
-    padding: 8px 10px;
+    padding: 7px 10px;
   }
   .estimate b { color: var(--text); font-weight: 500; }
   .estimate .est-main {
@@ -1164,15 +1164,6 @@
             <input type="hidden" id="gpu" value="L40S">
 
           </div>
-          <div class="field wide">
-            <label for="cropStart">Crop (s)</label>
-            <div class="pair">
-              <input id="cropStart" type="number" min="0" step="0.1" placeholder="0" inputmode="decimal" aria-label="Crop start in seconds" aria-describedby="cropHint">
-              <span class="pair-dash" aria-hidden="true">–</span>
-              <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" inputmode="decimal" aria-label="Crop end in seconds" aria-describedby="cropHint">
-            </div>
-            <span class="hint" id="cropHint">full file · only the selected range is enhanced</span>
-          </div>
         </div>
       </section>
 
@@ -1203,6 +1194,15 @@
           <div class="field">
             <label for="hop">Hop (s)</label>
             <input id="hop" type="number" min="0.5" max="30" step="0.5" placeholder="window / 2">
+          </div>
+          <div class="field wide">
+            <label for="cropStart">Crop (s)</label>
+            <div class="pair">
+              <input id="cropStart" type="number" min="0" step="0.1" placeholder="0" inputmode="decimal" aria-label="Crop start in seconds" aria-describedby="cropHint">
+              <span class="pair-dash" aria-hidden="true">–</span>
+              <input id="cropEnd" type="number" min="0" step="0.1" placeholder="end" inputmode="decimal" aria-label="Crop end in seconds" aria-describedby="cropHint">
+            </div>
+            <span class="hint" id="cropHint">full file · only the selected range is enhanced</span>
           </div>
           <div class="field wide">
             <label for="endpoint">API endpoint</label>
