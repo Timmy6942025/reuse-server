@@ -77,6 +77,7 @@ reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio ba
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
+reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 ```
 
@@ -89,6 +90,7 @@ reuse enhance recordings/ --dry-run                # plan + cost estimate, launc
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
 | `--mono` | off | mix to mono instead of per-channel |
 | `--start` / `--end` | full file | crop, in seconds |
+| `--json` | off | machine-readable result on stdout (progress stays on stderr) |
 
 The output format follows the output extension: `flac` (lossless default),
 `wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video

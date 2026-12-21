@@ -20,10 +20,14 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
   `uvx --from git+https://github.com/Timmy6942025/reuse-server reuse ...`
 - An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
   video's audio track).
+- Stuck on setup rather than audio? `reuse doctor` checks ffmpeg, the Modal
+  sign-in and reusemac, and prints the exact fix for whatever is missing
+  (all local and free).
 - Keep a checkout current before trusting its behaviour: `reuse update --check`
-  (exit 0 current, 1 behind, 2 error) and `reuse update` to fast-forward -
-  it refuses when there are local changes. `reuse --version` prints the
-  commit. `uvx` installs need nothing: they resolve `main` on each run.
+  (exit 0 current, 1 behind, 2 error; add `--json` for a machine-readable
+  result) and `reuse update` to fast-forward - it refuses when there are local
+  changes. `reuse --version` prints the commit. `uvx` installs need nothing:
+  they resolve `main` on each run.
 
 ## Workflow
 
@@ -81,7 +85,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    reuse enhance in.wav out.wav            # progress streams from the GPU job
    ```
    The command exits when the job is done and the Modal app stops itself.
-   Only the seconds it ran are billed.
+   Only the seconds it ran are billed. Add `--json` to get one machine-readable
+   object on stdout (output path, seconds, audio seconds, GPU, cost) while
+   progress stays on stderr - use it when an agent consumes the result.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when

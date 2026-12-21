@@ -140,7 +140,9 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 ## Verify the run
 
 - The batch summary reports throughput and cost (e.g. `2.0 audio-min in 65 s
-  (1.8x realtime) · L40S ~$0.04`). Compare it with the estimate.
+  (1.8x realtime) · L40S ~$0.04`). Compare it with the estimate. `--json` gives
+  the summary as one JSON object on stdout (`out_dir`, `done`, `failed`,
+  `seconds`, `gpu`, `cost_usd`) - use it when an agent drives the batch.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so
