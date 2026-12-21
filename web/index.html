@@ -2556,6 +2556,21 @@
   });
   wave.addEventListener('pointerup', () => { panDrag = null; });
 
+  function specMessage(canvas, text) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 600, h = canvas.clientHeight || 300;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.font = `${10 * dpr}px ui-monospace, monospace`;
+    ctx.fillStyle = getComputedStyle(document.body).color;
+    ctx.globalAlpha = .55;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+    ctx.globalAlpha = 1;
+  }
+
   async function renderScope() {
     const src = sourceInfo();
     const url = src && src.url;
@@ -2575,7 +2590,10 @@
       return;
     }
     setZoom();
-    if (!window.FFT) return;  // the CDN module has not arrived yet
+    if (!window.FFT) {  // the CDN module has not arrived (offline?): say so
+      specMessage($('#spec'), 'spectrogram needs the FFT module - check the network');
+      return;
+    }
     const canvas = $('#spec');
     const duration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
     canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(duration)}`);
@@ -2590,7 +2608,7 @@
     const ctx = canvas.getContext('2d');
     if (!img) {
       specCache.delete(url);  // retry next time instead of caching the failure
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      specMessage(canvas, 'could not decode this file for a spectrogram');
       return;
     }
     const W = canvas.width, H = canvas.height;
