@@ -73,8 +73,6 @@ _base_image = (
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
 )
 
-onnx_image = _base_image.pip_install("onnxruntime-gpu")
-
 # local files go last (Modal's build-cache rule); optional ones only if present,
 # so an installed wheel (which ships only the Python modules) still works
 image = (
@@ -471,35 +469,36 @@ def main(
         print(f"done in {dt:.1f}s on {gpu} -> {output}")
 
 
-@app.function(image=onnx_image, gpu="L40S", timeout=900)
+@app.function(image=image, gpu="L40S", timeout=900)
 def verify_parity(raw: bytes, sr: int = 16000) -> None:
-    """Our CUDA path vs NVIDIA's official ONNX export, identical STFT input.
+    """Fast fused mamba_ssm kernel vs its official reference scan.
 
-    The ONNX file is downloaded at runtime (kept out of the image). Prints
-    SI-SDR for the magnitude output and for the reconstructed waveform.
+    Same weights, same GPU, same input: the module's fast path (what we ship)
+    against `use_fast_path=False` (selective_scan_ref, the ground-truth math).
+    Prints SI-SDR for the magnitude output and the waveform.
     """
     import numpy as np
-    import onnxruntime as ort
     import torch
-    from huggingface_hub import hf_hub_download
 
-    from reusemac.stft import mag_phase_istft_np, mag_phase_stft_np
+    from reusemac.stft import mag_phase_istft_np, mag_phase_stft, mag_phase_stft_np
     from server_cuda import CudaEnhancer
 
     x = np.frombuffer(raw, dtype=np.float32)
-    mag, pha = mag_phase_stft_np(x, sr)
-    path = hf_hub_download("trishtan/re-use-onnx", "reuse.onnx")
-    sess = ort.InferenceSession(path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-    print("ort providers:", sess.get_providers(), flush=True)
-    amp_g, pha_g = sess.run(None, {"mag": mag[None].astype(np.float32), "pha": pha[None].astype(np.float32)})
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="none")
 
-    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
-    from reusemac.stft import mag_phase_stft
-    with torch.no_grad():
-        t = torch.tensor(x[None, :], device="cuda")
-        m2, p2 = mag_phase_stft(t, sr)
-        amp, ph, _ = enh.model(m2, p2)
-        amp, ph = amp.float().cpu().numpy()[0], ph.float().cpu().numpy()[0]
+    def run(fast: bool):
+        for blk in enh.model.TSMamba:
+            for mb in (blk.time_mamba, blk.freq_mamba):
+                mb.forward_blocks.use_fast_path = fast
+                mb.backward_blocks.use_fast_path = fast
+        with torch.no_grad():
+            t = torch.tensor(x[None, :], device="cuda")
+            mag, pha = mag_phase_stft(t, sr)
+            amp, ph, _ = enh.model(mag, pha)
+        return amp[0].float().cpu().numpy(), ph[0].float().cpu().numpy()
+
+    amp_r, ph_r = run(False)   # reference scan
+    amp_f, ph_f = run(True)    # fused kernel (shipped path)
 
     def si_sdr(a, r):
         a, r = np.asarray(a, np.float64).ravel(), np.asarray(r, np.float64).ravel()
@@ -507,10 +506,10 @@ def verify_parity(raw: bytes, sr: int = 16000) -> None:
         e = a - al * r
         return 10 * np.log10(max(np.sum((al * r) ** 2), 1e-12) / max(np.sum(e ** 2), 1e-12))
 
-    print(f"magnitude SI-SDR: {si_sdr(amp, amp_g[0]):.2f} dB", flush=True)
-    w1 = mag_phase_istft_np(amp, ph, sr, length=len(x))
-    w2 = mag_phase_istft_np(amp_g[0], pha_g[0], sr, length=len(x))
-    print(f"waveform SI-SDR: {si_sdr(w1, w2):.2f} dB", flush=True)
+    print(f"magnitude SI-SDR (fast vs reference): {si_sdr(amp_f, amp_r):.2f} dB", flush=True)
+    w_f = mag_phase_istft_np(amp_f, ph_f, sr, length=len(x))
+    w_r = mag_phase_istft_np(amp_r, ph_r, sr, length=len(x))
+    print(f"waveform SI-SDR (fast vs reference): {si_sdr(w_f, w_r):.2f} dB", flush=True)
 
 
 @app.function(image=image, gpu="L40S", timeout=900)
