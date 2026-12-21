@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -219,21 +220,24 @@ def cmd_enhance(args) -> int:
     if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
         # a preset hop must not outlive an explicit --window override
         cfg["hop"] = cfg["window"] / 2
-    if args.out_dir or len(args.input) > 1 or any(Path(i).is_dir() for i in args.input):
-        # batch mode: a folder or several files; --out-dir defaults to ./enhanced
-        if args.output:
+    # Grammar: two paths = IN OUT (the classic single-file form); a folder,
+    # more than two paths or --out-dir = batch (two files need --out-dir).
+    paths = list(args.input) + ([args.output] if args.output else [])
+    batch = bool(args.out_dir) or len(paths) > 2 or any(Path(i).is_dir() for i in paths)
+    if batch:
+        if args.output and args.out_dir:
             print("error: give either an output file or --out-dir, not both", file=sys.stderr)
             return 2
-        files = _collect(args.input)
+        files = _collect(paths)
         if not files:
             print("error: no audio files found", file=sys.stderr)
             return 2
         return _run_batch(files, Path(args.out_dir or "enhanced"), cfg, args)
-    if len(args.input) != 1 or not args.output:
-        print("error: reuse enhance INPUT OUTPUT (or INPUT... --out-dir DIR for batches)",
+    if len(paths) != 2:
+        print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
               file=sys.stderr)
         return 2
-    src = Path(args.input[0])
+    src, dst_arg = Path(paths[0]), paths[1]
     if not src.is_file():
         print(f"error: {src} not found", file=sys.stderr)
         return 2
@@ -247,6 +251,9 @@ def cmd_enhance(args) -> int:
         print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
         return 2
 
+    ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
+    want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
+
     from modal_app import Enhance, app
 
     t0 = time.time()
@@ -257,7 +264,7 @@ def cmd_enhance(args) -> int:
                 audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
                 sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=not args.no_silence_skip, mono=args.mono,
-                amp=args.amp, start=args.start, end=args.end)
+                amp=args.amp, start=args.start, end=args.end, out_fmt=want)
             for item in stream:
                 if isinstance(item, bytes):
                     result = item
@@ -308,15 +315,18 @@ def cmd_enhance(args) -> int:
         print("error: the job returned no audio", file=sys.stderr)
         return 1
 
-    dst = Path(args.output)
+    dst = Path(dst_arg)
     with tempfile.TemporaryDirectory(prefix="reuse_") as d:
-        tmp = Path(d) / "enhanced.flac"
+        tmp = Path(d) / f"enhanced.{want}"
         tmp.write_bytes(result)
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
-            return 1
+        if want == ext:  # the server already produced the final format
+            shutil.move(str(tmp), str(dst))
+        else:
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
+                return 1
     print(f"done in {_fmt_s(time.time() - t0)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
     return 0
 
@@ -339,7 +349,7 @@ def main(argv=None) -> int:
     e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     e.add_argument("--no-silence-skip", action="store_true")
     e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
-    e.add_argument("--out-ext", choices=["flac", "wav"], default="flac",
+    e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a"], default="flac",
                    help="batch output format (default flac, lossless)")
     e.add_argument("--start", type=_secs, default=0.0, help="crop start in seconds")
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")

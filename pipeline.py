@@ -16,6 +16,7 @@ specific (`server_cuda.CudaEnhancer` on the GPU path).
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -37,6 +38,13 @@ def auto_window(duration_s: float) -> tuple[float, float]:
     one exact pass and long files get maximal context per pass. 50 % overlap."""
     w = min(max(6.0, float(duration_s)), 30.0)
     return w, w / 2
+
+
+def _has_video(path: str) -> bool:
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+                       capture_output=True, text=True, timeout=30)
+    return bool(r.stdout.strip())
 
 
 def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
@@ -150,12 +158,27 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
         del inp
         if report:
             report("encoding", channels=nch, sample_rate=info.sample_rate)
-        ext = "wav" if out_fmt == "wav" else "flac"
+        ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a") else "flac"
         dst = os.path.join(d, f"out.{ext}")
         encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch, n_frames=n_region,
                         out_sample_rate=info.sample_rate,
                         expected_out_frames=int(round(n_region * info.sample_rate / sr))
                         if info.sample_rate != sr else None)
+        if out_fmt == "mp4":
+            # put the enhanced audio back into the video: copy the picture, replace the sound
+            if not _has_video(src):
+                raise ValueError("MP4 output needs a video input - this file has no video stream")
+            mp4 = os.path.join(d, "out.mp4")
+            trim = []
+            if n0 > 0 or n1 < n:
+                trim = ["-ss", f"{n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
+                                "-map", "0:v:0", "-map", "1:a:0",
+                                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                                "-shortest", mp4], capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
+            return Path(mp4).read_bytes()
         return Path(dst).read_bytes()
     finally:
         import shutil

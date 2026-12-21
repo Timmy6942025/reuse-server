@@ -149,10 +149,10 @@ class Enhance:
     @modal.method()
     def run_sync(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                  silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
-                 start: float = 0.0, end: float = 0.0) -> bytes:
+                 start: float = 0.0, end: float = 0.0, out_fmt: str = "flac") -> bytes:
         """Blocking variant for the CLI entrypoint."""
         return process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                             silence_skip, mono=mono, start=start, end=end)
+                             silence_skip, mono=mono, start=start, end=end, out_fmt=out_fmt)
 
     @modal.method()
     def run_batch(self, items: list, sr: int, window: float, hop: float,
@@ -206,7 +206,7 @@ class Enhance:
     @modal.method()
     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
-                   start: float = 0.0, end: float = 0.0):
+                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
         """Yield JSON progress events, then the enhanced FLAC bytes as a final item."""
         import json
         import queue
@@ -224,7 +224,7 @@ class Enhance:
         def work():
             try:
                 box["data"] = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                                            silence_skip, report, "flac", mono=mono,
+                                            silence_skip, report, out_fmt, mono=mono,
                                             start=start, end=end)
             except Exception as e:
                 box["error"] = f"{type(e).__name__}: {e}"
@@ -278,7 +278,7 @@ class Enhance:
         try:
             data = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
                                  silence_skip, report, out_fmt, mono=mono, start=start, end=end)
-            ext = "wav" if out_fmt == "wav" else "flac"
+            ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
             Path(f"/results/{job_id}.{ext}").write_bytes(data)
             results.commit()
             report("done", size=len(data), fmt=ext)
@@ -322,7 +322,7 @@ def web():
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
-                silence_skip=True, out_fmt="wav" if fmt == "wav" else "flac",
+                silence_skip=True, out_fmt=fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac",
                 mono=mono, amp=amp, start=start, end=end)
         except Exception as e:
             jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
@@ -344,8 +344,9 @@ def web():
         path = f"/results/{job_id}.{ext}"
         if not Path(path).exists():
             raise HTTPException(404, "result missing")
-        return FileResponse(path, media_type="audio/wav" if ext == "wav" else "audio/flac",
-                            filename=f"enhanced-{job_id}.{ext}")
+        media = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+                 "mp4": "video/mp4"}.get(ext, "audio/flac")
+        return FileResponse(path, media_type=media, filename=f"enhanced-{job_id}.{ext}")
 
     return api
 

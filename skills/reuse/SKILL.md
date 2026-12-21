@@ -51,6 +51,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      that range.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
      processing each channel.
+   - **Output format follows the output extension**: flac (default), wav, mp3,
+     m4a - and mp4, which puts the enhanced audio back into a video input
+     (picture copied, sound replaced; needs a video input).
 
 3. **Enhance**:
    ```bash

@@ -1135,8 +1135,11 @@
           <div class="field">
             <label for="outfmt">Output</label>
             <select id="outfmt">
-              <option value="flac" selected>FLAC</option>
+              <option value="flac" selected>FLAC · lossless</option>
               <option value="wav">WAV · f32</option>
+              <option value="mp3">MP3 · 192k</option>
+              <option value="m4a">M4A · AAC</option>
+              <option value="mp4" id="optMp4" disabled>MP4 · video</option>
             </select>
             <span class="hint">download format</span>
           </div>
@@ -1598,6 +1601,10 @@
     runGen++;  // any in-flight run or history open is now stale
     file = f;
     fileInput.value = '';  // the same file can be picked again
+    // MP4 output re-uses the video: only offered when the input has one
+    const isVideo = (f.type || '').startsWith('video/') || /\.(mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i.test(f.name);
+    $('#optMp4').disabled = !isVideo;
+    if (!isVideo && outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
     inPeaks = null; inInfo = {};  // never validate against the previous file
     activeRunId = null;
     saveRuns();
@@ -1735,6 +1742,8 @@
     slot.classList.remove('show');
     drop.style.display = '';
     $('.drop-more').style.display = '';
+    $('#optMp4').disabled = true;
+    if (outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
     runBtn.disabled = busy;
     sessionMeta.textContent = 'no file';
     releaseInURL();

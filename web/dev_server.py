@@ -376,7 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[2] == "result":
                 if not st or st.get("stage") != "done":
                     return self._json({"detail": "job not finished"}, 409)
-                ctype = "audio/wav" if st.get("fmt") == "wav" else "audio/flac"
+                ctype = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+                         "mp4": "video/mp4"}.get(st.get("fmt"), "audio/flac")
                 if PASSTHROUGH and PASSTHROUGH.is_file():
                     try:
                         payload = PASSTHROUGH.read_bytes()
@@ -428,7 +429,8 @@ class Handler(BaseHTTPRequestHandler):
                              args=(job_id, payload, suffix, params), daemon=True).start()
             return self._json({"job": job_id, "gpu": params.get("gpu") or "L40S"})
         duration = _probe_duration(payload)
-        fmt = "wav" if (q.get("fmt") or [""])[0] == "wav" else "flac"
+        fmt = (q.get("fmt") or ["flac"])[0]
+        fmt = fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
         threading.Thread(target=_walk_job, args=(job_id, duration, fmt), daemon=True).start()
         self._json({"job": job_id, "gpu": "stub"})
 

@@ -57,6 +57,7 @@ reuse enhance in.wav out.wav                       # 48 kHz, stereo, bf16, 50 % 
 reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24/12 s windows
 reuse enhance in.wav out.wav --preset fast         # 32 kHz + 12/6 s, ~3x cheaper
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
+reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 ```
@@ -71,12 +72,18 @@ reuse analyze in.wav                              # inspect a file, suggest sett
 | `--mono` | off | mix to mono instead of per-channel |
 | `--start` / `--end` | full file | crop, in seconds |
 
+The output format follows the output extension: `flac` (lossless default),
+`wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video
+input and replaces its sound with the enhanced audio (it errors if the input
+has no video). Two paths mean INPUT OUTPUT; a folder, more than two paths, or
+`--out-dir` mean a batch.
+
 ### Batches
 
 ```bash
 reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recursively
 reuse enhance a.wav b.wav c.wav                          # several files: batch to ./enhanced
-reuse enhance recordings/ --out-dir enhanced/ --out-ext wav
+reuse enhance recordings/ --out-dir enhanced/ --out-ext wav   # or mp3 / m4a
 ```
 
 Several inputs or a folder switch to batch mode automatically; `--out-dir`
