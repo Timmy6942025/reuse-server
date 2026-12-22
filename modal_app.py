@@ -121,7 +121,7 @@ def _gc(max_age_h: float = 24 * 7) -> None:
         print(f"[gc] removed {n_jobs} jobs, {n_files} result files", flush=True)
 
 
-@app.cls(image=image, gpu="L40S", timeout=1800, startup_timeout=900, volumes={"/results": results},
+@app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900, volumes={"/results": results},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
          experimental_options={"enable_gpu_snapshot": True},  # alpha: captures CUDA state
          max_containers=1)  # caps each GPU config; the web endpoint is the only door
@@ -178,8 +178,11 @@ class Enhance:
         for i, (name, suffix, audio) in enumerate(items):
             q: queue.Queue = queue.Queue()
             box: dict = {}
+            cancel = threading.Event()
 
             def report(stage: str, _q=q, _i=i, _name=name, **info):
+                if cancel.is_set():
+                    raise RuntimeError("cancelled")  # client is gone: stop burning GPU
                 _q.put(json.dumps({"stage": stage, "file": _name, "index": _i,
                                    "files": total, "elapsed": round(time.time() - t0, 1),
                                    **info}))
@@ -196,12 +199,18 @@ class Enhance:
 
             th = threading.Thread(target=work)
             th.start()
-            while True:
-                item = q.get()
-                if item is None:
-                    break
-                yield item
-            th.join()
+            try:
+                while True:
+                    item = q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                # disconnect (GeneratorExit) or normal end: the worker must never
+                # outlive this request on the shared enhancer
+                if th.is_alive():
+                    cancel.set()
+                th.join()
             if "error" in box:
                 yield json.dumps({"stage": "error", "file": name, "index": i,
                                   "files": total, "message": box["error"][:300]})
@@ -272,6 +281,16 @@ class Enhance:
                 if k in info:
                     meta[k] = info[k]
             try:
+                cancel = jobs.get("cancel:" + job_id)
+            except Exception:
+                cancel = None
+            if cancel:  # the console asked to stop this job (POST /jobs/{id}/cancel)
+                try:
+                    jobs.pop("cancel:" + job_id, None)
+                except Exception:
+                    pass
+                raise RuntimeError("cancelled by the client")
+            try:
                 jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1),
                                 **base, **meta, **info, "updated_at": round(time.time())}
             except Exception:
@@ -285,11 +304,20 @@ class Enhance:
                                  silence_skip, report, out_fmt, mono=mono, start=start, end=end)
             ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
             Path(f"/results/{job_id}.{ext}").write_bytes(data)
-            results.commit()
+            for attempt in range(3):
+                try:
+                    results.commit()
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1)
+                    results.reload()  # another container committed first
             report("done", size=len(data), fmt=ext)
         except Exception as e:  # surface real errors to the UI
             jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                            "message": f"{type(e).__name__}: {e}"[:300], **base}
+                            "message": f"{type(e).__name__}: {e}"[:300], **base,
+                            "updated_at": round(time.time())}
             raise
 
 
@@ -315,10 +343,21 @@ def web():
                       gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
                       start: float = 0.0, end: float = 0.0):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
+        limit = 512 * 1048576
         cl = request.headers.get("content-length")
-        if cl and int(cl) > 512 * 1048576:
+        try:
+            declared = int(cl) if cl else None
+        except ValueError:
+            raise HTTPException(400, "bad Content-Length") from None
+        if declared is not None and declared > limit:
             raise HTTPException(413, "audio too large (512 MB max)")
-        data = await request.body()
+        chunks, total = [], 0
+        async for chunk in request.stream():  # chunked uploads are capped too
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(413, "audio too large (512 MB max)")
+            chunks.append(chunk)
+        data = b"".join(chunks)
         suffix = Path(filename).suffix.lower() or ".wav"
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         amp = amp if amp in AMP_CHOICES else "none"
@@ -335,13 +374,24 @@ def web():
             raise
         return {"job": job_id, "gpu": gpu}
 
+    @api.post("/jobs/{job_id}/cancel")
+    def cancel(job_id: str):
+        """Ask a running job to stop: run() checks this flag between stages."""
+        st = jobs.get(job_id)
+        if not st or st.get("stage") in ("done", "error"):
+            return {"cancelled": False}
+        jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
+        return {"cancelled": True}
+
     @api.get("/jobs/{job_id}")
     def job(job_id: str):
         return jobs.get(job_id) or {"stage": "unknown"}
 
     @api.get("/jobs/{job_id}/result")
     def result(job_id: str):
-        st = jobs.get(job_id) or {}
+        st = jobs.get(job_id)
+        if not st:
+            raise HTTPException(404, "unknown job")
         if st.get("stage") != "done":
             raise HTTPException(409, "job not finished")
         results.reload()
