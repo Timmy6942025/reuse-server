@@ -194,7 +194,8 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Han
   (200 frames/s at every rate), so 8-48 kHz all work with the same network.
 - **Any length, bounded memory** - windows are planned over the RMS envelope,
   processed one at a time, and blended by a normalized Hann overlap-add;
-  silent windows skip the model entirely.
+  silent windows skip the model entirely. Results stream back in 8 MB chunks,
+  so the client writes the file as it arrives instead of holding it in memory.
 - **Channels** - per channel by default (stereo stays stereo), except that
   identical channels are detected and processed once - lossless, and it halves
   the GPU work - with the source layout kept on output; `--mono` mixes down

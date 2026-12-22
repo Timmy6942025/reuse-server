@@ -146,8 +146,10 @@ class CudaEnhancer:
     def _post(self, amp: torch.Tensor, ph: torch.Tensor, sr: int, length: int) -> torch.Tensor:
         """Sweep-artifact suppression (upstream fix) + iSTFT, shared by all paths."""
         # finite, sane values whatever the path produced: expm1 overflows to inf
-        # for large-but-finite bf16 outputs, which would turn the audio into NaN
-        amp = torch.nan_to_num(amp.float(), nan=0.0, posinf=30.0, neginf=-30.0).clamp(-50.0, 30.0)
+        # for large-but-finite bf16 outputs, which would turn the audio into NaN.
+        # Real log-magnitudes are single digit, so 10 is a generous ceiling (30
+        # would still let expm1 produce a ~1e13 spike).
+        amp = torch.nan_to_num(amp.float(), nan=0.0, posinf=10.0, neginf=-30.0).clamp(-50.0, 10.0)
         ph = torch.nan_to_num(ph.float(), nan=0.0, posinf=0.0, neginf=0.0)
         m = torch.expm1(torch.relu(amp))
         zp = (m == 0).float().mean(dim=1)              # [B, T]

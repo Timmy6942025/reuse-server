@@ -91,6 +91,16 @@ if (ROOT / "web/index.html").is_file():
 
 
 
+CHUNK = 8 * 1048576  # result chunk: bounded client memory, no single huge return value
+
+
+def _chunks(data: bytes):
+    """Split a result into (index, total, chunk) so the client can write as it goes."""
+    total = max(1, -(-len(data) // CHUNK))
+    for i in range(total):
+        yield i, total, data[i * CHUNK:(i + 1) * CHUNK]
+
+
 def _gc(max_age_h: float = 24 * 7) -> None:
     """Best-effort expiry: finished jobs and result files older than max_age_h."""
     import time
@@ -221,13 +231,16 @@ class Enhance:
                 yield json.dumps({"stage": "error", "file": name, "index": i,
                                   "files": total, "message": box["error"][:300]})
             else:
-                yield ("result", name, box["data"])
+                for ci, ctotal, chunk in _chunks(box["data"]):
+                    yield ("chunk", name, ci, ctotal, chunk)
 
     @modal.method()
     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                    start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
-        """Yield JSON progress events, then the enhanced FLAC bytes as a final item."""
+        """Yield JSON progress events, then the enhanced FLAC bytes chunk by chunk
+        as ("chunk", index, total, bytes) - bounded memory on the client and no
+        single huge return value."""
         import json
         import queue
         import threading
@@ -268,7 +281,8 @@ class Enhance:
         if "error" in box:
             yield json.dumps({"stage": "error", "message": box["error"][:300]})
             return
-        yield box["data"]
+        for i, total, chunk in _chunks(box["data"]):
+            yield ("chunk", i, total, chunk)
 
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
@@ -280,7 +294,7 @@ class Enhance:
         t0 = time.time()
         dev_name = torch.cuda.get_device_name(0)
         gpu_name = "H100" if "H100" in dev_name else "L40S" if "L40S" in dev_name else dev_name
-        base = {"gpu": gpu_name}
+        base = {"gpu": gpu_name, "deadline": round(time.time() + 4 * 3600)}
 
         def report(stage: str, **info):
             for k in ("window", "hop", "duration", "sample_rate", "channels"):
@@ -327,9 +341,9 @@ class Enhance:
             raise
 
 
-@app.function(image=image, timeout=600, volumes={"/results": results})
-@modal.asgi_app()
-def web():
+def _web_api():
+    """The console's HTTP API, kept separate so it can be tested without Modal."""
+    import time
     import uuid
 
     from fastapi import FastAPI, HTTPException, Request
@@ -368,7 +382,10 @@ def web():
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         amp = amp if amp in AMP_CHOICES else "none"
         job_id = uuid.uuid4().hex[:16]
-        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu, "updated_at": round(time.time())}
+        # the deadline lets /jobs/{id} mark a job dead if its container vanishes
+        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu,
+                        "deadline": round(time.time() + 4 * 3600 + 900),
+                        "updated_at": round(time.time())}
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
@@ -391,7 +408,16 @@ def web():
 
     @api.get("/jobs/{job_id}")
     def job(job_id: str):
-        return jobs.get(job_id) or {"stage": "unknown"}
+        st = jobs.get(job_id)
+        if not st:
+            return {"stage": "unknown"}
+        if st.get("stage") not in ("done", "error") and \
+                time.time() > float(st.get("deadline") or "inf"):
+            # the container died without reporting: say so instead of "running" forever
+            st = {**st, "stage": "error",
+                  "message": "job expired - its container stopped without reporting (see the Modal app logs)"}
+            jobs[job_id] = {**st, "updated_at": round(time.time())}
+        return st
 
     @api.get("/jobs/{job_id}/result")
     def result(job_id: str):
@@ -410,6 +436,12 @@ def web():
         return FileResponse(path, media_type=media, filename=f"enhanced-{job_id}.{ext}")
 
     return api
+
+
+@app.function(image=image, timeout=600, volumes={"/results": results})
+@modal.asgi_app()
+def web():
+    return _web_api()
 
 
 @app.function(image=image, gpu="L40S", timeout=900)

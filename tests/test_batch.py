@@ -111,7 +111,7 @@ def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
                 else:
                     yield json.dumps({"stage": "enhancing", "file": name, "index": 0, "files": 2,
                                       "progress": 1.0, "processed": 30.0, "duration": 30.0})
-                    yield ("result", name, payload)
+                    yield ("chunk", name, 0, 1, payload)
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance
@@ -159,7 +159,7 @@ def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
             if calls["n"] == 1:
                 raise RuntimeError("container died")
             for name, _suffix, _data in kw["items"]:
-                yield ("result", name, payload)
+                yield ("chunk", name, 0, 1, payload)
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance
@@ -199,16 +199,16 @@ def test_a_failed_group_is_retried_once(tmp_path, monkeypatch):
             return self
 
         @property
-        def run_sync(self):
+        def run_stream(self):
             return self
 
-        def remote_gen(self, **kw):
-            raise RuntimeError("container died")
-            yield  # pragma: no cover
-
-        def remote(self, data, suffix, **kw):
-            retried.append(kw)
-            return payload
+        def remote_gen(self, *a, **kw):
+            if "items" in kw:  # run_batch: the container dies
+                raise RuntimeError("container died")
+            retried.append(kw)  # the retry pass streams its result back
+            half = len(payload) // 2  # two chunks: the CLI must reassemble them
+            yield ("chunk", 0, 2, payload[:half])
+            yield ("chunk", 1, 2, payload[half:])
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance
@@ -251,7 +251,7 @@ def test_preserve_tree_mirrors_the_input_folders(tmp_path, monkeypatch):
 
         def remote_gen(self, **kw):
             for name, _suffix, _data in kw["items"]:
-                yield ("result", name, payload)
+                yield ("chunk", name, 0, 1, payload)
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance
@@ -342,7 +342,7 @@ def _fake_stream_backend(monkeypatch, payload=b"RIFF-fake-wav"):
                               "duration": 1.0, "sample_rate": 44100})
             yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
                               "duration": 1.0, "sample_rate": 44100})
-            yield payload
+            yield ("chunk", 0, 1, payload)
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance

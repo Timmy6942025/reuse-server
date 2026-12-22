@@ -553,13 +553,19 @@ def _groups(files: list[Path], max_bytes: int):
         yield cur
 
 
-def _save_result(f: Path, data: bytes, out_dir: Path, names: dict, encoded: bool = True,
+def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, encoded: bool = True,
                  suffix: str = "") -> bool:
-    """Atomic write: a failed encode never leaves a file that resume trusts."""
+    """Atomic write: a failed encode never leaves a file that resume trusts.
+
+    `data` is the result bytes, or the .part file a streamed result was written to.
+    """
     dst = out_dir / names[f]
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(dst.suffix + ".part")
-    part.write_bytes(data)
+    if isinstance(data, Path):
+        part = data
+    else:
+        part.write_bytes(data)
     if encoded:  # the server already produced the requested format
         ok = part.stat().st_size > 0
         if ok:
@@ -696,13 +702,20 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         silence_skip=not args.no_silence_skip, mono=args.mono,
                         amp=args.amp, start=args.start, end=args.end, out_fmt=ext)
                     for item in stream:
-                        if isinstance(item, tuple) and item and item[0] == "result":
-                            _, name, data = item
+                        if isinstance(item, tuple) and item and item[0] == "chunk":
+                            _, name, ci, ctotal, data = item
                             src = next(f for f in group if str(f) == name)
+                            out_path = out_dir / names[src]
+                            out_path.parent.mkdir(parents=True, exist_ok=True)
+                            part = out_path.with_suffix(out_path.suffix + ".part")
+                            with open(part, "wb" if ci == 0 else "ab") as fh:  # bounded memory
+                                fh.write(data)
+                            if ci + 1 < ctotal:
+                                continue  # more of this file is coming
                             gpu_s = max(0.0, cur_gpu - last_gpu)
                             last_gpu = cur_gpu
                             suffix = f"  ({cur_audio:.1f} s audio · {gpu_s:.1f} s gpu)" if cur_gpu else ""
-                            if _save_result(src, data, out_dir, names, suffix=suffix):
+                            if _save_result(src, part, out_dir, names, suffix=suffix):
                                 done += 1
                                 audio_s += cur_audio
                                 cur_audio = 0.0
@@ -749,15 +762,27 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
                 pool1 = Enhance.with_options(gpu=args.gpu, **_retry_policy())()
                 for f in retryable:
+                    out_path = out_dir / names[f]
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    part = out_path.with_suffix(out_path.suffix + ".part")
                     try:
-                        data = pool1.run_sync.remote(
+                        stream = pool1.run_stream.remote_gen(
                             f.read_bytes(), f.suffix.lower(), sr=cfg["sr"], window=cfg["window"],
                             hop=cfg["hop"], silence_skip=not args.no_silence_skip,
                             mono=args.mono, amp=args.amp, start=args.start, end=args.end,
                             out_fmt=ext)
+                        for item in stream:
+                            if isinstance(item, tuple) and item and item[0] == "chunk":
+                                _, ci, _ct, chunk = item
+                                with open(part, "wb" if ci == 0 else "ab") as fh:
+                                    fh.write(chunk)
+                            elif not isinstance(item, tuple):
+                                ev = json.loads(item)
+                                if ev.get("stage") == "error":
+                                    raise RuntimeError(ev.get("message") or "error")
                     except Exception:
                         continue  # stays failed, already recorded
-                    if _save_result(f, data, out_dir, names):
+                    if _save_result(f, part, out_dir, names):
                         done += 1
                         failed_paths.pop(str(f), None)
                         record(f, "done")
@@ -920,7 +945,10 @@ def cmd_enhance(args) -> int:
             sys.stderr.write(f"  {msg}\u2026\n")
         sys.stderr.flush()
 
-    result, err, dur = None, None, 0.0
+    tmp_dir = tempfile.TemporaryDirectory(prefix="reuse_")  # cleaned when this returns
+    tmp = Path(tmp_dir.name) / f"enhanced.{want}"
+    part = tmp.with_suffix(tmp.suffix + ".part")
+    err, dur = None, 0.0
     try:
         with app.run():
             stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
@@ -929,8 +957,10 @@ def cmd_enhance(args) -> int:
                 silence_skip=not args.no_silence_skip, mono=args.mono,
                 amp=args.amp, start=args.start, end=args.end, out_fmt=want)
             for item in stream:
-                if isinstance(item, bytes):
-                    result = item
+                if isinstance(item, tuple) and item and item[0] == "chunk":
+                    _, ci, _ct, data = item
+                    with open(part, "wb" if ci == 0 else "ab") as fh:  # bounded memory
+                        fh.write(data)
                     continue
                 ev = json.loads(item)
                 stage = ev.get("stage")
@@ -979,21 +1009,18 @@ def cmd_enhance(args) -> int:
     if err:
         print(f"error: {err}", file=sys.stderr)
         return 1
-    if result is None:
+    if not part.exists() or part.stat().st_size == 0:
         print("error: the job returned no audio", file=sys.stderr)
         return 1
-
-    with tempfile.TemporaryDirectory(prefix="reuse_") as d:
-        tmp = Path(d) / f"enhanced.{want}"
-        tmp.write_bytes(result)
-        if want == ext:  # the server already produced the final format
-            shutil.move(str(tmp), str(dst))
-        else:
-            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
-                return 1
+    part.replace(tmp)
+    if want == ext:  # the server already produced the final format
+        shutil.move(str(tmp), str(dst))
+    else:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
+            return 1
     wall = time.time() - t0
     if args.json:
         price = _GPU_PRICE.get(args.gpu, 1.99)
