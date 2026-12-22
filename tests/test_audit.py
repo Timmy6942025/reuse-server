@@ -3,6 +3,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -50,7 +51,7 @@ def test_probe_and_buckets(tmp_path):
     _wav(tmp_path / "dual.wav", ch=2, sr=48000, dual=True)
     _wav(tmp_path / "stereo.wav", ch=2, sr=48000, dual=False)
     (tmp_path / "broken.wav").write_bytes(b"not audio")
-    r = subprocess.run([shutil.which("python3") or "python3", str(AUDIT), str(tmp_path), "--json"],
+    r = subprocess.run([sys.executable, str(AUDIT), str(tmp_path), "--json"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     data = json.loads(r.stdout)
