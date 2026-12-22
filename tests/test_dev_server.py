@@ -293,7 +293,9 @@ def test_metadata_probe_failure_keeps_the_result(monkeypatch):
 
         def __init__(self, cmd, **kw):
             cmd_seen["cmd"] = cmd
-            Path(cmd[3]).write_bytes(b"FLACDATA")  # what the CLI would have written
+            # dst follows "enhance": [reuse, enhance, src, dst, ...] or [python, -m, cli, enhance, src, dst, ...]
+            i = cmd.index("enhance")
+            Path(cmd[i + 2]).write_bytes(b"FLACDATA")  # what the CLI would have written
             self.stdout = io.StringIO("  [1/1] progress 100.0%\n")
 
         def poll(self):

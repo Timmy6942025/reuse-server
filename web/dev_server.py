@@ -65,11 +65,11 @@ def _probe_duration(payload: bytes) -> float:
     import tempfile
 
     try:
-        with tempfile.NamedTemporaryFile(suffix=".bin") as f:
-            f.write(payload)
-            f.flush()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "probe.bin"
+            path.write_bytes(payload)  # closed before ffprobe opens it (Windows)
             r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                "-of", "csv=p=0", f.name],
+                                "-of", "csv=p=0", str(path)],
                                capture_output=True, check=True, timeout=30)
         return max(float(r.stdout.strip()), 0.1)
     except Exception:
@@ -85,6 +85,16 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
     stub's passthrough - the receipt says so.
     """
     RTF, OVERHEAD = 0.5, 2.0
+
+    def cancelled() -> bool:
+        with LOCK:
+            if job_id not in CANCELED:
+                return False
+            CANCELED.discard(job_id)
+            JOBS[job_id] = {"stage": "error", "message": "cancelled",
+                            "elapsed": round(OVERHEAD + RTF * duration, 1)}
+        return True
+
     time.sleep(1)
     with LOCK:
         JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
@@ -92,6 +102,8 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
     total = 24
     for i in range(total + 1):
         time.sleep(0.06)
+        if cancelled():
+            return
         proc = duration * i / total
         with LOCK:
             JOBS[job_id] = {"stage": "enhancing", "windows_total": total, "windows_done": i,
@@ -102,6 +114,8 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
     with LOCK:
         JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
     time.sleep(0.5)
+    if cancelled():
+        return
     with LOCK:
         st = dict(JOBS[job_id])
         st.update({"stage": "done", "elapsed": round(OVERHEAD + RTF * duration, 1),
@@ -244,7 +258,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
     try:
         src = Path(d) / ("input" + (suffix or ".wav"))
         src.write_bytes(payload)
-        fmt = "wav" if params.get("fmt") == "wav" else "flac"
+        fmt = params.get("fmt")
+        fmt = fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
         dst = Path(d) / f"out.{fmt}"
         # the streaming CLI (not `modal run`): its progress bar carries the real
         # percentage and per-window state into the activity log
@@ -522,9 +537,11 @@ class Handler(BaseHTTPRequestHandler):
             job_id = path.strip("/").split("/")[1]
             with LOCK:
                 proc = PROCS.get(job_id)
-                if job_id in JOBS:
+                st = JOBS.get(job_id) or {}
+                live_job = bool(st) and st.get("stage") not in ("done", "error", "unknown")
+                if live_job:
                     CANCELED.add(job_id)  # remembered: the job may not have spawned yet
-                cancelled = job_id in CANCELED
+                cancelled = live_job
             if proc is not None and proc.poll() is None:
                 # SIGINT lets the CLI stop its Modal app cleanly; SIGKILL is the backstop
                 proc.send_signal(signal.SIGINT)
