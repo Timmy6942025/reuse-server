@@ -42,8 +42,7 @@ gives the shape; analyze gives the bandwidth.
   speech MP3s): `--sr 0` picks 32 kHz. That is 0.71x the GPU time of 48 kHz
   (measured) and loses nothing audible: the model restores the missing band
   from what is there, and above ~12 kHz nothing is audible. `--preset fast` is
-  the same 32 kHz with 12/6 s windows. It changes the window size, not the
-  number of passes, so it is not cheaper than `--sr 0`.
+  simply 32 kHz with auto windows - the same work, not fewer passes.
 - **Genuinely wideband** (music, modern field recordings, true stereo
   ambience): keep 48 kHz and per-channel processing.
 

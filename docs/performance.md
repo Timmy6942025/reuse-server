@@ -118,8 +118,9 @@ What it says:
   ~5 s gap to an explicit `--sr 32000` with identical output on band-limited
   content. Be explicit when the content class is known.
 - **`--preset fast` is the weakest speed option**: its 12/6 s windows cost more
-  SI-SDR (27.2 dB) than the 32 kHz rate alone (33.8 dB) - `--sr 32000` with
-  auto windows is faster and better.
+  SI-SDR (27.2 dB) than the 32 kHz rate alone (33.8 dB) - the preset now keeps
+  auto windows (up to 30 s) for exactly that reason: window size does not
+  change the pass count at 50 % overlap, so the small windows only cost quality.
 - **No overlap tops REX but sits below the 40 dB gate** (30.9 dB): the linear
   quality ramp is lenient down there, so read it as "fastest, needs a
   listening test", not as free.

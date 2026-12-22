@@ -46,8 +46,8 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      for band-limited input), auto window (up to 30 s), 50 % overlap, stereo
      per channel, bf16.
    - `--preset quality` - adaptive rate + 24/12 s windows (best fidelity).
-   - `--preset fast` - 32 kHz + 12/6 s windows, ~1.4x cheaper (32 kHz measured
-     at 0.71x the GPU time of 48 kHz).
+   - `--preset fast` - 32 kHz with auto windows, ~1.4x cheaper than 48 kHz
+     (32 kHz measured at 0.71x the GPU time of 48 kHz).
    - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
      process at 32 kHz (`--sr 0` - the default - or either preset picks it). The
      model synthesises the missing high band; above ~12 kHz nothing is audible,

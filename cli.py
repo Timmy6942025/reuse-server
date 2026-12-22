@@ -65,8 +65,10 @@ class _VersionAction(argparse.Action):
 PRESETS = {
     # quality: best-fidelity shape - adaptive rate, 24 s / 12 s windows
     "quality": dict(sr=0, window=24.0, hop=12.0),
-    # fast: cheaper - 32 kHz is 0.71x the GPU time of 48 kHz (measured)
-    "fast": dict(sr=32000, window=12.0, hop=6.0),
+    # fast: the cheap rate for band-limited speech. Windows stay auto (up to
+    # 30 s): pinning 12/6 s costs ~6 dB SI-SDR and saves no time, because at
+    # 50 % overlap the pass count does not depend on the window size.
+    "fast": dict(sr=32000),
 }
 
 
@@ -963,7 +965,7 @@ def main(argv=None) -> int:
     e.add_argument("input", nargs="+",
                    help="audio file(s) or folder(s); exactly two paths are IN OUT")
     e.add_argument("--preset", choices=list(PRESETS),
-                   help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
+                   help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz, auto windows")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
     e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")

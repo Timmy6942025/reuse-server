@@ -288,6 +288,18 @@ def test_dry_run_single_file(tmp_path, capsys):
     assert "estimate:" in captured
 
 
+def test_fast_preset_is_32k_with_auto_windows(tmp_path, capsys):
+    w = _wav(tmp_path / "a.wav", 2.0)
+    rc = cli.main(["enhance", str(w), str(tmp_path / "o.wav"), "--dry-run", "--preset", "fast"])
+    captured = capsys.readouterr().out
+    assert rc == 0
+    assert "32000 Hz" in captured
+    assert "window/hop auto/auto s" in captured  # small windows only cost quality
+    # an explicit --sr still wins over the preset
+    cli.main(["enhance", str(w), str(tmp_path / "o.wav"), "--dry-run", "--preset", "fast", "--sr", "48000"])
+    assert "48000 Hz" in capsys.readouterr().out
+
+
 def test_analyze_summary_and_json(tmp_path, capsys):
     d = tmp_path / "in"
     d.mkdir()

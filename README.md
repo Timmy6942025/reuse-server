@@ -77,7 +77,7 @@ rules and pitfalls.
 ```bash
 reuse enhance in.wav out.wav                       # adaptive rate, stereo, bf16, 50 % overlap
 reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24/12 s windows
-reuse enhance in.wav out.wav --preset fast         # 32 kHz + 12/6 s, ~1.4x cheaper
+reuse enhance in.wav out.wav --preset fast         # 32 kHz, auto windows, ~1.4x cheaper
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
@@ -90,7 +90,7 @@ reuse enhance recordings/ --dry-run                # plan + cost estimate, launc
 
 | option | default | |
 |---|---|---|
-| `--preset quality\|fast` | - | shortcut for rate + window + hop |
+| `--preset quality\|fast` | - | shortcut for rate (quality also pins 24/12 s windows) |
 | `--sr` | 0 | processing rate; `0` (default) picks it from the content: the file's rate, or 32 kHz for band-limited input |
 | `--window` / `--hop` | auto / window/2 | context per pass, 50 % overlap by default |
 | `--amp` | bf16 | `bf16` (fast) or `none` (exact fp32) |
