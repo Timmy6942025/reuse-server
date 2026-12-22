@@ -90,6 +90,9 @@ Rank candidate configs with `experiments/hillclimb/rex.py`: REX = Q ×
 audio-hours / dollar, where Q discounts any quality loss (SI-SDR against the
 fp32 output, gated at 40 dB). Because REX = Q / (RTF × price), a change that
 loses 10 % quality has to save more than 10 % GPU time to pay for itself.
+`experiments/eval/evaluate.py` produces the REX rows: it enhances a fixed
+benchmark set per config, scores each output against the fp32 reference and
+prints them ready for the metric.
 
 ## What "under one minute" would take
 
