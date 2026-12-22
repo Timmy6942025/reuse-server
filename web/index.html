@@ -995,7 +995,7 @@
     background: var(--panel);
     color: var(--text-2);
     font-family: var(--mono); font-size: 11px; line-height: 1.6;
-    opacity: 0; pointer-events: none; z-index: var(--z-toast);
+    opacity: 0; pointer-events: none; user-select: text; z-index: var(--z-toast);
     transition: opacity .2s var(--ease), transform .2s var(--ease);
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }

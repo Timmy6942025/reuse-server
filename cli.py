@@ -197,7 +197,22 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None)
     return 0
 
 
+def _require_reusemac() -> bool:
+    """A missing dependency should read as a fix, not a traceback."""
+    try:
+        import reusemac  # noqa: F401
+        return True
+    except ImportError:
+        print("error: the 'reusemac' package is not installed.\n"
+              "  From a reuse-server checkout:  pip install -e .\n"
+              "  Or anywhere:                   pip install \"reusemac @ git+https://github.com/Timmy6942025/reusemac\"",
+              file=sys.stderr)
+        return False
+
+
 def cmd_analyze(args) -> int:
+    if not _require_reusemac():
+        return 2
     from reusemac.audio import analyze, probe, recommend_sr
 
     files = _collect(args.input)
@@ -779,6 +794,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
 
 def cmd_enhance(args) -> int:
+    if not _require_reusemac():
+        return 2
     cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
     if args.preset:
         cfg.update(PRESETS[args.preset])
