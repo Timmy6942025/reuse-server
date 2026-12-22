@@ -1202,11 +1202,11 @@
           <div class="field">
             <label for="outfmt">Output</label>
             <select id="outfmt">
-              <option value="flac" selected>FLAC · lossless</option>
-              <option value="wav">WAV · f32</option>
-              <option value="mp3">MP3 · 192k</option>
-              <option value="m4a">M4A · AAC</option>
-              <option value="mp4" id="optMp4" disabled>MP4 · video</option>
+              <option value="flac" data-base="FLAC · lossless" selected>FLAC · lossless</option>
+              <option value="wav" data-base="WAV · f32">WAV · f32</option>
+              <option value="mp3" data-base="MP3 · 192k">MP3 · 192k</option>
+              <option value="m4a" data-base="M4A · AAC">M4A · AAC</option>
+              <option value="mp4" id="optMp4" data-base="MP4 · video" disabled>MP4 · video</option>
             </select>
 
           </div>
@@ -2045,6 +2045,27 @@
   });
   // the idle scope is an affordance too: click it to browse
   scope.addEventListener('click', () => { if (!file) fileInput.click(); });
+
+  /* ---------- output size estimates ---------- */
+  function updateOutSizes() {
+    const dur = audio.duration || (file ? file.size / 12000 : 0);
+    if (!dur) return;
+    const sr = inInfo.rate || 48000, ch = inInfo.ch || 2;
+    const wav = dur * sr * ch * 4;                 // float32 PCM
+    const sizes = {
+      wav,
+      flac: wav * 0.55,                            // measured ratio on speech
+      mp3: dur * 192000 / 8,
+      m4a: dur * 160000 / 8,
+      mp4: (file ? file.size : wav * 0.1) + dur * 160000 / 8,
+    };
+    for (const opt of outfmtSel.options) {
+      const base = opt.dataset.base;
+      if (!base) continue;
+      const sz = sizes[opt.value];
+      opt.textContent = sz ? `${base} · ~${fmtBytes(sz)}` : base;
+    }
+  }
 
   /* ---------- estimate ---------- */
   function cropInfo() {
