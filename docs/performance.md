@@ -94,6 +94,42 @@ loses 10 % quality has to save more than 10 % GPU time to pay for itself.
 benchmark set per config, scores each output against the fp32 reference and
 prints them ready for the metric.
 
+### Benchmark sweep (REX)
+
+`evaluate.py --run --repeat 3`: 70 s of real speech (two band-limited sermon
+clips), one batch per config, each run 3× - the table shows the median wall
+time and the worst repeat's score, against the fp32 48 kHz 50 %-overlap
+reference.
+
+| config | wall | spend | SI-SDR | high band | REX |
+|---|---|---|---|---|---|
+| no overlap (30/30) | 26.4 s | $0.045 | 30.92 dB | -2.5 dB | 1.03 |
+| 32 kHz bf16 | 29.9 s | $0.053 | 33.77 dB | -2.8 dB | 0.99 |
+| default (adaptive, bf16) | 34.9 s | $0.058 | 33.75 dB | -2.8 dB | 0.85 |
+| 48 kHz bf16 | 42.1 s | $0.070 | 44.09 dB | +0.0 dB | 0.84 |
+| preset fast | 32.4 s | $0.054 | 27.22 dB | -2.4 dB | 0.74 |
+| fp32 48 kHz | 54.2 s | $0.092 | 82.53 dB | -0.0 dB | 0.65 |
+
+What it says:
+
+- **bf16 is the right default**: fp32 halves REX for a difference nobody heard.
+- **`--sr 0` is not free**: it analyzes each file in the container first
+  (`reuse analyze` of the same clips takes 6.6 s locally), which is the
+  ~5 s gap to an explicit `--sr 32000` with identical output on band-limited
+  content. Be explicit when the content class is known.
+- **`--preset fast` is the weakest speed option**: its 12/6 s windows cost more
+  SI-SDR (27.2 dB) than the 32 kHz rate alone (33.8 dB) - `--sr 32000` with
+  auto windows is faster and better.
+- **No overlap tops REX but sits below the 40 dB gate** (30.9 dB): the linear
+  quality ramp is lenient down there, so read it as "fastest, needs a
+  listening test", not as free.
+- **Rate is the known blind spot**: 32 kHz scores 0.84, yet A/B against
+  48 kHz on the same material was indistinguishable - the difference is above
+  16 kHz, where this content has nothing.
+
+Caveats: two band-limited clips, 70 s of audio per config, one reference;
+the wall column still includes ~16 s of container startup.
+
 ## What "under one minute" would take
 
 For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
