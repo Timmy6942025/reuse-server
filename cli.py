@@ -332,7 +332,7 @@ def cmd_update(args) -> int:
             print("not a git checkout - nothing to pull here.")
             print("uvx installs resolve main on each run; for anything else:")
             print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
-        return 0
+        return 2 if args.check else 0
     return _update_checkout(root, check=args.check, as_json=args.json)
 
 
@@ -775,12 +775,9 @@ def cmd_enhance(args) -> int:
         return 2
     # Grammar: two paths = IN OUT (the classic single-file form); a folder,
     # more than two paths or --out-dir = batch (two files need --out-dir).
-    paths = list(args.input) + ([args.output] if args.output else [])
+    paths = list(args.input)
     batch = bool(args.out_dir) or len(paths) > 2 or any(Path(i).is_dir() for i in paths)
     if batch:
-        if args.output and args.out_dir:
-            print("error: give either an output file or --out-dir, not both", file=sys.stderr)
-            return 2
         out_dir = Path(args.out_dir or "enhanced")
         if out_dir.exists() and not out_dir.is_dir():
             print(f"error: {out_dir} is not a folder", file=sys.stderr)
@@ -963,8 +960,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("enhance", help="enhance an audio file on Modal GPUs")
-    e.add_argument("input", nargs="+", help="audio file(s) or folder(s)")
-    e.add_argument("output", nargs="?", help="output file (single-file mode)")
+    e.add_argument("input", nargs="+",
+                   help="audio file(s) or folder(s); exactly two paths are IN OUT")
     e.add_argument("--preset", choices=list(PRESETS),
                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
