@@ -1083,6 +1083,7 @@
       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       New
     </button>
+    <button class="btn ghost" id="drawerClose" type="button" aria-label="Close runs">Close</button>
   </div>
   <ol class="run-list" id="runList"></ol>
   <p class="drawer-empty" id="runEmpty">Nothing yet.<br>Enhanced runs appear here - and survive a reload.</p>
@@ -1499,7 +1500,7 @@
 
   let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
   let queue = [];  // [{file, status: 'queued' | 'running' | 'done' | 'error'}]
-  let active = 'in', started = 0, tick = null, busy = false;
+  let active = 'in', started = 0, tick = null, busy = false, starting = false;
   let stubBackend = false, stubNoticeShown = false;
 
   const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1629,6 +1630,8 @@
       if (tooBig(buf.byteLength)) return null;
       ac = new (window.AudioContext || window.webkitAudioContext)();
       const data = await ac.decodeAudioData(buf);
+      // the byte cap above is the cheap pre-check; this caps what decode actually allocated
+      if (data.length * data.numberOfChannels * 4 > DECODE_CAP) return null;
       const d = data.getChannelData(0);
       const lanes = [];
       for (let c = 0; c < data.numberOfChannels; c++) {
@@ -1783,6 +1786,8 @@
     if (!isVideo && outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
     inPeaks = null; inInfo = {};  // never validate against the previous file
     cropStartIn.value = ''; cropEndIn.value = '';  // nor silently crop the new one
+    lastKey = '';  // the previous run's readouts are stale now
+    $('#winAuto').textContent = 'best per file · up to 30 s';
     activeRunId = null;
     saveRuns();
     renderRuns();
@@ -1856,10 +1861,10 @@
   const QUEUE_KEY = 'reuseQueue';
   const qid = () => Math.random().toString(36).slice(2, 10);
   function saveQueue() {
-    lsSet(QUEUE_KEY, JSON.stringify(queue.map((q) => ({ id: q.id, name: q.file.name, status: q.status }))));
+    if (!lsSet(QUEUE_KEY, JSON.stringify(queue.map((q) => ({ id: q.id, name: q.file.name, status: q.status }))))) storageWarn();
   }
   async function dropQueueItems(items) {
-    for (const q of items) idbSet(`q:${q.id}`, null).catch(() => {});
+    for (const q of items) idbSet(`q:${q.id}`, null).catch(storageWarn);
   }
   async function restoreQueue() {
     let saved = [];
@@ -1874,7 +1879,7 @@
     renderQueue();
     if (!queue.length) return false;
     const ok = await pick(queue[0].file);
-    if (ok && queue.length) {  // the loaded file is this queue's first item
+    if (ok && queue.length && queue[0].status === 'queued') {  // the loaded file is this queue's first item
       queue[0].status = 'running';
       renderQueue();
       saveQueue();
@@ -1899,13 +1904,15 @@
       return `<li class="q-item ${cls}" aria-label="${esc(q.file.name)}: ${status}"><i class="q-dot" aria-hidden="true"></i><span class="q-name" title="${esc(q.file.name)}">${esc(q.file.name)}</span>${bar2}${x}</li>`;
     }).join('');
     $('#queueList').querySelectorAll('.q-retry').forEach((b) => b.addEventListener('click', () => {
-      const q = queue[Number(b.dataset.q)];
+      const i = Number(b.dataset.q);
+      const q = queue[i];
       if (!q) return;
       q.status = 'queued';
       q.progress = 0;
       renderQueue();
       saveQueue();
-      if (!busy) startNext();
+      if (!busy) { runBtn.focus(); startNext(); }
+      else ($('#queueList').querySelectorAll('.q-x')[i] || $('#queueClear')).focus();
     }));
     $('#queueList').querySelectorAll('.q-x:not(.q-retry)').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
@@ -1943,14 +1950,22 @@
   }
 
   async function startNext() {
-    if (busy) return;
+    if (busy || starting) return;
     const item = queue.find((q) => q.status === 'queued');
     if (!item) return;
+    starting = true;
     item.status = 'running';
     renderQueue();
     saveQueue();
     const ok = await pick(item.file);
+    starting = false;
     if (!ok) { item.status = 'error'; renderQueue(); startNext(); return; }
+    if (busy) {  // a manual run started while we were picking: do not cancel it
+      item.status = 'queued';
+      renderQueue();
+      saveQueue();
+      return;
+    }
     runBtn.click();
   }
 
@@ -2362,6 +2377,7 @@
     resetResult();  // the old receipt must not look like this run's result
     setBusy(true);
     lastKey = '';
+    document.title = document.title.replace(/^✓ done · /, '');  // a new run is not done
     runAbort = new AbortController();  // Stop aborts it; the next run needs a fresh one
     activeRunId = null;               // nothing to cancel until the server names this job
     try {
@@ -2446,7 +2462,7 @@
     let offset = 0;
     for (const e of entries) {
       const name = enc.encode(e.name), data = e.data, crc = crc32(data);
-      const local = new Uint8Array([...u32(0x04034b50), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+      const local = new Uint8Array([...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0),
         ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0)]);
       chunks.push(local, name, data);
       central.push({ name, crc, size: data.length, offset });
@@ -2454,7 +2470,7 @@
     }
     const cdStart = offset;
     for (const c of central) {
-      const h = new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+      const h = new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0),
         ...u32(c.crc), ...u32(c.size), ...u32(c.size), ...u16(c.name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
         ...u32(0), ...u32(c.offset)]);
       chunks.push(h, c.name);
@@ -2468,9 +2484,12 @@
     const done = runs.filter((r) => r.state);
     if (done.length < 2) return;
     const entries = [];
+    let total = 0;
     for (const r of done) {
       const blob = await idbGet(`out:${r.id}`).catch(() => null);
       if (!blob) continue;
+      if (total + blob.size > 512 * 1048576) return toast('Results are too large to zip in the browser (512 MB) - download them one by one.');
+      total += blob.size;
       const stem = (r.filename || r.id).replace(/\.[^.]+$/, '');
       entries.push({ name: `${stem}.enhanced.${r.state.fmt || 'flac'}`, data: new Uint8Array(await blob.arrayBuffer()) });
     }
@@ -2562,6 +2581,7 @@
   $('#zoomOut').addEventListener('click', () => zoomBy(1 / 1.5));
   wave.addEventListener('wheel', (e) => {
     if (scopeMode !== 'wave' || !sourceInfo()) return;
+    if (waveZoom === 1 && e.deltaY > 0) return;  // nothing to zoom out: let the page scroll
     e.preventDefault();
     zoomBy(e.deltaY < 0 ? 1.4 : 1 / 1.4);
   }, { passive: false });
@@ -3043,6 +3063,7 @@
     drawer.classList.contains('open') ? closeDrawer() : openDrawer();
   });
   scrim.addEventListener('click', closeDrawer);
+  $('#drawerClose').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
   $('#newRun').addEventListener('click', () => {
     clearFile();
