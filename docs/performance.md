@@ -86,6 +86,11 @@ The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
 distillation (the ONNX port achieved PESQ parity this way). It trades a
 small quality risk for potentially large speedups.
 
+Rank candidate configs with `experiments/hillclimb/rex.py`: REX = Q ×
+audio-hours / dollar, where Q discounts any quality loss (SI-SDR against the
+fp32 output, gated at 40 dB). Because REX = Q / (RTF × price), a change that
+loses 10 % quality has to save more than 10 % GPU time to pay for itself.
+
 ## What "under one minute" would take
 
 For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
