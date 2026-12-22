@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from importlib.metadata import PackageNotFoundError, version
 import shutil
@@ -71,8 +72,8 @@ PRESETS = {
 
 def _secs(s: str) -> float:
     v = float(s)
-    if v < 0:
-        raise argparse.ArgumentTypeError("must be >= 0")
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
     return v
 
 
@@ -122,10 +123,13 @@ _PER_FILE_S = 2.5
 
 def _dual_mono(path: Path, threshold_db: float = -50.0) -> bool | None:
     """True when L-R is near silence (two channels carrying one signal)."""
-    r = subprocess.run(
-        ["ffmpeg", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0",
-         "-af", "pan=mono|c0=c0-c1,volumedetect", "-f", "null", "-"],
-        capture_output=True, text=True)
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0",
+             "-af", "pan=mono|c0=c0-c1,volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None  # missing/hung ffmpeg must not take the whole analyze down
     for line in r.stderr.splitlines():
         if "max_volume" not in line:
             continue
@@ -147,21 +151,23 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None)
         durations = {}
         for f in files:
             try:
-                durations[f] = probe(f).duration_s
+                d = probe(f).duration_s
             except Exception:
                 bad.append(f)
+                continue
+            durations[f] = max(0.0, min(args.end or d, d) - args.start)  # crop applies
     audio_s = sum(durations.values())
     rate = cfg["sr"] or 48000
     rtf = _RTF_48K.get(min(_RTF_48K, key=lambda r: abs(r - rate)), 0.38)
     overlap = (cfg["window"] / cfg["hop"]) if cfg["window"] > 0 and cfg["hop"] > 0 else 2.0
-    factor = min(1.0, max(0.85, overlap / 2))
+    factor = max(0.1, overlap / 2)  # the table is measured at 50 % overlap
     rtf *= factor
     if args.mono:
         rtf *= 0.55          # measured 13.6 s vs 23.0 s
     if args.amp == "none":
         rtf *= 1.12
     gpu_s = audio_s * rtf
-    parallel = max(1, getattr(args, "parallel", 1) or 1)
+    parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))  # the runner caps at 10
     wall = gpu_s / parallel + _STARTUP_S + _PER_FILE_S * len(files)
     price = _GPU_PRICE.get(args.gpu, 1.99)
     cost = gpu_s / 3600 * price * 1.08  # + CPU/RAM while the container runs
@@ -284,7 +290,11 @@ def _update_checkout(root: Path, check: bool = False, as_json: bool = False) -> 
         result["error"] = "git fetch failed"
         return done(2 if check else 1, err=f"error: git fetch failed: {r.stderr.strip()}")
     old = _git(root, "rev-parse", "HEAD").stdout.strip()
-    behind = int(_git(root, "rev-list", "--count", "HEAD..@{u}").stdout.strip() or 0)
+    rv = _git(root, "rev-list", "--count", "HEAD..@{u}")
+    if rv.returncode:
+        result["error"] = "git rev-list failed"
+        return done(2 if check else 1, err=f"error: git rev-list failed: {rv.stderr.strip()}")
+    behind = int(rv.stdout.strip() or 0)
     result.update(current=old[:7], behind=behind)
     if check:
         if behind:
@@ -438,8 +448,9 @@ def _collect(inputs: list[str]) -> list[Path]:
             print(f"warning: {p} not found", file=sys.stderr)
     seen, uniq = set(), []
     for f in out:
-        if f not in seen:
-            seen.add(f)
+        r = f.resolve()  # the same file via another path is still the same file
+        if r not in seen:
+            seen.add(r)
             uniq.append(f)
     return uniq
 
@@ -485,7 +496,10 @@ def _groups(files: list[Path], max_bytes: int):
     cur: list[Path] = []
     size = 0
     for f in files:
-        n = f.stat().st_size
+        try:
+            n = f.stat().st_size
+        except OSError:
+            n = 0  # gone or unreadable: the read in the batch loop records the failure
         if cur and size + n > max_bytes:
             yield cur
             cur, size = [], 0
@@ -533,7 +547,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     names = names or _batch_names(files, ext)
     sh = _settings_hash(cfg, args, ext)
     man = _load_manifest(out_dir)
-    failures: list[tuple[str, str]] = []
+    failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
     retryable: list[Path] = []  # infrastructure failures only: worth one more try
 
     def record(f: Path, status: str, error: str = "") -> None:
@@ -547,13 +561,18 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         _save_manifest(out_dir, man)
-    max_bytes = int(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576
+    try:
+        max_bytes = int(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576
+    except ValueError:
+        print("error: REUSE_BATCH_MB must be a number of megabytes", file=sys.stderr)
+        return 2
     # Starter allows 10 concurrent GPUs, Team 50: never promise more than 10.
     parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     live = sys.stderr.isatty() or getattr(args, "progress", False)  # a bar is for terminals and UIs
-    done = failed = 0
+    done = 0
+    failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
     audio_s = 0.0      # summed from the server's per-file reports, never guessed
     cur_audio = 0.0
     last_gpu = 0.0     # cumulative GPU seconds at the end of the previous file
@@ -565,7 +584,18 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         with app.run():
             for group in _groups(files, max_bytes):
                 # the path is the item id (names alone can collide)
-                items = [(str(f), f.suffix.lower(), f.read_bytes()) for f in group]
+                items = []
+                for f in group:
+                    try:
+                        items.append((str(f), f.suffix.lower(), f.read_bytes()))
+                    except OSError as e:  # one unreadable file must not stop the batch
+                        msg = f"unreadable: {e}"
+                        failed_paths[str(f)] = msg
+                        record(f, "failed", msg)
+                        print(f"\n  {f.name}: {msg}", file=sys.stderr)
+                if not items:
+                    offset += len(group)
+                    continue
                 if parallel > 1:
                     # fan out across containers (faster wall time, one startup each);
                     # spawn+get avoids the map/async-merge teardown race
@@ -576,11 +606,20 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
                     def spawn_one() -> None:
                         for name, suffix, data in it:
-                            inflight.append((by_name[name], pool.run_sync.spawn(
-                                data, suffix, sr=cfg["sr"], window=cfg["window"],
-                                hop=cfg["hop"], silence_skip=not args.no_silence_skip,
-                                mono=args.mono, amp=args.amp, start=args.start,
-                                end=args.end, out_fmt=ext)))
+                            f = by_name[name]
+                            try:
+                                call = pool.run_sync.spawn(
+                                    data, suffix, sr=cfg["sr"], window=cfg["window"],
+                                    hop=cfg["hop"], silence_skip=not args.no_silence_skip,
+                                    mono=args.mono, amp=args.amp, start=args.start,
+                                    end=args.end, out_fmt=ext)
+                            except Exception as e:  # record it, keep the batch alive
+                                msg = f"{type(e).__name__}: {str(e)[:160]}"
+                                failed_paths[str(f)] = msg
+                                record(f, "failed", msg)
+                                print(f"\n  {f.name}: {msg}", file=sys.stderr)
+                                continue
+                            inflight.append((f, call))
                             return
 
                     for _ in range(parallel):
@@ -590,10 +629,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         try:
                             data = call.get()
                         except Exception as e:
-                            failed += 1
-                            retryable.append(f)
                             msg = f"{type(e).__name__}: {str(e)[:160]}"
-                            failures.append((f.name, msg))
+                            failed_paths[str(f)] = msg
+                            retryable.append(f)
                             record(f, "failed", msg)  # resume/retry must know about it
                             print(f"\n  {f.name}: {msg}", file=sys.stderr)
                             spawn_one()
@@ -602,12 +640,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             done += 1
                             record(f, "done")
                         else:
-                            failed += 1
-                            failures.append((f.name, "encode failed"))
+                            failed_paths[str(f)] = "encode failed"
                             record(f, "failed", "encode failed")
                         spawn_one()
                     offset += len(group)
                     continue
+                last_gpu = cur_gpu = 0.0  # each group is a fresh call: elapsed restarts at 0
                 try:
                     stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
                         items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
@@ -618,25 +656,23 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                             _, name, data = item
                             src = next(f for f in group if str(f) == name)
                             gpu_s = max(0.0, cur_gpu - last_gpu)
-                            last_gpu = max(last_gpu, cur_gpu)
+                            last_gpu = cur_gpu
                             suffix = f"  ({cur_audio:.1f} s audio · {gpu_s:.1f} s gpu)" if cur_gpu else ""
                             if _save_result(src, data, out_dir, names, suffix=suffix):
                                 done += 1
                                 audio_s += cur_audio
                                 cur_audio = 0.0
-                                cur_gpu = 0.0
                                 record(src, "done")
                             else:
-                                failed += 1
-                                failures.append((src.name, "encode failed"))
+                                failed_paths[str(src)] = "encode failed"
                                 record(src, "failed", "encode failed")
                             continue
                         ev = json.loads(item)
                         if ev.get("stage") == "error":
-                            failed += 1
                             msg = str(ev.get("message") or "unknown error")
                             failed_path = Path(str(ev.get("file") or "?"))
-                            failures.append((failed_path.name, msg))
+                            failed_paths[str(failed_path)] = msg
+                            cur_audio = 0.0  # the next file's reports must not inherit these
                             record(failed_path, "failed", msg) if failed_path.exists() else None
                             print(f"\n  {failed_path.name}: {msg[:160]}", file=sys.stderr)
                             continue
@@ -661,9 +697,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     for f in group:
                         if (man["files"].get(str(f)) or {}).get("status") == "done":
                             continue
-                        failed += 1
+                        failed_paths.setdefault(str(f), msg)
                         retryable.append(f)
-                        failures.append((f.name, msg))
                         record(f, "failed", msg)
                 offset += len(group)
             if retryable:
@@ -680,28 +715,37 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         continue  # stays failed, already recorded
                     if _save_result(f, data, out_dir, names):
                         done += 1
-                        failed -= 1
-                        failures = [x for x in failures if x[0] != f.name]
+                        failed_paths.pop(str(f), None)
                         record(f, "done")
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
         return 130
     except Exception as e:
         print(f"\nerror: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"out_dir": str(out_dir), "done": done,
+                              "failed": len(failed_paths),
+                              "seconds": round(time.time() - t0, 1),
+                              "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
+                              "error": f"{type(e).__name__}: {str(e)[:300]}"}))
         return 1
     wall = time.time() - t0
+    failed = len(failed_paths)
     price = {"L40S": 1.99, "H100": 4.29}.get(getattr(args, "gpu", "L40S"), 1.99)
+    # parallel runs bill N containers at once; wall time alone would understate them
+    containers = min(parallel, len(files)) if parallel > 1 else 1
+    cost = wall / 3600 * price * containers
     print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
-          f"{_throughput(audio_s, wall)} · {getattr(args, 'gpu', 'L40S')} ~${wall / 3600 * price:.2f}",
+          f"{_throughput(audio_s, wall)} · {getattr(args, 'gpu', 'L40S')} ~${cost:.2f}",
           file=sys.stderr)
     if getattr(args, "json", False):
         print(json.dumps({"out_dir": str(out_dir), "done": done, "failed": failed,
                           "seconds": round(wall, 1), "gpu": getattr(args, "gpu", "L40S"),
-                          "cost_usd": round(wall / 3600 * price, 4)}))
-    if failures:
+                          "cost_usd": round(cost, 4)}))
+    if failed_paths:
         print("failed files:", file=sys.stderr)
-        for name, err in failures:
-            print(f"  {name}: {err[:160]}", file=sys.stderr)
+        for path, err in failed_paths.items():
+            print(f"  {Path(path).name}: {err[:160]}", file=sys.stderr)
     return 0 if failed == 0 else 1
 
 
@@ -726,6 +770,9 @@ def cmd_enhance(args) -> int:
     if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
         # a preset hop must not outlive an explicit --window override
         cfg["hop"] = cfg["window"] / 2
+    if cfg["window"] == 0 and cfg["hop"] > 30:
+        print("error: --hop max is 30 s with an automatic window", file=sys.stderr)
+        return 2
     # Grammar: two paths = IN OUT (the classic single-file form); a folder,
     # more than two paths or --out-dir = batch (two files need --out-dir).
     paths = list(args.input) + ([args.output] if args.output else [])
@@ -734,11 +781,23 @@ def cmd_enhance(args) -> int:
         if args.output and args.out_dir:
             print("error: give either an output file or --out-dir, not both", file=sys.stderr)
             return 2
+        out_dir = Path(args.out_dir or "enhanced")
+        if out_dir.exists() and not out_dir.is_dir():
+            print(f"error: {out_dir} is not a folder", file=sys.stderr)
+            return 2
+        if not args.dry_run:  # a dry run creates nothing
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                print(f"error: cannot use {out_dir} as the output folder: {e}", file=sys.stderr)
+                return 2
         files = _collect(paths)
+        # a previous run's outputs are never this run's input (out_dir inside input)
+        root = out_dir.resolve()
+        files = [f for f in files if not f.resolve().is_relative_to(root)]
         if not files:
             print("error: no audio files found", file=sys.stderr)
             return 2
-        out_dir = Path(args.out_dir or "enhanced")
         rel = _rel_paths(paths, files) if args.preserve_tree else None
         names = _batch_names(files, args.out_ext, rel)  # once: a resumed run must not renumber
         if args.skip_existing:
@@ -751,7 +810,9 @@ def cmd_enhance(args) -> int:
                     return False
                 ent = man["files"].get(str(f))
                 if ent is None:
-                    return True  # legacy batch without a manifest: name-only
+                    # a legacy batch (no manifest) may trust the name; a manifest
+                    # that lacks this file means no finished run produced it
+                    return not (out_dir / MANIFEST).exists()
                 st = f.stat()
                 return (ent.get("status") == "done" and ent.get("settings") == sh
                         and ent.get("size") == st.st_size
@@ -759,10 +820,14 @@ def cmd_enhance(args) -> int:
                         and ent.get("output") == names[f])
 
             keep = [f for f in files if not finished(f)]
-            if len(keep) != len(files):
-                print(f"skipping {len(files) - len(keep)} finished files in {out_dir}", file=sys.stderr)
+            skipped = len(files) - len(keep)
+            if skipped:
+                print(f"skipping {skipped} finished files in {out_dir}", file=sys.stderr)
             files = keep
             if not files:
+                if args.json:
+                    print(json.dumps({"out_dir": str(out_dir), "done": 0, "failed": 0,
+                                      "seconds": 0.0, "gpu": args.gpu, "cost_usd": 0.0}))
                 return 0
         if getattr(args, "dry_run", False):
             return _estimate(files, cfg, args)
@@ -775,6 +840,12 @@ def cmd_enhance(args) -> int:
     if not src.is_file():
         print(f"error: {src} not found", file=sys.stderr)
         return 2
+    dst = Path(dst_arg)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)  # never spend a GPU run on a bad path
+    except OSError as e:
+        print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
+        return 2
     from reusemac.audio import probe
     try:
         dur = probe(src).duration_s
@@ -785,7 +856,7 @@ def cmd_enhance(args) -> int:
         print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
         return 2
     if getattr(args, "dry_run", False):
-        eff = (args.end if args.end > 0 else dur) - args.start
+        eff = max(0.0, min(args.end or dur, dur) - args.start)
         return _estimate([src], cfg, args, durations={src: eff})
 
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
@@ -863,7 +934,6 @@ def cmd_enhance(args) -> int:
         print("error: the job returned no audio", file=sys.stderr)
         return 1
 
-    dst = Path(dst_arg)
     with tempfile.TemporaryDirectory(prefix="reuse_") as d:
         tmp = Path(d) / f"enhanced.{want}"
         tmp.write_bytes(result)
@@ -897,7 +967,7 @@ def main(argv=None) -> int:
     e.add_argument("output", nargs="?", help="output file (single-file mode)")
     e.add_argument("--preset", choices=list(PRESETS),
                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz + 12/6 s")
-    e.add_argument("--sr", type=int, default=0, help="processing rate in Hz (default 0 = pick from content: native rate, or 32 kHz for band-limited input)")
+    e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
     e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default="bf16", help="compute precision (default bf16)")

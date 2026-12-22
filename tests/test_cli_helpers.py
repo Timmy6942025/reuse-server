@@ -259,7 +259,7 @@ def test_web_forwards_flags(monkeypatch):
     assert rc == 0
     cmd = seen["cmd"]
     assert cmd[0] == sys.executable
-    assert cmd[1].endswith("web/dev_server.py")
+    assert Path(cmd[1]).parts[-2:] == ("web", "dev_server.py")  # separator-proof
     assert cmd[cmd.index("--port") + 1] == "9999"
     assert "--stub" in cmd and "--passthrough" in cmd and "x.flac" in cmd
 

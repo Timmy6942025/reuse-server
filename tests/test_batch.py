@@ -1,6 +1,7 @@
 """Batch-mode tests: manifest, resume and failure recording (no GPU, no Modal)."""
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import types
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 import cli  # noqa: E402
 
-pytestmark = pytest.mark.skipif(subprocess.run(["which", "ffmpeg"], capture_output=True).returncode != 0,
+pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None,
                                 reason="ffmpeg not installed")
 
 
