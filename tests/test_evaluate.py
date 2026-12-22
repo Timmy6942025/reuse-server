@@ -68,3 +68,26 @@ def test_run_scores_each_config(tmp_path, monkeypatch, capsys):
     assert row["gpu_s"] == 60.0 and row["audio_s"] > 0
     assert 0 < row["si_sdr"] < 60          # scored against the clean reference
     assert "REX" in out                    # the REX table came along
+
+
+def test_repeat_reports_the_median_time(tmp_path, monkeypatch, capsys):
+    m = _load()
+    durations = iter([99.0, 10.0, 30.0, 20.0])  # reference first; config median must be 20
+    calls = []
+
+    def fake_enhance(flags, out_dir):
+        calls.append(flags)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for c in m.CLIPS:
+            x = m._decode(c)
+            _write_wav(out_dir / f"{c.stem}.enhanced.wav", x[len(x) // 2:len(x) // 2 + 4800])
+        return {"out_dir": str(out_dir), "done": len(m.CLIPS), "failed": 0,
+                "seconds": next(durations), "gpu": "L40S", "cost_usd": 0.01}
+
+    monkeypatch.setattr(m, "_enhance", fake_enhance)
+    rc = m.main(["--run", "--workdir", str(tmp_path), "--configs", "no overlap", "--repeat", "3"])
+    assert rc == 0
+    row = json.loads([ln for ln in capsys.readouterr().out.splitlines()
+                      if ln.startswith('{"name"')][-1])
+    assert row["gpu_s"] == 20.0
+    assert len(calls) == 1 + 3             # the reference once, then the config three times

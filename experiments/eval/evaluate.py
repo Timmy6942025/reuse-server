@@ -151,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--list", action="store_true", help="show the clips and configs")
     ap.add_argument("--selftest", action="store_true", help="check the metric math (free)")
     ap.add_argument("--run", action="store_true", help="enhance on Modal (costs GPU time)")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="runs per config: the median time and the worst quality are reported")
     ap.add_argument("--configs", nargs="*", help="subset of the config names")
     ap.add_argument("--workdir", help="keep the enhanced files here (default: a temp dir)")
     ap.add_argument("--out", help="write the REX-ready JSON rows here (one per line)")
@@ -192,21 +194,27 @@ def main(argv: list[str] | None = None) -> int:
     for name in names:
         flags = CONFIGS[name]
         out_dir = work / _slug(name)
-        st = _enhance(flags, out_dir)
-        per = []
-        for c in CLIPS:
-            ref_p = ref_dir / f"{c.stem}.enhanced.wav"
-            out_p = out_dir / f"{c.stem}.enhanced.wav"
-            if not out_p.exists():
-                raise SystemExit(f"{name}: no output for {c.name}")
-            r, o = _decode(ref_p), _decode(out_p)
-            per.append((si_sdr(o, r), hf_db(o, r, 48000)))
-        q = min(p[0] for p in per)
-        hf = min(p[1] for p in per)
+        times, spent, scores = [], 0.0, []
+        for _ in range(max(1, a.repeat)):
+            st = _enhance(flags, out_dir)
+            times.append(float(st["seconds"]))
+            spent += float(st["cost_usd"])
+            per = []
+            for c in CLIPS:
+                ref_p = ref_dir / f"{c.stem}.enhanced.wav"
+                out_p = out_dir / f"{c.stem}.enhanced.wav"
+                if not out_p.exists():
+                    raise SystemExit(f"{name}: no output for {c.name}")
+                r, o = _decode(ref_p), _decode(out_p)
+                per.append((si_sdr(o, r), hf_db(o, r, 48000)))
+            scores.append((min(p[0] for p in per), min(p[1] for p in per)))
+        times.sort()
+        gpu_s = times[len(times) // 2]          # median: startup noise, not luck
+        q, hf = min(scores)                      # worst repeat: never flatter a config
         rows.append({"name": name, "audio_s": round(total_s, 1),
-                     "gpu_s": st["seconds"], "si_sdr": round(q, 2)})
-        print(f"{name:<28} {st['seconds']:>7.1f} s  ${st['cost_usd']:.3f}  "
-              f"SI-SDR {q:6.2f} dB  hf {hf:+5.1f} dB", flush=True)
+                     "gpu_s": round(gpu_s, 1), "si_sdr": round(q, 2)})
+        print(f"{name:<28} {gpu_s:>7.1f} s  ${spent:.3f}  "
+              f"SI-SDR {q:6.2f} dB  hf {hf:+5.1f} dB  (n={len(times)})", flush=True)
 
     text = "\n".join(json.dumps(r) for r in rows)
     if a.out:
