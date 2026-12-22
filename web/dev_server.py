@@ -214,6 +214,17 @@ def modal_login_start() -> dict:
                     LINK["error"] = msg[:300] or "sign-in was cancelled or timed out"
 
     threading.Thread(target=watch, daemon=True).start()
+
+    def give_up() -> None:
+        with LOCK:
+            if LINK["proc"] is not proc or LINK["url"]:
+                return
+        try:
+            proc.terminate()  # no URL after 20 s: the flow is stuck, not slow
+        except Exception:
+            pass
+
+    threading.Timer(20, give_up).start()
     for _ in range(50):  # wait briefly for the URL to be printed
         time.sleep(0.1)
         with LOCK:
@@ -555,9 +566,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         job_id = uuid.uuid4().hex[:12]
         with LOCK:
+            _evict_locked()  # finished jobs first
+            if sum(len(v) for v in FILES.values()) + len(payload) > MAX_STORE:
+                return self._json({"detail": "server storage is full - finish or clear jobs"}, 507)
             FILES[job_id] = payload
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0}
-            _evict_locked()
         if MODAL_MODE:
             params = {k: (q.get(k) or [None])[0] for k in
                       ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
@@ -566,8 +579,9 @@ class Handler(BaseHTTPRequestHandler):
                              args=(job_id, payload, suffix, params), daemon=True).start()
             return self._json({"job": job_id, "gpu": params.get("gpu") or "L40S"})
         duration = _probe_duration(payload)
-        fmt = (q.get("fmt") or ["flac"])[0]
-        fmt = fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
+        # the stub returns the input unchanged, so label it with the input's own type
+        suffix = Path((q.get("filename") or ["input.wav"])[0]).suffix.lower().lstrip(".")
+        fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else "wav"
         threading.Thread(target=_walk_job, args=(job_id, duration, fmt), daemon=True).start()
         self._json({"job": job_id, "gpu": "stub"})
 

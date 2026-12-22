@@ -28,7 +28,7 @@ def clean_state():
     """Each test gets an empty job store; the module's state is restored after."""
     with ds.LOCK:
         jobs, files = dict(ds.JOBS), dict(ds.FILES)
-        canceled, procs = set(ds.CANCELED), dict(ds.PROCS)
+        canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
         ds.JOBS.clear()
         ds.FILES.clear()
         ds.CANCELED.clear()
@@ -43,6 +43,8 @@ def clean_state():
         ds.CANCELED.update(canceled)
         ds.PROCS.clear()
         ds.PROCS.update(procs)
+        ds.LINK.clear()
+        ds.LINK.update(link)
 
 
 class _FastTime:
