@@ -130,6 +130,17 @@ What it says:
 Caveats: two band-limited clips, 70 s of audio per config, one reference;
 the wall column still includes ~16 s of container startup.
 
+A perceptual cross-check of the same outputs (PESQ-WB at 16 kHz and STOI at
+10 kHz against the reference; no extra GPU time) agrees with the ranking and
+is kinder than the 40 dB gate: fp32 and 48 kHz bf16 sit at PESQ's ceiling
+(4.64, STOI 1.0000), 32 kHz and the adaptive default at 4.61 / 0.9994, no
+overlap at 4.57 / 0.9987, the fast preset at 4.56 / 0.9990. No overlap's worst
+error frame (0.04x the reference energy) is no larger than the default's
+(0.03x) and is not at a window boundary - so its 30.9 dB SI-SDR is strictness,
+not an audible seam. PESQ was designed for codec degradations, not enhancement
+artifacts, so treat it as corroboration: a 0.07 MOS spread is well under the
+~0.2 MOS usually cited as noticeable.
+
 ## What "under one minute" would take
 
 For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
