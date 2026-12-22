@@ -321,7 +321,9 @@ def _update_checkout(root: Path, check: bool = False, as_json: bool = False) -> 
     human = f"updated {old[:7]} -> {new[:7]} ({behind} commit(s) from {up})"
     if _git(root, "diff", "--name-only", old, new, "--", "pyproject.toml").stdout.strip():
         human += "\npyproject.toml changed - run: pip install -e ."
-    return done(0, human=human)
+    rc = done(0, human=human)
+    _refresh_skills(root, old, new)
+    return rc
 
 
 def cmd_update(args) -> int:
@@ -336,6 +338,31 @@ def cmd_update(args) -> int:
             print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
         return 2 if args.check else 0
     return _update_checkout(root, check=args.check, as_json=args.json)
+
+
+def _refresh_skills(root: Path, old: str, new: str) -> None:
+    """Reinstall the agent skills when an update changed them.
+
+    The checkout's skills/ is current after the pull; installed copies (made by
+    `npx skills add`) are not, so refresh them through the same CLI the README's
+    setup prompt uses. Best effort: never fail the update, messages go to
+    stderr so --json stdout stays clean.
+    """
+    changed = _git(root, "diff", "--name-only", old, new, "--", "skills").stdout.strip()
+    if not changed:
+        return
+    npx = shutil.which("npx")
+    if npx:
+        try:
+            r = subprocess.run([npx, "--yes", "skills", "update", "reuse", "reuse-batch", "-y"],
+                               capture_output=True, text=True, timeout=180)
+            if r.returncode == 0:
+                print("installed skills refreshed: reuse, reuse-batch", file=sys.stderr)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    print("skills/ changed - refresh installed copies with: npx skills update",
+          file=sys.stderr)
 
 
 def cmd_doctor(args) -> int:

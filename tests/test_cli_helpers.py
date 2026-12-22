@@ -317,3 +317,36 @@ def test_analyze_summary_and_json(tmp_path, capsys):
     assert rc == 0
     assert len(rows) == 2
     assert {"file", "sample_rate", "channels", "suggested_sr"} <= set(rows[0])
+
+
+# ---------------------------------------------------------------- skill refresh
+def _fake_git(changed: str):
+    def git(root, *args):
+        return subprocess.CompletedProcess(args, 0, changed, "")
+    return git
+
+
+def test_update_refreshes_skills_through_npx(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(cli, "_git", _fake_git("skills/reuse/SKILL.md\n"))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/npx" if name == "npx" else None)
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    cli._refresh_skills(tmp_path, "aaa", "bbb")
+    assert calls and calls[0][:4] == ["/usr/bin/npx", "--yes", "skills", "update"]
+    assert "reuse" in calls[0] and "reuse-batch" in calls[0]
+    assert "refreshed" in capsys.readouterr().err
+
+
+def test_update_says_how_to_refresh_skills_without_npx(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_git", _fake_git("skills/reuse/SKILL.md\n"))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    cli._refresh_skills(tmp_path, "aaa", "bbb")
+    assert "npx skills update" in capsys.readouterr().err
+
+
+def test_update_skips_the_skill_refresh_when_skills_did_not_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_git", _fake_git(""))
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda *a, **k: pytest.fail("must not touch the network"))
+    cli._refresh_skills(tmp_path, "aaa", "bbb")
