@@ -24,43 +24,45 @@ It needs only ffprobe and ffmpeg, and per bucket of files sharing the same
 rate/channel/codec spread, and unreadable files (which would otherwise burn a
 GPU startup before failing). `--json` gives the same data for scripting.
 
-Then run `reuse analyze` on one or two representative files per bucket (it
-takes whole folders too and prints a per-bucket summary; `--json` for
-scripting). It is also local and free, and it is the only thing that measures
-the content edge (bandwidth), which is what decides the sample rate. The audit
-gives the shape; analyze gives the bandwidth.
+Optionally run `reuse analyze` on one or two representative files per bucket
+(it takes whole folders too and prints a per-bucket summary; `--json` for
+scripting) to preview what auto will decide - bandwidth, noise floor, suggested
+rate - before spending anything. The audit gives the shape; analyze gives the
+content.
 
 ### What the audit decides
 
-- **Dual mono** (2 channels carrying the same signal): the pipeline detects
-  it and processes the signal once, keeping the layout, so `--mono` is only
-  for when you want a mono deliverable (it also halves the output size). That
-  saves ~40 % of GPU time (measured 13.6 s vs 23.0 s for the same 60 s file)
-  with zero quality loss. The audit still flags files whose L-R difference
-  peaks below -50 dB; on real files the margin is huge (dual-mono MP3s measure
-  around -91 dB, true stereo well above -20), but spot-check music.
-- **Band-limited speech** (content edge below ~7 kHz: phones, old recordings,
-  speech MP3s): `--sr 0` picks 32 kHz. That is 0.71x the GPU time of 48 kHz
-  (measured) and loses nothing audible: the model restores the missing band
-  from what is there, and above ~12 kHz nothing is audible. `--preset fast` is
-  simply 32 kHz with auto windows - the same work, not fewer passes.
-- **Genuinely wideband** (music, modern field recordings, true stereo
-  ambience): keep 48 kHz and per-channel processing.
+The per-file settings are automatic now: `--sr 0` is the default and picks
+32 kHz for band-limited content and the file's own rate otherwise, identical
+channels are processed once, windows default to the largest safe size at 50 %
+overlap, and bf16 is the precision. So the audit is not for picking flags - it
+is for sizing and de-risking the job:
 
-## Split mixed folders
+- **How big it is**: audio hours per bucket -> GPU hours and dollars (RTF
+  table below). A 50-hour archive deserves the estimate-and-confirm step; a
+  10-minute folder does not.
+- **Unreadable files**: they would otherwise burn a GPU startup each before
+  failing - fix or drop them first.
+- **Format outliers**: mixed rates/channels/codecs are fine (each file is
+  handled on its own), but more than two channels still cost one pass per
+  channel, and they change what the output looks like.
+- **When to still override**: `--mono` when you want a mono deliverable (dual
+  mono already processes once but keeps the layout), and an explicit `--sr`
+  only when you want to skip the per-file analysis pass.
 
-Do not force one worst-case setting across an archive that mixes true stereo
-music with dual-mono sermon MP3s. Group files by what the audit found and run
-one batch per group, each with its own flags and output folder:
+## Split mixed folders - only when the outputs differ
+
+Every file now gets its own rate, channel handling and window, so mixing true
+stereo music with dual-mono sermon MP3s in one batch is fine. Split only when
+you want different *outputs* - a mono deliverable for the sermons, lossless for
+the music, or a folder per class:
 
 ```bash
-reuse enhance recordings/sermons/ --out-dir enhanced/sermons/ --mono --sr 0
+reuse enhance recordings/sermons/ --out-dir enhanced/sermons/ --mono
 reuse enhance recordings/music/   --out-dir enhanced/music/
 ```
 
-The rule is simple: same flags means same batch. Different channel counts,
-rates or bandwidth classes want different settings, and a shared setting either
-wastes money or costs quality on part of the archive.
+Same flags means same batch; different wanted outputs mean different batches.
 
 ## Estimate, show, confirm
 
