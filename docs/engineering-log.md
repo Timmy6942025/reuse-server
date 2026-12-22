@@ -47,7 +47,7 @@ CUDA init, kernel JIT, cudnn autotune.
 | change | effect |
 |---|---|
 | one enhancer for all precisions (`amp` is per call, not per model) | the bf16 path no longer loads a second copy |
-| CPU memory snapshot: build the model on CPU in `@modal.enter(snap=True)`, move to GPU after restore | startup ~20.5 s -> ~11 s per cold start (measured on the deployed app) |
+| memory snapshot: load imports + weights in `@modal.enter(snap=True)` | startup ~20.5 s -> ~11 s per cold start (measured on the deployed app) |
 | weights `copy=True` into the image | no per-boot upload of the checkpoint |
 | `cpu=2.0` on the GPU class | the default grant is 0.125 cores; ffmpeg + OLA run on CPU |
 | `scaledown_window=10` | no 60 s of idle L40S billing between requests |

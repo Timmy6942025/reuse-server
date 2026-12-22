@@ -123,14 +123,14 @@ def _gc(max_age_h: float = 24 * 7) -> None:
 
 @app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900, volumes={"/results": results},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
-         experimental_options={"enable_gpu_snapshot": True},  # alpha: captures CUDA state
+         experimental_options={"enable_gpu_snapshot": "true"},  # alpha: captures CUDA state (modal stringifies values)
          max_containers=1)  # caps each GPU config; the web endpoint is the only door
 class Enhance:
     """One enhancer per warm container; weights load once in @modal.enter.
 
-    The model is built on CPU inside snap=True so the memory snapshot can
-    capture imports + weight loading; moving it to the GPU happens after the
-    restore. One enhancer serves all precisions: `amp` only changes __call__.
+    The model is built on the GPU inside snap=True, so the snapshot captures
+    imports, weight loading and the CUDA context. One enhancer serves all
+    precisions: `amp` only changes __call__.
     """
 
     @modal.enter(snap=True)
@@ -502,6 +502,10 @@ def main(
         raise SystemExit(f"error: {src} not found")
     if not dst.parent.is_dir():
         raise SystemExit(f"error: output directory {dst.parent} does not exist")
+    if gpu not in ("L40S", "H100"):
+        raise SystemExit(f"error: unknown GPU {gpu!r} (L40S or H100)")
+    if amp not in AMP_CHOICES:
+        raise SystemExit(f"error: unknown amp {amp!r} ({', '.join(AMP_CHOICES)})")
     data = src.read_bytes()
     fn = Enhance.with_options(gpu=gpu)() if gpu != "L40S" else Enhance()
     flac = fn.run_sync.remote(audio=data, suffix=src.suffix.lower() or ".wav",

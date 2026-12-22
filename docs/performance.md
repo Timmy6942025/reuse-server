@@ -123,7 +123,7 @@ Changes made to cut that down:
 | change | why |
 |---|---|
 | one enhancer for all precisions (`amp` is per-call, not per-model) | the bf16 path used to load a **second** copy of the model |
-| CPU memory snapshot: build the model on CPU in `@modal.enter(snap=True)`, move it to GPU after restore | imports + weight load are skipped on most boots |
+| memory snapshot: load imports + weights in `@modal.enter(snap=True)` | imports + weight load are skipped on most boots |
 | weights `copy=True` in the image | no per-boot upload of the checkpoint |
 | `cpu=2.0` on the GPU class | default grant is 0.125 cores; ffmpeg decode/encode + OLA run on CPU |
 | `scaledown_window=10` | the default 60 s idle window bills an L40S at full rate between requests |
