@@ -8,6 +8,17 @@ project runs it on Modal with NVIDIA's fused `mamba_ssm` selective-scan kernel,
 handles files of any length with bounded memory, keeps stereo stereo, and gives
 you three ways in: a `reuse` command, a local web console, and an HTTP API.
 
+## Let your agent do it
+
+Most people don't set this up by hand anymore. Paste this into your coding agent:
+
+```
+Set up RE-USE Server for me. 1. Install the `reuse` skills for yourself: `npx skills add Timmy6942025/reuse-server` (if `npx` is unavailable, read `skills/` from the repo instead). 2. Clone https://github.com/Timmy6942025/reuse-server and install it without managing a venv: `uv tool install -e .` (or `pip install -e .` in a Python 3.11+ virtualenv if uv is unavailable). 3. Make sure the `modal` CLI is signed in with `modal setup` - if I don't have a Modal account, stop and ask me. 4. From now on use the `reuse` skill: ask me for an audio file, run `reuse analyze` on it, suggest settings, and enhance it once I confirm. Tell me the estimated cost before starting anything that spends GPU time.
+```
+
+The skills live in this repo under [`skills/`](skills/) - they teach any agent
+the CLI, the web console, the API, batch planning, cost rules and pitfalls.
+
 ## Quick start
 
 Sign in to Modal once (you need a Modal account with a payment method; the
@@ -54,23 +65,6 @@ This project ships continuously from `main`:
 - `reuse --version` prints the package version plus the checkout's commit
   (`0.1.0+dcd118b`, or `.dirty` with local changes) - compare it with the
   latest commit on GitHub to know whether you are current.
-
-### Or let your agent do it
-
-Most people don't set this up by hand anymore. Paste this into your coding
-agent:
-
-> Set up RE-USE Server for me.
->
-> 1. Install the `reuse` skill for yourself: `npx skills add Timmy6942025/reuse-server` (if `npx` is unavailable, read `skills/reuse/SKILL.md` from the repo instead).
-> 2. Clone https://github.com/Timmy6942025/reuse-server, create a Python 3.11+ virtualenv and run `pip install -e .` in it.
-> 3. Make sure the `modal` CLI is signed in with `modal setup` - if I don't have a Modal account, stop and ask me.
-> 4. From now on use the `reuse` skill: ask me for an audio file, run `reuse analyze` on it, suggest settings, and enhance it once I confirm. Tell me the estimated cost before starting anything that spends GPU time.
-
-The skill lives in this repo at [`skills/reuse/SKILL.md`](skills/reuse/SKILL.md)
-(with a batch companion at [`skills/reuse-batch/SKILL.md`](skills/reuse-batch/SKILL.md)) -
-it teaches any agent the CLI, the web console, the API, batch planning, cost
-rules and pitfalls.
 
 ## The `reuse` CLI
 
