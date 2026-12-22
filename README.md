@@ -176,6 +176,7 @@ The web function (`modal_app.py::web`) exposes:
 | `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=` | body = audio bytes, returns `{job, gpu}` |
 | `GET /jobs/{id}` | live stage, progress and final metadata |
 | `GET /jobs/{id}/result` | the enhanced file (409 until done) |
+| `POST /jobs/{id}/cancel` | ask a running job to stop |
 
 ## How it works
 

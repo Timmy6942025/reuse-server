@@ -41,7 +41,8 @@ class CudaEnhancer:
         # serve every precision (set .amp per request).
         # device: "cpu" builds without touching CUDA (memory-snapshot phase),
         # then .to("cuda") moves it.
-        self.amp = amp
+        # an unknown precision must never silently become fp16 (which overflows)
+        self.amp = amp if amp in ("none", "bf16", "fp16") else "none"
         self.use_compile = compile
         self._compiled_fwd = None
         self.use_graphs = graphs
@@ -112,6 +113,7 @@ class CudaEnhancer:
         key = (tuple(mag.shape), mag.dtype, self.amp)
         entry = self._graph_cache.get(key)
         if entry is None:
+            self._graph_cache.clear()  # one shape at a time: free the old pool first
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
@@ -123,13 +125,23 @@ class CudaEnhancer:
             with torch.cuda.graph(g):
                 samp, spha_out, _ = self.model(smag, spha)
             entry = (g, smag, spha, samp, spha_out)
-            self._graph_cache.clear()  # one shape at a time: graphs pin memory pools
             self._graph_cache[key] = entry
         g, smag, spha, samp, spha_out = entry
         smag.copy_(mag)
         spha.copy_(pha)
         g.replay()
         return samp, spha_out
+
+    def _guarded(self, amp: torch.Tensor, ph: torch.Tensor, mag: torch.Tensor,
+                 pha: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overflow guard shared by every fast path: autocast can produce
+        non-finite values (the fp16 state recurrence overflows), so redo the
+        window eagerly in fp32 instead of feeding junk to the iSTFT."""
+        amp, ph = amp.float(), ph.float()
+        if torch.isfinite(amp).all() and torch.isfinite(ph).all():
+            return amp, ph
+        amp, ph, _ = self.model(mag.float(), pha.float())
+        return amp, ph
 
     def _post(self, amp: torch.Tensor, ph: torch.Tensor, sr: int, length: int) -> torch.Tensor:
         """Sweep-artifact suppression (upstream fix) + iSTFT, shared by all paths."""
@@ -149,6 +161,7 @@ class CudaEnhancer:
         if self.use_graphs:
             with self._autocast():
                 amp, ph = self._forward_graphed(mag, pha)
+            amp, ph = self._guarded(amp, ph, mag, pha)
             out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr
@@ -161,18 +174,15 @@ class CudaEnhancer:
                 self._compiled_amp = self.amp
             with self._autocast():
                 amp, ph, _ = self._compiled_fwd(mag, pha)
+            amp, ph = self._guarded(amp, ph, mag, pha)
             out = self._post(amp, ph, sr, t.shape[1])
             self.n_chunks += 1
             self.seconds_done += len(wav) / sr
             return out[0].cpu().numpy().astype(np.float32)
         if self.amp != "none":
-            dt = torch.bfloat16 if self.amp == "bf16" else torch.float16
-            with torch.autocast("cuda", dtype=dt):
+            with self._autocast():
                 amp, ph, _ = self.model(mag, pha)
-            amp, ph = amp.float(), ph.float()
-            if not (torch.isfinite(amp).all() and torch.isfinite(ph).all()):
-                # overflow guard (AILogDev-style): redo this window in fp32
-                amp, ph, _ = self.model(mag.float(), pha.float())
+            amp, ph = self._guarded(amp, ph, mag, pha)
         else:
             amp, ph, _ = self.model(mag, pha)
         out = self._post(amp, ph, sr, t.shape[1])

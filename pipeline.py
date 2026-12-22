@@ -15,6 +15,7 @@ specific (`server_cuda.CudaEnhancer` on the GPU path).
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import tempfile
@@ -41,7 +42,8 @@ def auto_window(duration_s: float) -> tuple[float, float]:
 
 
 def _has_video(path: str) -> bool:
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+    # V selects real video streams, not attached pictures (cover art)
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0",
                         "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
                        capture_output=True, text=True, timeout=30)
     return bool(r.stdout.strip())
@@ -101,7 +103,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
         if not 8000 <= sr <= 48000:
             raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
-        f = max(1, int(0.1 * sr))
+        f = max(1, int(round(0.1 * sr)))
         if len(env):
             env = env[n0 // f: max(n0 // f + 1, -(-n1 // f))]
         else:
@@ -113,7 +115,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                     x = x.mean(axis=1)
                 env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
         windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
-                               silence_dbfs=-55.0 if silence_skip else -200.0)
+                               silence_dbfs=-55.0 if silence_skip else -math.inf)
         total_work = max(len(windows) * nch, 1)
         if report:
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
@@ -179,7 +181,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             if n0 > 0 or n1 < n:
                 trim = ["-ss", f"{n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
             r = subprocess.run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
-                                "-map", "0:v:0", "-map", "1:a:0",
+                                "-map", "0:V:0", "-map", "1:a:0",
                                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                                 "-shortest", mp4], capture_output=True, text=True, timeout=1800)
             if r.returncode != 0:

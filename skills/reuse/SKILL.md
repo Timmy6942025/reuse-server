@@ -131,7 +131,8 @@ has a public URL while it runs - stop it when done).
 - `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=`
   with the audio bytes as the body -> `{job, gpu}`
 - `GET /jobs/{id}` -> live stage/progress, then final metadata
-- `GET /jobs/{id}/result` -> the enhanced file (409 until done)
+- `GET /jobs/{id}/result` -> the enhanced file (409 until done, 404 if unknown)
+- `POST /jobs/{id}/cancel` -> ask a running job to stop (`{"cancelled": bool}`)
 
 ## Pitfalls
 
