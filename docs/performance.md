@@ -159,6 +159,17 @@ explicit 32 kHz - the auto-window fix - so its remaining gap is the rate
 itself. The 32 kHz rate is the content-dependent one: free on band-limited
 speech, a real high-band loss once the input has content up to 10-15 kHz.
 
+Real multilingual material (Wikimedia Commons spoken articles - English
+44.1 kHz mono, Russian and Chinese 48 kHz stereo, 170 s; one run each):
+32 kHz bf16 tops REX at 1.26, then 48 kHz 1.16, the fast preset 1.07, no
+overlap 1.02, fp32 0.70 and the adaptive default last at 0.69 (SI-SDR 32.0 /
+45.0 / 32.0 / 24.9 / 84.2 / 25.8 dB). The default is the surprise: it is
+slower than explicit 48 kHz (the per-file analysis pass) and scores below
+explicit 32 kHz - on the 44.1 kHz clip it processes at 44.1 kHz, a different
+path from the 48 kHz reference. Explicit rates win on both axes; adaptive is
+for when the content is unknown. 32 kHz loses 4 dB above 12 kHz here - a real
+loss on wideband material - yet still bought the best value.
+
 ## What "under one minute" would take
 
 For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
