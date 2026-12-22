@@ -81,6 +81,7 @@ one model pass (highest quality, no chunk seams).
 | manual CUDA graph capture | **worse**: 4.45 s vs 2.18 s eager per 30 s window (2× slower) |
 | Triton channel-blocked scan | correct (3.8e-06) but **slower**: 17.4/17.7 ms vs mamba_ssm ~13.5 ms per scan at both real shapes (same memory traffic; the CUDA kernel is already bandwidth-limited) |
 | exact padding of the scan inputs (`pad_mode=1`, freq scan to 512) | **-4 %** per 30 s window (2.40 -> 2.31 s, median of 3 interleaved runs); padding the time scan too: no gain (2.35 s). PESQ 4.64 vs the unpadded output. A first single-run probe claimed -33 % - that was warmup noise |
+| retuned time-scan chunk (1536 slots instead of 2048, kernel rebuilt from source) | **no measurable gain**: same-container A/B of the rebuilt extension vs the stock one, -2.4 % (79.4 vs 81.4 s median), inside the stock kernel's own ±3.5 % run-to-run spread. Not shipped |
 
 Fresh profile of one 30 s window at 48 kHz, bf16 (`probe_stages`, Dec 2026):
 2.43 s end to end - encoder 333 ms, 30 blocks 1800 ms (time scan 28 ms +
