@@ -74,7 +74,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    - `--dry-run` prints the plan, settings and cost estimate for any enhance
      (a single file or a batch) and launches nothing.
    - `--amp none` = exact fp32 (~10 % slower); `--mono` mixes down instead of
-     processing each channel.
+     processing each channel. Dual-mono files (the same signal in every
+     channel) are detected and processed once automatically with the layout
+     kept - so `--mono` only matters when you want mono output.
    - **GPU**: `--gpu H100` exists, but the workload is not GPU-bound at this
      model size - H100 measured no faster at ~2x the price. Stay on the L40S
      default.

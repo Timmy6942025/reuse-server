@@ -228,7 +228,7 @@ def cmd_analyze(args) -> int:
         print(f"file:        {f}")
         print(f"duration:    {info.duration_s:.1f} s")
         print(f"sample rate: {info.sample_rate} Hz \u00b7 {info.channels} ch"
-              + (" \u00b7 dual mono (--mono saves ~40 %)" if dm else ""))
+              + (" \u00b7 dual mono (processed once; --mono for mono output)" if dm else ""))
         print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (content edge)")
         print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
         print(f"suggested:   {sr} Hz ({why})")

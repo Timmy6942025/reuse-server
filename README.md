@@ -195,8 +195,11 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Han
 - **Any length, bounded memory** - windows are planned over the RMS envelope,
   processed one at a time, and blended by a normalized Hann overlap-add;
   silent windows skip the model entirely.
-- **Channels** - per channel by default (stereo stays stereo); `--mono` mixes
-  down with a plain mean, not ffmpeg's power-normalized downmix.
+- **Channels** - per channel by default (stereo stays stereo), except that
+  identical channels are detected and processed once - lossless, and it halves
+  the GPU work - with the source layout kept on output; `--mono` mixes down
+  with a plain mean instead (mono output), not ffmpeg's power-normalized
+  downmix.
 
 ## Performance
 

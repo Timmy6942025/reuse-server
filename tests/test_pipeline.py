@@ -256,3 +256,37 @@ def test_cover_art_is_not_a_video(tmp_path):
                     "-map", "0:a", "-map", "1:v", "-c:v", "mjpeg",
                     "-disposition:v", "attached_pic", str(mp3)], check=True, timeout=60)
     assert not _has_video(str(mp3))
+
+
+# ---------------------------------------------------------------- dual mono
+def _calls_for(tmp_path, name, channels):
+    enh = StubEnhancer()
+    src = make_wav(tmp_path / f"{name}.wav", seconds=1.0, channels=channels)
+    _process(src, tmp_path / f"{name}_out.wav", enh=enh)
+    return enh
+
+
+def test_dual_mono_is_processed_once_but_stays_stereo(tmp_path):
+    """Identical channels are one signal: the work of a mono file, one channel each."""
+    mono = _calls_for(tmp_path, "mono", 1)
+    dup = _calls_for(tmp_path, "dup", 2)
+    assert len(dup.calls) == len(mono.calls)   # not two identical passes
+    _, _, ch = probe_audio(tmp_path / "dup_out.wav")
+    assert ch == 2                            # the source layout is kept
+
+
+def test_true_stereo_is_processed_per_channel(tmp_path):
+    t = np.arange(SR) / SR
+    stereo = np.stack([0.3 * np.sin(2 * np.pi * 440 * t),
+                       0.3 * np.sin(2 * np.pi * 660 * t)], axis=1)
+    pcm = np.clip(np.round(stereo * 32767), -32768, 32767).astype("<i2")
+    src = tmp_path / "real.wav"
+    with wave.open(str(src), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+    enh = StubEnhancer()
+    _process(src, tmp_path / "out.wav", enh=enh)
+    mono = _calls_for(tmp_path, "mono", 1)
+    assert len(enh.calls) == 2 * len(mono.calls)  # different channels: both are real

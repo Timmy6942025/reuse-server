@@ -4,7 +4,9 @@ Mirrors the offline `reusemac` engine so the same settings produce the same
 kind of output:
 
 - multichannel input is processed per channel (upstream behaviour) and stays
-  multichannel; `mono=True` forces a mean mixdown instead,
+  multichannel; channels carrying the same signal (dual mono) are detected and
+  processed once, keeping the layout, since that is lossless and half the work;
+  `mono=True` forces a mean mixdown instead,
 - silence-skipping windows pass through untouched,
 - 50 %-overlapping Hann windows are averaged by the shared OLA engine,
 - the output is resampled back to the source sample rate and trimmed to the
@@ -83,6 +85,24 @@ def _av_timing(path: str) -> tuple[float, float]:
     return start, vdur
 
 
+def _dual_mono_raw(raw: str, n: int, nch: int) -> bool:
+    """True when every channel carries the same signal (bounded subsample).
+
+    Same -50 dB margin as the batch audit: real dual mono cancels to near
+    digital silence, true stereo never does. Costs one strided memmap read.
+    """
+    if nch < 2 or n <= 0:
+        return False
+    x = np.memmap(raw, dtype=np.float32, mode="r", shape=(n, nch))
+    step = max(1, n // 200_000)  # at most ~200k frames: bounded work
+    s = np.asarray(x[::step])
+    peak = float(np.abs(s).max())
+    if peak <= 0:
+        return True  # pure silence: one pass is plenty
+    diff = max(float(np.abs(s[:, c] - s[:, 0]).max()) for c in range(1, nch))
+    return diff <= peak * 10 ** (-50 / 20)
+
+
 def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                   silence_skip: bool, report=None, out_fmt: str = "flac",
                   mono: bool = False, start: float = 0.0, end: float = 0.0) -> bytes:
@@ -109,13 +129,18 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
         if hop > 0 and window > 0 and hop > window:
             raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
-        nch = 1 if mono else info.channels
+        nch_in = 1 if mono else info.channels
         if report:
-            report("decoding", sample_rate=sr, channels=nch)
+            report("decoding", sample_rate=sr, channels=nch_in)
         raw = os.path.join(d, "in.raw")
-        _, env, n = decode_to_raw(src, raw, sr, channels=nch)
+        _, env, n = decode_to_raw(src, raw, sr, channels=nch_in)
         if n == 0:
             raise ValueError("empty audio input")
+        # identical channels are one signal: process it once (lossless) and keep
+        # the source layout on the way out - the expensive part is the GPU pass
+        nch = 1 if (nch_in > 1 and not mono and _dual_mono_raw(raw, n, nch_in)) else nch_in
+        if nch != nch_in and report:
+            report("analyzing", dual_mono=True, channels=nch)
         n0, n1 = 0, n
         if start > 0 or end > 0:
             n0 = max(0, min(n, int(round(start * sr))))
@@ -144,8 +169,8 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             m = n_region // f
             if m:
                 x = np.memmap(raw, dtype=np.float32, mode="r")
-                x = x.reshape(n, nch)[n0:n0 + m * f] if nch > 1 else x[n0:n0 + m * f]
-                if nch > 1:
+                x = x.reshape(n, nch_in)[n0:n0 + m * f] if nch_in > 1 else x[n0:n0 + m * f]
+                if nch_in > 1:
                     x = x.mean(axis=1)
                 env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
         windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
@@ -160,7 +185,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
         raw_out = os.path.join(d, "out.raw")
         raw_in = np.memmap(raw, dtype=np.float32, mode="r")
         if nch > 1:
-            inp = raw_in.reshape(n, nch)[n0:n1]
+            inp = raw_in.reshape(n, nch_in)[n0:n1]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
             for c in range(nch):
                 col_in = inp[:, c]  # strided view: RAM stays independent of file length
@@ -183,7 +208,8 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             out.flush()
             del out
         else:
-            inp = raw_in[n0:n1]
+            # one signal: the only channel, or one channel of an identical set
+            inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
 
             def progress(frac):
@@ -198,11 +224,21 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             out.flush()
             del out
         del inp
+        if nch < nch_in:
+            # dual mono: repeat the one processed channel into the source layout
+            one = np.memmap(raw_out, dtype=np.float32, mode="r", shape=n_region)
+            multi_path = os.path.join(d, "out_multi.raw")
+            multi = np.memmap(multi_path, dtype=np.float32, mode="w+", shape=(n_region, nch_in))
+            for c in range(nch_in):
+                multi[:, c] = one
+            multi.flush()
+            del multi, one
+            raw_out = multi_path
         if report:
-            report("encoding", channels=nch, sample_rate=info.sample_rate)
+            report("encoding", channels=nch_in, sample_rate=info.sample_rate)
         ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a") else "flac"
         dst = os.path.join(d, f"out.{ext}")
-        encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch, n_frames=n_region,
+        encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in, n_frames=n_region,
                         out_sample_rate=info.sample_rate,
                         expected_out_frames=int(round(n_region * info.sample_rate / sr))
                         if info.sample_rate != sr else None)

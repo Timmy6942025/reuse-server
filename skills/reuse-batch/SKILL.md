@@ -32,11 +32,12 @@ gives the shape; analyze gives the bandwidth.
 
 ### What the audit decides
 
-- **Dual mono** (2 channels carrying the same signal): use `--mono`. The model
-  would otherwise process two identical channels, so this cuts GPU time by
-  ~40 % (measured 13.6 s vs 23.0 s for the same 60 s file) with zero quality
-  loss. The audit flags files whose L-R difference peaks
-  below -50 dB; on real files the margin is huge (dual-mono MP3s measure
+- **Dual mono** (2 channels carrying the same signal): the pipeline detects
+  it and processes the signal once, keeping the layout, so `--mono` is only
+  for when you want a mono deliverable (it also halves the output size). That
+  saves ~40 % of GPU time (measured 13.6 s vs 23.0 s for the same 60 s file)
+  with zero quality loss. The audit still flags files whose L-R difference
+  peaks below -50 dB; on real files the margin is huge (dual-mono MP3s measure
   around -91 dB, true stereo well above -20), but spot-check music.
 - **Band-limited speech** (content edge below ~7 kHz: phones, old recordings,
   speech MP3s): `--sr 0` picks 32 kHz. That is 0.71x the GPU time of 48 kHz
@@ -149,8 +150,9 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 
 ## Cost that is free, and cost that is not
 
-Only three savings cost nothing: batching (startup paid once), `--mono` on
-dual mono (the channels are identical), and `--sr 0` on band-limited speech
+Only three savings cost nothing: batching (startup paid once), one pass on
+dual mono (identical channels - now automatic), and `--sr 0` on band-limited
+speech
 (the restored band fits below 16 kHz, measured as not audibly different).
 Everything else trades something: `--parallel` buys wall time with extra
 startups, m4a/mp3 buys disk and egress with lossy encoding, `--amp none` buys
