@@ -36,7 +36,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# fixed benchmark set: 70 s of real speech, both band-limited sermons
+# fixed benchmark set: 70 s of real speech, both band-limited sermons.
+# That is ONE content class of a universal enhancer (noise, reverb, clipping,
+# codec, 8-48 kHz, multilingual): add degraded or wideband clips before
+# treating the ranking as general.
 CLIPS = [ROOT / "clip30.mp3", ROOT / "zac-poonen-1john-1_4-1_5-40s.mp3"]
 
 # the quality ceiling every candidate is scored against
@@ -109,9 +112,9 @@ def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def _enhance(flags: list[str], out_dir: Path) -> dict:
+def _enhance(flags: list[str], out_dir: Path, clips: list[Path] | None = None) -> dict:
     """One batch (all clips) on Modal; returns the CLI's JSON summary."""
-    cmd = _reuse_cmd("enhance", *map(str, CLIPS), "--out-dir", str(out_dir),
+    cmd = _reuse_cmd("enhance", *map(str, clips or CLIPS), "--out-dir", str(out_dir),
                      "--out-ext", "wav", "--json", *flags)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     lines = [ln for ln in r.stdout.splitlines() if ln.startswith("{")]
@@ -153,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run", action="store_true", help="enhance on Modal (costs GPU time)")
     ap.add_argument("--repeat", type=int, default=1,
                     help="runs per config: the median time and the worst quality are reported")
+    ap.add_argument("--clips", nargs="*",
+                    help="override the benchmark clips (e.g. degraded or wideband files)")
     ap.add_argument("--configs", nargs="*", help="subset of the config names")
     ap.add_argument("--workdir", help="keep the enhanced files here (default: a temp dir)")
     ap.add_argument("--out", help="write the REX-ready JSON rows here (one per line)")
@@ -178,10 +183,11 @@ def main(argv: list[str] | None = None) -> int:
     work = Path(a.workdir) if a.workdir else Path(tempfile.mkdtemp(prefix="reuse_eval_"))
     work.mkdir(parents=True, exist_ok=True)
     print(f"working in {work}", flush=True)
-    total_s = sum(_probe(c)[0] for c in CLIPS)
+    clips = [Path(c) for c in a.clips] if a.clips else CLIPS
+    total_s = sum(_probe(c)[0] for c in clips)
 
     ref_dir = work / "reference"
-    ref = _enhance(REFERENCE, ref_dir)
+    ref = _enhance(REFERENCE, ref_dir, clips)
     print(f"reference ({' '.join(REFERENCE)}): {ref['seconds']} s, ~${ref['cost_usd']}", flush=True)
 
     names = a.configs or list(CONFIGS)
@@ -196,11 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = work / _slug(name)
         times, spent, scores = [], 0.0, []
         for _ in range(max(1, a.repeat)):
-            st = _enhance(flags, out_dir)
+            st = _enhance(flags, out_dir, clips)
             times.append(float(st["seconds"]))
             spent += float(st["cost_usd"])
             per = []
-            for c in CLIPS:
+            for c in clips:
                 ref_p = ref_dir / f"{c.stem}.enhanced.wav"
                 out_p = out_dir / f"{c.stem}.enhanced.wav"
                 if not out_p.exists():

@@ -46,7 +46,7 @@ def test_metric_math():
 def test_run_scores_each_config(tmp_path, monkeypatch, capsys):
     m = _load()
 
-    def fake_enhance(flags, out_dir):
+    def fake_enhance(flags, out_dir, clips=None):
         out_dir.mkdir(parents=True, exist_ok=True)
         noisy = flags != m.REFERENCE  # the reference is clean, candidates are not
         for c in m.CLIPS:
@@ -75,7 +75,7 @@ def test_repeat_reports_the_median_time(tmp_path, monkeypatch, capsys):
     durations = iter([99.0, 10.0, 30.0, 20.0])  # reference first; config median must be 20
     calls = []
 
-    def fake_enhance(flags, out_dir):
+    def fake_enhance(flags, out_dir, clips=None):
         calls.append(flags)
         out_dir.mkdir(parents=True, exist_ok=True)
         for c in m.CLIPS:

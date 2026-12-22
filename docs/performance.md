@@ -129,7 +129,12 @@ What it says:
   16 kHz, where this content has nothing.
 
 Caveats: two band-limited clips, 70 s of audio per config, one reference;
-the wall column still includes ~16 s of container startup.
+the wall column still includes ~16 s of container startup. RE-USE is a
+universal enhancer (noise, reverb, clipping, codec artifacts, 8-48 kHz,
+multilingual - see its model card), so these rankings are proven only for
+clean-ish band-limited speech: noisy, reverberant or wideband material may
+rank differently, and the benchmark set should gain such clips before its
+numbers are treated as general.
 
 A perceptual cross-check of the same outputs (PESQ-WB at 16 kHz and STOI at
 10 kHz against the reference; no extra GPU time) agrees with the ranking and
