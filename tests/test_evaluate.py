@@ -43,8 +43,22 @@ def test_metric_math():
     assert abs(m.hf_db(x, x, 16000)) < 1e-9
 
 
+def _make_clips(tmp_path: Path) -> list[Path]:
+    """Generate the benchmark clips instead of relying on gitignored MP3s."""
+    clips = []
+    for i, secs in enumerate((2.0, 1.5)):
+        p = tmp_path / f"clip{i}.wav"
+        t = np.arange(int(48000 * secs)) / 48000
+        x = (0.2 * np.sin(2 * np.pi * (220 + 110 * i) * t))[:, None].astype(np.float32)
+        _write_wav(p, x)
+        clips.append(p)
+    return clips
+
+
 def test_run_scores_each_config(tmp_path, monkeypatch, capsys):
     m = _load()
+    clips = _make_clips(tmp_path)
+    monkeypatch.setattr(m, "CLIPS", clips)
 
     def fake_enhance(flags, out_dir, clips=None):
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -60,7 +74,8 @@ def test_run_scores_each_config(tmp_path, monkeypatch, capsys):
                 "seconds": 60.0, "gpu": "L40S", "cost_usd": 0.03}
 
     monkeypatch.setattr(m, "_enhance", fake_enhance)
-    rc = m.main(["--run", "--workdir", str(tmp_path), "--configs", "48 kHz bf16"])
+    rc = m.main(["--run", "--workdir", str(tmp_path), "--clips", *map(str, clips),
+                 "--configs", "48 kHz bf16"])
     out = capsys.readouterr().out
     assert rc == 0
     row = json.loads([ln for ln in out.splitlines() if ln.startswith('{"name"')][-1])
@@ -72,6 +87,8 @@ def test_run_scores_each_config(tmp_path, monkeypatch, capsys):
 
 def test_repeat_reports_the_median_time(tmp_path, monkeypatch, capsys):
     m = _load()
+    clips = _make_clips(tmp_path)
+    monkeypatch.setattr(m, "CLIPS", clips)
     durations = iter([99.0, 10.0, 30.0, 20.0])  # reference first; config median must be 20
     calls = []
 
@@ -85,7 +102,8 @@ def test_repeat_reports_the_median_time(tmp_path, monkeypatch, capsys):
                 "seconds": next(durations), "gpu": "L40S", "cost_usd": 0.01}
 
     monkeypatch.setattr(m, "_enhance", fake_enhance)
-    rc = m.main(["--run", "--workdir", str(tmp_path), "--configs", "no overlap", "--repeat", "3"])
+    rc = m.main(["--run", "--workdir", str(tmp_path), "--clips", *map(str, clips),
+                 "--configs", "no overlap", "--repeat", "3"])
     assert rc == 0
     row = json.loads([ln for ln in capsys.readouterr().out.splitlines()
                       if ln.startswith('{"name"')][-1])
