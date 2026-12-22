@@ -147,6 +147,18 @@ not an audible seam. PESQ was designed for codec degradations, not enhancement
 artifacts, so treat it as corroboration: a 0.07 MOS spread is well under the
 ~0.2 MOS usually cited as noticeable.
 
+Harder material (one run each, the same six configs over 230 s: the two
+sermons plus noisy, reverberant, clipped and 16 kbps-codec variants of the
+40 s clip) reorders the top and vindicates the content caveat: 48 kHz bf16
+leads at REX 1.00, then 32 kHz 0.76, the fast preset 0.72, the adaptive
+default 0.64, fp32 0.59 and no overlap last at 0.50 - SI-SDR 38.0 / 20.1 /
+20.1 / 20.1 / 84.8 / 10.1 dB (worst clip). Two reads: overlap matters far
+more on degraded audio (no overlap scores ~28 dB below 48 kHz bf16, versus
+~13 dB on the clean set), and the fast preset now scores exactly like
+explicit 32 kHz - the auto-window fix - so its remaining gap is the rate
+itself. The 32 kHz rate is the content-dependent one: free on band-limited
+speech, a real high-band loss once the input has content up to 10-15 kHz.
+
 ## What "under one minute" would take
 
 For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
