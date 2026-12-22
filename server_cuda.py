@@ -66,7 +66,7 @@ class CudaEnhancer:
                     for attr in ("forward_blocks", "backward_blocks"):
                         old = getattr(mb, attr)
                         new = Mamba(d_model=old.d_model, d_state=old.d_state,
-                                    d_conv=old.d_conv, expand=4)
+                                    d_conv=old.d_conv, expand=old.d_inner // old.d_model)
                         setattr(mb, attr, new)
         from safetensors.torch import load_file
         model.load_state_dict(load_file(str(wd / "model.safetensors")), strict=True)

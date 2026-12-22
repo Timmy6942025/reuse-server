@@ -15,6 +15,7 @@ specific (`server_cuda.CudaEnhancer` on the GPU path).
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import subprocess
@@ -47,6 +48,39 @@ def _has_video(path: str) -> bool:
                         "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
                        capture_output=True, text=True, timeout=30)
     return bool(r.stdout.strip())
+
+
+def _av_timing(path: str) -> tuple[float, float]:
+    """(audio stream start in the container, real video duration).
+
+    The audio crop is computed on the decoded audio timeline, which starts at
+    the audio stream's start_time - not at container 0 - so seeking the picture
+    must add it. A video shorter than the crop has to be caught, not truncated.
+    """
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,start_time,duration:stream_disposition=attached_pic",
+         "-of", "json", path], capture_output=True, text=True, timeout=30)
+    start, vdur = 0.0, 0.0
+    try:
+        streams = json.loads(r.stdout or "{}").get("streams") or []
+    except ValueError:
+        return start, vdur
+    audio_seen = False
+    for s in streams:
+        kind = s.get("codec_type")
+        if kind == "audio" and not audio_seen:
+            audio_seen = True
+            try:
+                start = float(s.get("start_time") or 0.0)
+            except (TypeError, ValueError):
+                start = 0.0
+        if kind == "video" and not (s.get("disposition") or {}).get("attached_pic"):
+            try:
+                vdur = max(vdur, float(s.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                pass
+    return start, vdur
 
 
 def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
@@ -177,9 +211,14 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             if not _has_video(src):
                 raise ValueError("MP4 output needs a video input - this file has no video stream")
             mp4 = os.path.join(d, "out.mp4")
+            off, vdur = _av_timing(src)
+            if vdur and n0 / sr >= vdur:
+                raise ValueError(f"the crop starts at {n0 / sr:.2f} s, past the end of the "
+                                 f"video ({vdur:.2f} s)")
             trim = []
             if n0 > 0 or n1 < n:
-                trim = ["-ss", f"{n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
+                # audio time starts at the stream's start_time, not container 0
+                trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
             r = subprocess.run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
                                 "-map", "0:V:0", "-map", "1:a:0",
                                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",

@@ -240,3 +240,19 @@ def test_progress_events_are_monotonic_0_to_1(tmp_path):
     assert progress[-1] == 1.0
     assert progress == sorted(progress), "progress must never go backwards"
     assert all(0.0 <= p <= 1.0 for p in progress)
+
+
+# ---------------------------------------------------------------- mp4 muxing
+def test_cover_art_is_not_a_video(tmp_path):
+    """An MP3's embedded cover must not count as a video stream (the mux would
+    then keep the picture and silently drop all audio)."""
+    import subprocess
+    from pipeline import _has_video
+
+    mp3 = tmp_path / "cover.mp3"
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "sine=duration=1",
+                    "-f", "lavfi", "-i", "color=red:s=32x32:d=0.5",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "mjpeg",
+                    "-disposition:v", "attached_pic", str(mp3)], check=True, timeout=60)
+    assert not _has_video(str(mp3))
