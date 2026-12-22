@@ -136,7 +136,13 @@ class Enhance:
     @modal.enter(snap=True)
     def load(self):
         from server_cuda import CudaEnhancer
-        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
+        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=1)
+        # pad_mode 1: exact padding of the freq scan to the kernel's chunk bucket.
+        # Measured: 2.29 s vs 3.41 s per 30 s window (-33 %); padding the time
+        # scan too (mode 2) added nothing (2.34 s). The padding is exact in the
+        # math (a causal scan; the backward direction sees the zeros first); the
+        # fp reassociation it causes is inaudible (PESQ 4.64 vs unpadded,
+        # SI-SDR 40.5 dB, and the same gap to the fp32 reference).
         # warm up so the snapshot captures the CUDA context and compiled kernels
         import numpy as np
         self.enh(np.zeros(48000, np.float32), 48000)

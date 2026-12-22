@@ -80,6 +80,12 @@ one model pass (highest quality, no chunk seams).
 | 60 s windows on L40S (48 GB) | **OOM** at 48 kHz (Mamba intermediates at T′=3000); 30 s fits |
 | manual CUDA graph capture | **worse**: 4.45 s vs 2.18 s eager per 30 s window (2× slower) |
 | Triton channel-blocked scan | correct (3.8e-06) but **slower**: 17.4/17.7 ms vs mamba_ssm ~13.5 ms per scan at both real shapes (same memory traffic; the CUDA kernel is already bandwidth-limited) |
+| exact padding of the scan inputs (`pad_mode=1`, freq scan to 512) | **-33 %** per 30 s window (3.41 -> 2.29 s); padding the time scan too gave nothing (2.34 s). PESQ 4.64 vs the unpadded output |
+
+Fresh profile of one 30 s window at 48 kHz, bf16 (`probe_stages`, Dec 2026):
+2.43 s end to end - encoder 333 ms, 30 blocks 1800 ms (time scan 28 ms +
+freq scan 25 ms per block), decoders 193 ms, STFT/iSTFT ~2 ms. The blocks are
+74 % of the window and the scans are most of each block.
 
 The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
 (matmul/tensor-core) form, which requires weight conversion + short
