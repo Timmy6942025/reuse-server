@@ -138,11 +138,11 @@ class Enhance:
         from server_cuda import CudaEnhancer
         self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=1)
         # pad_mode 1: exact padding of the freq scan to the kernel's chunk bucket.
-        # Measured: 2.29 s vs 3.41 s per 30 s window (-33 %); padding the time
-        # scan too (mode 2) added nothing (2.34 s). The padding is exact in the
-        # math (a causal scan; the backward direction sees the zeros first); the
-        # fp reassociation it causes is inaudible (PESQ 4.64 vs unpadded,
-        # SI-SDR 40.5 dB, and the same gap to the fp32 reference).
+        # Measured: 2.31 s vs 2.40 s per 30 s window (median of 3 interleaved
+        # runs - a first single-run probe said -33 %, which was warmup noise);
+        # padding the time scan too added nothing (2.35 s). The padding is exact
+        # in the math (a causal scan; the backward direction sees the zeros
+        # first); the fp reassociation is inaudible (PESQ 4.64 vs unpadded).
         # warm up so the snapshot captures the CUDA context and compiled kernels
         import numpy as np
         self.enh(np.zeros(48000, np.float32), 48000)
@@ -448,8 +448,13 @@ def probe_triton() -> None:
 
 
 @app.function(image=image, gpu="L40S", timeout=900)
-def probe_pad() -> None:
-    """Does exact padding to the kernel's chunk buckets help? 30 s window."""
+def probe_pad(repeats: int = 3) -> None:
+    """Does exact padding to the kernel's chunk buckets help? 30 s window.
+
+    Modes are interleaved and repeated: one run per mode is not evidence,
+    since clocks and thermals drift by tens of percent between runs.
+    """
+    import statistics
     import time
 
     import numpy as np
@@ -458,14 +463,21 @@ def probe_pad() -> None:
     from server_cuda import CudaEnhancer
 
     wav = (np.random.randn(48000 * 30) * 0.1).astype(np.float32)
-    for mode in (0, 1, 2):
-        enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=mode)
-        enh(wav[:48000], 48000)
-        torch.cuda.synchronize()
-        t0 = time.time()
-        out = enh(wav, 48000)
-        torch.cuda.synchronize()
-        print(f"pad_mode={mode}: {time.time()-t0:.2f}s", flush=True)
+    enhs = {m: CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=m) for m in (0, 1, 2)}
+    for e in enhs.values():
+        e(wav[:48000], 48000)
+    torch.cuda.synchronize()
+    times: dict[int, list[float]] = {m: [] for m in enhs}
+    for _ in range(repeats):
+        for m, e in enhs.items():
+            torch.cuda.synchronize()
+            t0 = time.time()
+            e(wav, 48000)
+            torch.cuda.synchronize()
+            times[m].append(time.time() - t0)
+    for m, ts in times.items():
+        print(f"pad_mode={m}: median {statistics.median(ts):.2f}s  runs {[round(t, 2) for t in ts]}",
+              flush=True)
 
 
 @app.local_entrypoint()
