@@ -1471,6 +1471,7 @@
     };
     set(srSel, saved.sr); set(ampSel, saved.amp); set(chanSel, saved.chan);
     set(outfmtSel, saved.outfmt); set(gpuSel, saved.gpu);
+    if (!GPU_RTF[gpuSel.value]) gpuSel.value = 'L40S';  // stale or edited storage
     set(winIn, saved.window); set(hopIn, saved.hop);
   }
 
@@ -1723,7 +1724,7 @@
     scrub.disabled = !d;
     scrub.setAttribute('aria-valuetext', `${fmtClock(t)} of ${fmtClock(d)}`);
     play.classList.toggle('playing', !audio.paused);
-    play.disabled = !audio.src;
+    play.disabled = busy || !audio.src;  // timeupdate must not re-enable it mid-run
     play.setAttribute('aria-label', audio.paused ? 'Play' : 'Pause');
   }
   audio.addEventListener('timeupdate', syncClock);
@@ -1734,7 +1735,7 @@
 
   play.addEventListener('click', () => {
     if (!audio.src) return;
-    audio.paused ? audio.play() : audio.pause();
+    if (audio.paused) audio.play().catch(() => {}); else audio.pause();
   });
   scrub.addEventListener('input', () => {
     if (audio.duration) audio.currentTime = (scrub.value / 1000) * audio.duration;
@@ -1781,6 +1782,7 @@
     $('#optMp4').disabled = !isVideo;
     if (!isVideo && outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
     inPeaks = null; inInfo = {};  // never validate against the previous file
+    cropStartIn.value = ''; cropEndIn.value = '';  // nor silently crop the new one
     activeRunId = null;
     saveRuns();
     renderRuns();
@@ -1820,6 +1822,7 @@
   function releaseInURL() {
     if (!inURL) return;
     if (audio.src === inURL) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+    specCache.delete(inURL);  // like releaseOutURL: the cached canvas goes with the blob
     URL.revokeObjectURL(inURL);
     inURL = null;
   }
@@ -2345,7 +2348,11 @@
       return toast('Crop range is outside the file.');
     }
     const est = estimateFor(gpuSel.value, jobSecs());
-    if (costOf(gpuSel.value, est) >= 0.25 && !(await confirmCost(est, costOf(gpuSel.value, est)))) return;
+    if (costOf(gpuSel.value, est) >= 0.25 && !(await confirmCost(est, costOf(gpuSel.value, est)))) {
+      finishQueueItem('error');  // do not strand a queued batch on a cancelled dialog
+      startNext();
+      return;
+    }
     const f = file;  // the file this job belongs to
     const gen = runGen;
     const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
@@ -2355,11 +2362,17 @@
     resetResult();  // the old receipt must not look like this run's result
     setBusy(true);
     lastKey = '';
+    runAbort = new AbortController();  // Stop aborts it; the next run needs a fresh one
+    activeRunId = null;               // nothing to cancel until the server names this job
     try {
       const res = await fetch(`${endpoint}?${qs}`, { method: 'POST', body: f, signal: runAbort.signal });
       if (!res.ok) throw new Error(await serverError(res));
-      if (gen !== runGen || file !== f) return;  // input changed while POSTing
       const { job } = await res.json();
+      if (gen !== runGen || file !== f) {
+        // stopped or changed while POSTing: the server may already have a job
+        fetch(`${lastApiBase}/jobs/${job}/cancel`, { method: 'POST' }).catch(() => {});
+        return;
+      }
       // survive a refresh: the job keeps running server-side, the UI can reattach
       activeRunId = job;
       upsertRun({ id: job, job, apiBase, endpoint, filename: f.name, savedAt: Date.now(), state: null });
@@ -2885,9 +2898,8 @@
     runs = runs.filter((x) => x.id !== id);
     dropRunFiles(id);
     if (activeRunId === id) {
-      activeRunId = null;
       saveRuns();
-      clearFile();
+      clearFile();  // cancels the live job (it still knows activeRunId), then resets
     } else {
       savedRunsFocus = hadFocus ? i : -1;
       saveRuns();
@@ -2964,7 +2976,8 @@
       await applyResult(e.job || e.id, e.state, outBlob, e.filename || 'restored.wav');
       return;
     }
-    if (!e.job || !e.apiBase) return;
+    if (!e.job || e.apiBase == null) return;
+    lastApiBase = e.apiBase;
     setBusy(true);
     try {
       const res2 = await trackJob(e.job, e.apiBase, gen);
