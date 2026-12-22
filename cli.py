@@ -934,6 +934,12 @@ def cmd_enhance(args) -> int:
                     sys.stderr.flush()
                 elif stage == "error":
                     err = ev.get("message")
+                elif stage == "analyzing":
+                    # make the automatic choice visible instead of a black box
+                    if ev.get("sample_rate"):
+                        status(f"auto rate {ev['sample_rate']} Hz - {ev.get('reason') or 'from content'}")
+                    elif ev.get("dual_mono"):
+                        status("dual mono - one pass, layout kept")
                 elif stage == "decoding":
                     ch = ev.get("channels")
                     status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")

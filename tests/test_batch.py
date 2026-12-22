@@ -336,6 +336,7 @@ def _fake_stream_backend(monkeypatch, payload=b"RIFF-fake-wav"):
             return self
 
         def remote_gen(self, **kw):
+            yield json.dumps({"stage": "analyzing", "sample_rate": 32000, "reason": "band-limited"})
             yield json.dumps({"stage": "decoding", "channels": 1})
             yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 0.5,
                               "duration": 1.0, "sample_rate": 44100})
@@ -369,4 +370,6 @@ def test_progress_flag_keeps_the_bar_without_a_tty(tmp_path, monkeypatch, capsys
 
     rc = cli.main(["enhance", str(src), str(tmp_path / "out.wav"), "--progress"])
     assert rc == 0
-    assert "\u2588" in capsys.readouterr().err  # forced: the console parses the bar
+    err = capsys.readouterr().err
+    assert "\u2588" in err                 # forced: the console parses the bar
+    assert "auto rate 32000 Hz" in err     # and the automatic choice is explained
