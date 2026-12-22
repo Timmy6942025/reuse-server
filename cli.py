@@ -552,7 +552,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    live = sys.stderr.isatty()  # a progress bar is for terminals; logs get result lines
+    live = sys.stderr.isatty() or getattr(args, "progress", False)  # a bar is for terminals and UIs
     done = failed = 0
     audio_s = 0.0      # summed from the server's per-file reports, never guessed
     cur_audio = 0.0
@@ -796,7 +796,7 @@ def cmd_enhance(args) -> int:
     # one file is idempotent: a crashed container may be retried (never batches)
     retry = _retry_policy()
     t0 = time.time()
-    live = sys.stderr.isatty()
+    live = sys.stderr.isatty() or args.progress
 
     def status(msg: str) -> None:
         """Stage line: redrawn in place on a terminal, plain lines otherwise."""
@@ -920,6 +920,9 @@ def main(argv=None) -> int:
     e.add_argument("--end", type=_secs, default=0.0, help="crop end in seconds (0 = to the end)")
     e.add_argument("--json", action="store_true",
                    help="machine-readable result on stdout (progress stays on stderr)")
+    e.add_argument("--progress", action="store_true",
+                   help="keep the live progress bar even when stderr is not a terminal "
+                        "(for UIs that parse it)")
     e.set_defaults(func=cmd_enhance)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")

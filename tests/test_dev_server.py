@@ -5,6 +5,7 @@ The stub backend is the module default (only main() sets MODAL_MODE from
 fake walker is made instant by replacing dev_server's time reference.
 """
 import json
+import io
 import shutil
 import sys
 import threading
@@ -27,14 +28,21 @@ def clean_state():
     """Each test gets an empty job store; the module's state is restored after."""
     with ds.LOCK:
         jobs, files = dict(ds.JOBS), dict(ds.FILES)
+        canceled, procs = set(ds.CANCELED), dict(ds.PROCS)
         ds.JOBS.clear()
         ds.FILES.clear()
+        ds.CANCELED.clear()
+        ds.PROCS.clear()
     yield
     with ds.LOCK:
         ds.JOBS.clear()
         ds.JOBS.update(jobs)
         ds.FILES.clear()
         ds.FILES.update(files)
+        ds.CANCELED.clear()
+        ds.CANCELED.update(canceled)
+        ds.PROCS.clear()
+        ds.PROCS.update(procs)
 
 
 class _FastTime:
@@ -225,3 +233,84 @@ def test_reuse_cmd_prefers_the_cli_binary(monkeypatch):
     monkeypatch.setattr(dev_server.shutil, "which", lambda name: None)
     cmd = dev_server._reuse_cmd("enhance")
     assert cmd[1:] == ["-m", "cli", "enhance"]
+
+
+# ---------------------------------------------------------------- hardening
+def test_job_sub_routes_are_exact(http_server):
+    assert _request(http_server + "/jobs/abc/extra")[0] == 404
+    assert _request(http_server + "/jobs/abc/result/extra")[0] == 404
+    assert _request(http_server + "/jobs/nope")[0] == 200  # the exact route still answers
+
+
+def test_short_body_is_rejected(http_server):
+    import socket
+    host, port = http_server.removeprefix("http://").split(":")
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as s:
+        s.sendall(b"POST /enhance HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nabc")
+        s.shutdown(socket.SHUT_WR)
+        resp = b""
+        while chunk := s.recv(4096):
+            resp += chunk
+    assert b" 400 " in resp.split(b"\r\n")[0]
+    assert ds.JOBS == {}  # the truncated job was never created
+
+
+def test_cancel_before_the_process_exists_is_remembered(http_server):
+    ds.JOBS["early"] = {"stage": "submitted"}
+    code, body, _ = _request(http_server + "/jobs/early/cancel", method="POST", data=b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    assert "early" in ds.CANCELED  # the runner sees it once it spawns
+
+
+def test_cancel_an_unknown_job_is_a_no_op(http_server):
+    code, body, _ = _request(http_server + "/jobs/ghost/cancel", method="POST", data=b"")
+    assert code == 200 and json.loads(body)["cancelled"] is False
+    assert "ghost" not in ds.CANCELED
+
+
+def test_cross_origin_requests_are_refused(http_server):
+    import http.client
+    host, port = http_server.removeprefix("http://").split(":")
+    # DNS rebinding: a foreign Host on a connection to 127.0.0.1
+    c = http.client.HTTPConnection(host, int(port), timeout=10)
+    c.request("GET", "/jobs/nope", headers={"Host": "evil.example"})
+    r = c.getresponse()
+    assert r.status == 403
+    r.read()
+    c.close()
+    # CSRF: a foreign page's Origin
+    assert _request(http_server + "/jobs/nope", headers={"Origin": "http://evil.example"})[0] == 403
+    # the console's own origin still works
+    own = f"http://{host}:{port}"
+    assert _request(http_server + "/jobs/nope", headers={"Origin": own})[0] == 200
+
+
+def test_metadata_probe_failure_keeps_the_result(monkeypatch):
+    cmd_seen = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            cmd_seen["cmd"] = cmd
+            Path(cmd[3]).write_bytes(b"FLACDATA")  # what the CLI would have written
+            self.stdout = io.StringIO("  [1/1] progress 100.0%\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(ds, "_probe", lambda p: (_ for _ in ()).throw(KeyError("format")))
+    ds.JOBS["j1"] = {"stage": "submitted"}
+
+    ds._run_modal_job("j1", b"audio", ".wav", {})
+
+    assert ds.JOBS["j1"]["stage"] == "done"   # ffprobe failing must not discard the audio
+    assert ds.FILES["j1"] == b"FLACDATA"
+    assert "--progress" in cmd_seen["cmd"]     # the console parses the bar

@@ -320,10 +320,8 @@ def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch)
     assert man[str(files[2])]["status"] == "done"
 
 
-def test_single_file_json_result(tmp_path, monkeypatch, capsys):
-    src = _wav(tmp_path / "in.wav")
-    dst = tmp_path / "out.wav"
-
+def _fake_stream_backend(monkeypatch, payload=b"RIFF-fake-wav"):
+    """modal_app stand-in whose run_stream yields progress events, then bytes."""
     class FakeEnhance:
         @classmethod
         def with_options(cls, **k):
@@ -342,12 +340,18 @@ def test_single_file_json_result(tmp_path, monkeypatch, capsys):
                               "duration": 1.0, "sample_rate": 44100})
             yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
                               "duration": 1.0, "sample_rate": 44100})
-            yield b"RIFF-fake-wav"
+            yield payload
 
     fake = types.ModuleType("modal_app")
     fake.Enhance = FakeEnhance
     fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
     monkeypatch.setitem(sys.modules, "modal_app", fake)
+
+
+def test_single_file_json_result(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    dst = tmp_path / "out.wav"
+    _fake_stream_backend(monkeypatch)
 
     rc = cli.main(["enhance", str(src), str(dst), "--json"])
     assert rc == 0
@@ -356,3 +360,12 @@ def test_single_file_json_result(tmp_path, monkeypatch, capsys):
     assert data["audio_seconds"] == 1.0
     assert data["gpu"] == "L40S" and data["cost_usd"] >= 0
     assert dst.read_bytes() == b"RIFF-fake-wav"
+
+
+def test_progress_flag_keeps_the_bar_without_a_tty(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    _fake_stream_backend(monkeypatch)
+
+    rc = cli.main(["enhance", str(src), str(tmp_path / "out.wav"), "--progress"])
+    assert rc == 0
+    assert "\u2588" in capsys.readouterr().err  # forced: the console parses the bar

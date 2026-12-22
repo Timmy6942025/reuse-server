@@ -25,6 +25,7 @@ import mimetypes
 import re
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -176,24 +177,27 @@ def modal_login_start() -> dict:
 
     def watch() -> None:
         tail: list[str] = []
-        for line in proc.stdout:
-            tail.append(line.rstrip())
-            m = re.search(r"https://modal\.com/\S+", line)
-            if m:
-                with LOCK:
-                    if LINK["proc"] is not proc:  # a newer flow replaced us
-                        return
-                    LINK["url"] = m.group(0).rstrip(".,)")
-                    LINK["state"] = "waiting"
-        rc = proc.wait()
-        with LOCK:
-            if LINK["proc"] is not proc:
-                return
-            LINK["state"] = "connected" if rc == 0 else "failed"
-            if rc != 0 and not LINK["url"]:
-                # the real reason, not a guess (e.g. "No module named modal")
-                msg = " ".join(t for t in tail[-3:] if t.strip())
-                LINK["error"] = msg[:300] or "sign-in was cancelled or timed out"
+        rc = 1
+        try:
+            for line in proc.stdout:
+                tail.append(line.rstrip())
+                m = re.search(r"https://modal\.com/\S+", line)
+                if m:
+                    with LOCK:
+                        if LINK["proc"] is not proc:  # a newer flow replaced us
+                            return
+                        LINK["url"] = m.group(0).rstrip(".,)")
+                        LINK["state"] = "waiting"
+            rc = proc.wait()
+        finally:  # never leave the UI waiting on a state nobody will update
+            with LOCK:
+                if LINK["proc"] is not proc:
+                    return
+                LINK["state"] = "connected" if rc == 0 else "failed"
+                if rc != 0 and not LINK["url"]:
+                    # the real reason, not a guess (e.g. "No module named modal")
+                    msg = " ".join(t for t in tail[-3:] if t.strip())
+                    LINK["error"] = msg[:300] or "sign-in was cancelled or timed out"
 
     threading.Thread(target=watch, daemon=True).start()
     for _ in range(50):  # wait briefly for the URL to be printed
@@ -251,7 +255,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                          "--amp", str(params.get("amp") or "bf16"),
                          "--start", str(float(params.get("start") or 0)),
                          "--end", str(float(params.get("end") or 0)),
-                         "--gpu", gpu)
+                         "--gpu", gpu, "--progress")  # the console parses the bar
         if str(params.get("mono")).lower() == "true":
             cmd.append("--mono")
         with LOCK:
@@ -262,6 +266,9 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                                 env={**os.environ, "PYTHONUNBUFFERED": "1"})
         with LOCK:
             PROCS[job_id] = proc
+            cancelled = job_id in CANCELED
+        if cancelled:  # asked to stop before the process was even registered
+            proc.send_signal(signal.SIGINT)
         killer = threading.Timer(1800, proc.kill)  # never wedge a thread forever
         killer.start()
         try:
@@ -273,22 +280,29 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                 # read(1) returns as soon as a character arrives: real-time even
                 # when the only output is a progress-bar redraw
                 buf = ""
-                while True:
-                    ch = proc.stdout.read(1)
-                    if not ch:
-                        break
-                    buf += ch
-                    parts = re.split(r"[\r\n]", buf)
-                    buf = parts.pop()  # keep the unfinished line
-                    for ln in parts:
-                        lines.put(ln)
-                if buf:
-                    lines.put(buf)
-                lines.put(None)
+                try:
+                    while True:
+                        ch = proc.stdout.read(1)
+                        if not ch:
+                            break
+                        buf += ch
+                        parts = re.split(r"[\r\n]", buf)
+                        buf = parts.pop()  # keep the unfinished line
+                        for ln in parts:
+                            lines.put(ln)
+                    if buf:
+                        lines.put(buf)
+                finally:  # a read error must never leave the consumer waiting
+                    lines.put(None)
 
             threading.Thread(target=reader, daemon=True).start()
             while True:
-                line = lines.get()
+                try:
+                    line = lines.get(timeout=2)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break  # the CLI is gone; a stray child holding the pipe must not wedge us
+                    continue
                 if line is None:
                     break
                 line = line.strip()
@@ -310,7 +324,10 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         data = dst.read_bytes()
         with LOCK:
             FILES[job_id] = data
-        dur, out_sr, ch = _probe(dst)
+        try:
+            dur, out_sr, ch = _probe(dst)
+        except Exception:
+            dur, out_sr, ch = 0.0, 0, 0  # the result is good; the metadata is best effort
         window = float(params.get("window") or 0) or min(max(6.0, dur), 30.0)
         hop = float(params.get("hop") or 0) or window / 2
         with LOCK:
@@ -326,12 +343,34 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
     finally:
         with LOCK:
             PROCS.pop(job_id, None)
+            CANCELED.discard(job_id)
         shutil.rmtree(d, ignore_errors=True)
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 600  # a stalled connection must not pin a handler thread forever
+
     def log_message(self, *a):
         pass
+
+    def _allowed_origin(self) -> bool:
+        """Only this console's own pages may drive it (CSRF / DNS rebinding).
+
+        Browsers send Host always and Origin on cross-origin requests (and
+        POSTs), so an attacker page or a rebound domain is refused even though
+        the server listens on 127.0.0.1.
+        """
+        host = (self.headers.get("Host") or "").strip().lower()
+        name = host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
+        if name not in ("127.0.0.1", "localhost", "[::1]"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            from urllib.parse import urlsplit
+            u = urlsplit(origin)
+            if u.scheme not in ("http", "https") or u.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
+        return True
 
     def _json(self, obj, code=200):
         data = json.dumps(obj).encode()
@@ -385,12 +424,25 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self.send_error(413 if n > MAX_BODY else 400, "bad Content-Length")
             return None
-        return self.rfile.read(n)
+        chunks, left = [], n
+        while left:
+            chunk = self.rfile.read(left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        if left:  # the client half-closed: never hand a truncated job to the backend
+            self.send_error(400, "short body")
+            return None
+        return b"".join(chunks)
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
+        if not self._allowed_origin():
+            self.close_connection = True
+            return self.send_error(403, "cross-origin request refused")
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             data = (ROOT / "index.html").read_bytes()
@@ -416,7 +468,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(modal_status())
         if path.startswith("/jobs/"):
             parts = path.strip("/").split("/")
-            if len(parts) < 2 or not parts[1]:
+            if (len(parts) not in (2, 3) or not parts[1]
+                    or (len(parts) == 3 and parts[2] != "result")):
                 return self.send_error(404)
             job_id = parts[1]
             with LOCK:
@@ -439,6 +492,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         from urllib.parse import parse_qs, urlparse
+        if not self._allowed_origin():
+            self.close_connection = True
+            return self.send_error(403, "cross-origin request refused")
         path = self.path.split("?")[0]
         if path == "/modal/login/start":
             try:
@@ -455,7 +511,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json({"connected": False, "detail": "invalid JSON"}, 400)
             try:
-                st = modal_login(str(body.get("token_id", "")), str(body.get("token_secret", "")))
+                tid, tsecret = body.get("token_id"), body.get("token_secret")
+                if not (isinstance(tid, str) and isinstance(tsecret, str)):
+                    raise RuntimeError("token id and secret must be strings")
+                st = modal_login(tid, tsecret)
             except Exception as e:
                 return self._json({"connected": False, "detail": str(e)[:300]}, 400)
             return self._json(st)
@@ -463,11 +522,14 @@ class Handler(BaseHTTPRequestHandler):
             job_id = path.strip("/").split("/")[1]
             with LOCK:
                 proc = PROCS.get(job_id)
-                CANCELED.add(job_id)
+                if job_id in JOBS:
+                    CANCELED.add(job_id)  # remembered: the job may not have spawned yet
+                cancelled = job_id in CANCELED
             if proc is not None and proc.poll() is None:
-                proc.terminate()  # SIGTERM: the Modal client stops its app
+                # SIGINT lets the CLI stop its Modal app cleanly; SIGKILL is the backstop
+                proc.send_signal(signal.SIGINT)
                 threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
-            return self._json({"cancelled": proc is not None})
+            return self._json({"cancelled": cancelled})
         if path != "/enhance":
             return self.send_error(404)
         q = parse_qs(urlparse(self.path).query)
