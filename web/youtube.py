@@ -14,6 +14,13 @@ REUSE_YT_BACKEND=blood and point REUSE_BLOOD_YT at the `blood-yt` binary (or
 leave it on PATH). blood-yt has no listing mode, so links still resolve through
 yt-dlp; any blood-yt failure (missing binary, non-zero exit, a failed row)
 falls back to yt-dlp, which stays the default.
+
+A signed-in session can be handed to yt-dlp with REUSE_YT_COOKIES (a Netscape
+cookies.txt path) or REUSE_YT_COOKIES_FROM_BROWSER (chrome, safari, firefox,
+edge, ...); the file wins when both are set. Transient failures (bot-check,
+HTTP 429, 5xx, network) are retried once after a short backoff, while private,
+unavailable, age-restricted, members-only, region-locked and not-found errors
+fail immediately.
 """
 from __future__ import annotations
 
@@ -24,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 INSTALL_HINT = 'pip install "reuse-server[youtube]"   (or: pip install yt-dlp)'
@@ -32,6 +40,9 @@ AUDIO_FORMAT = "wav"  # lossless hand-off to the enhancer; ffmpeg is already req
 BACKEND_ENV = "REUSE_YT_BACKEND"  # blood | yt-dlp (default)
 BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
 BLOOD_TIMEOUT_S = 3600
+COOKIES_ENV = "REUSE_YT_COOKIES"  # path to a Netscape cookies.txt
+COOKIES_FROM_BROWSER_ENV = "REUSE_YT_COOKIES_FROM_BROWSER"  # chrome | safari | firefox | edge
+RETRY_BACKOFF_S = 1.5  # pause before the single retry of a transient failure
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%")
@@ -88,6 +99,32 @@ def effective_backend() -> str:
     return "blood" if backend() == "blood" and blood_command() is not None else "yt-dlp"
 
 
+def cookies_args() -> list[str]:
+    """yt-dlp's cookie flags from the environment; the file wins over the browser.
+
+    REUSE_YT_COOKIES is a path to a Netscape cookies.txt; REUSE_YT_COOKIES_FROM_BROWSER
+    names a browser profile yt-dlp can read (chrome, safari, firefox, edge, ...).
+    Only the path is ever reported - cookie contents are never read into logs.
+    """
+    path = (os.environ.get(COOKIES_ENV) or "").strip()
+    browser = (os.environ.get(COOKIES_FROM_BROWSER_ENV) or "").strip()
+    if path:
+        p = Path(path).expanduser()
+        if not p.exists():
+            raise YouTubeError(f"{COOKIES_ENV} points to a missing file: {p}", "error")
+        if not p.is_file():
+            raise YouTubeError(f"{COOKIES_ENV} is not a file: {p}", "error")
+        try:
+            with p.open("rb"):
+                pass
+        except OSError:
+            raise YouTubeError(f"{COOKIES_ENV} is not a readable file: {p}", "error") from None
+        return ["--cookies", str(p)]
+    if browser:
+        return ["--cookies-from-browser", browser]
+    return []
+
+
 _VERSION: str | None = None
 
 
@@ -133,6 +170,46 @@ def parse_progress(line: str) -> float | None:
     return min(1.0, max(0.0, float(m.group(1)) / 100.0))
 
 
+_COOKIE_HINT = ("set REUSE_YT_COOKIES to a cookies.txt file or "
+                "REUSE_YT_COOKIES_FROM_BROWSER=chrome (or safari, firefox, edge)")
+
+_NON_RETRYABLE = (
+    "private video", "is a private", "age-restricted", "confirm your age",
+    "inappropriate for some users", "members-only", "join this channel",
+    "available in your country", "blocked it in your country",
+    "playlist does not exist", "does not exist",
+    "video unavailable", "video is not available", "no longer available",
+    "has been removed", "removed by the uploader", "incomplete youtube id",
+    "unsupported url", "is not a valid url", "unable to extract",
+    "requested format is not available",
+)
+_TRANSIENT = (
+    "confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm",
+    "not a bot", "http error 429", "too many requests", "rate limit", "rate-limit",
+    "connection reset", "connection refused", "connection aborted",
+    "remote end closed", "timed out", "timeout", "temporary failure",
+    "network is unreachable", "name or service not known", "getaddrinfo failed",
+    "unable to download webpage", "eof occurred", "bad gateway",
+    "service unavailable", "gateway time-out", "ssl:", "try again later",
+)
+_HTTP_5XX_RE = re.compile(r"http error 5\d\d")
+_HTTP_4XX_RE = re.compile(r"http error 4\d\d")
+_BOT_CHECK = ("confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm",
+              "not a bot")
+
+
+def _is_transient(text: str) -> bool:
+    """Whether a yt-dlp failure is worth one retry: bot-check, 429, 5xx or network."""
+    low = ANSI_RE.sub("", text or "").lower()
+    if any(m in low for m in _NON_RETRYABLE):
+        return False
+    if any(m in low for m in _BOT_CHECK):
+        return True
+    if _HTTP_4XX_RE.search(low) and "http error 429" not in low:
+        return False
+    return any(m in low for m in _TRANSIENT) or bool(_HTTP_5XX_RE.search(low))
+
+
 def failure_message(text: str) -> str:
     """One readable sentence: the refusals YouTube actually gives, then the raw line."""
     plain = ANSI_RE.sub("", text or "")
@@ -140,11 +217,11 @@ def failure_message(text: str) -> str:
     if "private video" in low or "is a private" in low:
         return "This video is private - only its owner can play it."
     if "age-restricted" in low or "confirm your age" in low or "inappropriate for some users" in low:
-        return "This video is age-restricted; YouTube will not serve it to yt-dlp without "\
-               "a signed-in browser."
+        return ("This video is age-restricted; YouTube will not serve it to yt-dlp without "
+                f"a signed-in session - {_COOKIE_HINT}.")
     if "confirm you're not a bot" in low or "confirm you’re not a bot" in low or "sign in to confirm" in low:
-        return "YouTube asked this machine to prove it is human - retry in a moment, or give "\
-               "yt-dlp a browser session (--cookies-from-browser)."
+        return ("YouTube asked this machine to prove it is human - retry in a moment, or give "
+                f"yt-dlp a signed-in session: {_COOKIE_HINT}.")
     if "members-only" in low or "join this channel" in low:
         return "This video is members-only."
     if ("available in your country" in low or "blocked it in your country" in low
@@ -152,7 +229,8 @@ def failure_message(text: str) -> str:
         return "This video is region-locked where this machine runs."
     if "playlist does not exist" in low or "does not exist" in low:
         return "That playlist or channel does not exist, or is not public."
-    if ("video unavailable" in low or "no longer available" in low or "has been removed" in low
+    if ("video unavailable" in low or "video is not available" in low
+            or "no longer available" in low or "has been removed" in low
             or "removed by the uploader" in low):
         return "This video is unavailable - removed, or not allowed to be embedded."
     if ("incomplete youtube id" in low or "unsupported url" in low or "is not a valid url" in low
@@ -175,25 +253,45 @@ def resolve(url: str, timeout: int = 120) -> dict:
 
     `--flat-playlist` keeps a 500-video channel to one cheap request: no per
     entry extraction, so titles and durations only (which is all the console
-    needs to draw a selection list).
+    needs to draw a selection list). Transient failures (bot-check, 429, 5xx,
+    network) are retried once within the overall `timeout` budget.
     """
     url = normalize(url)
     args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
-            "--no-warnings", "--no-progress", url]
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise YouTubeError("YouTube took too long to answer - try again", "timeout") from None
-    payload = (r.stdout or "").strip()
-    if r.returncode != 0 or not payload:
-        raise YouTubeError(failure_message(r.stderr or r.stdout or ""), "error")
-    try:
-        data = json.loads(payload)
-    except ValueError:
-        raise YouTubeError("yt-dlp returned something unreadable", "error") from None
-    if not isinstance(data, dict):
-        raise YouTubeError("yt-dlp returned an unexpected shape", "error")
-    return summarize(data, url)
+            "--no-warnings", "--no-progress", *cookies_args(), url]
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    last_timeout: YouTubeError | None = None
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if attempt == 0:
+            per_attempt = min(remaining, max(0.1, (remaining - RETRY_BACKOFF_S) / 2))
+        else:
+            per_attempt = remaining
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=per_attempt)
+        except subprocess.TimeoutExpired:
+            last_timeout = YouTubeError("YouTube took too long to answer - try again", "timeout")
+            if attempt == 0 and deadline - time.monotonic() > RETRY_BACKOFF_S:
+                time.sleep(RETRY_BACKOFF_S)
+                continue
+            raise last_timeout from None
+        payload = (r.stdout or "").strip()
+        if r.returncode == 0 and payload:
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                raise YouTubeError("yt-dlp returned something unreadable", "error") from None
+            if not isinstance(data, dict):
+                raise YouTubeError("yt-dlp returned an unexpected shape", "error")
+            return summarize(data, url)
+        text = r.stderr or r.stdout or ""
+        if attempt == 0 and _is_transient(text) and deadline - time.monotonic() > RETRY_BACKOFF_S:
+            time.sleep(RETRY_BACKOFF_S)
+            continue
+        raise YouTubeError(failure_message(text), "error")
+    raise last_timeout or YouTubeError("YouTube took too long to answer - try again", "timeout")
 
 
 def _thumbnail(e: dict) -> str:
@@ -215,29 +313,47 @@ def _thumbnail(e: dict) -> str:
     return u if isinstance(u, str) else ""
 
 
+_UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]",
+                       "private video", "deleted video", "unavailable video"}
+
+
+def _playable_entry(e) -> bool:
+    """Whether a flat playlist entry is a video the console can offer."""
+    if not isinstance(e, dict) or not e.get("id"):
+        return False
+    title = str(e.get("title") or "").strip().lower()
+    return title not in _UNAVAILABLE_TITLES
+
+
 def summarize(data: dict, url: str = "") -> dict:
     """The console's view of one yt-dlp info dict (single tests use it directly)."""
-    is_list = data.get("_type") in ("playlist", "multi_video") or bool(data.get("entries"))
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, list):
+        raw_entries = []
+    is_list = data.get("_type") in ("playlist", "multi_video") or bool(raw_entries)
     entries = []
-    for e in data.get("entries") or []:
-        if not isinstance(e, dict) or not e.get("id"):
-            continue  # a deleted or private entry inside an otherwise good playlist
+    for e in raw_entries:
+        if not _playable_entry(e):
+            continue  # a deleted, private or missing entry inside an otherwise good playlist
         vid = str(e["id"])
         entries.append({
             "id": vid,
-            "url": e.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}",
-            "title": (e.get("title") or vid).strip(),
+            "url": str(e.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}"),
+            "title": str(e.get("title") or vid).strip(),
             "duration": float(e.get("duration") or 0.0),
-            "channel": e.get("channel") or e.get("uploader") or "",
+            "channel": str(e.get("channel") or e.get("uploader") or ""),
             "thumbnail": _thumbnail(e),
         })
+    if is_list and not entries:
+        raise YouTubeError("This playlist or channel has no playable videos - its entries "
+                           "are private, deleted or unavailable.", "error")
     view = {
         "kind": "playlist" if is_list else "video",
         "id": str(data.get("id") or ""),
-        "url": data.get("webpage_url") or url,
-        "title": (data.get("title") or "YouTube").strip(),
+        "url": str(data.get("webpage_url") or url),
+        "title": str(data.get("title") or "YouTube").strip(),
         "duration": float(data.get("duration") or 0.0),
-        "channel": data.get("channel") or data.get("uploader") or "",
+        "channel": str(data.get("channel") or data.get("uploader") or ""),
         "entries": entries[:MAX_ENTRIES],
         "count": len(entries),
         "truncated": len(entries) > MAX_ENTRIES,
@@ -343,34 +459,43 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
 def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
     """yt-dlp: the default downloader (maintained, Unlicense, handles format churn)."""
     dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
     cmd = [*command(), "--no-playlist", "--no-warnings", "--newline", "--progress",
-           "--restrict-filenames", "-o", str(dest / "%(id)s.%(ext)s")]
+           "--restrict-filenames", "-o", str(dest / "%(id)s.%(ext)s"), *cookies_args()]
     if quality == "video":
         cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
                 "--merge-output-format", "mp4", "--remux-video", "mp4"]
     else:
         cmd += ["-f", "bestaudio/best", "-x", "--audio-format", AUDIO_FORMAT]
-    proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
-    if register is not None:
-        register(proc)
-    log: list[str] = []
-    try:
-        for line in proc.stdout:
-            line = ANSI_RE.sub("", line).rstrip()
-            if not line:
-                continue
-            log = (log + [line])[-40:]
-            frac = parse_progress(line)
-            if frac is not None and on_progress is not None:
-                on_progress(frac)
-        rc = proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-    if rc != 0:
-        raise YouTubeError(failure_message("\n".join(log)), "error")
+    dest.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+        if register is not None:
+            register(proc)
+        log: list[str] = []
+        saw_progress = False
+        try:
+            for line in proc.stdout:
+                line = ANSI_RE.sub("", line).rstrip()
+                if not line:
+                    continue
+                log = (log + [line])[-40:]
+                frac = parse_progress(line)
+                if frac is not None:
+                    saw_progress = True
+                    if on_progress is not None:
+                        on_progress(frac)
+            rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        if rc == 0:
+            break
+        text = "\n".join(log)
+        if attempt == 0 and not saw_progress and _is_transient(text):
+            time.sleep(RETRY_BACKOFF_S)
+            continue
+        raise YouTubeError(failure_message(text), "error")
     files = [p for p in dest.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
     if not files:
         raise YouTubeError("the download produced no media file", "error")

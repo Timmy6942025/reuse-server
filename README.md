@@ -370,8 +370,27 @@ optional extra:
 pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 ```
 
-Without it the console shows that install hint instead of a traceback. The
-native Blood prototype can take over downloads (links still resolve through
+Without it the console shows that install hint instead of a traceback. For
+age-restricted videos or YouTube's "confirm you're not a bot" check, give
+yt-dlp a signed-in session with either a Netscape `cookies.txt` file or a
+browser profile:
+
+```bash
+REUSE_YT_COOKIES=/path/to/cookies.txt reuse web
+REUSE_YT_COOKIES_FROM_BROWSER=chrome reuse web   # chrome, safari, firefox, edge, ...
+```
+
+Both flags are passed to yt-dlp for resolving links and downloading media; if
+both variables are set, `REUSE_YT_COOKIES` wins. A missing or unreadable
+cookies file fails with a clear error naming the path, and cookie contents are
+never logged. Transient failures - bot-check, HTTP 429, 5xx or network errors -
+are retried once after a 1.5 s backoff (resolve stays within its 120 s overall
+budget; a download only retries if it failed before progress started). Private,
+unavailable, age-restricted, members-only, region-locked and not-found errors
+are not retried. Playlists skip deleted, private or missing entries; a playlist
+with no playable entries reports a clear error instead of an empty list.
+
+The native Blood prototype can take over downloads (links still resolve through
 yt-dlp, which has the listing mode):
 
 ```bash

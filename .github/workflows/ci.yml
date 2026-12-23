@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check docs match shipped code
+        run: python scripts/check_docs.py
+      - name: Check commit messages for attribution
+        run: python scripts/check_attribution.py
   test:
     runs-on: ${{ matrix.os }}
     strategy:
