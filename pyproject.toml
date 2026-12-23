@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "soundfile", "scipy", "fastapi", "httpx"]
+youtube = ["yt-dlp"]  # the web console's YouTube input (web/youtube.py)
 
 [project.urls]
 Homepage = "https://github.com/Timmy6942025/reuse-server"

@@ -157,6 +157,38 @@ copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
 there writes the normal Modal config, so your terminal is signed in too.
 `--stub` swaps the GPU for a fake backend while you work on the UI.
 
+### YouTube input
+
+Under the drop zone, **or upload from YouTube** expands a paste box for a
+video, playlist/series or channel link. Pick **Audio only** (enhanced audio
+output) or **Video · mp4** (keeps the picture). A playlist or channel resolves
+to its entries first - title, duration, thumbnail - with select-all and
+per-item checkboxes; the chosen ones join the queue as items with their own
+download progress, and a single video is added directly. Downloads run
+server-side through `web/youtube.py` and land in the same one-container batch
+as uploaded files: video items batch together as MP4 when the CLI supports
+`--out-ext mp4`, and run one at a time otherwise. A failed download can be
+retried from its row; one in progress can be cancelled.
+
+Resolution and downloading use [yt-dlp](https://github.com/yt-dlp/yt-dlp), an
+optional extra:
+
+```bash
+pip install "reuse-server[youtube]"   # or: pip install yt-dlp
+```
+
+Without it the console shows that install hint instead of a traceback. The
+native Blood prototype can take over downloads (links still resolve through
+yt-dlp):
+
+```bash
+REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
+```
+
+`REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
+missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
+stays the default.
+
 > **A Modal web endpoint is public by default.** Anyone with the URL can submit
 > jobs on your account. The GPU class is capped at one container
 > (`max_containers=1`), but use the local console / `modal run` for private use, and
