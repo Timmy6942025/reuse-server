@@ -382,6 +382,8 @@ def test_http_batch_stub_lifecycle(http_server):
     assert [f["status"] for f in st["files"]] == ["done"] * 3
     assert st["files"][0]["progress"] == 1.0
     assert st["elapsed"] >= 0 and st["audio"] > 0
+    with ds.LOCK:
+        assert all(f["data"] is None for f in ds.BATCHES[batch]["files"])
 
     status, data, headers = _request(f"{http_server}/batch/{batch}/file/1/result")
     assert status == 200 and data == payloads[1]      # the stub echoes each input
@@ -1070,6 +1072,7 @@ def test_youtube_status_reports_the_backend_and_mp4_support(http_server, monkeyp
     assert code == 200
     st = json.loads(body)
     assert st["mp4"] is True and "hint" in st and st["backend"] == "yt-dlp"
+    assert st["available"] is True and st["download_available"] is True
 
 
 def test_cli_out_exts_reads_the_help_choices(monkeypatch):
@@ -1486,6 +1489,25 @@ def test_youtube_resolve_needs_ytdlp_even_with_blood(http_server, fake_blood, mo
     assert code == 503 and "list playlists and channels" in body["detail"]
     assert "pip install" in body["hint"]
 
+
+def test_youtube_status_marks_downloads_available_with_blood_only(http_server, fake_blood,
+                                                                 monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)  # no yt-dlp, blood-yt is here
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    st = json.loads(body)
+    assert code == 200
+    assert st["available"] is False and st["backend"] == "blood"
+    assert st["download_available"] is True and "pip install" in st["hint"]
+
+
+def test_youtube_status_downloads_unavailable_without_ytdlp_or_blood(http_server, monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)
+    monkeypatch.setattr(yt, "effective_backend", lambda: "yt-dlp")
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    st = json.loads(body)
+    assert code == 200 and st["available"] is False
+    assert st["download_available"] is False
+
 # ---------------------------------------------------------------- audit fixes (web queue)
 def test_batch_start_malformed_body_does_not_start(http_server):
     import socket
@@ -1663,6 +1685,43 @@ def test_stub_batch_source_is_available(http_server):
     _wait_stage(http_server, batch)
     code, data, _ = _request(f"{http_server}/batch/{batch}/file/0/source")
     assert code == 200 and data == payload
+
+
+def test_stub_batch_cancel_clears_uploaded_data(monkeypatch, http_server):
+    batch = _batch(http_server, ["a.wav", "b.wav"], [_wav_bytes(0.1), _wav_bytes(0.1)])
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_sleep(_seconds):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(ds.time, "sleep", slow_sleep)
+    runner = threading.Thread(target=ds._walk_batch, args=(batch,), daemon=True)
+    runner.start()
+    assert entered.wait(5)
+
+    code, body, _ = _request(f"{http_server}/batch/{batch}/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    release.set()
+    runner.join(5)
+    assert not runner.is_alive()
+    with ds.LOCK:
+        b = ds.BATCHES[batch]
+        assert b["stage"] == "cancelled"
+        assert all(f["data"] is None for f in b["files"])
+
+
+def test_stub_batch_cancel_before_runner_clears_uploaded_data(http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    with ds.LOCK:
+        ds.CANCELED.add(batch)
+        ds.BATCHES[batch]["stage"] = "queued"
+    ds._walk_batch(batch)
+    with ds.LOCK:
+        b = ds.BATCHES[batch]
+        assert b["stage"] == "cancelled"
+        assert b["files"][0]["data"] is None
 
 # ---------------------------------------------------------------- console queue (node)
 _CONSOLE_PRELUDE = r'''

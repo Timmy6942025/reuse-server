@@ -119,11 +119,11 @@ reuse enhance recordings/ --out-dir enhanced/ --progress         # live bar even
 
 Several inputs or a folder switch to batch mode automatically; `--out-dir`
 defaults to `./enhanced`. Batch-only flags are rejected in single-file mode:
-`--out-ext`, `--skip-existing` and `--preserve-tree` are a usage error (exit
-2), while `--parallel` prints a note that it is batch-only and runs one
-container. `--force` is the single-file overwrite guard (an existing OUTPUT is
-refused without it, and `dst == src` or a folder destination is always
-refused); `--trust-existing` only pairs with `--skip-existing`.
+`--out-ext`, `--skip-existing`, `--preserve-tree` and `--trust-existing` are a
+usage error (exit 2), while `--parallel` prints a note that it is batch-only
+and runs one container. `--force` is the single-file overwrite guard (an
+existing OUTPUT is refused without it, and `dst == src` or a folder destination
+is always refused); `--trust-existing` only pairs with `--skip-existing`.
 
 Every file in a batch shares **one container per group**: model load, CUDA
 init and kernel JIT are paid once for the files the container holds, not once
