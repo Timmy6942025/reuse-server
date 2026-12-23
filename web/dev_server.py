@@ -60,6 +60,8 @@ PASSTHROUGH: Path | None = None
 PROCS: dict[str, subprocess.Popen] = {}   # live `modal run` processes, for cancel
 INGEST_PROCS: dict[str, subprocess.Popen] = {}  # live yt-dlp processes, for cancel
 CANCELED: set[str] = set()
+DELETED: set[str] = set()  # jobs deleted while live: the runner must not re-add them
+DELETED_BATCH_DIRS: dict[str, str] = {}  # live batches deleted: their runner removes the dir
 LOCK = threading.Lock()
 MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
@@ -92,6 +94,15 @@ def _drop_batch(batch_id: str) -> None:
     b = BATCHES.pop(batch_id, None)
     if b and b.get("dir"):
         shutil.rmtree(b["dir"], ignore_errors=True)
+
+
+def _batch_cleanup_deleted(batch_id: str) -> None:
+    """Remove the temp dir of a batch deleted while its runner was live."""
+    with LOCK:
+        d = DELETED_BATCH_DIRS.pop(batch_id, None)
+        CANCELED.discard(batch_id)
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _evict_locked() -> None:
@@ -151,37 +162,57 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             if job_id not in CANCELED:
                 return False
             CANCELED.discard(job_id)
-            JOBS[job_id] = {"stage": "error", "message": "cancelled",
-                            "elapsed": round(OVERHEAD + RTF * duration, 1)}
+            if job_id not in DELETED:
+                JOBS[job_id] = {"stage": "error", "message": "cancelled",
+                                "elapsed": round(OVERHEAD + RTF * duration, 1)}
         return True
 
-    time.sleep(1)
-    with LOCK:
-        JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
-    time.sleep(1)
-    total = 24
-    for i in range(total + 1):
-        time.sleep(0.06)
-        if cancelled():
-            return
-        proc = duration * i / total
+    def gone() -> bool:
         with LOCK:
-            JOBS[job_id] = {"stage": "enhancing", "windows_total": total, "windows_done": i,
-                            "window": 30.0, "hop": 15.0, "duration": round(duration, 1),
-                            "progress": round(i / total, 4),
-                            "processed": round(proc, 1), "elapsed": round(OVERHEAD + RTF * proc, 1),
-                            "gpu": "stub"}
-    with LOCK:
-        JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
-    time.sleep(0.5)
-    if cancelled():
-        return
-    with LOCK:
-        st = dict(JOBS[job_id])
-        st.update({"stage": "done", "elapsed": round(OVERHEAD + RTF * duration, 1),
-                   "duration": round(duration, 1), "window": 30.0, "hop": 15.0,
-                   "fmt": fmt, "gpu": "stub", "size": len(FILES.get(job_id, b""))})
-        JOBS[job_id] = st
+            return job_id in DELETED
+
+    try:
+        time.sleep(1)
+        if gone():
+            return
+        with LOCK:
+            if job_id in DELETED:
+                return
+            JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
+        time.sleep(1)
+        total = 24
+        for i in range(total + 1):
+            time.sleep(0.06)
+            if cancelled() or gone():
+                return
+            proc = duration * i / total
+            with LOCK:
+                if job_id in DELETED:
+                    return
+                JOBS[job_id] = {"stage": "enhancing", "windows_total": total, "windows_done": i,
+                                "window": 30.0, "hop": 15.0, "duration": round(duration, 1),
+                                "progress": round(i / total, 4),
+                                "processed": round(proc, 1), "elapsed": round(OVERHEAD + RTF * proc, 1),
+                                "gpu": "stub"}
+        with LOCK:
+            if job_id in DELETED:
+                return
+            JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
+        time.sleep(0.5)
+        if cancelled() or gone():
+            return
+        with LOCK:
+            if job_id in DELETED:
+                return
+            st = dict(JOBS[job_id])
+            st.update({"stage": "done", "elapsed": round(OVERHEAD + RTF * duration, 1),
+                       "duration": round(duration, 1), "window": 30.0, "hop": 15.0,
+                       "fmt": fmt, "gpu": "stub", "size": len(FILES.get(job_id, b""))})
+            JOBS[job_id] = st
+    finally:
+        with LOCK:
+            DELETED.discard(job_id)
+            CANCELED.discard(job_id)
 
 
 PROGRESS_RE = re.compile(r"\[\s*(\d+)\s*/\s*(\d+)\s*\].*?(\d+(?:\.\d+)?)\s*%")
@@ -405,20 +436,24 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
         rec = INGESTS.get(ingest_id)
         if rec is None:
             return {"detail": "that download is gone - fetch it again"}, 404
-        if entry["data"] is not None or entry.get("staged"):
+        if entry["data"] is not None or entry.get("staged") or entry.get("staging"):
             return {"detail": "file already uploaded"}, 409
         if rec["stage"] != "done" or not rec.get("path"):
             return {"detail": "that download is not finished yet"}, 409
         src = Path(rec["path"])
         suffix = src.suffix.lower() or ".wav"
         dest = Path(b["dir"]) / "src" / f"{index + 1:04d}{suffix}"
+        entry["staging"] = True  # reserve the slot before the move leaves LOCK
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))  # the batch owns it now: one copy, cleaned with the batch
         size = dest.stat().st_size
     except OSError as e:
+        with LOCK:
+            entry.pop("staging", None)
         return {"detail": f"could not stage that download: {e}"[:300]}, 409
     with LOCK:
+        entry.pop("staging", None)
         entry.update(staged=str(dest), suffix=suffix, size=size,
                      duration=rec.get("duration") or 0.0)
         _drop_ingest(ingest_id)
@@ -506,15 +541,17 @@ def _run_modal_batch(batch_id: str) -> None:
     """The queue as ONE CLI batch run: one container, one startup, warm chunks."""
     with LOCK:
         b = BATCHES.get(batch_id)
-        if b is None:
-            return
-        if batch_id in CANCELED:
+        if b is not None and batch_id in CANCELED:
             CANCELED.discard(batch_id)
             b["stage"] = "cancelled"
             b["finished"] = time.time()
             return
-        d, params, fmt, gpu = b["dir"], dict(b["params"]), b["fmt"], b["gpu"]
-        files = b["files"]
+        if b is not None:
+            d, params, fmt, gpu = b["dir"], dict(b["params"]), b["fmt"], b["gpu"]
+            files = b["files"]
+    if b is None:
+        _batch_cleanup_deleted(batch_id)
+        return
     t0 = time.time()
     killer = None
     try:
@@ -607,6 +644,9 @@ def _run_modal_batch(batch_id: str) -> None:
             cancelled = batch_id in CANCELED
             if cancelled:
                 CANCELED.discard(batch_id)
+            gone = batch_id not in BATCHES
+        if gone:  # deleted while running: the runner owns the dir cleanup
+            return
         tail = " | ".join(log[-3:])
         message = "" if rc == 0 else (tail or f"exit {rc}")
         if timed_out["hit"]:
@@ -618,12 +658,15 @@ def _run_modal_batch(batch_id: str) -> None:
         with LOCK:
             cancelled = batch_id in CANCELED
             CANCELED.discard(batch_id)
-        _batch_finish(batch_id, cancelled, f"{type(e).__name__}: {e}"[:300])
+            gone = batch_id not in BATCHES
+        if not gone:
+            _batch_finish(batch_id, cancelled, f"{type(e).__name__}: {e}"[:300])
     finally:
         if killer is not None:
             killer.cancel()
         with LOCK:
             PROCS.pop(batch_id, None)
+        _batch_cleanup_deleted(batch_id)
 
 
 def _walk_batch(batch_id: str) -> None:
@@ -636,19 +679,23 @@ def _walk_batch(batch_id: str) -> None:
     t0 = time.time()
     with LOCK:
         b = BATCHES.get(batch_id)
-        if b is None:
-            return
-        if batch_id in CANCELED:
+        if b is not None and batch_id in CANCELED:
             CANCELED.discard(batch_id)
             b["stage"] = "cancelled"
             b["finished"] = time.time()
             return
-        b["stage"] = "running"
-        b["started"] = t0
-        out_dir = Path(b["dir"]) / "out"
-        fmt = b["fmt"]
-        files = b["files"]
+        if b is not None:
+            b["stage"] = "running"
+            b["started"] = t0
+            out_dir = Path(b["dir"]) / "out"
+            in_dir = Path(b["dir"]) / "in"
+            fmt = b["fmt"]
+            files = b["files"]
+    if b is None:
+        _batch_cleanup_deleted(batch_id)
+        return
     out_dir.mkdir(parents=True, exist_ok=True)
+    in_dir.mkdir(parents=True, exist_ok=True)
 
     def cancelled() -> bool:
         with LOCK:
@@ -657,38 +704,54 @@ def _walk_batch(batch_id: str) -> None:
             CANCELED.discard(batch_id)
             return True
 
-    for i, f in enumerate(files):
-        if cancelled():
-            _batch_finish(batch_id, True)
-            return
-        suffix = (f.get("suffix") or ".wav").lstrip(".")
-        echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else fmt
-        with LOCK:
-            f["status"] = "running"
-            b["index"] = i
-        for k in range(TICKS + 1):
-            time.sleep(0.06)
+    try:
+        for i, f in enumerate(files):
             if cancelled():
                 _batch_finish(batch_id, True)
                 return
+            suffix = (f.get("suffix") or ".wav").lstrip(".")
+            echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else fmt
             with LOCK:
-                f["progress"] = round(k / TICKS, 4)
+                f["status"] = "running"
+                b["index"] = i
+            for k in range(TICKS + 1):
+                time.sleep(0.06)
+                if cancelled():
+                    _batch_finish(batch_id, True)
+                    return
+                with LOCK:
+                    f["progress"] = round(k / TICKS, 4)
+                    b["elapsed"] = round(time.time() - t0, 1)
+            dst = out_dir / f"{i + 1:04d}.enhanced.{echo_fmt}"
+            staged = f.get("staged")
+            try:
+                payload = Path(staged).read_bytes() if staged else (f.get("data") or b"")
+            except OSError as e:  # a staged download vanished: one bad row, not a wedged batch
+                with LOCK:
+                    f.update(status="error", error=f"staged source missing: {e}"[:300], data=None)
+                continue
+            src_path = Path(staged) if staged else in_dir / f"{i + 1:04d}{f.get('suffix') or '.wav'}"
+            if not staged:
+                try:
+                    src_path.write_bytes(payload)
+                except OSError as e:  # keep the input for /source; one bad row, not a wedged batch
+                    with LOCK:
+                        f.update(status="error", error=f"could not stage source: {e}"[:300], data=None)
+                    continue
+            try:
+                dst.write_bytes(payload)
+                size = dst.stat().st_size
+            except OSError as e:  # disk full/read-only: one bad row, never a wedged batch
+                with LOCK:
+                    f.update(status="error", error=f"could not write output: {e}"[:300], data=None)
+                continue
+            with LOCK:
+                f.update(status="done", progress=1.0, out_path=str(dst), out_size=size,
+                         fmt=echo_fmt, data=None, src=str(src_path))
                 b["elapsed"] = round(time.time() - t0, 1)
-        dst = out_dir / f"{i + 1:04d}.enhanced.{echo_fmt}"
-        staged = f.get("staged")
-        try:
-            payload = Path(staged).read_bytes() if staged else (f.get("data") or b"")
-        except OSError as e:  # a staged download vanished: one bad row, not a wedged batch
-            with LOCK:
-                f.update(status="error", error=f"staged source missing: {e}"[:300], data=None)
-            continue
-        dst.write_bytes(payload)
-        with LOCK:
-            size = dst.stat().st_size
-            f.update(status="done", progress=1.0, out_path=str(dst), out_size=size,
-                     fmt=echo_fmt, data=None)
-            b["elapsed"] = round(time.time() - t0, 1)
-    _batch_finish(batch_id, False)
+        _batch_finish(batch_id, False)
+    finally:
+        _batch_cleanup_deleted(batch_id)
 
 
 def _modal_cmd(*args: str) -> list[str]:
@@ -834,6 +897,9 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
     t0 = time.time()
     gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
     try:
+        with LOCK:
+            if job_id in DELETED:
+                return
         src = Path(d) / ("input" + (suffix or ".wav"))
         src.write_bytes(payload)
         with LOCK:
@@ -854,6 +920,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         if str(params.get("mono")).lower() == "true":
             cmd.append("--mono")
         with LOCK:
+            if job_id in DELETED or job_id not in JOBS:
+                return
             JOBS[job_id] = {**JOBS[job_id], "stage": "running", "elapsed": 0.0, "gpu": gpu,
                             "log": ["$ " + " ".join(cmd[1:])]}
         proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
@@ -910,14 +978,20 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                 if m:
                     upd["progress"] = min(100.0, float(m.group(1))) / 100
                 with LOCK:
-                    JOBS[job_id] = {**JOBS[job_id], "stage": "running", **upd}
+                    if job_id not in DELETED and job_id in JOBS:
+                        JOBS[job_id] = {**JOBS[job_id], "stage": "running", **upd}
             proc.wait()
         finally:
             killer.cancel()
+        with LOCK:
+            if job_id in DELETED:
+                return
         if proc.returncode != 0:
             raise RuntimeError("modal run failed: " + (" | ".join(log[-3:]) or f"exit {proc.returncode}"))
         data = dst.read_bytes()
         with LOCK:
+            if job_id in DELETED:
+                return
             FILES[job_id] = data
         try:
             dur, out_sr, ch = _probe(dst)
@@ -926,21 +1000,24 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         window = float(params.get("window") or 0) or min(max(6.0, dur), 30.0)
         hop = float(params.get("hop") or 0) or window / 2
         with LOCK:
-            JOBS[job_id] = {"stage": "done", "elapsed": round(time.time() - t0, 1), "gpu": gpu,
-                            "finished": time.time(),
-                            "duration": round(dur, 1), "window": round(window, 1), "hop": round(hop, 1),
-                            "sample_rate": out_sr, "channels": ch,
-                            "size": len(data), "fmt": fmt}
+            if job_id not in DELETED:
+                JOBS[job_id] = {"stage": "done", "elapsed": round(time.time() - t0, 1), "gpu": gpu,
+                                "finished": time.time(),
+                                "duration": round(dur, 1), "window": round(window, 1), "hop": round(hop, 1),
+                                "sample_rate": out_sr, "channels": ch,
+                                "size": len(data), "fmt": fmt}
     except Exception as e:
         with LOCK:
             cancelled = job_id in CANCELED
-            JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                            "finished": time.time(),
-                            "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:300]}
+            if job_id not in DELETED:
+                JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
+                                "finished": time.time(),
+                                "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:300]}
     finally:
         with LOCK:
             PROCS.pop(job_id, None)
             CANCELED.discard(job_id)
+            DELETED.discard(job_id)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -1312,6 +1389,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(raw or b"{}")
                 except ValueError:
                     return self._json({"detail": "invalid JSON"}, 400)
+                if not isinstance(body, dict):
+                    return self._json({"detail": "invalid JSON"}, 400)
                 q = parse_qs(urlparse(self.path).query)
                 try:
                     index = int((q.get("index") or [""])[0])
@@ -1334,7 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not 0 <= index < len(b["files"]):
                         return self._json({"detail": "index out of range"}, 400)
                     entry = b["files"][index]
-                    if entry["data"] is not None or entry.get("staged"):
+                    if entry["data"] is not None or entry.get("staged") or entry.get("staging"):
                         return self._json({"detail": "file already uploaded"}, 409)
                     _evict_locked()
                     if _store_bytes() + len(payload) > MAX_STORE:
@@ -1347,7 +1426,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "index": index, "received": len(payload),
                                    "duration": round(duration, 2)})
             if action == "start":
-                self._body()
+                raw = self._body()
+                if raw is None:
+                    return
                 with LOCK:
                     if b["stage"] != "collecting":
                         return self._json({"detail": "batch already started"}, 409)
@@ -1406,22 +1487,37 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         parts = path.strip("/").split("/")
         if len(parts) == 2 and parts[0] == "jobs" and parts[1]:
+            job_id = parts[1]
             with LOCK:
-                had = parts[1] in JOBS or parts[1] in FILES
-                FILES.pop(parts[1], None)
-                JOBS.pop(parts[1], None)
+                st = JOBS.get(job_id) or {}
+                live = bool(st) and st.get("stage") not in TERMINAL
+                had = job_id in JOBS or job_id in FILES
+                if live:
+                    CANCELED.add(job_id)  # stop the runner and keep it from re-adding the job
+                    DELETED.add(job_id)
+                FILES.pop(job_id, None)
+                JOBS.pop(job_id, None)
+                proc = PROCS.get(job_id)
+            if live and proc is not None and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
             return self._json({"deleted": had})
         if len(parts) == 2 and parts[0] == "batch" and parts[1]:
+            batch_id = parts[1]
             with LOCK:
-                b = BATCHES.get(parts[1])
+                b = BATCHES.get(batch_id)
                 had = b is not None
+                proc = None
                 if b is not None and b["stage"] not in TERMINAL:
-                    CANCELED.add(parts[1])  # deleting a live batch stops its run too
-                    proc = PROCS.get(parts[1])
-                else:
-                    proc = None
-                if had:
-                    _drop_batch(parts[1])
+                    if b["stage"] == "collecting":
+                        _drop_batch(batch_id)  # no runner owns this dir yet
+                    else:
+                        CANCELED.add(batch_id)  # deleting a live batch stops its run too
+                        proc = PROCS.get(batch_id)
+                        DELETED_BATCH_DIRS[batch_id] = b.get("dir", "")
+                        BATCHES.pop(batch_id, None)  # the runner removes its dir on exit
+                elif had:
+                    _drop_batch(batch_id)
             if proc is not None and proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
                 threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()

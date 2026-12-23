@@ -35,11 +35,14 @@ def clean_state():
         batches = dict(ds.BATCHES)
         ingests = dict(ds.INGESTS)
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
+        deleted, deleted_dirs = set(ds.DELETED), dict(ds.DELETED_BATCH_DIRS)
         ds.JOBS.clear()
         ds.FILES.clear()
         ds.BATCHES.clear()
         ds.INGESTS.clear()
         ds.CANCELED.clear()
+        ds.DELETED.clear()
+        ds.DELETED_BATCH_DIRS.clear()
         ds.PROCS.clear()
     yield
     with ds.LOCK:
@@ -60,6 +63,10 @@ def clean_state():
         ds.FILES.update(files)
         ds.CANCELED.clear()
         ds.CANCELED.update(canceled)
+        ds.DELETED.clear()
+        ds.DELETED.update(deleted)
+        ds.DELETED_BATCH_DIRS.clear()
+        ds.DELETED_BATCH_DIRS.update(deleted_dirs)
         ds.PROCS.clear()
         ds.PROCS.update(procs)
         ds.LINK.clear()
@@ -801,8 +808,11 @@ def _trailing_failures(cases):
     assert m, "trailingFailures() not found in web/index.html"
     script = (m.group(0) + "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
               "process.stdout.write(JSON.stringify(cases.map(trailingFailures)));\n")
-    out = subprocess.run(["node", "-e", script], input=json.dumps(cases),
-                         capture_output=True, text=True, check=True)
+    with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
+        path = Path(td) / "trailing.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], input=json.dumps(cases),
+                             capture_output=True, text=True, check=True)
     return json.loads(out.stdout)
 
 
@@ -1475,3 +1485,611 @@ def test_youtube_resolve_needs_ytdlp_even_with_blood(http_server, fake_blood, mo
     body = json.loads(raw)
     assert code == 503 and "list playlists and channels" in body["detail"]
     assert "pip install" in body["hint"]
+
+# ---------------------------------------------------------------- audit fixes (web queue)
+def test_batch_start_malformed_body_does_not_start(http_server):
+    import socket
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    host, port = http_server.removeprefix("http://").split(":")
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as s:
+        s.sendall(f"POST /batch/{batch}/start HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  f"Transfer-Encoding: chunked\r\n\r\n".encode())
+        s.shutdown(socket.SHUT_WR)
+        resp = b""
+        while chunk := s.recv(4096):
+            resp += chunk
+    assert b" 411 " in resp.split(b"\r\n")[0]
+    assert resp.count(b"HTTP/1.") == 1  # no second 200 response after the 411
+    assert json.loads(_request(f"{http_server}/batch/{batch}")[1])["stage"] == "collecting"
+
+
+def test_delete_live_job_cancels_it_and_never_resurrects(http_server):
+    class FakeProc:
+        def __init__(self):
+            self.signals = []
+
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            self.signals.append(sig)
+
+        def kill(self):
+            pass
+
+    proc = FakeProc()
+    with ds.LOCK:
+        ds.JOBS["live"] = {"stage": "enhancing"}
+        ds.FILES["live"] = b"x" * 10
+        ds.PROCS["live"] = proc
+
+    code, body, _ = _request(f"{http_server}/jobs/live", "DELETE")
+
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert "live" not in ds.JOBS and "live" not in ds.FILES
+    assert "live" in ds.CANCELED and "live" in ds.DELETED
+    assert proc.signals == [signal.SIGINT]
+    ds._walk_job("live", 1.0)  # the stub runner must not re-add the deleted job
+    assert "live" not in ds.JOBS
+    assert "live" not in ds.DELETED and "live" not in ds.CANCELED
+
+
+def test_deleted_modal_job_never_writes_state():
+    with ds.LOCK:
+        ds.DELETED.add("gone")
+    ds._run_modal_job("gone", b"audio", ".wav", {})
+    assert "gone" not in ds.JOBS and "gone" not in ds.DELETED
+
+
+def test_stub_batch_write_error_marks_file_and_finishes(monkeypatch, http_server):
+    batch = _batch(http_server, ["a.wav", "b.wav"], [_wav_bytes(0.1), _wav_bytes(0.1)])
+    orig = Path.write_bytes
+
+    def boom(self, data):
+        if self.name.startswith("0001.enhanced"):
+            raise OSError("disk full")
+        return orig(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", boom)
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    st = _wait_stage(http_server, batch)
+
+    assert st["stage"] == "done" and st["done"] == 1 and st["failed"] == 1
+    assert st["files"][0]["status"] == "error" and "disk full" in st["files"][0]["error"]
+    assert st["files"][1]["status"] == "done"
+
+
+def test_batch_ingest_reserves_the_slot_before_moving(monkeypatch, tmp_path, http_server):
+    src1 = tmp_path / "one.wav"
+    src1.write_bytes(b"ONE")
+    src2 = tmp_path / "two.wav"
+    src2.write_bytes(b"TWO")
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        for iid, src in (("i1", src1), ("i2", src2)):
+            ds.INGESTS[iid] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                               "quality": "audio", "title": iid, "duration": 1.0, "size": 3,
+                               "path": str(src), "error": "", "created": time.time(),
+                               "finished": time.time(), "dir": str(tmp_path / iid)}
+    entered = threading.Event()
+    release = threading.Event()
+    orig_move = ds.shutil.move
+
+    def slow_move(src, dest):
+        entered.set()
+        assert release.wait(5)
+        return orig_move(src, dest)
+
+    monkeypatch.setattr(ds.shutil, "move", slow_move)
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault("first", ds._batch_ingest(batch, 0, "i1")))
+    first.start()
+    assert entered.wait(5)
+
+    second = ds._batch_ingest(batch, 0, "i2")
+    assert second[1] == 409 and "already uploaded" in second[0]["detail"]
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"x")
+    assert code == 409 and json.loads(raw)["detail"] == "file already uploaded"
+
+    release.set()
+    first.join(5)
+    assert out["first"][1] == 200
+    entry = ds.BATCHES[batch]["files"][0]
+    assert Path(entry["staged"]).read_bytes() == b"ONE"
+    assert "staging" not in entry
+    assert "i1" not in ds.INGESTS and "i2" in ds.INGESTS
+
+
+def test_delete_live_batch_lets_the_runner_clean_its_dir(monkeypatch, http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    batch_dir = Path(ds.BATCHES[batch]["dir"])
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_sleep(_seconds):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(ds.time, "sleep", slow_sleep)
+    runner = threading.Thread(target=ds._walk_batch, args=(batch,), daemon=True)
+    runner.start()
+    assert entered.wait(5)
+
+    code, body, _ = _request(f"{http_server}/batch/{batch}", "DELETE")
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert batch not in ds.BATCHES
+    assert batch in ds.DELETED_BATCH_DIRS
+    assert batch_dir.exists()  # the runner still owns it
+
+    release.set()
+    runner.join(5)
+    assert not runner.is_alive()
+    assert not batch_dir.exists()
+    assert batch not in ds.DELETED_BATCH_DIRS and batch not in ds.CANCELED
+
+
+def test_delete_collecting_batch_removes_its_dir(http_server):
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+    batch_dir = Path(ds.BATCHES[batch]["dir"])
+    assert batch_dir.exists()
+    code, body, _ = _request(f"{http_server}/batch/{batch}", "DELETE")
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert batch not in ds.BATCHES and not batch_dir.exists()
+
+
+def test_modal_batch_deleted_before_start_cleans_its_dir():
+    d = tempfile.mkdtemp(prefix="reuse_test_deleted_")
+    with ds.LOCK:
+        ds.DELETED_BATCH_DIRS["b1"] = d
+    ds._run_modal_batch("b1")
+    assert not Path(d).exists() and "b1" not in ds.DELETED_BATCH_DIRS
+
+
+@pytest.mark.parametrize("raw", [b"[]", b'"x"', b"1"])
+def test_batch_ingest_rejects_a_non_object_json_body(http_server, raw):
+    batch = json.loads(_request(f"{http_server}/batch?filename=a.wav", "POST", b"")[1])["batch"]
+    code, body, _ = _request(f"{http_server}/batch/{batch}/ingest?index=0", "POST", raw,
+                             headers={"Content-Type": "application/json"})
+    assert code == 400 and json.loads(body)["detail"] == "invalid JSON"
+    assert _request(f"{http_server}/batch/{batch}")[0] == 200  # the handler stays healthy
+
+
+def test_stub_batch_source_is_available(http_server):
+    payload = _wav_bytes(0.2)
+    batch = _batch(http_server, ["a.wav"], [payload])
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    _wait_stage(http_server, batch)
+    code, data, _ = _request(f"{http_server}/batch/{batch}/file/0/source")
+    assert code == 200 and data == payload
+
+# ---------------------------------------------------------------- console queue (node)
+_CONSOLE_PRELUDE = r'''
+const __log = { toasts: [], notices: [], logs: [], fetches: [], jobs: [], results: [] };
+function __fakeEl() {
+  return {
+    hidden: false, textContent: '', innerHTML: '', value: '', disabled: false,
+    style: {}, dataset: {},
+    classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    setAttribute(){}, getAttribute(){ return null; }, removeAttribute(){},
+    addEventListener(){}, querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; },
+    appendChild(){}, focus(){}, click(){}, closest(){ return null; }, contains(){ return false; },
+  };
+}
+const __els = new Map();
+function $(sel) { if (!__els.has(sel)) __els.set(sel, __fakeEl()); return __els.get(sel); }
+const document = { title: '', querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; }, createElement(){ return __fakeEl(); } };
+const window = { addEventListener(){} };
+const location = { search: '' };
+const __store = new Map();
+const lsGet = (k) => __store.has(k) ? __store.get(k) : null;
+const lsSet = (k, v) => { __store.set(k, v); return true; };
+const lsDel = (k) => { __store.delete(k); };
+const __idb = new Map();
+const idbGet = async (k) => __idb.has(k) ? __idb.get(k) : null;
+const idbPut = (k, v) => { __idb.set(k, v); };
+const idbDel = async (k) => { __idb.delete(k); };
+const storageWarn = () => {};
+const esc = (t) => String(t);
+const fmtBytes = (n) => String(n) + ' B';
+const fmtClock = (s) => String(s);
+const toast = (m) => { __log.toasts.push(m); };
+const notice = (m) => { __log.notices.push(m); };
+const logLine = (m) => { __log.logs.push(m); };
+const safeName = (t) => String(t || 'YouTube').replace(/[^a-zA-Z0-9._-]+/g, ' ').trim().slice(0, 80) || 'YouTube';
+let queue = [];
+let file = null, runGen = 0, busy = false, starting = false;
+let runAbort = new AbortController();
+let lastApiBase = '', activeRunId = null, lastKey = '', stubNoticeShown = false;
+let runs = [];
+const downloadAllBtn = __fakeEl();
+const apiState = __fakeEl();
+const stageEl = __fakeEl();
+const receipt = __fakeEl(), copyReceipt = __fakeEl();
+let receiptText = '';
+const audio = { duration: 0, pause(){}, removeAttribute(){}, load(){} };
+let inInfo = {};
+const outfmtSel = { value: 'flac', options: [] };
+const gpuSel = { value: 'L40S' };
+const srSel = { value: '48000' };
+const winIn = { value: '' }, hopIn = { value: '' };
+const ampSel = { value: 'bf16' }, chanSel = { value: 'stereo' };
+const endpointIn = { value: '' };
+const cropStartIn = { value: '' }, cropEndIn = { value: '' };
+const STARTUP_S = 16, FIXED_FILE_S = 2.5, BYTES_PER_SEC = 12000;
+const GPU_RTF = { L40S: 0.115, H100: 0.11 };
+let costOf = (gpu, s) => (s / 3600) * 1.99;
+let estimateFor = (gpu, s) => 20 + s;
+let jobSecs = () => 1;
+let cropInfo = () => ({ ok: true, cs: 0, ce: 0, dur: 1, end: 1 });
+let confirmCost = async () => true;
+let updateEstimate = () => {};
+let resetResult = () => {};
+let setBusy = (on) => { busy = on; };
+let pick = async (f) => { file = f; return true; };
+let serverError = async (res) => 'HTTP ' + res.status;
+let upsertRun = (r) => { __log.results.push(r); };
+let applyResult = async (job, state, blob, name) => { __log.results.push({ job, state, blob, name }); };
+let trackJob = async (job, apiBase, gen) => {
+  __log.jobs.push(job);
+  return { state: { stage: 'done', fmt: 'flac', elapsed: 1, duration: 1, gpu: 'stub', size: 1 }, blob: new Blob(['x']) };
+};
+let downloadYouTube = async (q) => {};
+let zipStore = () => new Blob([]);
+let __fetchHandler = async (url, opts) => ({ ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) });
+let fetch = async (url, opts = {}) => {
+  __log.fetches.push({ url: String(url), method: (opts.method || 'GET').toUpperCase() });
+  return __fetchHandler(String(url), opts);
+};
+const __deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
+const __realSetTimeout = globalThis.setTimeout;
+const setTimeout = (fn, ms, ...args) => __realSetTimeout(fn, Math.min(Number(ms) || 0, 2), ...args);
+const clearTimeout = globalThis.clearTimeout;
+if (!URL.createObjectURL) URL.createObjectURL = () => 'blob:fake';
+if (!URL.revokeObjectURL) URL.revokeObjectURL = () => {};
+'''
+
+
+def _run_console(driver):
+    """Run a driver against the console's own queue block from web/index.html under node."""
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    start = src.index("  const QUEUE_KEY = 'reuseQueue';")
+    end = src.index("  /* ---------- youtube input: resolve a link, pick entries, download into the queue ---------- */")
+    script = _CONSOLE_PRELUDE + "\n" + src[start:end] + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
+        path = Path(td) / "console.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_batch_404_or_405_falls_back_to_single_jobs():
+    out = _run_console(r'''
+probeDuration = async () => 1;
+async function runCase(status) {
+  mp4Batch = false; batchUnsupported = false; batch = null; queueDone = false;
+  busy = false; starting = false; file = null; __log.notices.length = 0;
+  queue = [
+    { id: 'a', file: { name: 'a.wav', size: 100 }, status: 'queued', progress: 0 },
+    { id: 'b', file: { name: 'b.wav', size: 100 }, status: 'queued', progress: 0 },
+  ];
+  let batchPosts = 0, enhancePosts = [], jobN = 0;
+  __fetchHandler = async (url, opts = {}) => {
+    if (url.startsWith('/batch?')) {
+      batchPosts++;
+      return { ok: false, status, json: async () => ({}), text: async () => 'no batch here' };
+    }
+    if (url.startsWith('/enhance?')) {
+      enhancePosts.push(new URLSearchParams(url.split('?')[1]).get('filename'));
+      jobN++;
+      return { ok: true, status: 200, json: async () => ({ job: 'j' + jobN }), text: async () => '' };
+    }
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+  };
+  driveQueue();
+  await new Promise((r) => globalThis.setTimeout(r, 100));
+  return { status, batchPosts, enhancePosts, statuses: queue.map((q) => q.status),
+           batchUnsupported, busy, starting, notices: __log.notices.slice() };
+}
+process.stdout.write(JSON.stringify([await runCase(404), await runCase(405)]));
+''')
+    for case in out:
+        assert case["batchPosts"] == 1, case
+        assert case["enhancePosts"] == ["a.wav", "b.wav"], case
+        assert case["statuses"] == ["done", "done"], case
+        assert case["batchUnsupported"] is True and case["busy"] is False and case["starting"] is False
+        assert any("no batch endpoint" in n for n in case["notices"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_queue_runs_every_item_in_order():
+    out = _run_console(r'''
+probeDuration = async () => 1;
+async function runCase(mp4, items) {
+  mp4Batch = mp4; batchUnsupported = false; batch = null; queueDone = false;
+  busy = false; starting = false; file = null; outfmtSel.value = 'flac';
+  queue = items;
+  let enhancePosts = [], jobN = 0;
+  __fetchHandler = async (url, opts = {}) => {
+    if (url.startsWith('/enhance?')) {
+      enhancePosts.push(new URLSearchParams(url.split('?')[1]).get('filename'));
+      jobN++;
+      return { ok: true, status: 200, json: async () => ({ job: 'j' + jobN }), text: async () => '' };
+    }
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+  };
+  driveQueue();
+  await new Promise((r) => globalThis.setTimeout(r, 100));
+  return { enhancePosts, statuses: queue.map((q) => q.status), busy, starting };
+}
+const audioItem = { id: 'a', file: { name: 'a.wav', size: 100 }, status: 'queued', progress: 0 };
+const video = (id, name) => ({ id, yt: { url: 'https://youtu.be/' + id, title: id, quality: 'video', duration: 10 },
+                               file: { name, size: 200 }, status: 'queued', progress: 0 });
+const mixed = await runCase(true, [audioItem, video('b', 'b.mp4')]);
+const twoVideos = await runCase(false, [video('a', 'a.mp4'), video('b', 'b.mp4')]);
+const threeVideos = await runCase(false, [video('a', 'a.mp4'), video('b', 'b.mp4'), video('c', 'c.mp4')]);
+process.stdout.write(JSON.stringify({ mixed, twoVideos, threeVideos }));
+''')
+    assert out["mixed"]["enhancePosts"] == ["a.wav", "b.mp4"], out
+    assert out["mixed"]["statuses"] == ["done", "done"], out
+    assert out["twoVideos"]["enhancePosts"] == ["a.mp4", "b.mp4"], out
+    assert out["twoVideos"]["statuses"] == ["done", "done"], out
+    assert out["threeVideos"]["enhancePosts"] == ["a.mp4", "b.mp4", "c.mp4"], out
+    assert out["threeVideos"]["statuses"] == ["done", "done", "done"], out
+    for case in out.values():
+        assert case["busy"] is False and case["starting"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_batch_start_is_single_flight():
+    out = _run_console(r'''
+function reset() {
+  mp4Batch = false; batchUnsupported = false; batch = null; queueDone = false;
+  busy = false; starting = false; file = null; outfmtSel.value = 'flac';
+  estimateFor = (gpu, s) => 20 + s; confirmCost = async () => true; probeDuration = async () => 1;
+}
+function batchHandler(counters) {
+  return async (url, opts = {}) => {
+    if (url.startsWith('/batch?')) {
+      counters.batchPosts++;
+      return { ok: true, status: 200, json: async () => ({ batch: 'b1' }), text: async () => '' };
+    }
+    if (url.includes('/upload?')) {
+      counters.uploads++;
+      return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '' };
+    }
+    if (url.endsWith('/start')) {
+      counters.starts++;
+      return { ok: true, status: 200, json: async () => ({ batch: 'b1', stage: 'queued' }), text: async () => '' };
+    }
+    if (url === '/batch/b1') {
+      return { ok: true, status: 200, json: async () => ({
+        stage: 'done', total: 2, done: 2, failed: 0, elapsed: 1, gpu: 'stub', fmt: 'flac', index: 0,
+        files: [{ status: 'done', progress: 1, duration: 1, fmt: 'flac' },
+                { status: 'done', progress: 1, duration: 1, fmt: 'flac' }] }), text: async () => '' };
+    }
+    if (url.includes('/file/') && url.endsWith('/result')) {
+      return { ok: true, status: 200, blob: async () => new Blob(['x']), text: async () => '' };
+    }
+    if (url.startsWith('/enhance?')) {
+      counters.enhancePosts++;
+      return { ok: true, status: 200, json: async () => ({ job: 'j' + counters.enhancePosts }), text: async () => '' };
+    }
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+  };
+}
+async function runProbe() {
+  reset();
+  const counters = { batchPosts: 0, uploads: 0, starts: 0, enhancePosts: 0 };
+  __fetchHandler = batchHandler(counters);
+  queue = [
+    { id: 'a', file: { name: 'a.wav', size: 100 }, status: 'queued', progress: 0 },
+    { id: 'b', file: { name: 'b.wav', size: 100 }, status: 'queued', progress: 0 },
+  ];
+  const gate = __deferred();
+  probeDuration = async () => { await gate.promise; return 1; };
+  driveQueue();
+  driveQueue();
+  enqueue([{ name: 'c.wav', size: 100 }]);
+  gate.resolve();
+  await new Promise((r) => globalThis.setTimeout(r, 150));
+  return { ...counters, statuses: queue.map((q) => q.status), names: queue.map((q) => qName(q)),
+           busy, starting };
+}
+async function runConfirm() {
+  reset();
+  estimateFor = (gpu, s) => 1000;
+  const counters = { batchPosts: 0, uploads: 0, starts: 0, enhancePosts: 0, confirmCalls: 0 };
+  __fetchHandler = batchHandler(counters);
+  queue = [
+    { id: 'a', file: { name: 'a.wav', size: 100 }, status: 'queued', progress: 0 },
+    { id: 'b', file: { name: 'b.wav', size: 100 }, status: 'queued', progress: 0 },
+  ];
+  const gate = __deferred();
+  confirmCost = async () => { counters.confirmCalls++; await gate.promise; return true; };
+  driveQueue();
+  driveQueue();
+  enqueue([{ name: 'c.wav', size: 100 }]);
+  gate.resolve();
+  await new Promise((r) => globalThis.setTimeout(r, 150));
+  return { ...counters, statuses: queue.map((q) => q.status), names: queue.map((q) => qName(q)),
+           busy, starting };
+}
+process.stdout.write(JSON.stringify({ probe: await runProbe(), confirm: await runConfirm() }));
+''')
+    for case in out.values():
+        assert case["batchPosts"] == 1, case
+        assert case["uploads"] == 2 and case["starts"] == 1, case
+        assert case["enhancePosts"] == 1, case
+        assert case["statuses"] == ["done", "done", "done"], case
+        assert case["names"] == ["a.wav", "b.wav", "c.wav"], case
+        assert case["busy"] is False and case["starting"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_collecting_batch_is_retired_and_requeued():
+    out = _run_console(r'''
+__store.set('reuseQueue', JSON.stringify({
+  v: 2,
+  items: [
+    { id: 'a', name: 'a.wav', status: 'running' },
+    { id: 'b', name: 'b.wav', status: 'running', yt: { url: 'https://youtu.be/b', title: 'b', quality: 'audio' } },
+  ],
+  batch: { id: 'b1', apiBase: '' },
+}));
+__idb.set('q:a', { name: 'a.wav', size: 10 });
+let gets = 0, deletes = 0, downloads = 0;
+downloadYouTube = async () => { downloads++; };
+__fetchHandler = async (url, opts = {}) => {
+  const method = (opts.method || 'GET').toUpperCase();
+  if (url === '/batch/b1' && method === 'GET') {
+    gets++;
+    return { ok: true, status: 200, json: async () => ({ stage: 'collecting', total: 2, done: 0, failed: 0,
+      files: [{ status: 'pending' }, { status: 'pending' }] }), text: async () => '' };
+  }
+  if (url === '/batch/b1' && method === 'DELETE') {
+    deletes++;
+    return { ok: true, status: 200, json: async () => ({ deleted: true }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+const ok = await restoreQueue();
+await new Promise((r) => globalThis.setTimeout(r, 20));
+process.stdout.write(JSON.stringify({ ok, gets, deletes, downloads,
+  statuses: queue.map((q) => q.status), batch, busy, starting,
+  saved: JSON.parse(__store.get('reuseQueue') || 'null'), notices: __log.notices }));
+''')
+    assert out["ok"] is True and out["gets"] == 1 and out["deletes"] == 1 and out["downloads"] == 1, out
+    assert out["statuses"] == ["queued", "resolving"], out
+    assert out["batch"] is None and out["busy"] is False and out["starting"] is False
+    assert "batch" not in out["saved"] and [i["status"] for i in out["saved"]["items"]] == ["queued", "resolving"]
+    assert any("unfinished upload" in n for n in out["notices"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_reattach_keeps_placeholder_rows_aligned():
+    out = _run_console(r'''
+__store.set('reuseQueue', JSON.stringify({
+  v: 2,
+  items: [
+    { id: 'a', name: 'a.wav', status: 'running' },
+    { id: 'b', name: 'b.wav', status: 'running' },
+    { id: 'c', name: 'c.wav', status: 'running' },
+  ],
+  batch: { id: 'b1', apiBase: '' },
+}));
+__idb.set('q:a', { name: 'a.wav', size: 10 });
+__idb.set('q:c', { name: 'c.wav', size: 10 });
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/batch/b1') {
+    return { ok: true, status: 200, json: async () => ({ stage: 'running', total: 3, done: 1, failed: 1,
+      elapsed: 2, gpu: 'stub', fmt: 'flac', index: 2,
+      files: [{ status: 'done', progress: 1, duration: 1, fmt: 'flac' },
+              { status: 'error', error: 'decode failed', progress: 1 },
+              { status: 'running', progress: 0.5 }] }), text: async () => '' };
+  }
+  if (url.includes('/file/1/result')) {
+    return { ok: true, status: 200, blob: async () => new Blob(['B']), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+pollBatch = async () => {};
+const ok = await restoreQueue();
+await new Promise((r) => globalThis.setTimeout(r, 20));
+const before = { ok, len: queue.length, names: queue.map((q) => qName(q)),
+  files: queue.map((q) => q.file ? q.file.name : null), statuses: queue.map((q) => q.status),
+  errors: queue.map((q) => q.error), itemsMatch: batch ? batch.items.map((q, i) => q === queue[i]) : null };
+await collectBatchResult(1, { fmt: 'flac' }, batch);
+const after = { results: [...batch.results.keys()], outName: outName(queue[1], { fmt: 'flac' }),
+                busy, starting };
+process.stdout.write(JSON.stringify({ before, after }));
+''')
+    b = out["before"]
+    assert b["ok"] is True and b["len"] == 3, out
+    assert b["names"] == ["a.wav", "b.wav", "c.wav"], out
+    assert b["files"] == ["a.wav", None, "c.wav"], out
+    assert b["statuses"] == ["done", "error", "running"], out
+    assert b["errors"] == ["", "decode failed", ""], out
+    assert b["itemsMatch"] == [True, True, True], out
+    assert out["after"]["results"] == ["b"], out
+    assert out["after"]["outName"] == "b.wav.enhanced.flac", out
+    assert out["after"]["busy"] is False and out["after"]["starting"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_cancelled_rows_are_not_failed_or_retried():
+    out = _run_console(r'''
+let driveCalls = 0;
+driveQueue = () => { driveCalls++; };
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'c', file: { name: 'c.wav', size: 10 }, status: 'queued', progress: 0 },
+];
+batch = { id: 'b1', apiBase: '', items: queue, results: new Map(), fetching: new Set(),
+          started: Date.now(), summary: '' };
+__fetchHandler = async (url, opts = {}) => {
+  if (url.includes('/file/0/result')) {
+    return { ok: true, status: 200, blob: async () => new Blob(['A']), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+await applyBatch({ stage: 'running', total: 3, elapsed: 1, gpu: 'stub', files: [
+  { status: 'done', progress: 1, duration: 1, fmt: 'flac' },
+  { status: 'error', error: 'boom', progress: 1 },
+  { status: 'cancelled', progress: 0.5 },
+] });
+await new Promise((r) => globalThis.setTimeout(r, 20));
+renderBatchStrip();
+const strip = { retryHidden: $('#batchRetry').hidden, retryText: $('#batchRetry').textContent,
+                meta: $('#batchMeta').textContent };
+const statusesBefore = queue.map((q) => q.status);
+const errorsBefore = queue.map((q) => q.error);
+retryFailed();
+const statusesAfter = queue.map((q) => q.status);
+process.stdout.write(JSON.stringify({ strip, statusesBefore, errorsBefore, statusesAfter, driveCalls }));
+''')
+    assert out["statusesBefore"] == ["done", "error", "cancelled"], out
+    assert out["errorsBefore"] == [None, "boom", ""], out
+    assert out["strip"]["retryHidden"] is False and out["strip"]["retryText"] == "Retry failed (1)", out
+    assert "1 failed" in out["strip"]["meta"] and "1 cancelled" in out["strip"]["meta"], out
+    assert "2 failed" not in out["strip"]["meta"], out
+    assert out["statusesAfter"] == ["done", "queued", "cancelled"], out
+    assert out["driveCalls"] == 1
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_collect_result_ignores_a_superseded_batch():
+    out = _run_console(r'''
+queue = [{ id: 'a', file: { name: 'a.wav', size: 10 }, status: 'running', progress: 0 }];
+const q1 = queue[0];
+const b1 = { id: 'b1', apiBase: '', items: [q1], results: new Map(), fetching: new Set(),
+             started: Date.now(), summary: '' };
+const b2 = { id: 'b2', apiBase: '', items: [], results: new Map(), fetching: new Set(),
+             started: Date.now(), summary: '' };
+batch = b1;
+const gate = __deferred();
+__fetchHandler = async (url, opts = {}) => {
+  if (url.includes('/file/0/result')) {
+    return { ok: true, status: 200, blob: async () => { await gate.promise; return new Blob(['OLD']); },
+             text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+const p = collectBatchResult(0, { fmt: 'flac' }, b1);
+await new Promise((r) => globalThis.setTimeout(r, 5));
+batch = b2;
+gate.resolve();
+await p;
+const cross = { b1: b1.results.size, b2: b2.results.size };
+batch = b1;
+__fetchHandler = async () => ({ ok: true, status: 200, blob: async () => new Blob(['NEW']), text: async () => '' });
+await collectBatchResult(0, { fmt: 'flac' }, b1);
+const normal = { b1: b1.results.size, has: b1.results.has('a') };
+process.stdout.write(JSON.stringify({ cross, normal }));
+''')
+    assert out["cross"] == {"b1": 0, "b2": 0}, out
+    assert out["normal"] == {"b1": 1, "has": True}, out
