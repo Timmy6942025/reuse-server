@@ -9,6 +9,8 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -71,7 +73,8 @@ def _stream_ok(_a, _kw, payload: bytes, elapsed: float = 3.0):
 
 
 def _fake_modal(monkeypatch, payload: bytes, *, deployed_error=None,
-                deployed_cls_error=None, batch=None, stream=None):
+                deployed_cls_error=None, batch=None, stream=None,
+                deployed_stream=None, ephemeral_stream=None):
     """A `modal_app` + deployed Cls stand-in whose every entry point is scriptable."""
     backend = types.SimpleNamespace(
         app_runs=0,
@@ -99,7 +102,10 @@ def _fake_modal(monkeypatch, payload: bytes, *, deployed_error=None,
             calls = (backend.deployed_stream_calls if self.kind == "deployed"
                      else backend.ephemeral_stream_calls)
             calls.append((self.opts, a, kw))
-            fn = stream or backend.stream
+            if self.kind == "deployed":
+                fn = deployed_stream or stream or backend.stream
+            else:
+                fn = ephemeral_stream or stream or backend.stream
             return iter(fn(a, kw))
 
     class Pool:
@@ -326,8 +332,13 @@ def test_deployed_parallel_uses_the_deployed_cls_with_max_containers(tmp_path, m
     folder = _folder(tmp_path, "a.wav", "b.wav")
     out = tmp_path / "out"
     payload = _payload(tmp_path)
-    backend = _fake_modal(monkeypatch, payload,
-                          stream=lambda a, kw: _stream_ok(a, kw, payload, elapsed=3.0))
+    barrier = threading.Barrier(2)
+
+    def stream(a, kw):
+        barrier.wait(timeout=5)
+        yield from _stream_ok(a, kw, payload, elapsed=3.0)
+
+    backend = _fake_modal(monkeypatch, payload, stream=stream)
     rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
                    "--deployed", "--json"])
     data = _json(capsys)
@@ -466,10 +477,23 @@ def test_deployed_parallel_falls_back_and_resets_counters(tmp_path, monkeypatch,
     folder = _folder(tmp_path, "a.wav", "b.wav")
     out = tmp_path / "out"
     payload = _payload(tmp_path)
+    lock = threading.Lock()
+    started = {"n": 0}
+    both = threading.Event()
+
+    def stream(a, kw):
+        with lock:
+            started["n"] += 1
+            if started["n"] >= 2:
+                both.set()
+        if not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
+        yield from _stream_ok(a, kw, payload, elapsed=3.0)
+
     backend = _fake_modal(
         monkeypatch, payload,
         deployed_error=NotFoundError("Lookup failed for Cls 'Enhance' ... not found"),
-        stream=lambda a, kw: _stream_ok(a, kw, payload, elapsed=3.0))
+        stream=stream)
     rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
                    "--deployed", "--json"])
     captured = capsys.readouterr()
@@ -482,6 +506,117 @@ def test_deployed_parallel_falls_back_and_resets_counters(tmp_path, monkeypatch,
     assert data["container_seconds"] == pytest.approx(
         2 * (3.0 + cli.STARTUP_S), abs=0.5)
     assert "falling back to ephemeral" in captured.err
+
+
+def test_deployed_parallel_transient_error_does_not_fall_back_while_other_succeeds(
+        tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    calls = {"deployed": 0, "ephemeral": 0}
+
+    def deployed_stream(a, kw):
+        calls["deployed"] += 1
+        if calls["deployed"] == 1:
+            raise ConnectionError("connection reset by peer")
+        time.sleep(0.4)
+        return _stream_ok(a, kw, payload, elapsed=3.0)
+
+    def ephemeral_stream(a, kw):
+        calls["ephemeral"] += 1
+        return _stream_ok(a, kw, payload, elapsed=3.0)
+
+    backend = _fake_modal(monkeypatch, payload,
+                          deployed_stream=deployed_stream,
+                          ephemeral_stream=ephemeral_stream)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
+                   "--deployed", "--json"])
+    data = _json(capsys)
+    assert rc == 0
+    assert data["done"] == 2 and data["failed"] == 0
+    assert data["deployed"] is True
+    assert calls["ephemeral"] == 0
+    assert backend.app_runs == 0
+    assert backend.ephemeral_stream_calls == []
+    assert calls["deployed"] == 3  # two initial calls + one retry of the transient error
+    assert (out / "a.enhanced.flac").read_bytes() == payload
+    assert (out / "b.enhanced.flac").read_bytes() == payload
+
+
+def test_deployed_parallel_not_found_does_not_fall_back_after_a_success(
+        tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    calls = {"deployed": 0, "ephemeral": 0}
+
+    def deployed_stream(a, kw):
+        calls["deployed"] += 1
+        if calls["deployed"] == 1:
+            raise NotFoundError("Lookup failed for Cls 'Enhance' ... not found")
+        time.sleep(0.2)
+        return _stream_ok(a, kw, payload, elapsed=3.0)
+
+    def ephemeral_stream(a, kw):
+        calls["ephemeral"] += 1
+        return _stream_ok(a, kw, payload, elapsed=3.0)
+
+    backend = _fake_modal(monkeypatch, payload,
+                          deployed_stream=deployed_stream,
+                          ephemeral_stream=ephemeral_stream)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
+                   "--deployed", "--json"])
+    data = _json(capsys)
+    assert rc == 1
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["deployed"] is True
+    assert calls["ephemeral"] == 0
+    assert backend.app_runs == 0
+    assert backend.ephemeral_stream_calls == []
+    assert calls["deployed"] == 2  # NotFound is not retried
+
+
+def test_deployed_fallback_never_reruns_a_completed_file(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")
+    calls = {"cls": 0, "deployed": 0, "ephemeral": 0}
+
+    class Handle:
+        def __init__(self):
+            self.run_batch = self
+
+        def remote_gen(self, *a, **kw):
+            calls["deployed"] += 1
+            return iter(_batch_ok(kw, payload, elapsed=3.0, gpu_s=2.0))
+
+    class Cls:
+        def __call__(self):
+            return Handle()
+
+        def with_options(self, **opts):
+            return self
+
+    def deployed_cls():
+        calls["cls"] += 1
+        if calls["cls"] == 2:
+            raise NotFoundError("Lookup failed for Cls 'Enhance' ... not found")
+        return Cls()
+
+    backend = _fake_modal(monkeypatch, payload,
+                          batch=lambda kw: _batch_ok(kw, payload, elapsed=3.0, gpu_s=2.0))
+    monkeypatch.setattr(cli, "_deployed_cls", deployed_cls)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--deployed", "--json"])
+    data = _json(capsys)
+    assert rc == 1
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["deployed"] is True
+    assert calls["deployed"] == 1
+    assert calls["ephemeral"] == 0
+    assert backend.app_runs == 0
+    assert backend.ephemeral_batch_calls == []
+    assert (out / "a.enhanced.flac").read_bytes() == payload
 
 
 def test_deployed_single_file_falls_back_to_ephemeral(tmp_path, monkeypatch, capsys):

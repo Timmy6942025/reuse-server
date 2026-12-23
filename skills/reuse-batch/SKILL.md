@@ -335,6 +335,14 @@ Two format cases deserve a look before launching:
   mp4` (which needs a video stream and errors on audio-only input). Use
   `--out-ext mp4` when the picture has to survive.
 
+## Repo checks
+
+When changing this repo, run `python scripts/check_docs.py` (docs/skills match
+`cli.py`, `batch_cost.py` and `web/dev_server.py`) and
+`python scripts/check_attribution.py` (commit messages carry no attribution
+trailers or agent names); the CI `guardrails` job runs both, and
+`pytest tests/ -q` runs the full suite.
+
 ## Pitfalls
 
 - Exactly two paths mean IN OUT. Two files without `--out-dir` are not a

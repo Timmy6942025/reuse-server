@@ -1662,19 +1662,6 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
               f"~{DEPLOYED_STARTUP_S:.0f} s (bills up to {SCALEDOWN_S:.0f} s scaledown idle "
               "after the last call)", file=sys.stderr)
 
-    def make_pool(**opts):
-        if deployed:
-            try:
-                cls = _deployed_cls()
-                if not opts or opts == {"gpu": "L40S"}:
-                    return cls()
-                return cls.with_options(**opts)()
-            except Exception as e:
-                if _is_deployed_missing(e):
-                    raise _DeployedMissing(str(e)) from e
-                raise
-        return Enhance.with_options(**opts)()
-
     ext = getattr(args, "out_ext", None) or "flac"
     names = names or _batch_names(files, ext)
     man = _ManifestWriter(out_dir, names, _settings_hash(cfg, args, ext))
@@ -1700,6 +1687,19 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     cancelled = False
     held: list[bool] = []  # only flush the manifest while (or after) holding the lock
     t0 = time.time()
+
+    def make_pool(**opts):
+        if deployed:
+            try:
+                cls = _deployed_cls()
+                if not opts or opts == {"gpu": "L40S"}:
+                    return cls()
+                return cls.with_options(**opts)()
+            except Exception as e:
+                if _is_deployed_missing(e) and not completed and not failed_paths:
+                    raise _DeployedMissing(str(e)) from e
+                raise
+        return Enhance.with_options(**opts)()
 
     def out_of(f: Path) -> Path:
         return out_dir / names[f]
@@ -1928,7 +1928,21 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         to its own .part file chunk by chunk.
         """
         nonlocal done, audio_s, gpu_s, container_s, containers, distinct_containers
-        pool = make_pool(gpu=gpu, max_containers=parallel)
+        try:
+            pool = make_pool(gpu=gpu, max_containers=parallel)
+        except _DeployedMissing:
+            raise
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:160]}"
+            print(f"\n  group failed: {msg}", file=sys.stderr)
+            if _is_auth_error(e):
+                raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
+            transient = _is_retryable(e)
+            for f in group:
+                if f in completed or str(f) in failed_paths:
+                    continue
+                fail(f, msg, retry=transient)
+            return
         cancel_event = _CancelFlag()
         accepts_cancel = _accepts_cancel(pool.run_stream)
         slots: list[dict] = []  # one per container started in this group
@@ -2066,6 +2080,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel,
                                                    thread_name_prefix="reuse-batch")
         futures = {ex.submit(stream_one, f): f for f in group}
+        deployed_missing: list[tuple[Path, dict]] = []
         try:
             for fut in concurrent.futures.as_completed(futures):
                 f = futures[fut]
@@ -2083,11 +2098,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                            "gpu": 0.0, "elapsed": 0.0, "wall": 0.0, "part": None}
                 wall = res.get("wall", 0.0)
                 server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
-                if res.get("deployed_missing") and done == 0 and not failed_paths:
-                    cancel_event.set()
-                    for other in futures:
-                        other.cancel()
-                    raise _DeployedMissing(res.get("error") or "deployed app not found")
+                if res.get("deployed_missing"):
+                    deployed_missing.append((f, res))
+                    continue
                 if res.get("interrupt"):
                     cancel_event.set()
                     raise KeyboardInterrupt
@@ -2124,6 +2137,15 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     audio_s += audio
                     gpu_s += gpu_file
                 record_done(f, audio, gpu_file, res.get("rate"), res.get("channels"))
+            if deployed_missing:
+                with state_lock:
+                    can_fallback = not completed and not failed_paths
+                if can_fallback:
+                    raise _DeployedMissing(
+                        deployed_missing[0][1].get("error") or "deployed app not found")
+                for f, res in deployed_missing:
+                    fail(f, res.get("error") or "unknown error", retry=bool(res.get("retry")))
+                    _unlink(res.get("part"))
         except KeyboardInterrupt:
             cancel_event.set()
             for fut in futures:
@@ -2172,7 +2194,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     end=args.end, out_fmt=ext)
                 info = _consume_stream(stream, part)
             except Exception as e:  # one failure must never abandon the rest of the queue
-                if deployed and _is_deployed_missing(e) and done == 0 and not failed_paths:
+                if deployed and _is_deployed_missing(e) and not completed and not failed_paths:
                     raise _DeployedMissing(str(e)) from e
                 container_s += max(time.monotonic() - t_call, startup_s)
                 _unlink(part)
@@ -2302,18 +2324,21 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                           "group budget, so it is sent whole and memory will spike", file=sys.stderr)
             def run_all() -> None:
                 for group in groups:
+                    pending = [f for f in group if f not in completed]
+                    if not pending:
+                        continue
                     if parallel > 1:
-                        parallel_group(group)  # each task reads its own file
+                        parallel_group(pending)  # each task reads its own file
                     else:
                         items = []
-                        for f in group:
+                        for f in pending:
                             try:
                                 items.append((str(f), f.suffix.lower(), f.read_bytes()))
                             except OSError as e:  # one unreadable file must not stop the batch
                                 fail(f, f"unreadable: {e}")
                         if not items:
                             continue
-                        stream_group(group, items)
+                        stream_group(pending, items)
                     man.flush()  # a group boundary is a checkpoint
                 retry_pass()  # still inside app.run(): the retry pool is called from here
 

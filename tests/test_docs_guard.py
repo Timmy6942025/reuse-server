@@ -61,6 +61,9 @@ def test_checker_passes_on_current_repo() -> None:
     ("README.md", "--trust-existing"),
     ("skills/reuse/SKILL.md", "--progress"),
     ("skills/reuse-batch/SKILL.md", "--preserve-tree"),
+    ("README.md", "--deployed"),
+    ("skills/reuse/SKILL.md", "--deployed"),
+    ("skills/reuse-batch/SKILL.md", "--deployed"),
 ])
 def test_missing_flag_fails(repo_copy: Path, doc: str, flag: str) -> None:
     replace_all(repo_copy / doc, flag, flag.lstrip("-"))
@@ -68,6 +71,21 @@ def test_missing_flag_fails(repo_copy: Path, doc: str, flag: str) -> None:
     assert proc.returncode == 1
     assert "FAIL" in proc.stdout
     assert flag in proc.stdout
+    assert doc in proc.stdout
+
+
+@pytest.mark.parametrize("doc,sub", [
+    ("README.md", "calibrate"),
+    ("README.md", "deploy"),
+    ("skills/reuse/SKILL.md", "deploy"),
+    ("skills/reuse-batch/SKILL.md", "calibrate"),
+])
+def test_missing_subcommand_fails(repo_copy: Path, doc: str, sub: str) -> None:
+    replace_all(repo_copy / doc, f"reuse {sub}", f"reuse {sub}x")
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert sub in proc.stdout
     assert doc in proc.stdout
 
 
@@ -118,6 +136,21 @@ def test_missing_json_field_fails(repo_copy: Path, doc: str) -> None:
     assert proc.returncode == 1
     assert "FAIL" in proc.stdout
     assert "cancelled_files" in proc.stdout
+    assert doc in proc.stdout
+
+
+@pytest.mark.parametrize("doc,field", [
+    ("README.md", "estimated_gpu_seconds"),
+    ("skills/reuse/SKILL.md", "estimate_ratio"),
+    ("skills/reuse-batch/SKILL.md", "distinct_containers"),
+    ("README.md", "deployed"),
+])
+def test_missing_new_json_field_fails(repo_copy: Path, doc: str, field: str) -> None:
+    replace_all(repo_copy / doc, f"`{field}`", f"`{field}_x`")
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert field in proc.stdout
     assert doc in proc.stdout
 
 
@@ -176,6 +209,36 @@ def test_code_drift_endpoint_fails(repo_copy: Path) -> None:
     assert "FAIL" in proc.stdout
     assert "/store/clear" in proc.stdout
     assert "web/dev_server.py" in proc.stdout
+
+
+def test_code_drift_deployed_flag_fails(repo_copy: Path) -> None:
+    replace_all(repo_copy / "cli.py", '"--deployed"', '"--deployedX"')
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert "--deployed" in proc.stdout
+    assert "cli.py" in proc.stdout
+
+
+def test_code_drift_subcommand_fails(repo_copy: Path) -> None:
+    replace_all(repo_copy / "cli.py", 'add_parser("calibrate"', 'add_parser("calibrateX"')
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert "calibrate" in proc.stdout
+    assert "cli.py" in proc.stdout
+
+
+def test_code_drift_json_field_fails(repo_copy: Path) -> None:
+    replace_all(repo_copy / "cli.py", '"distinct_containers": 0,',
+                '"distinct_containersX": 0,')
+    replace_all(repo_copy / "cli.py", "distinct_containers=distinct_containers,",
+                "distinct_containersX=distinct_containers,")
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert "distinct_containers" in proc.stdout
+    assert "cli.py" in proc.stdout
 
 
 def test_ci_workflow_runs_guardrails() -> None:
