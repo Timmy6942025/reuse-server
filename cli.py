@@ -14,9 +14,11 @@ Jobs run on the GPU through your account and stop when the command exits.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -26,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from importlib.metadata import PackageNotFoundError, version
@@ -917,7 +920,8 @@ def _unlink(path: Path | None) -> None:
         pass
 
 
-def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, suffix: str = "") -> bool:
+def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, suffix: str = "",
+                 lock=None) -> bool:
     """Atomic write: a short or failed transfer never leaves a file resume trusts.
 
     `data` is the result bytes, or the .part file a streamed result was written
@@ -937,8 +941,98 @@ def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, suffix
         _unlink(part)
         return False
     part.replace(dst)
-    print(f"\n  {f.name} -> {dst}{suffix}", file=sys.stderr)
+    if lock is not None:
+        with lock:
+            print(f"\n  {f.name} -> {dst}{suffix}", file=sys.stderr)
+    else:
+        print(f"\n  {f.name} -> {dst}{suffix}", file=sys.stderr)
     return True
+
+
+class _StreamError(RuntimeError):
+    """The server reported a per-file error event on a stream."""
+
+
+class _StreamCancelled(Exception):
+    """The client cancelled a stream between chunks."""
+
+
+class _CancelFlag(threading.Event):
+    """A threading.Event that is also callable, for either server convention."""
+
+    def __call__(self) -> bool:
+        return self.is_set()
+
+
+def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None,
+                    on_event=None) -> dict:
+    """Write one `run_stream` result to `part` chunk by chunk and account for it.
+
+    Chunk tuples are ("chunk", index, total, data) (a 5-tuple with a name is
+    accepted too, so the helper stays compatible with `run_batch`). JSON events
+    are parsed for duration/elapsed/gpu_s; `stage: "error"` raises `_StreamError`.
+    `on_event(ev)` sees each parsed event (used for live progress) and `cancel`
+    stops the loop between items. Memory stays bounded by one chunk.
+    """
+    expected = 0
+    indices: set[int] = set()
+    audio = gpu = elapsed = 0.0
+    for item in stream:
+        if cancel is not None and cancel.is_set():
+            raise _StreamCancelled()
+        if isinstance(item, tuple) and item and item[0] == "chunk":
+            if len(item) == 5:
+                _, _name, ci, ctotal, chunk = item
+            else:
+                _, ci, ctotal, chunk = item
+            expected = max(expected, int(ctotal))
+            with open(part, "wb" if int(ci) == 0 else "ab") as fh:
+                fh.write(chunk)
+            indices.add(int(ci))
+            continue
+        ev = json.loads(item)
+        stage = ev.get("stage")
+        if stage == "error":
+            raise _StreamError(str(ev.get("message") or "unknown error"))
+        if stage in ("enhancing", "done"):
+            if ev.get("duration"):
+                audio = max(audio, float(ev["duration"]))
+            if ev.get("gpu_s"):
+                gpu = float(ev["gpu_s"])
+            if ev.get("elapsed"):
+                elapsed = max(elapsed, float(ev["elapsed"]))
+        if on_event is not None:
+            on_event(ev)
+    complete = (expected > 0 and len(indices) == expected
+                and all(0 <= i < expected for i in indices))
+    return {"seen": len(indices), "expected": expected, "complete": complete,
+            "audio": audio, "gpu": gpu, "elapsed": elapsed}
+
+
+def _accepts_cancel(fn) -> bool:
+    """Does the server's run_stream accept a `cancel` Event (a future server may)?"""
+    checked: list = []
+
+    def has_cancel(obj) -> bool:
+        if obj is None or any(obj is x for x in checked):
+            return False
+        checked.append(obj)
+        try:
+            return "cancel" in inspect.signature(obj).parameters
+        except (TypeError, ValueError):
+            return False
+
+    if has_cancel(fn) or has_cancel(getattr(fn, "remote_gen", None)):
+        return True
+    get_info = getattr(fn, "_get_source_info", None)
+    if callable(get_info):
+        try:
+            raw = getattr(get_info(), "raw_f", None)
+        except Exception:
+            raw = None
+        if has_cancel(raw):
+            return True
+    return False
 
 
 class _OutDirBusy(RuntimeError):
@@ -1114,7 +1208,8 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
     """One shape for every batch --json object, so drivers need no special cases."""
     payload = {"out_dir": str(out_dir), "done": 0, "failed": 0, "seconds": 0.0,
                "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
-               "audio_seconds": 0.0, "gpu_seconds": 0.0, "throughput": 0.0,
+               "audio_seconds": 0.0, "gpu_seconds": 0.0, "container_seconds": 0.0,
+               "throughput": 0.0, "rtf": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
                "cancelled": False}
     payload.update(fields)
@@ -1123,11 +1218,13 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
 
 def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | None = None,
                *, skipped: int = 0) -> int:
-    """Enhance a whole list on Modal, one `run_batch` call per group of files.
+    """Enhance a whole list on Modal, streaming results back from the GPU.
 
-    Startup is paid once per group rather than once per file; a group that dies
-    costs only its own files, and the summary always prints. The out_dir lock
-    makes this run the folder's only writer.
+    Serial mode streams a group through one warm container; `--parallel` runs
+    each file as its own `run_stream` call on a bounded thread pool, so a slow
+    file never blocks the others and memory stays bounded by `parallel` files.
+    A group that dies costs only its own files, and the summary always prints.
+    The out_dir lock makes this run the folder's only writer.
     """
     from modal_app import Enhance, app
 
@@ -1140,6 +1237,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     requested_parallel = getattr(args, "parallel", 1) or 1
     parallel = max(1, min(requested_parallel, 10))
     live = sys.stderr.isatty() or bool(getattr(args, "progress", False))
+    state_lock = threading.RLock()  # serializes stderr and shared counters across workers
 
     failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
     retryable: list[Path] = []         # transport/container failures only: worth one more try
@@ -1158,27 +1256,31 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         return out_dir / names[f]
 
     def fail(f: Path, msg: str, retry: bool = False) -> None:
-        failed_paths[str(f)] = msg
-        if retry and f not in retryable:
-            retryable.append(f)
+        with state_lock:
+            failed_paths[str(f)] = msg
+            if retry and f not in retryable:
+                retryable.append(f)
         man.failed(f, msg)
         _unlink(_part_path(out_of(f)))
         _unlink(out_of(f).with_suffix(out_of(f).suffix + ".part"))  # an older run's leftover
-        print(f"\n  {f.name}: {msg[:160]}", file=sys.stderr)
+        with state_lock:
+            print(f"\n  {f.name}: {msg[:160]}", file=sys.stderr)
 
     def overall() -> tuple[float, str]:
-        if audio_s > 0 and durations:
-            frac = audio_s / sum(durations.values())
-        else:
-            frac = len(completed) / total if total else 0.0
-        frac = max(0.0, min(1.0, frac))
-        el = time.time() - t0
-        eta = f"eta {_fmt_s(el / frac - el)}" if 0.03 < frac < 1 else ""
-        return frac, eta
+        with state_lock:
+            if audio_s > 0 and durations:
+                frac = audio_s / sum(durations.values())
+            else:
+                frac = len(completed) / total if total else 0.0
+            frac = max(0.0, min(1.0, frac))
+            el = time.time() - t0
+            eta = f"eta {_fmt_s(el / frac - el)}" if 0.03 < frac < 1 else ""
+            return frac, eta
 
     def progress(tag: str, frac: float, extra: str) -> None:
-        sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  {extra}   ")
-        sys.stderr.flush()
+        with state_lock:
+            sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  {extra}   ")
+            sys.stderr.flush()
 
     def preflight() -> list[Path]:
         """Probe once, locally: a bad crop or an impossible path never costs a container."""
@@ -1315,7 +1417,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                          + (f" · {eta}" if eta else "")
                          + (f" · {f.name}" if f is not None else ""))
         except Exception as e:
-            container_s += max(0.0, time.monotonic() - t_call)
+            container_s += max(time.monotonic() - t_call, STARTUP_S)
             msg = f"{type(e).__name__}: {str(e)[:160]}"
             print(f"\n  group failed: {msg}", file=sys.stderr)
             if _is_auth_error(e):
@@ -1334,70 +1436,179 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             fail(f, "incomplete stream: the container stopped early", retry=True)
             drop(f)
 
-    def parallel_group(group: list[Path], items: list) -> None:
+    def parallel_group(group: list[Path]) -> None:
+        """Run each file as its own streamed call on a bounded thread pool.
+
+        A slow file never holds a lane: as soon as any file finishes, the next
+        queued file starts. Each task reads its own bytes, so peak memory is
+        `parallel` files rather than the whole group, and each result streams
+        to its own .part file chunk by chunk.
+        """
         nonlocal done, audio_s, gpu_s, container_s, containers
         pool = Enhance.with_options(gpu=gpu, max_containers=parallel)()
-        by_name = {str(f): f for f in group}
-        it = iter(items)
-        inflight: list = []  # (file, call, spawned_at): at most `parallel` at a time
+        cancel_event = _CancelFlag()
+        accepts_cancel = _accepts_cancel(pool.run_stream)
 
-        def spawn_one() -> None:
-            nonlocal containers
-            for name, suffix, data in it:
-                f = by_name[name]
-                t_spawn = time.monotonic()
-                try:
-                    call = pool.run_sync.spawn(data, suffix, sr=cfg["sr"], window=cfg["window"],
-                                               hop=cfg["hop"], silence_skip=silence,
-                                               mono=args.mono, amp=args.amp, start=args.start,
-                                               end=args.end, out_fmt=ext)
-                except Exception as e:  # record it, keep the batch alive
-                    fail(f, f"{type(e).__name__}: {str(e)[:160]}", retry=_is_retryable(e))
-                    if _is_auth_error(e):
-                        raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
-                    continue
-                containers += 1
-                inflight.append((f, call, t_spawn))
-                return
-
-        for _ in range(parallel):
-            spawn_one()
-        while inflight:
-            f, call, t_spawn = inflight.pop(0)
+        def stream_one(f: Path) -> dict:
+            res = {"file": f, "status": "error", "error": "", "retry": False,
+                   "auth": False, "interrupt": False, "container": False,
+                   "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
+                   "part": None}
             try:
-                data = call.get()
-            except Exception as e:
-                container_s += max(0.0, time.monotonic() - t_spawn)
-                fail(f, f"{type(e).__name__}: {str(e)[:160]}", retry=_is_retryable(e))
-                if _is_auth_error(e):
-                    raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
-                spawn_one()
-                continue
-            wall = max(0.0, time.monotonic() - t_spawn)
-            container_s += wall
-            gpu_s += max(0.0, wall - STARTUP_S)  # no per-file telemetry on this path
-            try:
-                ok = _save_result(f, data, out_dir, names)
+                payload = f.read_bytes()  # inside the task: memory is parallel files
             except OSError as e:
-                fail(f, f"cannot write output: {e}")
-                spawn_one()
-                continue
-            if ok:
-                done += 1
-                completed.add(f)
-                audio_s += durations.get(f, 0.0)
+                res["error"] = f"unreadable: {e}"
+                return res
+            part = _part_path(out_of(f))
+            try:
+                part.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                res["error"] = f"cannot write output: {e}"
+                return res
+            with state_lock:
+                parts.add(part)
+            res["part"] = part
+            t_call = time.monotonic()
+            res["container"] = True
+            stream = None
+
+            def on_event(ev: dict) -> None:
+                if not live or ev.get("stage") != "enhancing":
+                    return
+                frac = ev.get("progress")
+                if frac is None:
+                    dur = float(ev.get("duration") or 0.0)
+                    frac = float(ev.get("processed") or 0.0) / dur if dur else 0.0
+                frac = max(0.0, min(1.0, float(frac)))
+                with state_lock:
+                    ofrac, eta = overall()
+                    progress(f"[{pos.get(f, 1)}/{total}]", frac,
+                             f"{float(ev.get('processed') or 0):6.1f}/"
+                             f"{float(ev.get('duration') or 0):.1f} s"
+                             f" · {len(completed)}/{total} files · audio {ofrac * 100:.0f}%"
+                             + (f" · {eta}" if eta else "")
+                             + f" · {f.name}")
+
+            try:
+                kwargs = dict(sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                              silence_skip=silence, mono=args.mono, amp=args.amp,
+                              start=args.start, end=args.end, out_fmt=ext)
+                if accepts_cancel:
+                    kwargs["cancel"] = cancel_event
+                stream = pool.run_stream.remote_gen(payload, f.suffix.lower(), **kwargs)
+                info = _consume_stream(stream, part, cancel=cancel_event, on_event=on_event)
+                res.update(info)
+                res["wall"] = max(0.0, time.monotonic() - t_call)
+                if cancel_event.is_set():
+                    res["status"] = "cancelled"
+                    return res
+                if info["expected"] == 0:
+                    res["error"] = "incomplete stream: no data arrived"
+                    res["retry"] = True
+                    return res
+                if not info["complete"]:
+                    res["error"] = f"incomplete stream: {info['seen']}/{info['expected']} chunks"
+                    res["retry"] = True
+                    return res
+                res["status"] = "ok"
+                return res
+            except _StreamCancelled:
+                res["status"] = "cancelled"
+                res["wall"] = max(0.0, time.monotonic() - t_call)
+                return res
+            except _StreamError as e:
+                res["error"] = str(e)
+                res["wall"] = max(0.0, time.monotonic() - t_call)
+                return res
+            except KeyboardInterrupt:
+                cancel_event.set()
+                res["interrupt"] = True
+                res["wall"] = max(0.0, time.monotonic() - t_call)
+                return res
+            except Exception as e:
+                res["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+                res["retry"] = _is_retryable(e)
+                res["auth"] = _is_auth_error(e)
+                res["wall"] = max(0.0, time.monotonic() - t_call)
+                return res
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()  # a closed stream cancels the server at its next window
+                    except Exception:
+                        pass
+
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel,
+                                                   thread_name_prefix="reuse-batch")
+        futures = {ex.submit(stream_one, f): f for f in group}
+        try:
+            for fut in concurrent.futures.as_completed(futures):
+                f = futures[fut]
+                try:
+                    res = fut.result()
+                except KeyboardInterrupt:
+                    cancel_event.set()
+                    raise
+                except Exception as e:  # stream_one catches, but never lose a file
+                    res = {"file": f, "status": "error",
+                           "error": f"{type(e).__name__}: {str(e)[:160]}",
+                           "retry": _is_retryable(e), "auth": _is_auth_error(e),
+                           "interrupt": False, "container": False, "audio": 0.0,
+                           "gpu": 0.0, "elapsed": 0.0, "wall": 0.0, "part": None}
+                wall = res.get("wall", 0.0)
+                server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
+                if res.get("container"):
+                    with state_lock:
+                        containers += 1
+                        container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
+                                        else max(wall, STARTUP_S))
+                if res.get("interrupt"):
+                    cancel_event.set()
+                    raise KeyboardInterrupt
+                if res.get("auth"):
+                    cancel_event.set()
+                    for other in futures:
+                        other.cancel()
+                    raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1)
+                if res.get("status") == "cancelled":
+                    _unlink(res.get("part"))
+                    continue
+                if res.get("status") != "ok":
+                    fail(f, res.get("error") or "unknown error", retry=bool(res.get("retry")))
+                    _unlink(res.get("part"))
+                    continue
+                gpu_file = ((res.get("gpu") or res.get("elapsed") or 0.0) if server_s > 0
+                            else max(0.0, wall - STARTUP_S))
+                audio = res.get("audio") or durations.get(f, 0.0)
+                suffix = f"  ({audio:.1f} s audio · {gpu_file:.1f} s gpu)" if gpu_file else ""
+                try:
+                    ok = _save_result(f, res.get("part"), out_dir, names, suffix=suffix,
+                                      lock=state_lock)
+                except OSError as e:
+                    fail(f, f"cannot write output: {e}")
+                    _unlink(res.get("part"))
+                    continue
+                if not ok:
+                    fail(f, "the job returned no audio", retry=True)
+                    _unlink(res.get("part"))
+                    continue
+                with state_lock:
+                    done += 1
+                    completed.add(f)
+                    audio_s += audio
+                    gpu_s += gpu_file
                 try:
                     man.done(f, out_size=out_of(f).stat().st_size)
                 except OSError:
                     man.done(f)
-            else:
-                fail(f, "the job returned no audio", retry=True)
-            if live:
-                ofrac, eta = overall()
-                progress(f"[{pos.get(f, 1)}/{total}]", ofrac,
-                         f"{len(completed)}/{total} files · {len(failed_paths)} failed"
-                         + (f" · {eta}" if eta else "") + f" · {f.name}")
-            spawn_one()
+        except KeyboardInterrupt:
+            cancel_event.set()
+            for fut in futures:
+                fut.cancel()
+            raise
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
 
     def retry_pass() -> None:
         """One more try for transport/container failures, one file at a time."""
@@ -1420,42 +1631,44 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 fail(f, f"unreadable: {e}")
                 continue
             part = _part_path(out_of(f))
-            part.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                part.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                fail(f, f"cannot write output: {e}")
+                continue
             parts.add(part)
-            seen = expected = 0
-            audio = elapsed = 0.0
             t_call = time.monotonic()
             containers += 1
+            stream = None
             try:
                 stream = pool1.run_stream.remote_gen(
                     payload, f.suffix.lower(), sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                     silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
                     end=args.end, out_fmt=ext)
-                for item in stream:
-                    if isinstance(item, tuple) and item and item[0] == "chunk":
-                        _, ci, ctotal, chunk = item
-                        expected = max(expected, int(ctotal))
-                        with open(part, "wb" if ci == 0 else "ab") as fh:
-                            fh.write(chunk)
-                        seen = max(seen, int(ci) + 1)
-                        continue
-                    ev = json.loads(item)
-                    if ev.get("stage") == "error":
-                        raise RuntimeError(str(ev.get("message") or "unknown error"))
-                    if ev.get("stage") in ("enhancing", "done"):
-                        audio = max(audio, float(ev.get("duration") or 0.0))
-                        elapsed = max(elapsed, float(ev.get("gpu_s") or ev.get("elapsed") or 0.0))
+                info = _consume_stream(stream, part)
             except Exception as e:  # one failure must never abandon the rest of the queue
-                container_s += max(0.0, time.monotonic() - t_call)
+                container_s += max(time.monotonic() - t_call, STARTUP_S)
                 _unlink(part)
                 print(f"  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
                 continue  # stays failed, already recorded
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
             wall = max(0.0, time.monotonic() - t_call)
-            container_s += wall
-            gpu_s += elapsed or max(0.0, wall - STARTUP_S)
-            if seen < expected:
+            server_s = max(info["elapsed"], info["gpu"])
+            container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
+                            else max(wall, STARTUP_S))
+            if info["expected"] == 0:
                 _unlink(part)
-                fail(f, f"incomplete stream: {seen}/{expected} chunks")
+                fail(f, "the job returned no audio")
+                continue
+            if not info["complete"]:
+                _unlink(part)
+                fail(f, f"incomplete stream: {info['seen']}/{info['expected']} chunks")
                 continue
             try:
                 ok = _save_result(f, part, out_dir, names)
@@ -1465,11 +1678,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             if not ok:
                 fail(f, "the job returned no audio")
                 continue
+            gpu_file = ((info["gpu"] or info["elapsed"] or 0.0) if server_s > 0
+                        else max(0.0, wall - STARTUP_S))
             retried += 1
             done += 1
             completed.add(f)
             failed_paths.pop(str(f), None)
-            audio_s += audio or durations.get(f, 0.0)
+            audio_s += info["audio"] or durations.get(f, 0.0)
+            gpu_s += gpu_file
             try:
                 man.done(f, out_size=out_of(f).stat().st_size)
             except OSError:
@@ -1490,8 +1706,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             _unlink(part)
         wall = time.time() - t0
         failed = len(failed_paths)
-        if container_s <= 0.0 and (containers or wall > 30):
-            container_s = max(wall, 0.0) * max(1, containers)  # died before a call returned
+        if container_s <= 0.0 and containers:
+            container_s = STARTUP_S * containers  # died before a call returned
         cost = price_seconds(container_s, gpu)
         if cancelled:
             print(f"\ncancelled after {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
@@ -1503,8 +1719,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             print(json.dumps(_summary_json(
                 out_dir, args, done=done, failed=failed, seconds=round(wall, 1),
                 cost_usd=round(cost, 4), audio_seconds=round(audio_s, 1),
-                gpu_seconds=round(gpu_s, 1),
+                gpu_seconds=round(gpu_s, 1), container_seconds=round(container_s, 1),
                 throughput=round(audio_s / wall, 2) if wall > 0 else 0.0,
+                rtf=round(gpu_s / audio_s, 3) if audio_s > 0 else 0.0,
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
                 containers=containers, cancelled=cancelled,
                 **({"error": error} if error else {}))))
@@ -1530,7 +1747,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                              "(see the errors above) - nothing was launched", rc=2)
             groups = list(_groups(runnable, max_bytes))
             budget_mb = f"{max_bytes / 1048576:.3g}"
-            if len(runnable) > 1 and all(len(g) == 1 for g in groups):
+            if parallel == 1 and len(runnable) > 1 and all(len(g) == 1 for g in groups):
                 print(f"note: REUSE_BATCH_MB={budget_mb} starts one container per file - "
                       "raise it to share one warm container", file=sys.stderr)
             for f in runnable:
@@ -1543,17 +1760,17 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                           "group budget, so it is sent whole and memory will spike", file=sys.stderr)
             with app.run():
                 for group in groups:
-                    items = []
-                    for f in group:
-                        try:
-                            items.append((str(f), f.suffix.lower(), f.read_bytes()))
-                        except OSError as e:  # one unreadable file must not stop the batch
-                            fail(f, f"unreadable: {e}")
-                    if not items:
-                        continue
                     if parallel > 1:
-                        parallel_group(group, items)
+                        parallel_group(group)  # each task reads its own file
                     else:
+                        items = []
+                        for f in group:
+                            try:
+                                items.append((str(f), f.suffix.lower(), f.read_bytes()))
+                            except OSError as e:  # one unreadable file must not stop the batch
+                                fail(f, f"unreadable: {e}")
+                        if not items:
+                            continue
                         stream_group(group, items)
                     man.flush()  # a group boundary is a checkpoint
                 retry_pass()  # still inside app.run(): the retry pool is called from here
