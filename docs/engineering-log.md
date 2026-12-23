@@ -102,6 +102,109 @@ restored hits, of which ~15 s is the actual audio processing.
   (`run_stream`): bar, %, processed/duration, rate, elapsed, ETA.
 - Friendly errors for "not signed in" and ffmpeg failures.
 
+## Batch mode overhaul (PRs #3-#9)
+
+A deep audit of batch mode (8 read-only audit threads, ~120 findings) drove a
+seven-PR overhaul. The theme: make "done" mean complete, price work from one
+measured model, and make the web queue share the CLI's one-container batch.
+
+- **Server execution (PR #3).** Results stream from disk in 8 MB chunks
+  (`_file_chunks`) instead of being returned as one bytes object, so container
+  and client RAM stay bounded; a worker thread feeds a queue drained with a
+  15 s heartbeat (`waiting` events) and a client disconnect (`GeneratorExit`)
+  sets a cancel flag checked every window. Format ceilings are checked before
+  the GPU pass (`mp3` 2 ch / 48 kHz, `m4a`/`mp4` 8 ch / 96 kHz; `mp4` needs a
+  video stream), `run_batch` gained additive `index_offset`/`files_total` and
+  a `done` event with `size`/`format`/`gpu_s`, `auto_window` is 6-30 s, and
+  dual-mono detection works at any channel count (strided memmap, -50 dB).
+- **Pre-flight, cost and audit (PR #4).** New `batch_cost.py` is the single
+  cost model for the dry run, the batch summary and `audit.py`. `_estimate`
+  prices per bucket `(one pass?, predicted rate)`: mono/identical channels one
+  pass, `--sr 0` predicted by `recommend_sr` on a bounded 30 s analysis
+  (sampled above 50 files), auto window per file, extra channels at
+  `channels / 2` stereo passes, video inputs by their audio stream, wall and
+  cost per group with `STARTUP_S` per container, output size with a 20 GB
+  warning. `audit.py` now uses audio-stream durations, identical-channel
+  detection at any channel count, per-bucket GPU-min/cost plus archive totals,
+  skips previous outputs, and imports `batch_cost` with a pinned fallback.
+- **Orchestration safety (PR #5).** Done means complete: per-file
+  `(chunks_seen, chunks_expected)` and a reconciliation pass per group, so a
+  truncated stream or early-ending group fails instead of reporting success.
+  Collision-proof names (NFC + casefold), one writer per `out_dir`
+  (`.reuse-batch.lock`, stale-lock break, exit 2 when busy), per-pid
+  `.part.<pid>` swept on success/failure/interrupt, retry only for
+  transport/container failures (local `OSError`, server `error` events and
+  auth errors are never retried; auth aborts the batch), manifest keys on
+  resolved paths with legacy fallback, throttled merge-writes, pruning, corrupt
+  manifests copied to `.bad`, `--trust-existing` for manifest-less folders,
+  pipeline version in the settings hash, local pre-flight (crop, path length,
+  unreadable), single-file overwrite guard `--force`, batch-only flag
+  rejection, `REUSE_BATCH_MB` validation and one-container-per-file warning,
+  friendly missing-Modal/auth errors, Ctrl-C exit 130 with `"cancelled": true`,
+  progress with files/audio/ETA, additive JSON fields, cost from measured
+  container-seconds, and `--out-ext mp4` with a video-input warning.
+- **Web console batch (PR #6).** The queue runs >1 file as one real batch job:
+  `POST /batch`, per-file uploads, `POST /batch/{id}/start` runs one CLI batch
+  invocation (`--out-dir`, `--out-ext`, `--progress`), `GET /batch/{id}` parses
+  per-file progress from the CLI bar, results are served from disk with range
+  support, `POST /batch/{id}/cancel` sends SIGINT. The console adds per-row
+  progress/download links, a "Download all (this batch)" zip with CLI-style
+  `-1`/`-2` naming, one cost confirmation per batch, a batch strip/receipt,
+  reload reattach, a failure breaker on three consecutive settled errors, and
+  a distinct `cancelled` status. Store: 1 GiB budget, `MAX_BATCH_FILES=500`,
+  `MAX_BATCHES=20` (oldest finished evicted with temp dirs), 60 s grace,
+  deadline scaled from total audio (floor 30 min, cap 4 h). MP4 batches are
+  refused unless the CLI has `--out-ext mp4`.
+- **Blood YouTube prototype (PR #7).** `blood/yt/` is a ~500-line native Blood
+  0.0.20 downloader (2.0 MB binary): VISIONOS InnerTube client + `visitorData`
+  for direct googlevideo URLs, 10 MiB `Range` requests, `ffmpeg -c copy` mux,
+  single/playlist/channel inputs, audio/video modes. ~2-3x faster than yt-dlp
+  on small/playlist inputs, but breaks on kids/live/members-only/age-restricted
+  videos and past the first playlist/channel page, has no Windows target, and
+  depends on one undocumented client - kept as an opt-in prototype behind
+  yt-dlp.
+- **YouTube input + queue polish + opt-in Blood backend (PR #8).** The console
+  gets "or upload from YouTube" (video/playlist/channel), Audio only vs
+  Video · mp4, playlist/channel resolve with select-all/per-item, queue rows
+  with source/status/progress, cancel/retry/reload restore. `web/youtube.py`
+  wraps yt-dlp (`bestaudio` -> WAV, `bestvideo+bestaudio` -> MP4) with readable
+  failure messages; `REUSE_YT_BACKEND=blood` + `REUSE_BLOOD_YT` opts into
+  `blood-yt` with automatic fallback. Endpoints: `/youtube/status`,
+  `/youtube/resolve`, `/youtube/download` (+ poll, `/source`, DELETE),
+  `POST /batch/{id}/ingest`; `pyproject.toml` gains the `youtube` extra
+  (`yt-dlp`). MP4 batches are allowed when the CLI offers `--out-ext mp4`.
+- **Parallel streaming rebuild (PR #9).** `--parallel` is rebuilt on
+  `ThreadPoolExecutor(max_workers=parallel)` + `as_completed`: each file is its
+  own `run_stream.remote_gen` call on a bounded pool (no head-of-line
+  blocking), each task reads its own bytes (memory bounded by `parallel`
+  files), chunks stream to the per-pid `.part` via the shared `_consume_stream`
+  helper (also used by the retry pass), Ctrl-C sets a cancel flag (passed when
+  the server accepts `cancel`) and closes streams, `--progress` works in
+  parallel keeping the `[i/N] ... %` prefix, and accounting is honest: audio
+  from the server duration or local probe, cost from measured container-seconds
+  via `price_seconds`, throughput and `rtf` in the summary/JSON, additive
+  `container_seconds`/`rtf` fields. Wall-time gains are modest and
+  workload-dependent: measured ~1.0x-1.5x on skewed durations, better on
+  uniform batches - not N-fold.
+
+**Measured constants (REUS-14, one warm L40S container, two FLAC items).**
+Steady-state GPU RTF at 48 kHz stereo bf16 50 % overlap: **0.317** (0.314 from
+progress events); **0.327** including per-file decode + FLAC encode. Per 30 s
+window pass: 2.24 s mean / 2.30 s median -> k ≈ 0.100 s per mono audio-second
+at 25 % overlap (was 0.115). Per-file overhead: 1.5 s for a 30 s file, 2.5 s
+for 240 s -> ~1.2 s fixed + ~2.5 ms/audio-s. Startup: **21.3 s** from call to
+first container event including the 54.9 MB upload; total wall 108.89 s, cost
+$0.0602 at $1.99/h. `STARTUP_S` stays **16 s** as the container constant (the
+upload is priced through the container count). The RTF table is now
+`{48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}`, mono/identical
+channels 0.5x, `--amp none` 1.12x.
+
+**Tests:** the suite grew from 81 passed before the batch work to **278 passed**
+on main after PRs #3-#9 (shared test venv; `tests/test_batch.py`,
+`test_cli_helpers.py`, `test_audit.py`, `test_modal_app.py`, `test_pipeline.py`
+and `test_dev_server.py` carry the new coverage). No Modal GPU spend was used
+for the implementation PRs; the one RTF measurement cost $0.0602.
+
 ## Account linking
 
 - `web/dev_server.py --modal` turns the local UI into a real client.

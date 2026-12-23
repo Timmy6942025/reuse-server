@@ -190,15 +190,24 @@ A batch of N files in one container pays the startup once: measured, 2 files
 (30 s + 12 s of audio) took 25 s end to end versus ~55-60 s as two separate
 runs. Steady-state GPU cost per audio second is unchanged, so bulk is strictly
 cheaper than N runs - and quality is identical (same model and settings per
-file).
+file). The shipped CLI packs files into groups bounded by `REUSE_BATCH_MB`
+(default 256 MB of input per container call; 0 = one file per call) and sends
+each group to one `run_batch` call, so the container stays warm across the
+files it holds. Results stream back in 8 MB chunks from disk on the container.
 
-Parallel fan-out (`.map`/`spawn_map`, one input per container) trades that
-saving for wall-clock speed: every extra container pays its own startup, so it
-is faster but not cheaper per file.
+`--parallel N` runs each file as its own streamed `run_stream` call on a
+bounded thread pool of N workers (`max_containers=N`, capped at 10 - Modal's
+Starter plan allows 10 concurrent GPUs). A slow file never blocks the others
+and memory stays bounded by N files, but every extra container pays its own
+startup, so parallel is faster, not cheaper per file. The wall-time gain
+depends on how even the durations are: measured about 1.0x-1.5x on skewed
+durations, better on uniform batches - not N-fold.
 
 GPU choice does not change with batching. Cost per audio-hour at the measured
-configs: L40S $0.30, H100 $0.56, L4 $1.24, A100-40GB $1.24 - L40S stays the
-value pick; H100 only buys wall time.
+configs: L40S $0.30 (mono, 25 % overlap), H100 $0.56, L4 $1.24, A100-40GB
+$1.24; the default stereo 48 kHz 50 % overlap config is 0.31 × $1.99 ≈
+$0.62/audio-hour GPU-only (≈$0.65 with the 1.05 CPU/RAM factor). L40S stays
+the value pick; H100 only buys wall time.
 
 ## Startup / cold start
 
@@ -242,50 +251,83 @@ snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
 - Defaults: per-channel stereo (`mono=False`), bf16 compute, 50 % overlap,
   output restored to the source rate. `--amp none` switches to exact fp32
-  (~10 % slower; 44.3 dB SI-SDR apart, and listening tests on the sermon
+  (~12 % slower; 44.3 dB SI-SDR apart, and listening tests on the sermon
   found no difference), `--mono`/`--window`/`--hop` override the rest.
 
 ### Estimate model
 
-`wall = startup + fixed_file + audio_s * k(gpu) * rate * channels * precision * (window / hop)`
+The dry run, the batch summary and the audit script share `batch_cost.py`:
 
-- `k(L40S) = 0.115` s per mono audio-second at 48 kHz, bf16, 25 % overlap,
-  measured directly on a 60 s stereo file processed twice in one batch
-  (steady state, no autotune): 23.2 s at 50 % overlap, 12.9 s with no overlap
-  -> 10.35 s per full pass plus ~2.5 s fixed per file. H100 `0.11`.
-- `fixed_file = 2.5` s per file (decode + encode + per-file overhead, from the
-  same runs) - the UI adds it on top of the per-audio-second cost.
-- `startup = 16` s for a `modal run` (fitted), ~7 s for a snapshot-restored
-  deployment.
-- `fp32 = 1.117x` (measured), overlap is linear in `window / hop` (measured on
-  L4: 0.84 -> 1.68), auto window/hop is 50 % overlap.
-- `rate = 0.7` at 32 kHz, measured on the same file (16.4 / 23.2 = 0.71).
-- Channels: measured 23.0 s stereo vs 13.6 s mono for the same 60 s file, so
-  stereo is ~1.7x mono rather than exactly 2x; the UI prices mono at 0.55x of
-  stereo. Beyond two channels the per-channel loop is assumed linear (one
-  channel after another), untested above stereo.
+    gpu_s  = audio_s * rtf_at(rate) * passes * amp_factor * overlap_factor(window, hop, duration)
+    cpu_s  = files * 1.2 + audio_s * CPU_S_PER_AUDIO_S[ext]
+    cost   = price_seconds(gpu_s + cpu_s + STARTUP_S * containers, gpu)
+    wall   = sum over groups of STARTUP_S + max(longest file, group work / min(parallel, group size))
+
+- `RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}` GPU
+  seconds per stereo audio-second at L40S, bf16, 50 % overlap. Measured on a
+  warm container (48 kHz stereo, auto 30/15 s windows, two FLAC items):
+  **0.317** steady state (0.314 from progress events), **0.327** including
+  per-file decode + FLAC encode. Per 30 s window pass: 2.24 s mean / 2.30 s
+  median -> k ≈ 0.100 s per mono audio-second at 25 % overlap (was 0.115).
+  The other rates keep the ~0.71 / 0.52 / 0.34 ratios of 48 kHz (32 kHz
+  measured at 0.71x on the same file).
+- Channels run sequentially (`pipeline.py` loops per channel), so per-channel
+  cost is linear: `passes = 0.5` for a mono output, a mono file or identical
+  channels (`MONO_FACTOR`), else `channels / 2` stereo passes (the table is
+  stereo). A 5.1 file is 3x stereo unless its channels are identical.
+- `--amp none` is `AMP_FACTOR_NONE = 1.12` (measured 0.515 -> 0.461 single
+  pass, ~12 %). Overlap is linear in `(window / hop) / 2` relative to the
+  measured 50 % overlap (floor 0.1); auto window/hop is 50 % overlap.
+- Per-file CPU/encode: `FIXED_FILE_S = 1.2` s + `CPU_S_PER_AUDIO_S` per
+  audio-second - wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013, mp4 0.010,
+  opus 0.010, ogg 0.0025. Measured: 1.5 s for a 30 s FLAC file, 2.5 s for
+  240 s (~1.2 s fixed + ~2.5 ms/audio-s); m4a/mp3 encodes are ~3-4x slower
+  than FLAC.
+- `STARTUP_S = 16` s per container call (`modal run`; ~7 s for a
+  snapshot-restored deployment). Measured 21.3 s from call to first container
+  event including the 54.9 MB upload; the model keeps 16 s as the container
+  constant and prices upload through the container count. A container is
+  reused for the files it holds in a group, so startup is billed per container
+  (`STARTUP_S * sum(min(parallel, group size))`), not per file.
+- `price_seconds(container_s, gpu) = container_s / 3600 * GPU_PRICE[gpu] *
+  CPU_RAM_FACTOR` with `GPU_PRICE = {"L40S": 1.99, "H100": 4.29}` and
+  `CPU_RAM_FACTOR = 1.05` (CPU/RAM while the container is up).
+- Output size: `GB_PER_HOUR` for 2-channel 48 kHz - wav 1.38, flac 0.38,
+  mp3 0.06, m4a 0.06, mp4 0.09, opus 0.06, ogg 0.06 - scaled by `channels / 2`
+  and, for wav/flac/ogg, `rate / 48000`; a warning fires above
+  `OUTPUT_WARN_GB = 20` GB.
+- The batch runner prices measured container-seconds instead of the model:
+  serial is each call's wall (at least its last server `elapsed` +
+  `STARTUP_S`), parallel is each call's spawn-to-result wall (at least server
+  `elapsed`/`gpu_s` + `STARTUP_S`), and retries add their own call.
 - **Not in the model**: a cold single-file run also pays a one-off cudnn
   autotune / kernel JIT (~5-8 s), which disappears once the kernels are warm -
   batch runs and later files don't pay it. The estimate is a steady-state
   figure, so the very first file of a cold run can take that much longer.
 
-Validation on 8 measured points: mean absolute error 3.5 s (was 5.7 s with the
-old constants), RMSE 4.1 s (was 8.1 s).
+Check against the measurement: the 30 s + 240 s FLAC run predicts
+`270 * 0.31 + (2 * 1.2 + 270 * 0.0025) + 16 = 102.8 s` versus 108.89 s
+measured (+5.9 %, the residual is the 55 MB upload and 36 MB download).
 
-### Cost of the default settings (extrapolated, not re-measured)
+### Cost of the default settings (from the measured RTF table)
 
-Each factor comes from a measured row above: fp32 is ×1.12 over bf16
-(0.515 → 0.461 single pass), 50 % overlap is ×1.5 over 25 % (2 passes per
-sample vs 4/3), stereo is ×1.7 (measured: 23.0 s vs 13.6 s for the same 60 s
-file), and 32 kHz instead of 48 kHz is ×2/3.
+The 48 kHz stereo bf16 50 % overlap rate is measured (0.317 steady state /
+0.327 incl. decode + FLAC encode); the other rows apply the measured factors
+from `batch_cost.py`: mono/identical channels 0.5x (channels run
+sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. Wall and cost
+include 16 s startup and per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a
+single 10-min file.
 
-| config | RTF (est.) | 10-min file | cost (est.) |
+| config | RTF | 10-min file | cost |
 |---|---|---|---|
-| old default: mono, 48 k, bf16, 25 % overlap | 0.151 | 93 s | $0.05 |
-| new default: stereo, 48 k, bf16, 50 % overlap | ~0.38 | ~3.8 min | ~$0.13 |
-| new default + `--sr 0` (32 k for band-limited input) | ~0.27 | ~2.7 min | ~$0.09 |
-| same, mono source | ~0.16 | ~1.6 min | ~$0.05 |
-| exact fp32 (`--amp none`), stereo, 48 k, 50 % | ~0.43 | ~4.3 min | ~$0.14 |
+| old default: mono, 48 k, bf16, 25 % overlap | 0.151 (measured) | 93 s | $0.05 |
+| new default: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317) | ~186 s GPU / ~205 s wall | ~$0.12 |
+| new default, mono source | 0.155 | ~93 s GPU / ~112 s wall | ~$0.06 |
+| new default + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |
+| same, mono source | 0.11 | ~66 s GPU / ~85 s wall | ~$0.05 |
+| 24 kHz stereo | 0.16 | ~96 s GPU / ~115 s wall | ~$0.07 |
+| 16 kHz stereo | 0.105 | ~63 s GPU / ~82 s wall | ~$0.05 |
+| exact fp32 (`--amp none`), stereo, 48 k, 50 % | 0.35 | ~208 s GPU / ~227 s wall | ~$0.13 |
 
 `--sr 0` sends band-limited input to 32 kHz (`recommend_sr`), which the BWE
 analysis showed is not audibly different from 48 kHz - so it is the cheapest
