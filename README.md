@@ -212,12 +212,11 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
 `failed_files`, `skipped`, `retried`, `containers` (container calls),
 `distinct_containers` (containers started, i.e. cold starts, matching the
-dry-run's `containers`), `cancelled`, `cancelled_files`,
-`estimated_gpu_seconds` (the model's GPU-seconds for the files in this run)
-and `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
-the estimate is unknown), plus `error` on an early failure. Early exits in
-batch mode still emit the JSON object (including a missing `reusemac` or Modal
-client).
+dry-run's `containers`), `cancelled`, `cancelled_files`, `estimated_gpu_seconds`
+(the model's GPU-seconds for the files in this run) and `estimate_ratio`
+(measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
+unknown), plus `error` on an early failure. Early exits in batch mode still
+emit the JSON object (including a missing `reusemac` or Modal client).
 
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,

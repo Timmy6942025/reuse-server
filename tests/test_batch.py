@@ -933,8 +933,18 @@ def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, mo
     out = tmp_path / "out"
     payload = _payload(tmp_path)
     backend = _backend(monkeypatch, payload)
+    lock = threading.Lock()
+    started = {"n": 0}
+    both = threading.Event()
 
     def stream(a, kw):
+        # hold both lanes open so both calls start a container before either ends
+        with lock:
+            started["n"] += 1
+            if started["n"] >= 2:
+                both.set()
+        if not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
         # no duration event: audio_seconds must come from the local probe
         yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 1.0,
                           "elapsed": 4.0})
@@ -947,6 +957,7 @@ def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, mo
     data = json.loads(captured.out)
     assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # 2 s + 3 s local probe
     assert data["gpu_seconds"] == pytest.approx(8.0, abs=0.2)    # 4 s elapsed per call
+    assert data["containers"] == 2 and data["distinct_containers"] == 2
     assert data["container_seconds"] == pytest.approx(2 * (4.0 + cli.STARTUP_S), abs=0.5)
     assert data["cost_usd"] == pytest.approx(
         cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
@@ -1001,8 +1012,17 @@ def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, ca
     b_bytes = (folder / "b.wav").read_bytes()
     lock = threading.Lock()
     attempts = {"a": 0}
+    started = {"n": 0}
+    both = threading.Event()
 
     def stream(a, kw):
+        with lock:
+            started["n"] += 1
+            first_two = started["n"] <= 2
+            if started["n"] >= 2:
+                both.set()
+        if first_two and not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
         if a[0] == a_bytes:
             with lock:
                 attempts["a"] += 1
