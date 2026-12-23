@@ -28,7 +28,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
-STUB_TICK = "0.02"
+# 24 ticks per file: 0.06 s gives a 1.44 s file, comfortably longer than the
+# page's 500 ms batch poll so pause/stop/reload clicks land mid-file even on a
+# loaded CI runner (0.02 s left only a ~0.48 s window and flaked).
+STUB_TICK = "0.06"
 
 
 def find_chrome() -> str | None:
@@ -709,8 +712,12 @@ def test_pause_resume_batch_path(console):
     console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
     console.start()
     console.wait("document.querySelector('#queuePause').hidden === false")
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=10)
-    console.click("#queuePause")
+    # files run one at a time: the first poll showing 1 done means file 2 is the
+    # one running now, with ~1.2 s left before it finishes (STUB_TICK = 0.06).
+    # Check and click in one page eval so no roundtrip can slip past the window.
+    console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
+                 "document.querySelectorAll('#queueList .q-item.running').length !== 3) return false; "
+                 "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
     console.wait("document.querySelector('#queuePause').textContent === 'resume'")
     console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
     console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
@@ -764,6 +771,7 @@ def test_second_tab_shows_notice_and_blocks_second_batch(console):
     wait_for(other, "document.querySelector('#ytUrl').disabled === false", timeout=10)
 
     files_a = [console.wav("tab-a1.wav"), console.wav("tab-a2.wav"), console.wav("tab-a3.wav")]
+    console.cdp.call("Page.bringToFront")  # background tabs decode previews slowly
     console.upload(*files_a)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
     console.start()
@@ -773,6 +781,7 @@ def test_second_tab_shows_notice_and_blocks_second_batch(console):
     assert "Another tab is running a batch" in other.eval("document.querySelector('#tabNotice').textContent")
 
     other_files = [console.wav("tab-b1.wav"), console.wav("tab-b2.wav")]
+    other.call("Page.bringToFront")
     console.upload(*other_files, cdp=other)
     wait_for(other, "document.querySelectorAll('#queueList .q-item').length === 2", timeout=5)
     wait_for(other, "document.querySelector('#run').disabled === false", timeout=10)
