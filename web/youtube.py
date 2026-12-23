@@ -1,0 +1,380 @@
+"""YouTube links -> local media, behind one small adapter to yt-dlp.
+
+The browser cannot fetch YouTube itself (signature deciphering, nsig and PO
+tokens, format churn), so resolution and download happen server-side. yt-dlp
+does that work: maintained, Unlicense, and the same tool you would reach for
+by hand. Only this module knows yt-dlp exists, so a lighter backend can
+replace it without touching the server or the page.
+
+yt-dlp is an optional dependency (pip install "reuse-server[youtube]"): when
+it is missing the console shows the install hint instead of a traceback.
+
+Downloads can opt into the native Blood prototype instead: set
+REUSE_YT_BACKEND=blood and point REUSE_BLOOD_YT at the `blood-yt` binary (or
+leave it on PATH). blood-yt has no listing mode, so links still resolve through
+yt-dlp; any blood-yt failure (missing binary, non-zero exit, a failed row)
+falls back to yt-dlp, which stays the default.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+INSTALL_HINT = 'pip install "reuse-server[youtube]"   (or: pip install yt-dlp)'
+MAX_ENTRIES = 200
+AUDIO_FORMAT = "wav"  # lossless hand-off to the enhancer; ffmpeg is already required
+BACKEND_ENV = "REUSE_YT_BACKEND"  # blood | yt-dlp (default)
+BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
+BLOOD_TIMEOUT_S = 3600
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PROGRESS_RE = re.compile(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%")
+HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+         "youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com"}
+VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+class YouTubeError(RuntimeError):
+    """A failed look-up or download, with a message fit for the console."""
+
+    def __init__(self, message: str, kind: str = "error"):
+        super().__init__(message)
+        self.kind = kind  # "missing" | "invalid" | "timeout" | "error"
+
+
+def command() -> list[str]:
+    """The yt-dlp to run: the binary on PATH, else this interpreter's module."""
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    try:
+        if importlib.util.find_spec("yt_dlp") is not None:
+            return [sys.executable, "-m", "yt_dlp"]
+    except (ImportError, ValueError):
+        pass
+    raise YouTubeError(f"yt-dlp is not installed - {INSTALL_HINT}", "missing")
+
+
+def available() -> bool:
+    try:
+        command()
+        return True
+    except YouTubeError:
+        return False
+
+
+def backend() -> str:
+    """The download backend asked for: REUSE_YT_BACKEND=blood|yt-dlp (default yt-dlp)."""
+    return "blood" if (os.environ.get(BACKEND_ENV) or "").strip().lower() == "blood" else "yt-dlp"
+
+
+def blood_command() -> list[str] | None:
+    """The blood-yt binary: REUSE_BLOOD_YT, else blood-yt on PATH; None when absent."""
+    exe = (os.environ.get(BLOOD_ENV) or "").strip()
+    if exe and Path(exe).is_file():
+        return [exe]
+    found = shutil.which("blood-yt")
+    return [found] if found else None
+
+
+def effective_backend() -> str:
+    """The backend a download would actually use right now."""
+    return "blood" if backend() == "blood" and blood_command() is not None else "yt-dlp"
+
+
+_VERSION: str | None = None
+
+
+def version() -> str:
+    """The installed yt-dlp version, or "" when it cannot be asked."""
+    global _VERSION
+    if _VERSION is None:
+        _VERSION = ""
+        try:
+            r = subprocess.run([*command(), "--version"], capture_output=True, text=True,
+                               timeout=30)
+            if r.returncode == 0:
+                _VERSION = (r.stdout or "").strip().splitlines()[0][:40]
+        except Exception:
+            pass
+    return _VERSION
+
+
+def normalize(url: str) -> str:
+    """The URL to hand yt-dlp, or a clear error for anything that is not YouTube."""
+    url = (url or "").strip()
+    if not url:
+        raise YouTubeError("paste a YouTube link first", "invalid")
+    if not re.match(r"^https?://", url, re.I):
+        if VIDEO_ID_RE.fullmatch(url):  # a bare video id is still unambiguous
+            return f"https://www.youtube.com/watch?v={url}"
+        raise YouTubeError("that is not a link - paste a YouTube video, playlist or channel URL",
+                           "invalid")
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(url).hostname or "").lower()
+    if host not in HOSTS:
+        raise YouTubeError(f"{host or 'that host'} is not YouTube - paste a youtube.com "
+                           "or youtu.be link", "invalid")
+    return url
+
+
+def parse_progress(line: str) -> float | None:
+    """`0.42` from yt-dlp's `[download]  42.3% of 12.00MiB …` line."""
+    m = PROGRESS_RE.search(ANSI_RE.sub("", line or ""))
+    if not m:
+        return None
+    return min(1.0, max(0.0, float(m.group(1)) / 100.0))
+
+
+def failure_message(text: str) -> str:
+    """One readable sentence: the refusals YouTube actually gives, then the raw line."""
+    plain = ANSI_RE.sub("", text or "")
+    low = plain.lower()
+    if "private video" in low or "is a private" in low:
+        return "This video is private - only its owner can play it."
+    if "age-restricted" in low or "confirm your age" in low or "inappropriate for some users" in low:
+        return "This video is age-restricted; YouTube will not serve it to yt-dlp without "\
+               "a signed-in browser."
+    if "confirm you're not a bot" in low or "confirm you’re not a bot" in low or "sign in to confirm" in low:
+        return "YouTube asked this machine to prove it is human - retry in a moment, or give "\
+               "yt-dlp a browser session (--cookies-from-browser)."
+    if "members-only" in low or "join this channel" in low:
+        return "This video is members-only."
+    if ("available in your country" in low or "blocked it in your country" in low
+            or ("geo" in low and "restrict" in low)):
+        return "This video is region-locked where this machine runs."
+    if "playlist does not exist" in low or "does not exist" in low:
+        return "That playlist or channel does not exist, or is not public."
+    if ("video unavailable" in low or "no longer available" in low or "has been removed" in low
+            or "removed by the uploader" in low):
+        return "This video is unavailable - removed, or not allowed to be embedded."
+    if ("incomplete youtube id" in low or "unsupported url" in low or "is not a valid url" in low
+            or "unable to extract" in low):
+        return "That link is not a YouTube video, playlist or channel."
+    if "requested format is not available" in low:
+        return "YouTube no longer offers a usable format for this video - update yt-dlp."
+    if "http error 429" in low or "too many requests" in low:
+        return "YouTube is rate-limiting this machine - wait a minute and retry."
+    for line in plain.splitlines():
+        line = line.strip()
+        if line.upper().startswith("ERROR:"):
+            return line[6:].strip()[:300] or "yt-dlp failed"
+    tail = [x.strip() for x in plain.splitlines() if x.strip()]
+    return tail[-1][:300] if tail else "yt-dlp failed"
+
+
+def resolve(url: str, timeout: int = 120) -> dict:
+    """What a link points at: one video, or the (flat) list of a playlist or channel.
+
+    `--flat-playlist` keeps a 500-video channel to one cheap request: no per
+    entry extraction, so titles and durations only (which is all the console
+    needs to draw a selection list).
+    """
+    url = normalize(url)
+    args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
+            "--no-warnings", "--no-progress", url]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise YouTubeError("YouTube took too long to answer - try again", "timeout") from None
+    payload = (r.stdout or "").strip()
+    if r.returncode != 0 or not payload:
+        raise YouTubeError(failure_message(r.stderr or r.stdout or ""), "error")
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        raise YouTubeError("yt-dlp returned something unreadable", "error") from None
+    if not isinstance(data, dict):
+        raise YouTubeError("yt-dlp returned an unexpected shape", "error")
+    return summarize(data, url)
+
+
+def _thumbnail(e: dict) -> str:
+    """A small thumbnail URL for a list row (the browser loads it straight from the CDN)."""
+    th = e.get("thumbnails")
+    if isinstance(th, list):
+        best = None
+        for t in th:
+            if not isinstance(t, dict) or not t.get("url"):
+                continue
+            w = t.get("width") or 0
+            if w and w <= 480 and (best is None or w > (best.get("width") or 0)):
+                best = t
+        if best is None:
+            best = next((t for t in th if isinstance(t, dict) and t.get("url")), None)
+        if best is not None:
+            return str(best["url"])
+    u = e.get("thumbnail")
+    return u if isinstance(u, str) else ""
+
+
+def summarize(data: dict, url: str = "") -> dict:
+    """The console's view of one yt-dlp info dict (single tests use it directly)."""
+    is_list = data.get("_type") in ("playlist", "multi_video") or bool(data.get("entries"))
+    entries = []
+    for e in data.get("entries") or []:
+        if not isinstance(e, dict) or not e.get("id"):
+            continue  # a deleted or private entry inside an otherwise good playlist
+        vid = str(e["id"])
+        entries.append({
+            "id": vid,
+            "url": e.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}",
+            "title": (e.get("title") or vid).strip(),
+            "duration": float(e.get("duration") or 0.0),
+            "channel": e.get("channel") or e.get("uploader") or "",
+            "thumbnail": _thumbnail(e),
+        })
+    view = {
+        "kind": "playlist" if is_list else "video",
+        "id": str(data.get("id") or ""),
+        "url": data.get("webpage_url") or url,
+        "title": (data.get("title") or "YouTube").strip(),
+        "duration": float(data.get("duration") or 0.0),
+        "channel": data.get("channel") or data.get("uploader") or "",
+        "entries": entries[:MAX_ENTRIES],
+        "count": len(entries),
+        "truncated": len(entries) > MAX_ENTRIES,
+    }
+    if view["kind"] == "video" and not view["entries"]:
+        # one shape for the console: a single video is a one-entry list
+        view["entries"] = [{"id": view["id"], "url": view["url"], "title": view["title"],
+                            "duration": view["duration"], "channel": view["channel"],
+                            "thumbnail": _thumbnail(data)}]
+        view["count"] = 1
+    return view
+
+
+class _BloodFallback(Exception):
+    """blood-yt could not do it: the caller should use yt-dlp."""
+
+
+def _json_summary(text: str) -> dict | None:
+    """The last JSON object printed on a line of output (blood-yt's --json summary)."""
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
+    """One `blood-yt <url> --mode audio|video --out DIR --json` run.
+
+    Raises _BloodFallback for anything that should be retried with yt-dlp: no
+    binary, a non-zero exit, a failed row, or no file left in `dest`.
+    """
+    cmd = blood_command()
+    if cmd is None:
+        raise _BloodFallback("blood-yt is not installed")
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    args = [*cmd, url, "--mode", "video" if quality == "video" else "audio",
+            "--out", str(dest), "--json"]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if register is not None:
+        register(proc)
+    try:
+        out, _err = proc.communicate(timeout=BLOOD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise YouTubeError("the download timed out", "timeout") from None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if proc.returncode != 0:
+        raise _BloodFallback(f"blood-yt exited {proc.returncode}")
+    data = _json_summary(out)
+    if not isinstance(data, dict) or data.get("failed") or not data.get("downloaded"):
+        raise _BloodFallback("blood-yt reported a failed entry")
+    row = data["downloaded"][0]
+    path = Path(str(row.get("path") or ""))
+    if not path.is_absolute():
+        path = dest / path
+    try:
+        path = path.resolve()
+        inside = path.is_relative_to(dest.resolve())
+    except OSError:
+        inside = False
+    if not inside or not path.is_file():
+        raise _BloodFallback("blood-yt did not leave a file in the output folder")
+    if on_progress is not None:
+        on_progress(1.0)
+    return path
+
+
+def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
+             register=None, info: dict | None = None) -> Path:
+    """Fetch one video into `dest` (its own folder) and return the media file.
+
+    Audio: the best audio stream (WAV from yt-dlp, m4a from blood-yt).
+    Video: best video + best audio merged to MP4, so the picture survives.
+    `register(proc)` hands the process out so a caller can kill a cancelled
+    download; `on_progress(fraction)` is called as the transfer advances;
+    `info`, when given, receives {"backend": "blood" | "yt-dlp"}.
+    """
+    if backend() == "blood":
+        try:
+            path = _blood_download(url, dest, quality, on_progress, register)
+            if info is not None:
+                info["backend"] = "blood"
+            return path
+        except _BloodFallback:
+            pass  # missing binary, a non-zero exit or a failed row: yt-dlp is the backstop
+    path = _ytdlp_download(url, dest, quality, on_progress, register)
+    if info is not None:
+        info["backend"] = "yt-dlp"
+    return path
+
+
+def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
+    """yt-dlp: the default downloader (maintained, Unlicense, handles format churn)."""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = [*command(), "--no-playlist", "--no-warnings", "--newline", "--progress",
+           "--restrict-filenames", "-o", str(dest / "%(id)s.%(ext)s")]
+    if quality == "video":
+        cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                "--merge-output-format", "mp4", "--remux-video", "mp4"]
+    else:
+        cmd += ["-f", "bestaudio/best", "-x", "--audio-format", AUDIO_FORMAT]
+    proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    if register is not None:
+        register(proc)
+    log: list[str] = []
+    try:
+        for line in proc.stdout:
+            line = ANSI_RE.sub("", line).rstrip()
+            if not line:
+                continue
+            log = (log + [line])[-40:]
+            frac = parse_progress(line)
+            if frac is not None and on_progress is not None:
+                on_progress(frac)
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if rc != 0:
+        raise YouTubeError(failure_message("\n".join(log)), "error")
+    files = [p for p in dest.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+    if not files:
+        raise YouTubeError("the download produced no media file", "error")
+    out = max(files, key=lambda p: p.stat().st_size)
+    if on_progress is not None:
+        on_progress(1.0)
+    return out

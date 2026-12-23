@@ -19,6 +19,12 @@ Two job shapes:
   invocation for the whole queue: one container, one startup, warmed across
   files - the same economics as `reuse enhance a b c --out-dir DIR`.
 
+YouTube links come in through web/youtube.py (yt-dlp): POST /youtube/resolve
+turns one link into a video or a playlist listing, POST /youtube/download
+fetches it server-side into a staging folder (GET/DELETE /youtube/download/{id}
+poll and cancel), and POST /batch/{id}/ingest hands that file to a batch slot,
+so a YouTube queue runs through the same one-container batch as uploads.
+
 With --stub both shapes work against a fake walker that echoes the input, so
 the console can be exercised end to end without spending GPU credits.
 
@@ -43,12 +49,16 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import youtube as yt  # the YouTube adapter: links in, media files out (yt-dlp)
+
 ROOT = Path(__file__).resolve().parent
 JOBS: dict[str, dict] = {}
 FILES: dict[str, bytes] = {}
 BATCHES: dict[str, dict] = {}
+INGESTS: dict[str, dict] = {}   # YouTube downloads waiting for a batch slot
 PASSTHROUGH: Path | None = None
 PROCS: dict[str, subprocess.Popen] = {}   # live `modal run` processes, for cancel
+INGEST_PROCS: dict[str, subprocess.Popen] = {}  # live yt-dlp processes, for cancel
 CANCELED: set[str] = set()
 LOCK = threading.Lock()
 MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
@@ -58,6 +68,9 @@ MAX_JOBS = 50
 MAX_STORE = 1024 * 1048576  # keep at most 1 GiB of audio in memory
 MAX_BATCH_FILES = 500
 MAX_BATCHES = 20  # batch results live in temp dirs, not only in memory
+MAX_INGEST = 4 * 1024 * 1048576  # disk budget for downloads waiting on a batch
+MAX_INGEST_ITEMS = 50
+INGEST_TTL_S = 6 * 3600  # an unclaimed download is scratch, not a library
 EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
 TERMINAL = ("done", "error", "unknown", "cancelled")
 
@@ -218,9 +231,199 @@ def _batch_view(b: dict) -> dict:
     }
 
 
+def _media_type(path: Path) -> str:
+    """Content-Type for a staged media file (mimetypes alone says audio/x-wav on macOS)."""
+    return {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "mp4": "video/mp4",
+            "flac": "audio/flac"}.get(path.suffix.lower().lstrip(".")) \
+        or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
 def _batch_stage_for(files: list[dict]) -> str:
     """done when anything succeeded (partial failure is normal); error otherwise."""
     return "done" if any(f["status"] == "done" for f in files) else "error"
+
+
+# ---------------------------------------------------------------- youtube
+OUT_EXTS: tuple[str, ...] | None = None  # what this repo's CLI will write
+
+
+def _cli_out_exts() -> tuple[str, ...]:
+    """`--out-ext` choices of the CLI next door, cached: mp4 arrived in a later one."""
+    global OUT_EXTS
+    if OUT_EXTS is not None:
+        return OUT_EXTS
+    exts: tuple[str, ...] = ("flac", "wav", "mp3", "m4a")
+    try:
+        r = subprocess.run(_reuse_cmd("enhance", "--help"), cwd=str(ROOT.parent),
+                           capture_output=True, text=True, timeout=60)
+        m = re.search(r"--out-ext\s+\{([a-z0-9,]+)\}", r.stdout)
+        found = tuple(x for x in (m.group(1).split(",") if m else ()) if x)
+        if "flac" in found:
+            exts = found
+        elif re.search(r"--out-ext[^\n]{0,120}\bmp4\b", r.stdout):
+            exts = (*exts, "mp4")  # wrapped help text still names the choice
+    except Exception:
+        pass  # a CLI that cannot be asked keeps the safe set
+    OUT_EXTS = exts
+    return exts
+
+
+def _mp4_batch() -> bool:
+    """Whether a batch can keep the picture: `--out-ext mp4` in this CLI."""
+    return "mp4" in _cli_out_exts()
+
+
+def youtube_status() -> dict:
+    """What the console can offer: is yt-dlp here, which downloader, can a batch write MP4."""
+    ok = yt.available()
+    return {"available": ok, "backend": yt.effective_backend(), "version": yt.version() if ok else "",
+            "hint": "" if ok else yt.INSTALL_HINT, "mp4": _mp4_batch()}
+
+
+def _ingest_view(rec: dict) -> dict:
+    return {"stage": rec["stage"], "progress": round(rec.get("progress", 0.0), 4),
+            "title": rec.get("title", ""), "duration": round(rec.get("duration", 0.0), 2),
+            "size": rec.get("size", 0), "error": rec.get("error", ""),
+            "quality": rec.get("quality", "audio"), "backend": rec.get("backend", ""),
+            "ext": Path(rec["path"]).suffix.lower().lstrip(".") if rec.get("path") else ""}
+
+
+def _ingest_bytes() -> int:
+    return sum(int(r.get("size") or 0) for r in INGESTS.values())
+
+
+def _drop_ingest(ingest_id: str) -> None:
+    """Forget a download and delete its scratch folder (call under LOCK)."""
+    rec = INGESTS.pop(ingest_id, None)
+    if rec and rec.get("dir"):
+        shutil.rmtree(rec["dir"], ignore_errors=True)
+
+
+def _ingest_evict_locked() -> None:
+    """Claimed too late is gone: expire old downloads, then oldest over budget."""
+    now = time.time()
+    for k in list(INGESTS):
+        r = INGESTS[k]
+        if r["stage"] in TERMINAL and now - (r.get("finished") or r["created"]) > INGEST_TTL_S:
+            _drop_ingest(k)
+    for k in list(INGESTS):
+        if _ingest_bytes() <= MAX_INGEST and len(INGESTS) <= MAX_INGEST_ITEMS:
+            break
+        r = INGESTS[k]
+        if r["stage"] in TERMINAL and r.get("path"):  # never yank one mid-download
+            _drop_ingest(k)
+
+
+def _ingest_touch(ingest_id: str, **fields) -> None:
+    with LOCK:
+        rec = INGESTS.get(ingest_id)
+        if rec is not None and rec["stage"] != "cancelled":
+            rec.update(fields)
+
+
+def _ingest_fail(ingest_id: str, message: str) -> None:
+    with LOCK:
+        rec = INGESTS.get(ingest_id)
+        if rec is None or rec["stage"] == "cancelled":
+            return
+        rec.update(stage="error", error=(message or "the download failed")[:300],
+                   finished=time.time())
+
+
+def _cancel_ingest(ingest_id: str) -> bool:
+    """Stop a download: mark it, kill yt-dlp, report whether anything was live."""
+    with LOCK:
+        rec = INGESTS.get(ingest_id)
+        if rec is None:
+            return False
+        live = rec["stage"] not in TERMINAL
+        if live:
+            rec.update(stage="cancelled", finished=time.time())
+        proc = INGEST_PROCS.get(ingest_id)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return live
+
+
+def _youtube_download(ingest_id: str) -> None:
+    """Fetch one YouTube item into its own staging folder, reporting progress."""
+    with LOCK:
+        rec = INGESTS.get(ingest_id)
+        if rec is None:
+            return
+        url, quality, d = rec["url"], rec["quality"], Path(rec["dir"])
+        rec["stage"] = "resolving"
+    try:
+        def register(proc) -> None:
+            with LOCK:
+                INGEST_PROCS[ingest_id] = proc
+                gone = INGESTS.get(ingest_id, {}).get("stage") == "cancelled"
+            if gone:
+                proc.kill()
+
+        def progress(frac: float) -> None:
+            _ingest_touch(ingest_id, stage="downloading", progress=round(frac, 4))
+
+        info: dict = {}
+        path = yt.download(url, d, quality, on_progress=progress, register=register, info=info)
+        size = path.stat().st_size
+        try:
+            duration = _probe(path)[0]
+        except Exception:
+            duration = 0.0  # metadata is best effort; the file is what matters
+        with LOCK:
+            rec = INGESTS.get(ingest_id)
+            if rec is None or rec["stage"] == "cancelled":
+                shutil.rmtree(d, ignore_errors=True)
+                return
+            rec.update(stage="done", progress=1.0, path=str(path), size=size,
+                       duration=duration, finished=time.time(),
+                       backend=info.get("backend", ""))
+    except yt.YouTubeError as e:
+        _ingest_fail(ingest_id, str(e))
+    except Exception as e:
+        _ingest_fail(ingest_id, f"{type(e).__name__}: {e}")
+    finally:
+        with LOCK:
+            INGEST_PROCS.pop(ingest_id, None)
+
+
+def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]:
+    """Move a finished download into a batch slot; returns (payload, http code)."""
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None:
+            return {"detail": "no such batch"}, 404
+        if b["stage"] != "collecting":
+            return {"detail": "batch already started"}, 409
+        if not 0 <= index < len(b["files"]):
+            return {"detail": "index out of range"}, 400
+        entry = b["files"][index]
+        rec = INGESTS.get(ingest_id)
+        if rec is None:
+            return {"detail": "that download is gone - fetch it again"}, 404
+        if entry["data"] is not None or entry.get("staged"):
+            return {"detail": "file already uploaded"}, 409
+        if rec["stage"] != "done" or not rec.get("path"):
+            return {"detail": "that download is not finished yet"}, 409
+        src = Path(rec["path"])
+        suffix = src.suffix.lower() or ".wav"
+        dest = Path(b["dir"]) / "src" / f"{index + 1:04d}{suffix}"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))  # the batch owns it now: one copy, cleaned with the batch
+        size = dest.stat().st_size
+    except OSError as e:
+        return {"detail": f"could not stage that download: {e}"[:300]}, 409
+    with LOCK:
+        entry.update(staged=str(dest), suffix=suffix, size=size,
+                     duration=rec.get("duration") or 0.0)
+        _drop_ingest(ingest_id)
+    return {"ok": True, "index": index, "size": size,
+            "duration": entry["duration"]}, 200
 
 
 def _batch_finish(batch_id: str, cancelled: bool, message: str = "") -> None:
@@ -320,7 +523,13 @@ def _run_modal_batch(batch_id: str) -> None:
         srcs = []
         for i, f in enumerate(files):
             p = in_dir / f"{i + 1:04d}{f['suffix']}"
-            p.write_bytes(f.get("data") or b"")
+            staged = f.get("staged")
+            if staged:
+                if not Path(staged).is_file():
+                    raise RuntimeError(f"downloaded source for file {i + 1} is missing")
+                shutil.move(staged, p)  # a YouTube download: already a file on disk
+            else:
+                p.write_bytes(f.get("data") or b"")
             with LOCK:
                 f["data"] = None  # the runner's copy is on disk: never hold it twice
                 f["src"] = str(p)
@@ -453,7 +662,7 @@ def _walk_batch(batch_id: str) -> None:
             _batch_finish(batch_id, True)
             return
         suffix = (f.get("suffix") or ".wav").lstrip(".")
-        echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a") else fmt
+        echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else fmt
         with LOCK:
             f["status"] = "running"
             b["index"] = i
@@ -466,7 +675,14 @@ def _walk_batch(batch_id: str) -> None:
                 f["progress"] = round(k / TICKS, 4)
                 b["elapsed"] = round(time.time() - t0, 1)
         dst = out_dir / f"{i + 1:04d}.enhanced.{echo_fmt}"
-        dst.write_bytes(f.get("data") or b"")
+        staged = f.get("staged")
+        try:
+            payload = Path(staged).read_bytes() if staged else (f.get("data") or b"")
+        except OSError as e:  # a staged download vanished: one bad row, not a wedged batch
+            with LOCK:
+                f.update(status="error", error=f"staged source missing: {e}"[:300], data=None)
+            continue
+        dst.write_bytes(payload)
         with LOCK:
             size = dst.stat().st_size
             f.update(status="done", progress=1.0, out_path=str(dst), out_size=size,
@@ -868,10 +1084,29 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/store":
             with LOCK:
                 return self._json(_store_view())
+        if path == "/youtube/status":
+            return self._json(youtube_status())
+        if path.startswith("/youtube/download/"):
+            parts = path.strip("/").split("/")
+            if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] != "source"):
+                return self.send_error(404)
+            ingest_id = parts[2]
+            with LOCK:
+                rec = INGESTS.get(ingest_id)
+                view = _ingest_view(rec) if rec else None
+                src = Path(rec.get("path") or "") if rec and len(parts) == 4 else None
+            if view is None:
+                return self._json({"stage": "unknown", "detail": "no such download"}, 404)
+            if src is None:
+                return self._json(view)
+            if view["stage"] != "done" or not src.is_file():
+                return self._json({"detail": "download not finished"}, 409)
+            return self._send_file(src, _media_type(src), head=self.command == "HEAD")
         if path.startswith("/batch/"):
             parts = path.strip("/").split("/")
             if (not parts[1] or len(parts) not in (2, 5)
-                    or (len(parts) == 5 and (parts[2] != "file" or parts[4] != "result"))):
+                    or (len(parts) == 5 and
+                        (parts[2] != "file" or parts[4] not in ("result", "source")))):
                 return self.send_error(404)
             batch_id = parts[1]
             with LOCK:
@@ -890,6 +1125,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"stage": "unknown", "detail": "no such batch"}, 404)
             if len(parts) == 2:
                 return self._json(view)
+            if parts[4] == "source":
+                # the input this slot was made from: a download keeps the run recoverable
+                src = Path(entry.get("src") or entry.get("staged") or "")
+                if not src.is_file():
+                    return self._json({"detail": "source is gone"}, 404)
+                return self._send_file(src, _media_type(src), head=self.command == "HEAD")
             if entry["status"] != "done" or not entry.get("out_path"):
                 return self._json({"detail": "file not finished"}, 409)
             out = Path(entry["out_path"])
@@ -956,6 +1197,45 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"connected": False, "detail": str(e)[:300]}, 400)
             return self._json(st)
+        if path in ("/youtube/resolve", "/youtube/download"):
+            raw = self._body()
+            if raw is None:
+                return
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self._json({"detail": "invalid JSON"}, 400)
+            url = body.get("url") if isinstance(body, dict) else None
+            if not isinstance(url, str) or not url.strip():
+                return self._json({"detail": "a YouTube url is required"}, 400)
+            if not yt.available():
+                return self._json({"detail": "yt-dlp is not installed", "hint": yt.INSTALL_HINT}, 503)
+            try:
+                link = yt.normalize(url)
+            except yt.YouTubeError as e:
+                return self._json({"detail": str(e), "kind": e.kind}, 400)
+            if path == "/youtube/resolve":
+                try:
+                    return self._json(yt.resolve(link))
+                except yt.YouTubeError as e:
+                    return self._json({"detail": str(e), "kind": e.kind}, 400)
+                except Exception as e:
+                    return self._json({"detail": f"{type(e).__name__}: {e}"[:300]}, 500)
+            quality = body.get("quality") if body.get("quality") in ("audio", "video") else "audio"
+            ingest_id = uuid.uuid4().hex[:12]
+            with LOCK:
+                _ingest_evict_locked()
+                if len(INGESTS) >= MAX_INGEST_ITEMS:
+                    return self._json({"detail": "too many downloads waiting - add them to the "
+                                                 "queue first"}, 429)
+                INGESTS[ingest_id] = {
+                    "stage": "queued", "progress": 0.0, "url": link, "quality": quality,
+                    "title": str(body.get("title") or "")[:200], "duration": 0.0, "size": 0,
+                    "path": "", "error": "", "created": time.time(), "finished": None,
+                    "dir": tempfile.mkdtemp(prefix="reuse_yt_"),
+                }
+            threading.Thread(target=_youtube_download, args=(ingest_id,), daemon=True).start()
+            return self._json({"ingest": ingest_id, "quality": quality})
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path.strip("/").split("/")[1]
             with LOCK:
@@ -991,9 +1271,9 @@ class Handler(BaseHTTPRequestHandler):
             params = {k: (q.get(k) or [None])[0] for k in
                       ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
             fmt = params.get("fmt") if params.get("fmt") in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
-            if fmt == "mp4":  # re-muxing the video is a per-file job, not a batch one
-                return self._json({"detail": "MP4 output runs one file at a time - "
-                                             "choose FLAC, WAV, MP3 or M4A to batch"}, 400)
+            if fmt == "mp4" and not _mp4_batch():  # the CLI next door has no --out-ext mp4
+                return self._json({"detail": "MP4 batches need a CLI with --out-ext mp4 - update "
+                                             "reuse-server, or choose FLAC, WAV, MP3 or M4A"}, 400)
             gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
             batch_id = uuid.uuid4().hex[:12]
             with LOCK:
@@ -1012,13 +1292,28 @@ class Handler(BaseHTTPRequestHandler):
                                "gpu": gpu if MODAL_MODE else "stub"})
         if path.startswith("/batch/"):
             parts = path.strip("/").split("/")
-            if not parts[1] or len(parts) != 3 or parts[2] not in ("upload", "start", "cancel"):
+            if not parts[1] or len(parts) != 3 or parts[2] not in ("upload", "ingest", "start", "cancel"):
                 return self.send_error(404)
             batch_id, action = parts[1], parts[2]
             with LOCK:
                 b = BATCHES.get(batch_id)
             if b is None:
                 return self._json({"detail": "no such batch"}, 404)
+            if action == "ingest":
+                raw = self._body()
+                if raw is None:
+                    return
+                try:
+                    body = json.loads(raw or b"{}")
+                except ValueError:
+                    return self._json({"detail": "invalid JSON"}, 400)
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    index = int((q.get("index") or [""])[0])
+                except ValueError:
+                    return self._json({"detail": "index must be an integer"}, 400)
+                payload, code = _batch_ingest(batch_id, index, str(body.get("ingest") or ""))
+                return self._json(payload, code)
             if action == "upload":
                 q = parse_qs(urlparse(self.path).query)
                 payload = self._body()  # always drained, even when the write is refused
@@ -1034,7 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not 0 <= index < len(b["files"]):
                         return self._json({"detail": "index out of range"}, 400)
                     entry = b["files"][index]
-                    if entry["data"] is not None:
+                    if entry["data"] is not None or entry.get("staged"):
                         return self._json({"detail": "file already uploaded"}, 409)
                     _evict_locked()
                     if _store_bytes() + len(payload) > MAX_STORE:
@@ -1051,7 +1346,8 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     if b["stage"] != "collecting":
                         return self._json({"detail": "batch already started"}, 409)
-                    missing = [i for i, f in enumerate(b["files"]) if f["data"] is None]
+                    missing = [i for i, f in enumerate(b["files"])
+                               if f["data"] is None and not f.get("staged")]
                     if missing:
                         return self._json({"detail": f"{len(missing)} file(s) still uploading"}, 409)
                     b.update(stage="queued", started=time.time(), elapsed=0.0,
@@ -1125,6 +1421,11 @@ class Handler(BaseHTTPRequestHandler):
                 proc.send_signal(signal.SIGINT)
                 threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
             return self._json({"deleted": had})
+        if len(parts) == 3 and parts[0] == "youtube" and parts[1] == "download" and parts[2]:
+            live = _cancel_ingest(parts[2])
+            with LOCK:
+                _drop_ingest(parts[2])
+            return self._json({"cancelled": live})
         return self.send_error(404)
 
 

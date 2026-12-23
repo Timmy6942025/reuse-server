@@ -33,10 +33,12 @@ def clean_state():
     with ds.LOCK:
         jobs, files = dict(ds.JOBS), dict(ds.FILES)
         batches = dict(ds.BATCHES)
+        ingests = dict(ds.INGESTS)
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
         ds.JOBS.clear()
         ds.FILES.clear()
         ds.BATCHES.clear()
+        ds.INGESTS.clear()
         ds.CANCELED.clear()
         ds.PROCS.clear()
     yield
@@ -44,8 +46,13 @@ def clean_state():
         for b in ds.BATCHES.values():  # no temp dir left behind by a test batch
             if b.get("dir"):
                 shutil.rmtree(b["dir"], ignore_errors=True)
+        for r in ds.INGESTS.values():  # nor by a YouTube download
+            if r.get("dir"):
+                shutil.rmtree(r["dir"], ignore_errors=True)
         ds.BATCHES.clear()
         ds.BATCHES.update(batches)
+        ds.INGESTS.clear()
+        ds.INGESTS.update(ingests)
     with ds.LOCK:
         ds.JOBS.clear()
         ds.JOBS.update(jobs)
@@ -843,3 +850,607 @@ def test_modal_job_releases_the_uploaded_input(monkeypatch):
 
     assert ds.JOBS["j9"]["stage"] == "done"
     assert ds.FILES["j9"] == b"FLACDATA"       # only the result is held
+
+
+# ---------------------------------------------------------------- youtube input
+import youtube as yt  # noqa: E402  (web/ is on sys.path above)
+
+_FAKE_YTDLP = r'''
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+cfg = json.loads(Path(os.environ["FAKE_YTDLP_CFG"]).read_text())
+with open(os.environ["FAKE_YTDLP_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\n")
+
+
+def opt(name):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else ""
+    return None
+
+
+if "--version" in args:
+    print(cfg.get("version", "2026.10.26"))
+    sys.exit(0)
+if "--dump-single-json" in args:
+    if cfg.get("resolve_error"):
+        print("ERROR: " + cfg["resolve_error"], file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(cfg["info"]))
+    sys.exit(0)
+if opt("-o"):
+    time.sleep(cfg.get("sleep", 0))
+    if cfg.get("download_error"):
+        print("ERROR: " + cfg["download_error"], file=sys.stderr)
+        sys.exit(1)
+    for pct in cfg.get("progress", [12.5, 100.0]):
+        print("[download] %5.1f%% of %d bytes at  1.23MiB/s ETA 00:01"
+              % (pct, cfg.get("size", 4096)), flush=True)
+    ext = "mp4" if "--merge-output-format" in args else "wav"
+    out = opt("-o").replace("%(id)s", "dQw4w9WgXcQ").replace("%(ext)s", ext)
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.get("wav"):
+        import wave
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * 3200)
+    else:
+        p.write_bytes(cfg.get("download_bytes", "RIFFfake").encode() * 8)
+    print("[ExtractAudio] Destination: " + str(p), flush=True)
+    sys.exit(0)
+sys.exit(0)
+'''
+
+_VIDEO_INFO = {
+    "_type": "video", "id": "dQw4w9WgXcQ", "title": "A single sermon",
+    "duration": 212.0, "channel": "Some Church",
+    "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+}
+
+_PLAYLIST_INFO = {
+    "_type": "playlist", "id": "PL123", "title": "Sunday series",
+    "entries": [
+        {"id": "aaaaaaaaaaa", "title": "Part 1", "duration": 600.0},
+        {"id": "bbbbbbbbbbb", "title": "Part 2", "duration": 660.0},
+        None,                                        # a deleted entry in the list
+        {"id": "ccccccccccc", "title": "Part 3"},     # no duration reported
+    ],
+}
+
+
+@pytest.fixture
+def fake_ytdlp(tmp_path, monkeypatch):
+    """A stand-in yt-dlp: prints canned JSON or writes a canned media file."""
+    script = tmp_path / "yt-dlp-fake.py"
+    script.write_text(_FAKE_YTDLP)
+    cfg = tmp_path / "cfg.json"
+    log = tmp_path / "argv.log"
+    log.write_text("")
+    cfg.write_text(json.dumps({"info": _VIDEO_INFO}))
+    monkeypatch.setenv("FAKE_YTDLP_CFG", str(cfg))
+    monkeypatch.setenv("FAKE_YTDLP_LOG", str(log))
+    monkeypatch.setattr(yt, "command", lambda: [sys.executable, str(script)])
+    monkeypatch.setattr(yt, "_VERSION", None)
+
+    class Fake:
+        def configure(self, **kw):
+            cfg.write_text(json.dumps({**{"info": _VIDEO_INFO}, **kw}))
+
+        def calls(self):
+            return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+    return Fake()
+
+
+def test_youtube_normalize_accepts_youtube_links_and_bare_ids():
+    assert yt.normalize(" https://youtu.be/dQw4w9WgXcQ ") == "https://youtu.be/dQw4w9WgXcQ"
+    assert yt.normalize("dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert yt.normalize("https://www.youtube.com/playlist?list=PL1") == \
+        "https://www.youtube.com/playlist?list=PL1"
+    for bad in ("", "vimeo.com/123", "https://vimeo.com/123", "https://example.com/x"):
+        with pytest.raises(yt.YouTubeError) as e:
+            yt.normalize(bad)
+        assert e.value.kind == "invalid"
+
+
+def test_youtube_summarize_shapes_a_single_video_as_a_one_entry_list():
+    view = yt.summarize(_VIDEO_INFO)
+    assert view["kind"] == "video" and view["count"] == 1 and not view["truncated"]
+    assert view["entries"][0]["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert view["entries"][0]["duration"] == pytest.approx(212.0)
+
+
+def test_youtube_summarize_skips_entries_without_an_id():
+    view = yt.summarize(_PLAYLIST_INFO)
+    assert view["kind"] == "playlist" and view["count"] == 3
+    assert [e["title"] for e in view["entries"]] == ["Part 1", "Part 2", "Part 3"]
+    assert view["entries"][1]["duration"] == pytest.approx(660.0)
+    assert view["entries"][2]["duration"] == 0.0        # missing duration, not a crash
+    assert view["entries"][0]["url"].endswith("watch?v=aaaaaaaaaaa")
+
+
+def test_youtube_resolve_uses_flat_playlist_for_a_list(fake_ytdlp):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL123")
+    assert view["kind"] == "playlist" and view["title"] == "Sunday series"
+    args = fake_ytdlp.calls()[0]
+    assert "--flat-playlist" in args and "--dump-single-json" in args
+    assert args[-1] == "https://www.youtube.com/playlist?list=PL123"
+
+
+def test_youtube_download_picks_audio_or_video_format(fake_ytdlp, tmp_path):
+    audio = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "a", "audio")
+    assert audio.suffix == ".wav" and audio.read_bytes()           # decoded for a lossless hand-off
+    a_args = fake_ytdlp.calls()[-1]
+    assert "-x" in a_args and a_args[a_args.index("--audio-format") + 1] == "wav"
+    assert "-f" in a_args and "bestaudio" in a_args[a_args.index("-f") + 1]
+
+    video = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "v", "video")
+    assert video.suffix == ".mp4"                                   # the picture survives
+    v_args = fake_ytdlp.calls()[-1]
+    assert v_args[v_args.index("--merge-output-format") + 1] == "mp4"
+    assert "bv*[ext=mp4]" in v_args[v_args.index("-f") + 1]
+    assert "--no-playlist" in v_args
+
+
+def test_youtube_download_reports_progress(fake_ytdlp, tmp_path):
+    fake_ytdlp.configure(progress=[10.0, 55.5, 100.0])
+    seen = []
+    yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "a", "audio", on_progress=seen.append)
+    assert seen[0] == pytest.approx(0.10) and seen[-1] == 1.0
+
+
+def test_youtube_download_failure_names_the_reason(fake_ytdlp, tmp_path):
+    fake_ytdlp.configure(download_error="[youtube] dQw4w9WgXcQ: Private video. Sign in if you've "
+                                        "been granted access to this video")
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "a", "audio")
+    assert "private" in str(e.value).lower()
+
+
+def test_youtube_resolve_failure_names_the_reason(fake_ytdlp):
+    fake_ytdlp.configure(resolve_error="[youtube] PL1: The playlist does not exist.")
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.resolve("https://www.youtube.com/playlist?list=PL1")
+    assert "does not exist" in str(e.value)
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("ERROR: [youtube] x: Private video. Sign in if you've been granted access", "private"),
+    ("ERROR: [youtube] x: Video unavailable", "unavailable"),
+    ("ERROR: [youtube] x: This video is age-restricted", "age-restricted"),
+    ("ERROR: [youtube] x: Members-only content", "members-only"),
+    ("ERROR: [youtube] x: The uploader has not made this video available in your country",
+     "region-locked"),
+    ("ERROR: [youtube] x: Sign in to confirm you're not a bot", "prove it is human"),
+])
+def test_youtube_failure_messages_are_actionable(raw, want):
+    assert want in yt.failure_message(raw)
+
+
+def test_youtube_failure_message_falls_back_to_the_error_line():
+    assert yt.failure_message("noise\nERROR: something odd happened\nmore noise") == \
+        "something odd happened"
+
+
+def test_youtube_parse_progress_tolerates_ansi_and_garbage():
+    assert yt.parse_progress("[download]  42.3% of 12.00MiB at 1.2MiB/s") == pytest.approx(0.423)
+    assert yt.parse_progress("\x1b[0;94m[download]\x1b[0m 100% of 3MiB") == 1.0
+    assert yt.parse_progress("[download] Destination: out.wav") is None
+    assert yt.parse_progress("") is None
+
+
+def test_youtube_missing_backend_explains_how_to_install(monkeypatch):
+    monkeypatch.setattr(yt.shutil, "which", lambda name: None)
+    monkeypatch.setattr(yt.importlib.util, "find_spec", lambda name: None)
+    assert yt.available() is False
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.command()
+    assert e.value.kind == "missing" and "pip install" in str(e.value)
+
+
+# ---------------------------------------------------------------- youtube API
+def test_youtube_status_reports_the_backend_and_mp4_support(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "OUT_EXTS", ("flac", "wav", "mp3", "m4a", "mp4"))
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    assert code == 200
+    st = json.loads(body)
+    assert st["mp4"] is True and "hint" in st and st["backend"] == "yt-dlp"
+
+
+def test_cli_out_exts_reads_the_help_choices(monkeypatch):
+    class R:
+        returncode = 0
+        stdout = ("usage: reuse enhance ...\n  --out-ext {flac,wav,mp3,m4a,mp4}\n"
+                  "                        batch output format\n")
+        stderr = ""
+
+    monkeypatch.setattr(ds, "OUT_EXTS", None)
+    monkeypatch.setattr(ds.subprocess, "run", lambda *a, **k: R())
+    assert ds._cli_out_exts() == ("flac", "wav", "mp3", "m4a", "mp4")
+    assert ds._mp4_batch() is True
+
+
+def test_cli_out_exts_keeps_the_safe_set_when_mp4_is_absent(monkeypatch):
+    class R:
+        returncode = 0
+        stdout = "  --out-ext {flac,wav,mp3,m4a}\n"
+        stderr = ""
+
+    monkeypatch.setattr(ds, "OUT_EXTS", None)
+    monkeypatch.setattr(ds.subprocess, "run", lambda *a, **k: R())
+    assert ds._mp4_batch() is False
+
+
+def test_youtube_resolve_endpoint(http_server, fake_ytdlp):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    body = json.dumps({"url": "https://www.youtube.com/playlist?list=PL123"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200
+    view = json.loads(raw)
+    assert view["kind"] == "playlist" and view["count"] == 3
+
+
+def test_youtube_resolve_rejects_a_non_youtube_link(http_server, fake_ytdlp):
+    body = json.dumps({"url": "https://vimeo.com/123"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 400 and "not YouTube" in json.loads(raw)["detail"]
+
+
+def test_youtube_endpoints_explain_a_missing_backend(http_server, monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 503 and "pip install" in json.loads(raw)["hint"]
+
+
+def test_youtube_download_lifecycle(http_server, fake_ytdlp):
+    fake_ytdlp.configure(wav=True)
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ", "quality": "audio"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200
+    ingest = json.loads(raw)["ingest"]
+
+    deadline = time.monotonic() + 10
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http_server}/youtube/download/{ingest}")[1])
+        if st["stage"] in ("done", "error"):
+            break
+        time.sleep(0.02)
+    assert st["stage"] == "done", st
+    assert st["size"] > 0 and st["progress"] == 1.0
+    assert st["duration"] == pytest.approx(0.4, abs=0.05)   # ffprobe of the downloaded wav
+    code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
+    assert code == 200 and src[:4] == b"RIFF" and headers["Content-Type"] == "audio/wav"
+    assert _request(f"{http_server}/youtube/download/{ingest}/nope")[0] == 404
+
+
+def test_youtube_download_reports_a_private_video(http_server, fake_ytdlp):
+    fake_ytdlp.configure(download_error="Private video. Sign in if you've been granted access")
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode()
+    ingest = json.loads(_request(f"{http_server}/youtube/download", "POST", body,
+                                 headers={"Content-Type": "application/json"})[1])["ingest"]
+    deadline = time.monotonic() + 10
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http_server}/youtube/download/{ingest}")[1])
+        if st["stage"] in ("done", "error"):
+            break
+        time.sleep(0.02)
+    assert st["stage"] == "error" and "private" in st["error"].lower()
+
+
+def test_youtube_download_cancel_kills_it_and_drops_the_record(http_server, fake_ytdlp):
+    fake_ytdlp.configure(sleep=10)
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode()
+    ingest = json.loads(_request(f"{http_server}/youtube/download", "POST", body,
+                                 headers={"Content-Type": "application/json"})[1])["ingest"]
+    code, raw, _ = _request(f"{http_server}/youtube/download/{ingest}", "DELETE")
+    assert code == 200 and json.loads(raw)["cancelled"] is True
+    assert _request(f"{http_server}/youtube/download/{ingest}")[0] == 404
+
+
+def test_youtube_video_download_keeps_the_picture_even_without_mp4_batches(http_server, fake_ytdlp,
+                                                                          monkeypatch):
+    monkeypatch.setattr(ds, "OUT_EXTS", ("flac", "wav", "mp3", "m4a"))
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ", "quality": "video"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200 and json.loads(raw)["quality"] == "video"
+    ingest = json.loads(raw)["ingest"]
+    st = _ingest_done(http_server, ingest)
+    assert st["stage"] == "done" and st["quality"] == "video"
+    code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
+    assert code == 200 and headers["Content-Type"] == "video/mp4"
+
+
+def test_batch_accepts_mp4_only_when_the_cli_can_write_it(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "OUT_EXTS", ("flac", "wav", "mp3", "m4a"))
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.mp4&fmt=mp4", "POST", b"")
+    assert code == 400 and "MP4 batches" in json.loads(raw)["detail"]
+
+    monkeypatch.setattr(ds, "OUT_EXTS", ("flac", "wav", "mp3", "m4a", "mp4"))
+    assert _request(f"{http_server}/batch?filename=a.mp4&fmt=mp4", "POST", b"")[0] == 200
+
+
+def _ingest_done(http, ingest_id, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http}/youtube/download/{ingest_id}")[1])
+        if st["stage"] in ("done", "error"):
+            return st
+        time.sleep(0.02)
+    raise AssertionError("the download never finished")
+
+
+def test_batch_ingest_runs_a_youtube_download_as_a_queue_item(http_server, fake_ytdlp):
+    payload = _wav_bytes(0.3)
+    fake_ytdlp.configure(download_bytes="x", progress=[50.0, 100.0])
+
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST",
+                            json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    ingest = json.loads(raw)["ingest"]
+    assert _ingest_done(http_server, ingest)["stage"] == "done"
+
+    batch = _batch(http_server, ["A_sermon.wav", "B_sermon.wav"], [payload])
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/ingest?index=1", "POST",
+                            json.dumps({"ingest": ingest}).encode(),
+                            headers={"Content-Type": "application/json"})
+    assert code == 200 and json.loads(raw)["index"] == 1
+    assert _request(f"{http_server}/youtube/download/{ingest}")[0] == 404   # claimed once
+
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    st = _wait_stage(http_server, batch)
+    assert st["stage"] == "done" and st["done"] == 2, st
+
+    source = _request(f"{http_server}/batch/{batch}/file/1/source")[1]
+    assert source == b"x" * 8                       # the downloaded media, kept for the run
+    assert _request(f"{http_server}/batch/{batch}/file/1/result")[1] == source
+
+
+def test_batch_ingest_refuses_an_unfinished_or_unknown_download(http_server, fake_ytdlp):
+    batch = json.loads(_request(f"{http_server}/batch?filename=a.wav", "POST", b"")[1])["batch"]
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/ingest?index=0", "POST",
+                            json.dumps({"ingest": "nope"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    assert code == 404
+
+    fake_ytdlp.configure(sleep=5)
+    ingest = json.loads(_request(f"{http_server}/youtube/download", "POST",
+                                 json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode(),
+                                 headers={"Content-Type": "application/json"})[1])["ingest"]
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/ingest?index=0", "POST",
+                            json.dumps({"ingest": ingest}).encode(),
+                            headers={"Content-Type": "application/json"})
+    assert code == 409 and "not finished" in json.loads(raw)["detail"]
+    _request(f"{http_server}/youtube/download/{ingest}", "DELETE")
+
+
+def test_youtube_download_thread_reports_an_unexpected_failure(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(yt, "download", boom)
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(), "finished": None,
+                            "dir": str(tmp_path / "i1")}
+    ds._youtube_download("i1")
+    assert ds.INGESTS["i1"]["stage"] == "error"
+    assert "disk on fire" in ds.INGESTS["i1"]["error"]
+
+
+def test_ingest_eviction_drops_old_downloads_but_never_a_live_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(ds, "MAX_INGEST_ITEMS", 1)
+    now = time.time()
+    with ds.LOCK:
+        ds.INGESTS["old"] = {"stage": "done", "path": str(tmp_path / "old.wav"), "size": 10,
+                             "created": now - 100, "finished": now - 100, "dir": str(tmp_path / "o")}
+        ds.INGESTS["live"] = {"stage": "downloading", "path": "", "size": 0,
+                              "created": now, "finished": None, "dir": str(tmp_path / "l")}
+        ds._ingest_evict_locked()
+    assert "old" not in ds.INGESTS and "live" in ds.INGESTS
+
+
+def test_youtube_summarize_picks_a_small_thumbnail():
+    info = dict(_PLAYLIST_INFO)
+    info["entries"] = [{"id": "aaaaaaaaaaa", "title": "Part 1", "duration": 600.0,
+                        "thumbnails": [{"url": "https://i.ytimg.com/vi/a/hqdefault.jpg", "width": 480},
+                                       {"url": "https://i.ytimg.com/vi/a/maxresdefault.jpg", "width": 1280},
+                                       {"url": "https://i.ytimg.com/vi/a/default.jpg", "width": 120}]}]
+    view = yt.summarize(info)
+    assert view["entries"][0]["thumbnail"] == "https://i.ytimg.com/vi/a/hqdefault.jpg"
+    assert yt.summarize(_VIDEO_INFO)["entries"][0]["thumbnail"] == ""
+
+
+def test_youtube_resolve_keeps_the_link_it_was_given(fake_ytdlp):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL123")
+    assert view["url"] == "https://www.youtube.com/playlist?list=PL123"
+
+
+def test_mp4_batch_runs_video_items_when_the_cli_supports_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(ds, "OUT_EXTS", ("flac", "wav", "mp3", "m4a", "mp4"))
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"MP4DATA")
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                            "quality": "video", "title": "Clip", "duration": 2.0, "size": 7,
+                            "path": str(src), "error": "", "created": time.time(),
+                            "finished": time.time(), "dir": str(tmp_path / "d")}
+        ds.BATCHES["b1"] = {
+            "stage": "collecting", "dir": tempfile.mkdtemp(prefix="reuse_test_batch_"),
+            "params": {}, "fmt": "mp4", "gpu": "L40S", "created": time.time(),
+            "started": None, "elapsed": 0.0, "index": 0, "message": "", "log": [],
+            "files": [{"name": "Clip.mp4", "suffix": ".mp4", "size": 0, "status": "pending",
+                       "progress": 0.0, "error": "", "duration": 0.0, "data": None,
+                       "out_path": "", "out_size": 0, "fmt": "mp4"}],
+        }
+    payload, code = ds._batch_ingest("b1", 0, "i1")
+    assert code == 200 and payload["size"] == 7 and payload["duration"] == 2.0
+    assert "i1" not in ds.INGESTS
+
+    def writes(cmd, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "0001.enhanced.mp4").write_bytes(b"ENHANCEDMP4")
+
+    seen = _fake_batch(monkeypatch, writes)
+    ds._run_modal_batch("b1")
+
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--out-ext") + 1] == "mp4"
+    assert cmd[cmd.index("enhance") + 1].endswith("0001.mp4")
+    st = ds._batch_view(ds.BATCHES["b1"])
+    assert st["stage"] == "done" and st["fmt"] == "mp4" and st["done"] == 1
+    assert ds.BATCHES["b1"]["files"][0]["out_path"].endswith("0001.enhanced.mp4")
+
+
+# ---------------------------------------------------------------- blood backend (opt-in)
+_FAKE_BLOOD = r'''
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+out = Path(args[args.index("--out") + 1])
+mode = args[args.index("--mode") + 1]
+cfg = json.loads(Path(os.environ["FAKE_BLOOD_CFG"]).read_text())
+with open(os.environ["FAKE_BLOOD_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\n")
+if cfg.get("exit"):
+    print("blood-yt: UNPLAYABLE: This video is not available", file=sys.stderr)
+    sys.exit(cfg["exit"])
+if cfg.get("summary") is not None:
+    print(json.dumps(cfg["summary"]))
+    sys.exit(0)
+ext = "mp4" if mode == "video" else "m4a"
+p = out / ("clip [dQw4w9WgXcQ]." + ext)
+p.write_bytes(b"BLOOD" + ext.encode())
+print(json.dumps({"ok": True, "mode": mode, "out_dir": str(out),
+                  "downloaded": [{"id": "dQw4w9WgXcQ", "title": "Clip", "path": str(p), "kind": ext,
+                                  "bytes": p.stat().st_size, "duration_s": 2.0}],
+                  "failed": []}))
+'''
+
+
+@pytest.fixture
+def fake_blood(tmp_path, monkeypatch):
+    """A stand-in blood-yt: writes a file into --out and prints its JSON summary."""
+    script = tmp_path / "blood-yt-fake.py"
+    script.write_text(_FAKE_BLOOD)
+    cfg = tmp_path / "blood.json"
+    log = tmp_path / "blood.log"
+    cfg.write_text("{}")
+    log.write_text("")
+    monkeypatch.setenv("FAKE_BLOOD_CFG", str(cfg))
+    monkeypatch.setenv("FAKE_BLOOD_LOG", str(log))
+    monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    monkeypatch.setattr(yt, "blood_command", lambda: [sys.executable, str(script)])
+
+    class Fake:
+        def configure(self, **kw):
+            cfg.write_text(json.dumps(kw))
+
+        def calls(self):
+            return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+    return Fake()
+
+
+def test_youtube_backend_defaults_to_ytdlp_and_switches_with_env(monkeypatch):
+    monkeypatch.delenv("REUSE_YT_BACKEND", raising=False)
+    assert yt.backend() == "yt-dlp"
+    monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    assert yt.backend() == "blood"
+    monkeypatch.setenv("REUSE_YT_BACKEND", "nonsense")
+    assert yt.backend() == "yt-dlp"
+
+
+def test_youtube_blood_command_prefers_the_env_path_then_path(monkeypatch, tmp_path):
+    exe = tmp_path / "blood-yt"
+    exe.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("REUSE_BLOOD_YT", str(exe))
+    assert yt.blood_command() == [str(exe)]
+    monkeypatch.delenv("REUSE_BLOOD_YT")
+    monkeypatch.setattr(yt.shutil, "which", lambda name: "/opt/bin/blood-yt" if name == "blood-yt" else None)
+    assert yt.blood_command() == ["/opt/bin/blood-yt"]
+    monkeypatch.setattr(yt.shutil, "which", lambda name: None)
+    assert yt.blood_command() is None
+    monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    assert yt.effective_backend() == "yt-dlp"  # asked for blood, but no binary: yt-dlp
+
+
+def test_youtube_blood_download_parses_the_json_summary(fake_blood, tmp_path):
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.name == "clip [dQw4w9WgXcQ].m4a" and path.read_bytes() == b"BLOODm4a"
+    assert info == {"backend": "blood"}
+    args = fake_blood.calls()[0]
+    assert args[args.index("--mode") + 1] == "audio"
+    assert args[args.index("--out") + 1] == str(tmp_path / "d")
+    assert "--json" in args and args[0] == "https://youtu.be/dQw4w9WgXcQ"
+
+
+def test_youtube_blood_video_mode_asks_for_video(fake_blood, tmp_path):
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "video")
+    assert path.suffix == ".mp4"
+    args = fake_blood.calls()[0]
+    assert args[args.index("--mode") + 1] == "video"
+
+
+def test_youtube_blood_falls_back_to_ytdlp_when_the_binary_is_missing(fake_ytdlp, monkeypatch, tmp_path):
+    monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+
+
+def test_youtube_blood_falls_back_on_a_nonzero_exit(fake_blood, fake_ytdlp, tmp_path):
+    fake_blood.configure(exit=1)
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+
+
+def test_youtube_blood_falls_back_when_a_row_failed(fake_blood, fake_ytdlp, tmp_path):
+    fake_blood.configure(summary={"ok": False, "mode": "audio", "out_dir": str(tmp_path),
+                                  "downloaded": [], "failed": [{"id": "x", "error": "UNPLAYABLE"}]})
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+
+
+def test_youtube_blood_falls_back_when_the_path_escapes_the_output_folder(fake_blood, fake_ytdlp,
+                                                                        tmp_path):
+    outside = tmp_path / "outside.m4a"
+    outside.write_bytes(b"nope")
+    fake_blood.configure(summary={"ok": True, "mode": "audio", "out_dir": str(tmp_path / "d"),
+                                  "downloaded": [{"id": "x", "title": "x", "path": str(outside)}],
+                                  "failed": []})
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+
+
+def test_youtube_status_and_ingest_report_the_blood_backend(http_server, fake_blood):
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    assert code == 200 and json.loads(body)["backend"] == "blood"
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST",
+                            json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    ingest = json.loads(raw)["ingest"]
+    st = _ingest_done(http_server, ingest)
+    assert st["stage"] == "done" and st["backend"] == "blood" and st["ext"] == "m4a"
+    code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
+    assert code == 200 and src == b"BLOODm4a" and headers["Content-Type"] == "audio/mp4"
