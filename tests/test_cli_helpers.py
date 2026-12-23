@@ -9,6 +9,7 @@ import json
 import subprocess
 import shutil
 import sys
+import threading
 import wave
 from pathlib import Path
 
@@ -484,6 +485,64 @@ def test_pid_alive_answers_without_signalling(tmp_path):
     assert cli._pid_alive(os.getpid()) is True
     assert cli._pid_alive(999999) is False  # dead on every platform, no signal sent
     assert cli._pid_alive(0) is True        # unknown: never break someone's lock on a guess
+
+
+# ---------------------------------------------------------------- stream helpers
+def test_consume_stream_writes_chunks_and_accounts(tmp_path):
+    part = tmp_path / "out.part"
+    events = []
+    stream = [
+        json.dumps({"stage": "enhancing", "progress": 0.5, "duration": 2.0, "elapsed": 1.5}),
+        ("chunk", 0, 2, b"abc"),
+        ("chunk", 1, 2, b"def"),
+        json.dumps({"stage": "done", "duration": 2.0, "gpu_s": 3.5}),
+    ]
+    info = cli._consume_stream(stream, part, on_event=events.append)
+    assert part.read_bytes() == b"abcdef"
+    assert info["seen"] == 2 and info["expected"] == 2 and info["complete"] is True
+    assert info["audio"] == 2.0 and info["gpu"] == 3.5 and info["elapsed"] == 1.5
+    assert len(events) == 2
+
+
+def test_consume_stream_rejects_missing_chunks_errors_and_cancel(tmp_path):
+    part = tmp_path / "out.part"
+    info = cli._consume_stream([("chunk", 1, 2, b"x")], part)
+    assert info["complete"] is False  # chunk 0 never arrived
+    with pytest.raises(cli._StreamError):
+        cli._consume_stream([json.dumps({"stage": "error", "message": "boom"})], part)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(cli._StreamCancelled):
+        cli._consume_stream([("chunk", 0, 1, b"x")], part, cancel=cancel)
+
+
+def test_accepts_cancel_detects_an_explicit_cancel_parameter():
+    def plain(audio, suffix):
+        pass
+
+    def with_cancel(audio, suffix, cancel=None):
+        pass
+
+    class Fake:
+        def remote_gen(self, *a, **kw):
+            pass
+
+    class FakeCancel:
+        def remote_gen(self, *a, cancel=None, **kw):
+            pass
+
+    class FakeModalFunction:
+        class Info:
+            raw_f = staticmethod(with_cancel)
+
+        def _get_source_info(self):
+            return self.Info()
+
+    assert not cli._accepts_cancel(plain)
+    assert cli._accepts_cancel(with_cancel)
+    assert not cli._accepts_cancel(Fake().remote_gen)
+    assert cli._accepts_cancel(FakeCancel().remote_gen)
+    assert cli._accepts_cancel(FakeModalFunction())
 
 
 def test_cli_runs_as_a_script():
