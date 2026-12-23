@@ -36,6 +36,8 @@ def clean_state():
         ingests = dict(ds.INGESTS)
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
         deleted, deleted_dirs = set(ds.DELETED), dict(ds.DELETED_BATCH_DIRS)
+        fail_once = set(ds.STUB_FAIL_ONCE)
+        ds.STUB_FAIL_ONCE.clear()
         ds.JOBS.clear()
         ds.FILES.clear()
         ds.BATCHES.clear()
@@ -71,6 +73,8 @@ def clean_state():
         ds.PROCS.update(procs)
         ds.LINK.clear()
         ds.LINK.update(link)
+        ds.STUB_FAIL_ONCE.clear()
+        ds.STUB_FAIL_ONCE.update(fail_once)
 
 
 class _FastTime:
@@ -803,6 +807,117 @@ def test_modal_batch_cancel_mid_run_marks_unfinished_files_cancelled(monkeypatch
     assert "b1" not in ds.CANCELED
 
 
+
+@pytest.mark.parametrize("line,want", [
+    ("  a.wav -> /tmp/out/0001.enhanced.flac  (15.0 s audio · 3.4 s gpu)",
+     (0, "/tmp/out/0001.enhanced.flac")),
+    ("b.wav -> /tmp/out/0002.enhanced.mp3", (1, "/tmp/out/0002.enhanced.mp3")),
+    ("C:\\Users\\x\\a.wav -> C:\\Temp\\0003.enhanced.flac  (1.0 s audio · 0.1 s gpu)",
+     (2, "C:\\Temp\\0003.enhanced.flac")),
+    ("[1/2] ████ 50.0% 1.0/2.0 s", None),
+    ("0001.wav: decode failed", None),
+    ("batch done in 3 s: 2 enhanced, 0 failed", None),
+])
+def test_parse_done_reads_the_cli_completion_line(line, want):
+    assert ds._parse_done(line) == want
+
+
+def test_batch_note_marks_a_finished_file_done_before_the_batch_ends(http_server):
+    b = _make_batch(["a.wav", "b.wav"], [b"A", b"B"])
+    b["stage"] = "running"
+    out_dir = Path(b["dir"]) / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / "0001.enhanced.flac"
+    out.write_bytes(b"FLAC-ONE")
+
+    ds._batch_note("b1", f"  a.wav -> {out}  (15.0 s audio · 3.4 s gpu)")
+
+    assert b["files"][0]["status"] == "done" and b["files"][0]["progress"] == 1.0
+    assert b["files"][0]["out_path"] == str(out) and b["files"][0]["out_size"] == 8
+    assert b["files"][1]["status"] == "pending"
+    assert b["stage"] == "running"
+    code, data, _ = _request(f"{http_server}/batch/b1/file/0/result")
+    assert code == 200 and data == b"FLAC-ONE"      # downloadable before the batch ends
+    assert _request(f"{http_server}/batch/b1/file/1/result")[0] == 409
+    ds._batch_note("b1", "[1/2] ████ 100.0% 15.0/15.0 s")  # a late bar must not undo done
+    assert b["files"][0]["status"] == "done"
+
+
+def test_batch_note_ignores_a_done_line_without_an_output_file():
+    b = _make_batch(["a.wav"], [b"A"])
+    ds._batch_note("b1", "a.wav -> /nonexistent/0001.enhanced.flac  (1.0 s audio · 0.1 s gpu)")
+    assert b["files"][0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("line,want", [
+    ("/Users/x/modal/config.py:393: UserWarning: The Modal config file at `/Users/x/.modal.toml` "
+     "can be accessed by other users", True),
+    ("  warnings.warn(", True),
+    ("DeprecationWarning: old thing", True),
+    ("[1/2] ████ 50.0% 1.0/2.0 s", False),
+    ("0001.wav: decode failed", False),
+    ("batch done in 3 s: 2 enhanced, 0 failed", False),
+])
+def test_is_warning_line_filters_python_warnings(line, want):
+    assert ds._is_warning_line(line) is want
+
+
+def test_modal_batch_filters_python_warning_lines_from_the_log(monkeypatch):
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "0001.enhanced.flac").write_bytes(b"OK")
+            self.stdout = io.StringIO(
+                "/Users/x/modal/config.py:393: UserWarning: The Modal config file at "
+                "`/Users/x/.modal.toml` can be accessed by other users on this machine.\n"
+                "  warnings.warn(\n"
+                "[1/1] ████░░░░ 50.0%   5.0/10.0 s   \n"
+                f"  a.wav -> {out_dir / '0001.enhanced.flac'}  (10.0 s audio · 2.0 s gpu)\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    b = _make_batch(["a.wav"], [b"A"])
+
+    ds._run_modal_batch("b1")
+
+    log = b["log"]
+    assert not any("UserWarning" in ln or "warnings.warn" in ln for ln in log)
+    assert any("[1/1]" in ln for ln in log)
+    assert any("0001.enhanced.flac" in ln for ln in log)
+    assert b["files"][0]["status"] == "done"
+
+
+def test_batch_ingest_rounds_duration_to_two_decimals(http_server, tmp_path):
+    src = tmp_path / "yt.wav"
+    src.write_bytes(b"RIFF")
+    code, raw, _ = _request(f"{http_server}/batch?filename=yt.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "yt", "duration": 19.005542, "size": 4,
+                            "path": str(src), "error": "", "created": time.time(),
+                            "finished": time.time(), "dir": str(tmp_path / "i1")}
+
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+
+    assert code == 200 and payload["duration"] == 19.01
+    assert ds.BATCHES[batch]["files"][0]["duration"] == 19.01
+
+
 def _trailing_failures(cases):
     """Run the console's own trailingFailures() from web/index.html under node."""
     src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
@@ -814,7 +929,8 @@ def _trailing_failures(cases):
         path = Path(td) / "trailing.js"
         path.write_text(script, encoding="utf-8")
         out = subprocess.run(["node", str(path)], input=json.dumps(cases),
-                             capture_output=True, text=True, check=True)
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", check=True)
     return json.loads(out.stdout)
 
 
@@ -1723,6 +1839,60 @@ def test_stub_batch_cancel_before_runner_clears_uploaded_data(http_server):
         assert b["stage"] == "cancelled"
         assert b["files"][0]["data"] is None
 
+
+def test_stub_youtube_resolves_and_downloads_without_network(monkeypatch, http_server):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    st = json.loads(body)
+    assert code == 200 and st["available"] is True and st["backend"] == "stub"
+    assert st["download_available"] is True
+
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
+                            json.dumps({"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    view = json.loads(raw)
+    assert code == 200 and view["kind"] == "video" and view["count"] == 1
+    assert view["entries"][0]["title"] == "Stub video dQw4w9WgXcQ"
+
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
+                            json.dumps({"url": "https://www.youtube.com/playlist?list=PL1"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    view = json.loads(raw)
+    assert code == 200 and view["kind"] == "playlist" and view["count"] == 3
+    assert [e["title"] for e in view["entries"]] == ["Stub track 1", "Stub track 2", "Stub track 3"]
+
+    for quality, ext, magic in (("audio", "wav", b"RIFF"), ("video", "mp4", b"\x00\x00\x00\x18ftyp")):
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST",
+                                json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ",
+                                            "quality": quality}).encode(),
+                                headers={"Content-Type": "application/json"})
+        ingest = json.loads(raw)["ingest"]
+        deadline = time.monotonic() + 5
+        st = {}
+        while time.monotonic() < deadline:
+            st = json.loads(_request(f"{http_server}/youtube/download/{ingest}")[1])
+            if st["stage"] in ("done", "error"):
+                break
+            time.sleep(0.01)
+        assert st["stage"] == "done" and st["ext"] == ext, st
+        code, data, _ = _request(f"{http_server}/youtube/download/{ingest}/source")
+        assert code == 200 and data.startswith(magic)
+
+
+def test_stub_batch_fails_a_fail_named_file_once_then_succeeds(http_server):
+    batch = _batch(http_server, ["fail-1.wav", "ok.wav"], [_wav_bytes(0.1), _wav_bytes(0.1)])
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    st = _wait_stage(http_server, batch)
+    assert st["stage"] == "done" and st["done"] == 1 and st["failed"] == 1
+    assert st["files"][0]["status"] == "error" and "simulated failure" in st["files"][0]["error"]
+    assert st["files"][1]["status"] == "done"
+
+    retry = _batch(http_server, ["fail-1.wav"], [_wav_bytes(0.1)])
+    assert _request(f"{http_server}/batch/{retry}/start", "POST", b"")[0] == 200
+    st2 = _wait_stage(http_server, retry)
+    assert st2["stage"] == "done" and st2["done"] == 1 and st2["failed"] == 0
+
+
 # ---------------------------------------------------------------- console queue (node)
 _CONSOLE_PRELUDE = r'''
 const __log = { toasts: [], notices: [], logs: [], fetches: [], jobs: [], results: [] };
@@ -1819,7 +1989,8 @@ def _run_console(driver):
     with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
         path = Path(td) / "console.js"
         path.write_text(script, encoding="utf-8")
-        out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     return json.loads(out.stdout)
 
@@ -2443,3 +2614,152 @@ def test_console_youtube_markup_is_one_paste_box_then_two_quality_buttons():
     assert ">Video · MP4</button>" in html and ">Audio only</button>" in html
     assert html.index('id="ytVideo"') < html.index('id="ytAudio"')
     assert "yt-head" not in html and "yt-foot" not in html
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_reorder_queued_items_swaps_and_saves():
+    out = _run_console(r'''
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'c', file: { name: 'c.wav', size: 10 }, status: 'queued', progress: 0 },
+];
+renderQueue();
+const html = $('#queueList').innerHTML;
+const names = () => queue.map((q) => qName(q));
+const saved = () => JSON.parse(__store.get('reuseQueue')).items.map((i) => i.name);
+moveQueueItem(0, 1);
+const afterDown = { names: names(), saved: saved() };
+moveQueueItem(0, -1);  // already first: no-op
+const afterNoop = names();
+moveQueueItem(2, 1);  // already last: no-op
+const afterLast = names();
+busy = true;
+renderQueue();
+const busyHtml = $('#queueList').innerHTML;
+moveQueueItem(0, 1);
+const afterBusy = names();
+busy = false;
+process.stdout.write(JSON.stringify({ html, afterDown, afterNoop, afterLast, busyHtml, afterBusy }));
+''')
+    assert 'aria-label="Move a.wav up"' in out["html"] and 'aria-label="Move a.wav down"' in out["html"]
+    assert 'data-move="0" data-dir="-1" aria-label="Move a.wav up" disabled' in out["html"]
+    assert 'data-move="2" data-dir="1" aria-label="Move c.wav down" disabled' in out["html"]
+    assert out["afterDown"]["names"] == ["b.wav", "a.wav", "c.wav"]
+    assert out["afterDown"]["saved"] == ["b.wav", "a.wav", "c.wav"]
+    assert out["afterNoop"] == ["b.wav", "a.wav", "c.wav"]
+    assert out["afterLast"] == ["b.wav", "a.wav", "c.wav"]
+    assert "q-move" not in out["busyHtml"]
+    assert out["afterBusy"] == ["b.wav", "a.wav", "c.wav"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_pause_stops_after_current_file_and_resume_continues():
+    out = _run_console(r'''
+probeDuration = async () => 1;
+const cancels = [];
+__fetchHandler = async (url, opts = {}) => {
+  const method = (opts.method || 'GET').toUpperCase();
+  if (url.endsWith('/cancel')) {
+    cancels.push(url);
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+  }
+  if (url.includes('/file/0/result')) {
+    return { ok: true, status: 200, blob: async () => new Blob(['A']), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'running', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'running', progress: 0 },
+  { id: 'c', file: { name: 'c.wav', size: 10 }, status: 'running', progress: 0 },
+];
+batch = { id: 'b1', apiBase: '', gen: 1, items: queue, results: new Map(), fetching: new Set(),
+          started: Date.now(), summary: '' };
+busy = true;
+pauseQueue();
+const paused = { queuePaused, pauseAt: batch.pauseAt, btn: $('#queuePause').textContent,
+                 tag: $('#queuePausedTag').textContent };
+await applyBatch({ stage: 'running', total: 3, elapsed: 1, gpu: 'stub', files: [
+  { status: 'running', progress: 0.5 }, { status: 'pending' }, { status: 'pending' }] });
+const whileRunning = { cancels: cancels.length, pauseSent: !!batch.pauseSent };
+await applyBatch({ stage: 'running', total: 3, elapsed: 2, gpu: 'stub', files: [
+  { status: 'done', progress: 1, duration: 1, fmt: 'flac' }, { status: 'running', progress: 0.2 },
+  { status: 'pending' }] });
+const afterCurrent = { cancels: cancels.length, pauseSent: !!batch.pauseSent, paused: !!batch.paused };
+await new Promise((r) => globalThis.setTimeout(r, 20));
+await finishBatch({ stage: 'cancelled', total: 3, elapsed: 2, gpu: 'stub', files: [
+  { status: 'done', progress: 1, duration: 1, fmt: 'flac' }, { status: 'cancelled' }, { status: 'cancelled' }] });
+busy = false;
+renderQueue();
+const stopped = { statuses: queue.map((q) => q.status), summary: batch.summary, queueDone,
+                  queuePaused, btn: $('#queuePause').textContent, tag: $('#queuePausedTag').textContent,
+                  meta: $('#batchMeta').textContent, results: [...batch.results.keys()],
+                  saved: JSON.parse(__store.get('reuseQueue')) };
+let drives = 0;
+driveQueue = () => { drives++; };
+resumeQueue();
+const resumed = { queuePaused, drives, summary: batch.summary, btn: $('#queuePause').textContent,
+                  tag: $('#queuePausedTag').textContent };
+process.stdout.write(JSON.stringify({ paused, whileRunning, afterCurrent, stopped, resumed }));
+''')
+    assert out["paused"] == {"queuePaused": True, "pauseAt": 0, "btn": "resume",
+                             "tag": "pausing…"}, out
+    assert out["whileRunning"] == {"cancels": 0, "pauseSent": False}, out
+    assert out["afterCurrent"] == {"cancels": 1, "pauseSent": True, "paused": True}, out
+    s = out["stopped"]
+    assert s["statuses"] == ["done", "queued", "queued"], out
+    assert s["summary"] == "paused" and s["queueDone"] is False and s["queuePaused"] is True, out
+    assert s["btn"] == "resume" and s["tag"] == "paused", out
+    assert "paused" in s["meta"] and "2 queued" in s["meta"], out
+    assert s["results"] == ["a"], out
+    assert s["saved"]["paused"] is True and [i["status"] for i in s["saved"]["items"]] == ["done", "queued", "queued"]
+    assert out["resumed"] == {"queuePaused": False, "drives": 1, "summary": "",
+                              "btn": "pause", "tag": ""}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_pause_and_other_tab_block_drive_queue():
+    out = _run_console(r'''
+let starts = 0;
+startBatch = async () => { starts++; };
+startNext = async () => { starts++; };
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'queued', progress: 0 },
+];
+queuePaused = true;
+renderQueue();
+driveQueue();
+const paused = { starts, btn: $('#queuePause').textContent, tag: $('#queuePausedTag').textContent };
+queuePaused = false;
+otherTabBusy = { tab: 'other', label: 'batch', at: Date.now() };
+driveQueue();
+const blocked = { starts };
+otherTabBusy = null;
+driveQueue();
+const free = { starts };
+queue = [{ id: 'c', file: { name: 'c.wav', size: 10 }, status: 'done', progress: 100 }];
+queuePaused = true;
+renderQueue();
+const cleared = { queuePaused, btnHidden: $('#queuePause').hidden };
+process.stdout.write(JSON.stringify({ paused, blocked, free, cleared }));
+''')
+    assert out["paused"] == {"starts": 0, "btn": "resume", "tag": "paused"}, out
+    assert out["blocked"] == {"starts": 0}, out
+    assert out["free"] == {"starts": 1}, out
+    assert out["cleared"] == {"queuePaused": False, "btnHidden": True}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_restore_keeps_paused_state():
+    out = _run_console(r'''
+__store.set('reuseQueue', JSON.stringify({ v: 2, paused: true, items: [
+  { id: 'a', name: 'a.wav', status: 'queued' }] }));
+__idb.set('q:a', { name: 'a.wav', size: 10 });
+const ok = await restoreQueue();
+process.stdout.write(JSON.stringify({ ok, queuePaused, statuses: queue.map((q) => q.status),
+  btn: $('#queuePause').textContent, tag: $('#queuePausedTag').textContent }));
+''')
+    assert out == {"ok": True, "queuePaused": True, "statuses": ["queued"],
+                   "btn": "resume", "tag": "paused"}, out

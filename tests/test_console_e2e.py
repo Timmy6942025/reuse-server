@@ -1,0 +1,784 @@
+"""Browser-level end-to-end tests for the web console (web/index.html).
+
+Drives the real page against `web/dev_server.py --stub` in headless Chrome
+through the DevTools protocol. The CDP client is a tiny stdlib WebSocket
+implementation, so no extra dependency is needed; the tests skip cleanly when
+Chrome/Chromium is not installed (set REUSE_CHROME to point at a binary).
+
+No network and no GPU: the stub server fakes the batch walker and YouTube,
+and Chrome's resolver is pointed at nothing except 127.0.0.1.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import wave
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB = ROOT / "web"
+STUB_TICK = "0.02"
+
+
+def find_chrome() -> str | None:
+    env = os.environ.get("REUSE_CHROME") or os.environ.get("CHROME_PATH") or os.environ.get("CHROME_BIN")
+    if env and Path(env).is_file():
+        return env
+    candidates: list[str] = []
+    if sys.platform == "darwin":
+        candidates += [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+    elif sys.platform.startswith("win"):
+        bases = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"),
+                 os.environ.get("LOCALAPPDATA")]
+        rels = ["Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe",
+                "Chromium/Application/chrome.exe"]
+        for base in bases:
+            if base:
+                candidates += [str(Path(base) / rel) for rel in rels]
+    else:
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                     "microsoft-edge", "brave-browser"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+CHROME = find_chrome()
+pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium not installed")
+
+
+# ---------------------------------------------------------------- tiny CDP client
+class _WS:
+    """Minimal RFC 6455 client: text frames, ping/pong, close. No extensions."""
+
+    def __init__(self, url: str, timeout: float = 15):
+        if not url.startswith("ws://"):
+            raise ValueError(f"unsupported websocket url: {url}")
+        hostport, _, path = url[5:].partition("/")
+        host, _, port = hostport.partition(":")
+        self.sock = socket.create_connection((host, int(port or 80)), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n"
+               f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+               f"Sec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("websocket handshake closed")
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError(f"websocket handshake failed: {head[:200]!r}")
+        self.buf = rest
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise RuntimeError("websocket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytearray([0x80 | opcode])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv(self) -> str:
+        frames = []
+        while True:
+            b1, b2 = self._read(2)
+            fin = b1 & 0x80
+            opcode = b1 & 0x0F
+            masked = b2 & 0x80
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if masked else None
+            payload = self._read(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                raise RuntimeError("websocket closed by peer")
+            frames.append(payload)
+            if fin:
+                return b"".join(frames).decode("utf-8")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class CDP:
+    def __init__(self, ws_url: str):
+        self.ws = _WS(ws_url)
+        self.next_id = 0
+        self.pending: dict[int, dict] = {}
+        self.events: list[dict] = []
+        self.dialogs = 0
+        self.target_id = ""
+
+    def _send_raw(self, method: str, params: dict | None = None) -> int:
+        self.next_id += 1
+        mid = self.next_id
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        return mid
+
+    def _handle(self, msg: dict) -> None:
+        if "id" in msg:
+            self.pending[msg["id"]] = msg
+            return
+        if msg.get("method") == "Page.javascriptDialogOpening":
+            self.dialogs += 1
+            self._send_raw("Page.handleJavaScriptDialog", {"accept": True})
+        self.events.append(msg)
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 20) -> dict:
+        mid = self._send_raw(method, params)
+        deadline = time.time() + timeout
+        while mid not in self.pending:
+            if time.time() > deadline:
+                raise TimeoutError(f"CDP {method} timed out")
+            self._handle(json.loads(self.ws.recv()))
+        msg = self.pending.pop(mid)
+        if "error" in msg:
+            raise RuntimeError(f"CDP {method} failed: {msg['error']}")
+        return msg.get("result", {})
+
+    def eval(self, expr: str, timeout: float = 20):
+        r = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True,
+                                           "returnByValue": True, "userGesture": True},
+                      timeout=timeout)
+        if "exceptionDetails" in r:
+            raise RuntimeError(f"JS error: {r['exceptionDetails']}")
+        return r.get("result", {}).get("value")
+
+    def wait_event(self, method: str, timeout: float = 15) -> dict:
+        deadline = time.time() + timeout
+        while True:
+            for i, ev in enumerate(self.events):
+                if ev.get("method") == method:
+                    return self.events.pop(i)
+            if time.time() > deadline:
+                raise TimeoutError(f"event {method} timed out")
+            self._handle(json.loads(self.ws.recv()))
+
+    def clear_events(self) -> None:
+        self.events.clear()
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _http_json(url: str, timeout: float = 5):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def wait_for(cdp: CDP, expr: str, timeout: float = 15, desc: str | None = None, interval: float = 0.05):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            v = cdp.eval(expr)
+            if v:
+                return v
+            last = v
+        except Exception as e:  # navigation in flight, context destroyed, ...
+            last = repr(e)
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {desc or expr} (last={last!r})")
+
+
+class Browser:
+    def __init__(self, chrome: str, profile_dir: Path):
+        self.port = _free_port()
+        self.profile = profile_dir
+        self.profile.mkdir(parents=True, exist_ok=True)
+        log_path = self.profile / "chrome.log"
+        args = [
+            chrome, "--headless=new", f"--remote-debugging-port={self.port}",
+            f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check",
+            "--disable-gpu", "--disable-extensions", "--disable-background-networking",
+            "--disable-sync", "--disable-translate", "--mute-audio", "--hide-scrollbars",
+            "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding", "--window-size=1280,900",
+            "--disable-features=CalculateNativeWinOcclusion,Translate,MediaRouter,OptimizationHints",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+            "about:blank",
+        ]
+        if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
+            args.insert(1, "--no-sandbox")
+        self.log = open(log_path, "wb")
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=self.log)
+        deadline = time.time() + 20
+        version = None
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                self.log.flush()
+                tail = log_path.read_text(errors="replace")[-2000:]
+                raise RuntimeError(f"Chrome exited early: {tail}")
+            try:
+                version = _http_json(f"http://127.0.0.1:{self.port}/json/version", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        if not version:
+            raise RuntimeError("Chrome DevTools endpoint never came up")
+        self.browser_ws = CDP(version["webSocketDebuggerUrl"])
+        self.tabs: list[CDP] = []
+
+    def new_tab(self, url: str = "about:blank") -> CDP:
+        tid = self.browser_ws.call("Target.createTarget", {"url": url})["targetId"]
+        deadline = time.time() + 10
+        ws_url = None
+        while time.time() < deadline:
+            for t in _http_json(f"http://127.0.0.1:{self.port}/json/list"):
+                if t.get("id") == tid and t.get("webSocketDebuggerUrl"):
+                    ws_url = t["webSocketDebuggerUrl"]
+                    break
+            if ws_url:
+                break
+            time.sleep(0.05)
+        if not ws_url:
+            raise RuntimeError("new tab has no DevTools websocket")
+        cdp = CDP(ws_url)
+        cdp.target_id = tid
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        cdp.call("DOM.enable")
+        self.tabs.append(cdp)
+        return cdp
+
+    def close_tab(self, cdp: CDP) -> None:
+        try:
+            self.browser_ws.call("Target.closeTarget", {"targetId": cdp.target_id})
+        except Exception:
+            pass
+        cdp.close()
+        if cdp in self.tabs:
+            self.tabs.remove(cdp)
+
+    def close(self) -> None:
+        for t in list(self.tabs):
+            try:
+                t.close()
+            except Exception:
+                pass
+        try:
+            self.browser_ws.close()
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        try:
+            self.log.close()
+        except Exception:
+            pass
+
+
+def open_page(browser: Browser, url: str) -> CDP:
+    cdp = browser.new_tab("about:blank")
+    cdp.clear_events()
+    cdp.call("Page.navigate", {"url": url})
+    cdp.wait_event("Page.loadEventFired", timeout=15)
+    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=10)
+    return cdp
+
+
+def reload_page(cdp: CDP) -> None:
+    cdp.clear_events()
+    cdp.call("Page.reload", {"ignoreCache": True})
+    cdp.wait_event("Page.loadEventFired", timeout=15)
+    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=10)
+
+
+_KEYS = {
+    "Enter": (13, "\r", "Enter"),
+    " ": (32, " ", "Space"),
+    "Escape": (27, "", "Escape"),
+}
+
+
+def press_key(cdp: CDP, key: str) -> None:
+    vk, text, code = _KEYS[key]
+    params = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": text, **params})
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **params})
+
+
+class Console:
+    def __init__(self, base: str, browser: Browser, cdp: CDP, tmp_path: Path):
+        self.base = base
+        self.browser = browser
+        self.cdp = cdp
+        self.tmp = tmp_path
+        self._n = 0
+
+    def eval(self, expr: str, timeout: float = 20):
+        return self.cdp.eval(expr, timeout=timeout)
+
+    def wait(self, expr: str, timeout: float = 15, desc: str | None = None):
+        return wait_for(self.cdp, expr, timeout=timeout, desc=desc)
+
+    def wav(self, name: str, seconds: float = 0.3) -> Path:
+        self._n += 1
+        path = self.tmp / name
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * int(8000 * seconds))
+        path.write_bytes(buf.getvalue())
+        return path
+
+    def upload(self, *paths: Path, cdp: CDP | None = None) -> None:
+        target = cdp or self.cdp
+        obj = target.call("Runtime.evaluate", {"expression": "document.querySelector('#file')"})["result"]["objectId"]
+        target.call("DOM.setFileInputFiles", {"files": [str(p) for p in paths], "objectId": obj})
+
+    def click(self, selector: str, cdp: CDP | None = None) -> None:
+        target = cdp or self.cdp
+        target.eval(f"document.querySelector({json.dumps(selector)}).click()")
+
+    def start(self, cdp: CDP | None = None) -> None:
+        target = cdp or self.cdp
+        wait_for(target, "document.querySelector('#run').disabled === false", timeout=10)
+        target.eval("document.querySelector('#run').click()")
+
+    def fill(self, selector: str, value: str) -> None:
+        self.eval(f"""(() => {{
+          const el = document.querySelector({json.dumps(selector)});
+          el.focus();
+          el.value = {json.dumps(value)};
+          el.dispatchEvent(new Event('input', {{bubbles: true}}));
+          return el.value;
+        }})()""")
+
+    def reload(self) -> None:
+        reload_page(self.cdp)
+
+
+@pytest.fixture(scope="module")
+def stub_server():
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, str(WEB / "dev_server.py"), "--stub", "--port", str(port),
+         "--stub-tick", STUB_TICK],
+        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"stub server exited: {proc.stderr.read()[-2000:]}")
+        try:
+            with urllib.request.urlopen(base + "/store", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        proc.kill()
+        raise RuntimeError("stub server never came up")
+    yield base
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+
+
+@pytest.fixture
+def browser(tmp_path):
+    b = Browser(CHROME, tmp_path / "profile")
+    try:
+        yield b
+    finally:
+        b.close()
+
+
+@pytest.fixture
+def console(stub_server, browser, tmp_path):
+    cdp = open_page(browser, stub_server + "/")
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+    return Console(stub_server, browser, cdp, tmp_path)
+
+
+def _batch_status(base: str, batch_id: str) -> dict:
+    return _http_json(f"{base}/batch/{batch_id}")
+
+
+IDB_QUEUE_READY = """new Promise((resolve) => {
+  const rq = indexedDB.open('reuse', 1);
+  rq.onupgradeneeded = () => rq.result.createObjectStore('files');
+  rq.onsuccess = () => {
+    const keys = rq.result.transaction('files').objectStore('files').getAllKeys();
+    keys.onsuccess = () => resolve(keys.result.filter(k => String(k).startsWith('q:')).length >= 3);
+    keys.onerror = () => resolve(false);
+  };
+  rq.onerror = () => resolve(false);
+})"""
+
+
+# ---------------------------------------------------------------- flows
+def test_multi_file_upload_runs_batch_with_per_row_results(console):
+    assert console.eval("document.body.innerText.includes('or select a whole folder')") is False
+    assert console.eval("document.documentElement.outerHTML.includes('or select a whole folder')") is False
+    assert console.eval("document.querySelector('#ytToggle').textContent") == "or upload from YouTube"
+    files = [console.wav("alpha.wav"), console.wav("beta.wav"), console.wav("gamma.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.wait("document.querySelector('#queuePanel').hidden === false")
+    assert console.eval("document.body.innerText.includes('or select a whole folder')") is False
+
+    console.start()
+    console.wait("document.querySelector('#batchStrip').hidden === false")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
+
+    links = console.eval("[...document.querySelectorAll('#queueList .q-dl')].map(a => "
+                         "({href: a.getAttribute('href'), download: a.getAttribute('download')}))")
+    assert len(links) == 3
+    for link in links:
+        assert link["href"].startswith("blob:")
+        assert ".enhanced." in link["download"]
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=10)
+    console.wait("document.querySelector('#batchMeta').textContent.includes('3 enhanced')", timeout=10)
+    console.wait("document.querySelector('#batchDownload').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert console.eval("document.querySelector('#run').classList.contains('stop')") is False
+
+
+def test_reorder_queued_items_with_keyboard_and_persist_across_reload(console):
+    files = [console.wav("one.wav"), console.wav("two.wav"), console.wav("three.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    names = "[...document.querySelectorAll('#queueList .q-name')].map(e => e.textContent).join(',')"
+    assert console.eval(names) == "one.wav,two.wav,three.wav"
+    assert console.eval("document.querySelector('.q-move[data-move=\"0\"][data-dir=\"-1\"]').disabled") is True
+    assert console.eval("document.querySelector('.q-move[data-move=\"2\"][data-dir=\"1\"]').disabled") is True
+
+    # keyboard: focus the first row's down button and press Enter
+    console.eval("document.querySelector('.q-move[data-move=\"0\"][data-dir=\"1\"]').focus()")
+    press_key(console.cdp, "Enter")
+    console.wait(names + " === 'two.wav,one.wav,three.wav'")
+    assert console.eval("document.activeElement && document.activeElement.getAttribute('aria-label')") == \
+        "Move one.wav down"
+
+    # pointer: move the last row up
+    console.click('.q-move[data-move="2"][data-dir="-1"]')
+    console.wait(names + " === 'two.wav,three.wav,one.wav'")
+    saved = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).items.map(i => i.name)")
+    assert saved == ["two.wav", "three.wav", "one.wav"]
+    console.wait(IDB_QUEUE_READY, timeout=10)
+
+    console.reload()
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    assert console.eval(names) == "two.wav,three.wav,one.wav"
+
+    console.start()
+    console.wait("document.querySelector('#batchStrip').hidden === false")
+    console.wait("(() => { try { return JSON.parse(localStorage.getItem('reuseQueue')).batch.id; } "
+                 "catch { return null; } })()")
+    batch_id = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    st = _batch_status(console.base, batch_id)
+    assert [f["name"] for f in st["files"]] == ["two.wav", "three.wav", "one.wav"]
+
+
+def test_youtube_paste_box_enter_quality_buttons_and_single_video_queues(console):
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.fill("#ytUrl", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    assert console.eval("document.querySelector('#ytChoice').inert") is False
+    assert console.eval("document.querySelector('#ytVideo').textContent.trim()") == "Video · MP4"
+    assert console.eval("document.querySelector('#ytAudio').textContent.trim()") == "Audio only"
+
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    status = console.eval("document.querySelector('#ytStatus').textContent")
+    assert "added" in status and "audio only" in status
+    console.wait("document.querySelector('#queueList .q-item .q-yt') !== null")
+    console.wait("document.querySelector('#queueList .q-state') && "
+                 "document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=10)
+    assert console.eval("document.querySelector('#queueList .q-name').textContent") == "Stub video dQw4w9WgXcQ"
+
+    # the paste panel tucks away once the download lands as the loaded file; reopen for the video
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.fill("#ytUrl", "https://youtu.be/abcdefghijk")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytVideo")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    assert "video · MP4" in console.eval("document.querySelector('#ytStatus').textContent")
+    console.wait("document.querySelector('#outfmt').value === 'mp4'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-state').length === 2 && "
+                 "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=10)
+
+
+def test_youtube_playlist_select_entries_add_to_queue_and_batch_ingest(console):
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'")
+    console.wait("document.querySelectorAll('#ytList input[type=checkbox]').length === 3")
+    assert console.eval("document.querySelector('#ytCount').textContent") == "3 of 3 selected · 6:00"
+    assert console.eval("document.querySelector('#ytQueue').textContent") == "Add 3 to queue"
+
+    console.click('#ytList input[data-i="1"]')
+    console.wait("document.querySelector('#ytCount').textContent.startsWith('2 of 3 selected')")
+    assert console.eval("document.querySelector('#ytQueue').textContent") == "Add 2 to queue"
+
+    console.click("#ytQueue")
+    status = console.eval("document.querySelector('#ytStatus').textContent")
+    assert "added 2 from Stub playlist to the queue" in status
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelectorAll('#queueList .q-state').length === 2 && "
+                 "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=10)
+    names = console.eval("[...document.querySelectorAll('#queueList .q-name')].map(e => e.textContent)")
+    assert names == ["Stub track 1", "Stub track 3"]
+
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 2", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+
+
+def test_reload_mid_batch_reattaches(console):
+    files = [console.wav("r1.wav"), console.wav("r2.wav"), console.wav("r3.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#batchStrip').hidden === false")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length >= 1", timeout=15)
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+
+    console.reload()
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=10)
+    console.wait("document.querySelector('#batchStrip').hidden === false", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=10)
+    assert console.eval("document.querySelector('#tabNotice').hidden") is True
+
+
+def test_retry_failed_requeues_and_keeps_results(console):
+    files = [console.wav("fail-a.wav"), console.wav("fail-b.wav"), console.wav("ok-c.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1 && "
+                 "document.querySelectorAll('#queueList .q-item.error').length === 2", timeout=20)
+    console.wait("document.querySelector('#batchRetry').hidden === false")
+    assert console.eval("document.querySelector('#batchRetry').textContent") == "Retry failed (2)"
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 1", timeout=10)
+    console.wait("document.querySelector('#toast').textContent.includes('2 of 3 files failed')", timeout=10)
+
+    console.click("#batchRetry")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.error').length") == 0
+
+
+def test_failure_breaker_pauses_after_three_failures(console):
+    files = [console.wav("fail-1.wav"), console.wav("fail-2.wav"),
+             console.wav("fail-3.wav"), console.wav("good-4.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.error').length === 3", timeout=20)
+    console.wait("document.querySelector('#toast').textContent.includes('Paused after 3 files failed in a row')",
+                 timeout=10)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.done').length") == 0
+    assert console.eval("document.querySelectorAll('#queueList .q-item.cancelled').length") == 1
+    assert console.eval("document.querySelector('#batchRetry').hidden") is False
+    assert console.eval("document.querySelector('#batchRetry').textContent") == "Retry failed (3)"
+    assert "stopped" in console.eval("document.querySelector('#batchMeta').textContent")
+
+
+def test_stop_cancels_running_batch(console):
+    files = [console.wav("s1.wav"), console.wav("s2.wav"), console.wav("s3.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length >= 1", timeout=10)
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    console.start()  # Stop
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.cancelled').length >= 1", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.running').length") == 0
+    assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 0
+    assert console.eval("document.querySelector('#batchMeta').textContent") == "stopped"
+    batch_id = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    deadline = time.time() + 5
+    st = {}
+    while time.time() < deadline:
+        st = _batch_status(console.base, batch_id)
+        if st.get("stage") == "cancelled":
+            break
+        time.sleep(0.05)
+    assert st.get("stage") == "cancelled", st
+
+
+def test_pause_resume_batch_path(console):
+    files = [console.wav(f"p{i}.wav") for i in range(1, 5)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
+    console.start()
+    console.wait("document.querySelector('#queuePause').hidden === false")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=10)
+    console.click("#queuePause")
+    console.wait("document.querySelector('#queuePause').textContent === 'resume'")
+    console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.done').length") == 2
+    assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 2
+    assert console.eval("document.querySelectorAll('#queueList .q-item.running').length") == 0
+    assert "paused" in console.eval("document.querySelector('#batchMeta').textContent")
+    assert console.eval("document.querySelectorAll('#queueList .q-dl').length") == 2
+    batch_id = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    st = _batch_status(console.base, batch_id)
+    assert st["stage"] == "cancelled"
+    assert [f["status"] for f in st["files"]] == ["done", "done", "cancelled", "cancelled"]
+
+    console.click("#queuePause")
+    console.wait("document.querySelector('#queuePause').textContent === 'pause'")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 4", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 4", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+
+
+def test_pause_resume_single_file_path(console):
+    console.upload(console.wav("single-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://youtu.be/vidpause001")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytVideo")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelectorAll('#queueList .q-state').length === 1 && "
+                 "document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=10)
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    console.wait("document.querySelectorAll('#queueList .q-item.running').length === 1")
+    console.click("#queuePause")
+    console.wait("document.querySelector('#queuePause').textContent === 'resume'")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=15)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'")
+    assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 1
+    assert console.eval("document.querySelectorAll('#queueList .q-item.running').length") == 0
+
+    console.click("#queuePause")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    assert console.eval("document.querySelector('#download').getAttribute('aria-disabled')") == "false"
+
+
+def test_second_tab_shows_notice_and_blocks_second_batch(console):
+    other = open_page(console.browser, console.base + "/")
+    wait_for(other, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    wait_for(other, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+
+    files_a = [console.wav("tab-a1.wav"), console.wav("tab-a2.wav"), console.wav("tab-a3.wav")]
+    console.upload(*files_a)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+
+    wait_for(other, "document.querySelector('#tabNotice').hidden === false", timeout=5)
+    assert "Another tab is running a batch" in other.eval("document.querySelector('#tabNotice').textContent")
+
+    other_files = [console.wav("tab-b1.wav"), console.wav("tab-b2.wav")]
+    console.upload(*other_files, cdp=other)
+    wait_for(other, "document.querySelectorAll('#queueList .q-item').length === 2", timeout=5)
+    wait_for(other, "document.querySelector('#run').disabled === false", timeout=10)
+    other.eval("document.querySelector('#run').click()")
+    wait_for(other, "document.querySelector('#toast').textContent.includes('Another tab is running a batch')",
+             timeout=5)
+    time.sleep(0.3)
+    assert other.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 2
+    assert other.eval("document.querySelector('#run').classList.contains('stop')") is False
+
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    wait_for(other, "document.querySelector('#tabNotice').hidden === true", timeout=10)
+    wait_for(other, "document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    assert other.eval("document.querySelectorAll('#queueList .q-dl').length") == 2

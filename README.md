@@ -283,6 +283,16 @@ mid-run reattaches to the live batch. A single file keeps the streaming
 single-job path. Finished runs are kept in the browser (last 8) in a drawer
 behind the logo button, protected while a batch is in flight.
 
+Queued rows can be reordered before starting with the `↑`/`↓` buttons on each
+row (keyboard accessible; the order is saved across reloads). **pause** in the
+queue header stops after the file that is currently running: finished results
+stay downloadable, the remaining items return to the queue, and **resume**
+continues them as a new batch (or a single job when one file is left). Pause
+works for both the batch path and the single-file path, and the paused state
+survives a reload. While another tab is running a batch or job, this tab shows
+a notice and will not start a second run; the notice clears when the other tab
+finishes, and an Enhance pressed in the meantime starts the queue then.
+
 ```bash
 reuse web                         # local console, real GPU jobs through your account
 reuse web --stub                  # UI preview, fake backend (free, instant)
@@ -294,7 +304,19 @@ modal deploy modal_app.py         # same, persistent (enables memory snapshots)
 The console offers **Sign in with Modal** - one browser authorization, no token
 copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
 there writes the normal Modal config, so your terminal is signed in too.
-`--stub` swaps the GPU for a fake backend while you work on the UI.
+`--stub` swaps the GPU for a fake backend while you work on the UI: it also
+fakes YouTube resolve/download (no network or yt-dlp needed), fails any
+filename containing `fail` on its first attempt (so retry and the failure
+breaker can be exercised), and `--stub-tick` scales the fake progress timing.
+
+The browser-level end-to-end tests drive the real `web/index.html` against
+`web/dev_server.py --stub` in headless Chrome through the DevTools protocol
+(no extra dependencies; skipped cleanly when Chrome/Chromium is absent, or set
+`REUSE_CHROME` to a binary):
+
+```bash
+python -m pytest tests/test_console_e2e.py -q
+```
 
 The local server keeps at most 1 GiB of results in memory, 500 files per batch
 and 20 batches (the oldest finished batch and its temp dirs are evicted, with a

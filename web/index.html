@@ -450,6 +450,24 @@
 
   .queue-panel .sec-label b { color: var(--text-2); font-weight: 500; margin-left: 4px; }
   .queue-panel .sec-label .linkish { text-transform: none; letter-spacing: .01em; }
+  .queue-tools { display: inline-flex; align-items: center; gap: 10px; }
+  .q-paused-tag {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--amber); border: 1px solid var(--amber-border); border-radius: 3px;
+    padding: 0 4px; margin-left: 4px;
+  }
+  .q-paused-tag[hidden] { display: none; }
+  .q-move { font-size: 9px; }
+  .q-move:disabled { opacity: .3; cursor: default; }
+  .q-item.paused .q-dot { border-color: var(--amber); }
+  .tab-notice {
+    font-family: var(--mono); font-size: 10px; line-height: 1.5; letter-spacing: .01em;
+    color: var(--text-2); background: var(--bg);
+    border: 1px solid var(--line); border-left: 3px solid var(--amber);
+    border-radius: var(--radius-sm); padding: 6px 9px;
+  }
+  .tab-notice b { color: var(--amber); font-weight: 500; }
+  .tab-notice[hidden] { display: none; }
   .queue-list {
     list-style: none; margin: 0; padding: 0;
     display: grid; gap: 1px; max-height: 128px; overflow: auto; scrollbar-width: thin;
@@ -1346,8 +1364,11 @@
       </section>
 
       <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
-        <div class="sec-label"><span>Queue <b id="queueCount"></b></span>
-          <button class="linkish" id="queueClear" type="button">clear</button>
+        <div class="sec-label"><span>Queue <b id="queueCount"></b> <span class="q-paused-tag" id="queuePausedTag" role="status" aria-live="polite" hidden></span></span>
+          <span class="queue-tools">
+            <button class="linkish" id="queuePause" type="button" aria-pressed="false" hidden>pause</button>
+            <button class="linkish" id="queueClear" type="button">clear</button>
+          </span>
         </div>
         <div class="batch-strip" id="batchStrip" hidden>
           <div class="batch-head"><b id="batchTitle">Batch</b><span id="batchMeta"></span></div>
@@ -1401,6 +1422,7 @@
     </div>
 
     <div class="run-row">
+      <div class="tab-notice" id="tabNotice" role="status" aria-live="polite" hidden></div>
       <div class="run-head">
         <span class="sec-label">Run</span>
         <span class="kbd-hint" aria-hidden="true">⌘ ↵</span>
@@ -2004,6 +2026,9 @@
   const protectedRuns = new Set();  // a batch in flight keeps its results past the 8-run cap
   let mp4Batch = false;    // this server's CLI can write --out-ext mp4: video items can batch
   let batchUnsupported = false;  // this endpoint has no /batch API: run one file at a time
+  let queuePaused = false;   // pause after the current file: remaining items stay queued
+  let otherTabBusy = null;   // {tab, label, at}: another tab is running a batch/job
+  let pendingDrive = false;  // Enhance was pressed while another tab was busy
   let ytInfo = { available: null, hint: '', mp4: false, version: '' };
 
   const qName = (q) => (q.yt ? q.yt.title : (q.file ? q.file.name : (q.name || 'audio')));
@@ -2028,6 +2053,7 @@
                    thumbnail: q.yt.thumbnail, ingest: q.yt.ingest } : undefined,
     })) };
     if (batch && batch.id) payload.batch = { id: batch.id, apiBase: batch.apiBase };
+    if (queuePaused) payload.paused = true;
     if (!lsSet(QUEUE_KEY, JSON.stringify(payload))) storageWarn();
   }
 
@@ -2044,6 +2070,7 @@
     try { saved = JSON.parse(lsGet(QUEUE_KEY) || 'null'); } catch { saved = null; }
     const items = Array.isArray(saved) ? saved : (saved && Array.isArray(saved.items) ? saved.items : null);
     if (!items || !items.length) return false;
+    const savedPaused = !Array.isArray(saved) && !!saved.paused;
     const live = !Array.isArray(saved) && saved.batch && saved.batch.id ? saved.batch : null;
     if (live) {
       // the batch outlived the tab: reattach instead of paying for the same audio twice
@@ -2068,6 +2095,7 @@
           }
         }
         queue = rows;
+        queuePaused = false;
         renderQueue();
         if (!queue.length) return false;
         resume.forEach((q) => downloadYouTube(q));
@@ -2087,12 +2115,15 @@
         }
         if (rows.length) {
           queue = rows;
+          queuePaused = savedPaused;
           const first = queue.find((q) => q.file);
           const ok = first ? await pick(first.file) : true;
           if (ok) { await reattachBatch(live, st); return true; }
           queue = [];
+          queuePaused = false;
         }
       }
+      queuePaused = false;
       lsDel(QUEUE_KEY);  // finished or gone: retire it and fall through to the last run
       return false;
     }
@@ -2111,8 +2142,9 @@
       }
     }
     queue = rows;
+    queuePaused = savedPaused;
     renderQueue();
-    if (!queue.length) return false;
+    if (!queue.length) { queuePaused = false; return false; }
     resume.forEach((q) => downloadYouTube(q));
     const first = queue.find((q) => q.file);
     return first ? (await pick(first.file)) ? true : false : false;
@@ -2139,10 +2171,13 @@
       ? `${queue.filter((q) => q.status === 'done').length}/${queue.length}` : '';
     $('#queueList').innerHTML = queue.map((q, i) => {
       const name = qName(q);
-      const cls = q.status === 'running' ? 'running' : q.status === 'error' ? 'error'
+      const base = q.status === 'running' ? 'running' : q.status === 'error' ? 'error'
         : q.status === 'cancelled' ? 'cancelled' : q.status === 'done' ? 'done'
-        : q.status === 'downloading' ? 'downloading' : q.status === 'resolving' ? 'resolving' : '';
-      const status = q.status === 'running' ? 'processing' : q.status;
+        : q.status === 'downloading' ? 'downloading' : q.status === 'resolving' ? 'resolving'
+        : q.status === 'queued' ? 'queued' : '';
+      const cls = base + (queuePaused && q.status === 'queued' ? ' paused' : '');
+      const status = q.status === 'running' ? 'processing'
+        : (queuePaused && q.status === 'queued' ? 'queued (paused)' : q.status);
       const busyRow = q.status === 'running' || q.status === 'downloading' || q.status === 'resolving';
       const bar2 = busyRow
         ? `<span class="q-bar" role="progressbar" aria-label="${esc(name)} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(q.progress || 0)}"><i style="width:${Math.max(2, q.progress || 0)}%"></i></span>`
@@ -2159,7 +2194,10 @@
         : q.status === 'error' || q.status === 'cancelled'
           ? `<button class="q-x q-retry" type="button" data-q="${i}" aria-label="Retry ${esc(name)}">↻</button><button class="q-x" type="button" data-q="${i}" aria-label="Remove ${esc(name)} from queue">×</button>`
           : `<button class="q-x" type="button" data-q="${i}" aria-label="${cancelling ? `Cancel download of ${esc(name)}` : `Remove ${esc(name)} from queue`}">×</button>`;
-      return `<li class="q-item ${cls}" aria-label="${esc(name)}: ${status}"><i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${state}${err}${bar2}${dl}${x}</li>`;
+      const move = !busy && !starting && q.status === 'queued'
+        ? `<button class="q-x q-move" type="button" data-move="${i}" data-dir="-1" aria-label="Move ${esc(name)} up"${i === 0 ? ' disabled' : ''}>↑</button><button class="q-x q-move" type="button" data-move="${i}" data-dir="1" aria-label="Move ${esc(name)} down"${i === queue.length - 1 ? ' disabled' : ''}>↓</button>`
+        : '';
+      return `<li class="q-item ${cls}" aria-label="${esc(name)}: ${status}"><i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${state}${err}${bar2}${dl}${move}${x}</li>`;
     }).join('');
     $('#queueList').querySelectorAll('.q-retry').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
@@ -2181,7 +2219,7 @@
       if (!busy) { runBtn.focus(); driveQueue(); }
       else ($('#queueList').querySelector(`.q-x[data-q="${i}"]`) || $('#queueClear')).focus();
     }));
-    $('#queueList').querySelectorAll('.q-x:not(.q-retry)').forEach((b) => b.addEventListener('click', () => {
+    $('#queueList').querySelectorAll('.q-x:not(.q-retry):not(.q-move)').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
       if (!queue[i] || queue[i].status === 'running') return;
       const hadFocus = document.activeElement === b;
@@ -2194,7 +2232,61 @@
         (btns[Math.min(i, btns.length - 1)] || $('#queueClear')).focus();
       }
     }));
+    $('#queueList').querySelectorAll('.q-move').forEach((b) => b.addEventListener('click', () => {
+      moveQueueItem(Number(b.dataset.move), Number(b.dataset.dir));
+    }));
+    renderPause();
     renderBatchStrip();
+  }
+
+  function moveQueueItem(i, dir) {
+    if (busy || starting) return;
+    const j = i + dir;
+    if (j < 0 || j >= queue.length) return;
+    if (queue[i].status !== 'queued' || queue[j].status === 'running') return;
+    [queue[i], queue[j]] = [queue[j], queue[i]];
+    renderQueue();
+    saveQueue();
+    const moved = $(`#queueList .q-move[data-move="${j}"][data-dir="${dir}"]`);
+    const other = $(`#queueList .q-move[data-move="${j}"][data-dir="${-dir}"]`);
+    (moved && !moved.disabled ? moved : other || $('#queuePause') || $('#queueClear')).focus();
+  }
+
+  function renderPause() {
+    const active = queue.some((q) => q.status === 'queued' || q.status === 'running')
+      || !!(batch && batch.paused);
+    if (queuePaused && !active) queuePaused = false;  // nothing left to pause
+    const btn = $('#queuePause'), tag = $('#queuePausedTag');
+    if (!btn || !tag) return;
+    btn.hidden = !active && !queuePaused;
+    btn.textContent = queuePaused ? 'resume' : 'pause';
+    btn.setAttribute('aria-pressed', String(queuePaused));
+    btn.setAttribute('aria-label', queuePaused ? 'Resume the queue' : 'Pause the queue after the current file');
+    tag.hidden = !queuePaused;
+    tag.textContent = queuePaused ? (busy ? 'pausing…' : 'paused') : '';
+  }
+
+  function pauseQueue() {
+    if (!queue.some((q) => q.status === 'queued' || q.status === 'running')) return;
+    if (queuePaused) { resumeQueue(); return; }
+    queuePaused = true;
+    pendingDrive = false;
+    if (batch && batch.id && busy && batch.items.some((q) => q.status === 'running')) {
+      batch.pauseAt = batch.items.findIndex((q) => q.status === 'running');
+      batch.pauseSent = false;
+      batch.paused = false;
+    }
+    renderQueue();
+    saveQueue();
+  }
+
+  function resumeQueue() {
+    if (!queuePaused) return;
+    queuePaused = false;
+    if (batch) { batch.paused = false; batch.pauseSent = false; batch.summary = ''; }
+    renderQueue();
+    saveQueue();
+    driveQueue();
   }
 
   function renderBatchEstimate() {
@@ -2253,6 +2345,7 @@
     }
     batch = null;  // a new selection starts a new batch
     queueDone = false;
+    queuePaused = false;
     dropQueueItems(queue.filter((q) => q.yt));  // downloads nobody will claim
     // upload only queues: nothing runs until Enhance is pressed, then the
     // queue goes out as ONE batch (one container, one startup)
@@ -2264,7 +2357,7 @@
   }
 
   function driveQueue() {
-    if (busy || starting) return;
+    if (busy || starting || queuePaused || otherTabBusy) return;
     const queued = queue.filter((q) => q.status === 'queued');
     if (!queued.length) return;
     // video items keep the picture (MP4): they batch only when the CLI can write MP4
@@ -2276,7 +2369,7 @@
   }
 
   async function startNext() {
-    if (busy || starting) return;
+    if (busy || starting || otherTabBusy) return;
     const item = queue.find((q) => q.status === 'queued');
     if (!item) return;
     starting = true;
@@ -2323,7 +2416,7 @@
       lastApiBase = apiBase;
       const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: f.name, fmt: outfmtSel.value, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono', start: crop.cs, end: crop.ce });
       resetResult();  // the old receipt must not look like this run's result
-      setBusy(true);
+      setBusy(true, 'job');
       starting = false;
       lastKey = '';
       document.title = document.title.replace(/^✓ done · /, '');  // a new run is not done
@@ -2442,7 +2535,7 @@
   }
 
   async function startBatch(items) {
-    if (!items.length || busy || starting) return;
+    if (!items.length || busy || starting || otherTabBusy) return;
     if (batchUnsupported) { startNext(); return; }
     starting = true;  // single-flight guard set before the first await
     // a batch of video items keeps the picture: MP4 output for the whole run
@@ -2483,7 +2576,7 @@
       items.forEach((q) => { q.status = 'running'; q.progress = 0; q.error = ''; });
       lastKey = '';
       resetResult();
-      setBusy(true);
+      setBusy(true, 'batch');
       starting = false;
       runAbort = new AbortController();
       activeRunId = null;
@@ -2590,6 +2683,17 @@
         }).finally(() => { b.fetching.delete(q.id); });
       }
     });
+    if (queuePaused && b.id && !b.pauseSent && ['queued', 'running'].includes(st.stage)) {
+      // pause stops after the file that was running when pause was pressed
+      const at = b.pauseAt;
+      const cur = at >= 0 ? st.files[at] : null;
+      if (at < 0 || !cur || cur.status !== 'running') {
+        b.pauseSent = true;
+        b.paused = true;
+        fetch(`${b.apiBase}/batch/${b.id}/cancel`, { method: 'POST' }).catch(() => {});
+        changed = true;
+      }
+    }
     if (changed) {
       renderQueue();
     } else {  // no status change: still animate the row's bar between polls
@@ -2607,6 +2711,7 @@
       const eta = frac > 0.02 && frac < 1 ? elapsed * (1 - frac) / frac : 0;
       const bits = [`${done}/${st.total} done`];
       if (failed) bits.push(`${failed} failed`);
+      if (queuePaused && !b.pauseSent) bits.push('pausing after this file');
       bits.push(`${Math.round(elapsed)} s elapsed`);
       if (eta && eta > 3) bits.push(eta < 90 ? `≈${Math.round(eta)} s left` : `≈${Math.round(eta / 60)} min left`);
       bits.push(`${audio.toFixed(0)} s audio`, `$${costOf(st.gpu, elapsed).toFixed(2)} so far`);
@@ -2672,6 +2777,35 @@
     const through = audio > 0 && elapsed > 0 ? `${(audio / elapsed).toFixed(1)}× realtime` : '';
     const lastIndex = [...batch.items.keys()].filter((i) => batch.results.has(batch.items[i].id)).pop();
     if (lastIndex != null) await showBatchResult(lastIndex);  // the newest result drives the A/B scope
+    if (stopped && batch.paused) {
+      // paused after the current file: finished results stay, the rest go back to the queue
+      queue.forEach((q) => {
+        if (q.status === 'cancelled' || q.status === 'running') { q.status = 'queued'; q.progress = 0; q.error = ''; }
+      });
+      const left = queue.filter((q) => q.status === 'queued').length;
+      const rows = [
+        ['batch', batch.id],
+        ['files', `${done} enhanced · ${failed} failed · ${left} paused`],
+        ['gpu', st.gpu === 'stub' ? 'stub · input echoed' : st.gpu],
+        ['audio', fmtClock(audio)],
+        ['gpu time', `${elapsed.toFixed(1)} s`],
+        ['throughput', through || '–'],
+        ['cost', `$${cost.toFixed(3)}`],
+        ['output', fmtBytes([...batch.results.values()].reduce((s, r) => s + r.blob.size, 0))],
+      ];
+      receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${esc(k)}</span><b>${esc(v)}</b>`).join('')}</div>`;
+      receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
+      copyReceipt.setAttribute('aria-disabled', 'false');
+      batch.summary = 'paused';
+      queuePaused = true;
+      $('#batchMeta').textContent = `paused · ${done}/${files.length} done${failed ? ` · ${failed} failed` : ''} · ${left} queued`;
+      logLine(`batch paused · ${done} enhanced · ${left} left`);
+      queueDone = false;
+      dropQueueItems(queue.filter((q) => q.status === 'done'));
+      renderQueue();
+      saveQueue();
+      return;
+    }
     const rows = [
       ['batch', batch.id],
       ['files', `${done} enhanced · ${failed} failed${cancelledN ? ` · ${cancelledN} cancelled` : ''}${stopped ? ' · stopped' : ''}`],
@@ -2694,7 +2828,9 @@
     dropQueueItems(queue.filter((q) => q.status === 'done'));
     renderQueue();
     document.title = '✓ done · ' + document.title.replace(/^✓ done · /, '');
-    if (failed) notice(`${failed} of ${files.length} files failed. Fix the cause, then Retry failed.`);
+    if (failed) notice(batch.tripped
+      ? `Paused after 3 files failed in a row (${files.find((f) => f.error)?.error || 'see the rows'}). Fix the cause, then Retry failed.`
+      : `${failed} of ${files.length} files failed. Fix the cause, then Retry failed.`);
   }
 
   async function showBatchResult(i) {
@@ -2731,7 +2867,7 @@
       q.dur = f.duration || 0;
     });
     renderQueue();
-    setBusy(true);
+    setBusy(true, 'batch');
     runAbort = new AbortController();
     logLine(`reattached to batch <b>${live.id.slice(0, 6)}</b> · ${st.done}/${st.total} done`);
     try {
@@ -3101,6 +3237,8 @@
   function clearFile() {
     pickSeq++;
     runGen++;
+    queuePaused = false;
+    pendingDrive = false;
     try { runAbort.abort(); } catch { /* already aborted */ }
     if (busy) cancelRemote();  // never leave a GPU job running behind a cleared UI
     runAbort = new AbortController();
@@ -3140,6 +3278,7 @@
   $('#queueClear').addEventListener('click', () => {
     dropQueueItems(queue.filter((q) => q.status !== 'running'));
     queue = queue.filter((q) => q.status === 'running');
+    if (!queue.some((q) => q.status === 'queued' || q.status === 'running')) { queuePaused = false; pendingDrive = false; }
     if (!queue.length && batch) {  // results stay in the run history and in IndexedDB
       for (const r of batch.results.values()) if (r.url) URL.revokeObjectURL(r.url);
       batch = null;
@@ -3147,6 +3286,9 @@
     }
     renderQueue();
     saveQueue();
+  });
+  $('#queuePause').addEventListener('click', () => {
+    if (queuePaused) resumeQueue(); else pauseQueue();
   });
   $('#batchDownload').addEventListener('click', () => {
     if ($('#batchDownload').getAttribute('aria-disabled') === 'true') return;
@@ -3339,9 +3481,110 @@
   [srSel, outfmtSel, ampSel, chanSel].forEach((el) => el.addEventListener('change', updateEstimate));
   [winIn, hopIn, cropStartIn, cropEndIn, endpointIn].forEach((el) => el.addEventListener('input', updateEstimate));
 
+  /* ---------- multi-tab awareness: one running batch across tabs ---------- */
+  const TAB_KEY = 'reuseActiveTab';
+  const TAB_TTL_MS = 4500;
+  const tabId = (() => {
+    try {
+      let id = sessionStorage.getItem('reuseTabId');
+      if (!id) { id = Math.random().toString(36).slice(2, 10); sessionStorage.setItem('reuseTabId', id); }
+      return id;
+    } catch { return Math.random().toString(36).slice(2, 10); }
+  })();
+  let tabChannel = null;
+  try { tabChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('reuse-console') : null; } catch { tabChannel = null; }
+  let tabHeartbeat = null;
+  let tabBusyLabel = '';
+
+  function tabReadActive() {
+    try {
+      const raw = lsGet(TAB_KEY);
+      if (!raw) return null;
+      const rec = JSON.parse(raw);
+      if (!rec || !rec.tab || rec.tab === tabId) return null;
+      if (Date.now() - (rec.at || 0) > TAB_TTL_MS) return null;
+      return rec;
+    } catch { return null; }
+  }
+  function renderTabNotice() {
+    const el = $('#tabNotice');
+    if (!el) return;
+    el.hidden = !otherTabBusy;
+    if (otherTabBusy) {
+      const what = otherTabBusy.label === 'batch' ? 'a batch' : 'a job';
+      el.innerHTML = `<b>Another tab is running ${what}.</b> This tab waits until it finishes - starting a second run here is blocked.`;
+    } else el.textContent = '';
+  }
+  function setOtherTabBusy(rec) {
+    const was = !!otherTabBusy;
+    otherTabBusy = rec;
+    renderTabNotice();
+    if (was && !rec && pendingDrive) {
+      pendingDrive = false;
+      if (!busy && !starting && !queuePaused) driveQueue();
+    }
+  }
+  function tabAnnounceBusy(label) {
+    tabBusyLabel = label || 'job';
+    const rec = { tab: tabId, label: tabBusyLabel, at: Date.now() };
+    lsSet(TAB_KEY, JSON.stringify(rec));
+    try { tabChannel && tabChannel.postMessage({ type: 'busy', ...rec }); } catch { /* closed */ }
+    if (!tabHeartbeat) {
+      tabHeartbeat = setInterval(() => {
+        if (!busy) { tabAnnounceIdle(); return; }
+        const beat = { tab: tabId, label: tabBusyLabel, at: Date.now() };
+        lsSet(TAB_KEY, JSON.stringify(beat));
+        try { tabChannel && tabChannel.postMessage({ type: 'busy', ...beat }); } catch { /* closed */ }
+      }, 1000);
+    }
+  }
+  function tabAnnounceIdle() {
+    if (tabHeartbeat) { clearInterval(tabHeartbeat); tabHeartbeat = null; }
+    tabBusyLabel = '';
+    try {
+      const cur = JSON.parse(lsGet(TAB_KEY) || 'null');
+      if (cur && cur.tab === tabId) lsDel(TAB_KEY);
+    } catch { lsDel(TAB_KEY); }
+    try { tabChannel && tabChannel.postMessage({ type: 'idle', tab: tabId }); } catch { /* closed */ }
+  }
+  function tabOnMessage(msg) {
+    if (!msg || msg.tab === tabId) return;
+    if (msg.type === 'busy') {
+      setOtherTabBusy({ tab: msg.tab, label: msg.label || 'job', at: msg.at || Date.now() });
+    } else if (msg.type === 'idle') {
+      if (otherTabBusy && otherTabBusy.tab === msg.tab) setOtherTabBusy(null);
+    } else if (msg.type === 'ping') {
+      if (busy) tabAnnounceBusy(tabBusyLabel || 'job');
+    }
+  }
+  if (tabChannel) tabChannel.addEventListener('message', (e) => tabOnMessage(e.data));
+  window.addEventListener('storage', (e) => {
+    if (e.key !== TAB_KEY) return;
+    if (!e.newValue) { if (otherTabBusy) setOtherTabBusy(null); return; }
+    try {
+      const rec = JSON.parse(e.newValue);
+      if (rec && rec.tab !== tabId) setOtherTabBusy(rec);
+    } catch { /* ignore */ }
+  });
+  window.addEventListener('pagehide', () => { if (busy) tabAnnounceIdle(); });
+  setInterval(() => {
+    if (otherTabBusy && Date.now() - (otherTabBusy.at || 0) > TAB_TTL_MS) setOtherTabBusy(null);
+    else if (!otherTabBusy) {
+      const rec = tabReadActive();
+      if (rec) setOtherTabBusy(rec);
+    }
+  }, 1000);
+  (function tabInit() {
+    const rec = tabReadActive();
+    if (rec) setOtherTabBusy(rec);
+    try { tabChannel && tabChannel.postMessage({ type: 'ping', tab: tabId }); } catch { /* closed */ }
+  })();
+
   /* ---------- run ---------- */
-  function setBusy(on) {
+  function setBusy(on, label) {
     busy = on;
+    if (on) tabAnnounceBusy(label || 'job');
+    else tabAnnounceIdle();
     if (on) apiState.classList.remove('err');
     ['#sr', '#window', '#hop', '#amp', '#chan', '#cropStart', '#cropEnd', '#outfmt'].forEach((sel) => {
       const el = $(sel);
@@ -3366,6 +3609,7 @@
       clearInterval(tick);
       tick = setInterval(() => elapsedEl.textContent = fmtClock((Date.now() - started) / 1000).slice(0, -2), 1000);
     } else clearInterval(tick);
+    renderPause();
   }
 
   function logLine(html) {
@@ -3501,6 +3745,9 @@
   function stopRun() {
     try { runAbort.abort(); } catch { /* already aborted */ }
     runGen++;  // the poll loop and any pending result stop here
+    queuePaused = false;
+    pendingDrive = false;
+    if (batch) { batch.paused = false; batch.pauseSent = false; }
     if (batch && batch.id) {  // a batch stops on the server, not one file at a time
       fetch(`${batch.apiBase}/batch/${batch.id}/cancel`, { method: 'POST' }).catch(() => {});
       batch.summary = 'stopped';
@@ -3519,6 +3766,12 @@
     if (busy) { stopRun(); return; }
     if (!file) { fileInput.click(); return; }
     if (starting) return;  // a queue item is already being picked
+    if (queuePaused) { resumeQueue(); return; }
+    if (otherTabBusy) {
+      pendingDrive = true;
+      notice('Another tab is running a batch - this queue will start when it finishes.');
+      return;
+    }
     const queued = queue.filter((q) => q.status === 'queued');
     if (queued.length > 1) { driveQueue(); return; }  // one container for the queue
     if (queued.length === 1 && queued[0].file !== file) { startNext(); return; }
@@ -4126,7 +4379,7 @@
     }
     if (!e.job || e.apiBase == null) return;
     lastApiBase = e.apiBase;
-    setBusy(true);
+    setBusy(true, 'job');
     try {
       const res2 = await trackJob(e.job, e.apiBase, gen);
       if (!res2) return;
