@@ -19,6 +19,7 @@ container via @modal.enter (scale-to-zero friendly: scaledown_window=10).
 The first run builds the image (~10 min, cached afterwards).
 """
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -27,7 +28,7 @@ import modal
 
 ROOT = Path(__file__).resolve().parent
 
-from pipeline import process_audio
+from pipeline import OUTPUT_FORMATS, process_audio
 
 app = modal.App("reuse-server")
 
@@ -92,6 +93,7 @@ if (ROOT / "web/index.html").is_file():
 
 
 CHUNK = 8 * 1048576  # result chunk: bounded client memory, no single huge return value
+STALL_S = 15.0  # heartbeat when a container has produced no event for this long
 
 
 def _chunks(data: bytes):
@@ -99,6 +101,144 @@ def _chunks(data: bytes):
     total = max(1, -(-len(data) // CHUNK))
     for i in range(total):
         yield i, total, data[i * CHUNK:(i + 1) * CHUNK]
+
+
+def _file_chunks(path: str):
+    """(index, total, chunk) tuples read back from an encoded file, same tuple shape.
+
+    Streaming from disk instead of from a bytes object keeps container RAM
+    bounded by the read buffer, not by the size of the result.
+    """
+    total = max(1, -(-os.path.getsize(path) // CHUNK))
+    with open(path, "rb") as fh:
+        for i in range(total):
+            yield i, total, fh.read(CHUNK)
+
+
+def _error_event(name, index, total, box, t0):
+    """The JSON error event for a file whose worker raised (or encoded nothing)."""
+    import time
+    return json.dumps({"stage": "error", "file": name, "index": index, "files": total,
+                       "type": box.get("type", "Error"),
+                       "elapsed": round(time.time() - t0, 1),
+                       "message": str(box.get("error") or "encode failed")[:500]})
+
+
+def _drain(q, th, cancel, heartbeat=None, stall_s: float = STALL_S):
+    """Yield a worker's queued items until it signals done, then join it.
+
+    A quiet worker yields `heartbeat(quiet_s)` events instead of letting the
+    batch look hung until the container's own timeout, and a client disconnect
+    (GeneratorExit) sets `cancel` so the worker stops at its next window.
+    """
+    import queue
+    import time
+
+    last = time.time()
+    try:
+        while True:
+            try:
+                item = q.get(timeout=stall_s)
+            except queue.Empty:
+                if heartbeat is not None:
+                    yield heartbeat(round(time.time() - last, 1))
+                continue
+            last = time.time()
+            if item is None:
+                return
+            yield item
+    finally:
+        # disconnect or normal end: the worker must never outlive this request
+        # on the shared enhancer
+        if th.is_alive():
+            cancel.set()
+        th.join()
+
+
+def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
+                  silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+                  start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
+                  index_offset: int = 0, files_total: int = 0, process=None,
+                  workdir: str | None = None, stall_s: float = STALL_S):
+    """One batch's event stream: JSON progress events, then chunk tuples.
+
+    `items` is a list of (name, suffix, audio bytes); it is emptied as it is
+    consumed so a group's input payload does not stay resident for the whole
+    call. Each file is enhanced on the shared enhancer and its result streamed
+    back from disk as ("chunk", name, index, total, data). Errors are per file:
+    one bad file never ends the batch, and a non-`Exception` failure in the
+    worker still arrives as an error event rather than a broken stream.
+    """
+    import queue
+    import shutil
+    import tempfile
+    import threading
+    import time
+
+    process = process or process_audio
+    total = files_total or len(items)
+    t0 = time.time()
+    own_dir = workdir is None
+    workdir = workdir or tempfile.mkdtemp(prefix="reusemac_batch_")
+    try:
+        for i in range(len(items)):
+            if items[i] is None:
+                continue
+            name, suffix, audio = items[i]
+            index = i + index_offset
+            file_t0 = time.time()
+            ext = out_fmt if out_fmt in OUTPUT_FORMATS else "bin"
+            out_path = os.path.join(workdir, f"file_{i}.{ext}")
+            q: queue.Queue = queue.Queue()
+            box: dict = {}
+            cancel = threading.Event()
+
+            def report(stage: str, _q=q, _name=name, _index=index, **info):
+                if cancel.is_set():
+                    raise RuntimeError("cancelled")  # client is gone: stop burning GPU
+                _q.put(json.dumps({"stage": stage, "file": _name, "index": _index,
+                                   "files": total, "elapsed": round(time.time() - t0, 1),
+                                   **info}))
+
+            def work(_audio=audio, _q=q, _box=box, _report=report):
+                try:
+                    _box["path"] = process(enh_factory(amp), _audio, suffix, sr, window, hop,
+                                           silence_skip, _report, out_fmt, mono=mono,
+                                           start=start, end=end, out_path=out_path,
+                                           cancel=cancel)
+                except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
+                    _box["error"] = f"{type(e).__name__}: {e}"
+                    _box["type"] = type(e).__name__
+                finally:
+                    _q.put(None)
+
+            th = threading.Thread(target=work)
+            th.start()
+            yield from _drain(q, th, cancel, heartbeat=lambda quiet, _n=name, _i=index,
+                              _files=total: json.dumps({"stage": "waiting", "file": _n,
+                                                        "index": _i, "files": _files,
+                                                        "quiet_s": quiet}), stall_s=stall_s)
+            items[i] = None  # this file's bytes are not needed again
+            path = box.get("path")
+            size = os.path.getsize(path) if path and os.path.exists(path) else 0
+            if "error" in box or not size:
+                if "error" not in box:
+                    box = {"error": "encoder returned no output", "type": "EncodeError"}
+                yield _error_event(name, index, total, box, t0)
+                continue
+            yield json.dumps({"stage": "done", "file": name, "index": index, "files": total,
+                              "size": size, "format": out_fmt,
+                              "elapsed": round(time.time() - t0, 1),
+                              "gpu_s": round(time.time() - file_t0, 1)})
+            yield from (("chunk", name, ci, ctotal, chunk)
+                        for ci, ctotal, chunk in _file_chunks(path))
+            try:
+                os.unlink(path)  # one file's result on disk at a time
+            except OSError:
+                pass
+    finally:
+        if own_dir:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _gc(max_age_h: float = 24 * 7) -> None:
@@ -174,115 +314,77 @@ class Enhance:
     @modal.method()
     def run_batch(self, items: list, sr: int, window: float, hop: float,
                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
-                  start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
+                  start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
+                  index_offset: int = 0, files_total: int = 0):
         """Process many files in one container, streaming results back.
 
-        `items` is a list of (name, suffix, audio bytes). Yields JSON progress events
-        (tagged with the file name and index), then one
-        ("result", name, enhanced bytes) tuple per finished file. Model load,
-        CUDA init and kernel JIT are paid once for the whole batch instead of
-        once per file.
+        `items` is a list of (name, suffix, audio bytes). Yields JSON progress
+        events tagged with the file name and index, an additive
+        {"stage": "done", ...} event per finished file, then that file's
+        ("chunk", name, index, total, data) tuples. `index_offset` and
+        `files_total` let a shard report its place in a larger batch; the
+        defaults reproduce the unsharded behaviour. Model load, CUDA init and
+        kernel JIT are paid once for the whole batch instead of once per file.
         """
-        import json
-        import queue
-        import threading
-
-        import time
-
-        total = len(items)
-        t0 = time.time()
-        for i, (name, suffix, audio) in enumerate(items):
-            q: queue.Queue = queue.Queue()
-            box: dict = {}
-            cancel = threading.Event()
-
-            def report(stage: str, _q=q, _i=i, _name=name, **info):
-                if cancel.is_set():
-                    raise RuntimeError("cancelled")  # client is gone: stop burning GPU
-                _q.put(json.dumps({"stage": stage, "file": _name, "index": _i,
-                                   "files": total, "elapsed": round(time.time() - t0, 1),
-                                   **info}))
-
-            def work(_audio=audio, _q=q, _box=box, _report=report):
-                try:
-                    _box["data"] = process_audio(self._enh(amp), _audio, suffix, sr, window, hop,
-                                                 silence_skip, _report, out_fmt, mono=mono,
-                                                 start=start, end=end)
-                except Exception as e:
-                    _box["error"] = f"{type(e).__name__}: {e}"
-                finally:
-                    _q.put(None)
-
-            th = threading.Thread(target=work)
-            th.start()
-            try:
-                while True:
-                    item = q.get()
-                    if item is None:
-                        break
-                    yield item
-            finally:
-                # disconnect (GeneratorExit) or normal end: the worker must never
-                # outlive this request on the shared enhancer
-                if th.is_alive():
-                    cancel.set()
-                th.join()
-            if "error" in box:
-                yield json.dumps({"stage": "error", "file": name, "index": i,
-                                  "files": total, "message": box["error"][:300]})
-            else:
-                for ci, ctotal, chunk in _chunks(box["data"]):
-                    yield ("chunk", name, ci, ctotal, chunk)
+        yield from _batch_events(self._enh, items, sr, window, hop,
+                                 silence_skip=silence_skip, mono=mono, amp=amp,
+                                 start=start, end=end, out_fmt=out_fmt,
+                                 index_offset=index_offset, files_total=files_total)
 
     @modal.method()
     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                    start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
-        """Yield JSON progress events, then the enhanced FLAC bytes chunk by chunk
-        as ("chunk", index, total, bytes) - bounded memory on the client and no
-        single huge return value."""
-        import json
+        """Yield JSON progress events, then the encoded file chunk by chunk as
+        ("chunk", index, total, bytes) - bounded memory on both ends, since the
+        result is written to disk in the container and streamed back from it."""
         import queue
+        import shutil
+        import tempfile
         import threading
+        import time
 
+        workdir = tempfile.mkdtemp(prefix="reusemac_stream_")
+        ext = out_fmt if out_fmt in OUTPUT_FORMATS else "bin"
+        out_path = os.path.join(workdir, f"out.{ext}")
         q: queue.Queue = queue.Queue()
         box: dict = {}
         cancel = threading.Event()
+        t0 = time.time()
 
         def report(stage: str, **info):
             if cancel.is_set():
                 raise RuntimeError("cancelled")  # client is gone: stop burning GPU
-            q.put(json.dumps({"stage": stage, **info}))
+            q.put(json.dumps({"stage": stage, "elapsed": round(time.time() - t0, 1), **info}))
 
         def work():
             try:
-                box["data"] = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                                            silence_skip, report, out_fmt, mono=mono,
-                                            start=start, end=end)
-            except Exception as e:
+                process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                              silence_skip, report, out_fmt, mono=mono,
+                              start=start, end=end, out_path=out_path, cancel=cancel)
+                box["path"] = out_path
+            except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
                 box["error"] = f"{type(e).__name__}: {e}"
+                box["type"] = type(e).__name__
             finally:
                 q.put(None)
 
         th = threading.Thread(target=work)
         th.start()
         try:
-            while True:
-                item = q.get()
-                if item is None:
-                    break
-                yield item
+            yield from _drain(q, th, cancel, heartbeat=lambda quiet: json.dumps(
+                {"stage": "waiting", "quiet_s": quiet, "elapsed": round(time.time() - t0, 1)}))
+            path = box.get("path")
+            size = os.path.getsize(path) if path and os.path.exists(path) else 0
+            if "error" in box or not size:
+                if "error" not in box:
+                    box = {"error": "encoder returned no output", "type": "EncodeError"}
+                yield _error_event("", 0, 1, box, t0)
+                return
+            for i, total, chunk in _file_chunks(path):
+                yield ("chunk", i, total, chunk)
         finally:
-            # disconnect (GeneratorExit) or normal end: the worker must never
-            # outlive this request on the shared enhancer
-            if th.is_alive():
-                cancel.set()
-            th.join()
-        if "error" in box:
-            yield json.dumps({"stage": "error", "message": box["error"][:300]})
-            return
-        for i, total, chunk in _chunks(box["data"]):
-            yield ("chunk", i, total, chunk)
+            shutil.rmtree(workdir, ignore_errors=True)
 
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
@@ -317,13 +419,16 @@ class Enhance:
                 pass  # telemetry is best effort; never abort the enhancement
 
         meta: dict = {}
+        ext = out_fmt if out_fmt in OUTPUT_FORMATS else "flac"
+        target = f"/results/{job_id}.{ext}"
         _gc()
         report("queued")
         try:
-            data = process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                                 silence_skip, report, out_fmt, mono=mono, start=start, end=end)
-            ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
-            Path(f"/results/{job_id}.{ext}").write_bytes(data)
+            # encode straight into the results volume: a long file never has to
+            # exist as one bytes object in container RAM
+            process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                          silence_skip, report, ext, mono=mono, start=start, end=end,
+                          out_path=target)
             for attempt in range(3):
                 try:
                     results.commit()
@@ -333,10 +438,14 @@ class Enhance:
                         raise
                     time.sleep(1)
                     results.reload()  # another container committed first
-            report("done", size=len(data), fmt=ext)
+            report("done", size=os.path.getsize(target), fmt=ext)
         except Exception as e:  # surface real errors to the UI
+            try:
+                os.unlink(target)  # never leave a half-written result behind
+            except OSError:
+                pass
             jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                            "message": f"{type(e).__name__}: {e}"[:300], **base,
+                            "message": f"{type(e).__name__}: {e}"[:500], **base,
                             "updated_at": round(time.time())}
             raise
 
@@ -389,7 +498,7 @@ def _web_api():
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
-                silence_skip=True, out_fmt=fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac",
+                silence_skip=True, out_fmt=fmt if fmt in OUTPUT_FORMATS else "flac",
                 mono=mono, amp=amp, start=start, end=end)
         except Exception as e:
             jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
