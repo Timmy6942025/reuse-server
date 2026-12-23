@@ -1,17 +1,20 @@
 """Batch-mode tests: manifest, resume, naming, locking, retry and failure recording.
 
 Nothing here reaches Modal: `modal_app` is replaced by a scriptable stand-in, so
-every transport path (run_batch, run_stream, run_sync) can be made to fail,
-truncate or hang without a GPU.
+every transport path (run_batch, run_stream) can be made to fail, truncate or
+hang without a GPU.
 """
 import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -58,7 +61,7 @@ def _folder(tmp_path: Path, *names: str, seconds: float = 1.0) -> Path:
     return folder
 
 
-def _backend(monkeypatch, payload: bytes):
+def _backend(monkeypatch, payload: bytes, accepts_cancel: bool = False):
     """A `modal_app` stand-in whose every entry point a test can script."""
 
     class Handle:
@@ -89,18 +92,32 @@ def _backend(monkeypatch, payload: bytes):
         def run_sync(self):
             return self
 
-        def remote_gen(self, *a, **kw):
-            if "items" in kw:  # the batch path
-                backend.batch_calls.append(kw)
-                return iter(backend.batch(kw))
-            backend.stream_calls.append((a, kw))  # the retry pass
-            return iter(backend.stream(kw))
+        if accepts_cancel:
+            def remote_gen(self, *a, cancel=None, **kw):
+                if "items" in kw:  # the batch path
+                    backend.batch_calls.append(kw)
+                    return iter(backend.batch(kw))
+                kw = {**kw, "cancel": cancel}
+                backend.stream_calls.append((a, kw))  # parallel / retry pass
+                if backend.stream_with_audio is not None:
+                    return iter(backend.stream_with_audio(a, kw))
+                return iter(backend.stream(kw))
+        else:
+            def remote_gen(self, *a, **kw):
+                if "items" in kw:  # the batch path
+                    backend.batch_calls.append(kw)
+                    return iter(backend.batch(kw))
+                backend.stream_calls.append((a, kw))  # parallel / retry pass
+                if backend.stream_with_audio is not None:
+                    return iter(backend.stream_with_audio(a, kw))
+                return iter(backend.stream(kw))
 
         def spawn(self, data, suffix, **kw):
             backend.sync_calls.append((data, suffix, kw))
             return backend.sync(data, suffix, kw)
 
-    backend = types.SimpleNamespace(batch_calls=[], stream_calls=[], sync_calls=[], options=[])
+    backend = types.SimpleNamespace(batch_calls=[], stream_calls=[], sync_calls=[], options=[],
+                                    stream_with_audio=None)
     backend.batch = lambda kw: []
     backend.stream = lambda kw: [("chunk", 0, 1, payload)]
     backend.sync = lambda data, suffix, kw: Handle(payload)
@@ -442,7 +459,8 @@ def test_a_save_error_in_parallel_mode_isolates_that_file(tmp_path, monkeypatch,
 
     rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
     assert rc == 1
-    assert len(backend.sync_calls) == 3  # every file was still attempted
+    assert len(backend.stream_calls) == 3  # every file was still attempted
+    assert backend.sync_calls == []  # parallel mode streams, never buffers a whole result
     assert (out / "f1.enhanced.flac").exists() and (out / "f2.enhanced.flac").exists()
     man = cli._load_manifest(out)["files"]
     assert man[str((folder / "f0.wav").resolve())]["status"] == "failed"
@@ -782,6 +800,308 @@ def test_parallel_over_ten_is_capped_with_a_note(tmp_path, monkeypatch, capsys):
     assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "25"]) == 0
     assert any(opt.get("max_containers") == 10 for opt in backend.options)
     assert "capping --parallel at 10" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- parallel streaming
+def test_parallel_runs_files_concurrently_and_streams_each(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, *[f"f{i}.wav" for i in range(4)])
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    lock = threading.Lock()
+    active = {"now": 0, "max": 0}
+    release = threading.Event()
+
+    def stream(a, kw):
+        with lock:
+            active["now"] += 1
+            active["max"] = max(active["max"], active["now"])
+            if active["now"] >= 2:
+                release.set()
+        try:
+            release.wait(timeout=2.0)
+            yield ("chunk", 0, 2, payload[:10])
+            yield ("chunk", 1, 2, payload[10:])
+        finally:
+            with lock:
+                active["now"] -= 1
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    assert active["max"] == 2  # both lanes were busy at once
+    assert len(backend.stream_calls) == 4
+    assert backend.batch_calls == [] and backend.sync_calls == []
+    assert all("cancel" not in kw for _a, kw in backend.stream_calls)
+    data = _json(capsys)
+    assert data["done"] == 4 and data["containers"] == 4
+    for i in range(4):
+        assert (out / f"f{i}.enhanced.flac").read_bytes() == payload
+
+
+def test_parallel_slow_file_does_not_block_short_files(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "long.wav", 4.0)
+    for name in ("s1.wav", "s2.wav", "s3.wav"):
+        _wav(folder / name, 1.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    long_bytes = (folder / "long.wav").read_bytes()
+    short_done = threading.Event()
+    lock = threading.Lock()
+    shorts = {"n": 0, "timed_out": False}
+
+    def stream(a, kw):
+        if a[0] == long_bytes:
+            if not short_done.wait(timeout=5.0):
+                shorts["timed_out"] = True
+            yield ("chunk", 0, 1, payload)
+            return
+        with lock:
+            shorts["n"] += 1
+            if shorts["n"] == 3:
+                short_done.set()
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    assert shorts["timed_out"] is False  # short files ran while long.wav was still streaming
+    assert shorts["n"] == 3
+    assert _json(capsys)["done"] == 4
+
+
+def test_parallel_progress_lines_keep_the_parseable_prefix_and_overall_eta(tmp_path, monkeypatch,
+                                                                          capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav", 1.0)
+    _wav(folder / "b.wav", 1.5)
+    _wav(folder / "c.wav", 2.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    a_bytes = (folder / "a.wav").read_bytes()
+
+    def stream(a, kw):
+        if a[0] == a_bytes:
+            yield ("chunk", 0, 1, payload)
+            return
+        deadline = time.time() + 5.0
+        while not (out / "a.enhanced.flac").exists() and time.time() < deadline:
+            time.sleep(0.01)
+        for frac in (0.25, 0.5, 1.0):
+            yield json.dumps({"stage": "enhancing", "progress": frac,
+                              "processed": frac * 2.0, "duration": 2.0, "elapsed": 1.0})
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
+                   "--progress", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", captured.err) if ln.strip()]
+    progress_lines = [ln for ln in lines if re.search(r"\[\d+/\d+\]", ln)]
+    assert progress_lines
+    for ln in progress_lines:
+        assert re.search(r"\[\d+/3\].*?\d+(?:\.\d+)?\s*%", ln)
+    assert any("25.0%" in ln for ln in progress_lines)
+    assert any("50.0%" in ln for ln in progress_lines)
+    assert any("files" in ln and "audio" in ln for ln in progress_lines)
+    assert any("eta" in ln for ln in progress_lines)
+    assert captured.err.count(" -> ") >= 3  # a clear completion line per file
+    data = json.loads(captured.out)  # stdout stays one clean JSON object
+    assert data["done"] == 3
+
+
+def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav", 2.0)
+    _wav(folder / "b.wav", 3.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def stream(a, kw):
+        # no duration event: audio_seconds must come from the local probe
+        yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 1.0,
+                          "elapsed": 4.0})
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # 2 s + 3 s local probe
+    assert data["gpu_seconds"] == pytest.approx(8.0, abs=0.2)    # 4 s elapsed per call
+    assert data["container_seconds"] == pytest.approx(2 * (4.0 + cli.STARTUP_S), abs=0.5)
+    assert data["cost_usd"] == pytest.approx(
+        cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
+    assert data["rtf"] == pytest.approx(data["gpu_seconds"] / data["audio_seconds"], abs=0.01)
+    assert data["throughput"] > 0
+    assert "x realtime" in captured.err and "~$" in captured.err
+
+
+def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav", 2.0)
+    _wav(folder / "b.wav", 3.0)
+    _wav(folder / "c.wav", 4.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    a_bytes = (folder / "a.wav").read_bytes()
+    b_bytes = (folder / "b.wav").read_bytes()
+    lock = threading.Lock()
+    attempts = {"a": 0}
+
+    def stream(a, kw):
+        if a[0] == a_bytes:
+            with lock:
+                attempts["a"] += 1
+                n = attempts["a"]
+            if n == 1:
+                yield ("chunk", 0, 2, payload[:10])  # truncated: retryable
+                return
+            yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 2.0,
+                              "duration": 2.0, "elapsed": 3.0})
+            yield ("chunk", 0, 1, payload)
+            return
+        if a[0] == b_bytes:
+            yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 3.0,
+                              "duration": 3.0, "elapsed": 2.0})
+            yield ("chunk", 0, 1, payload)
+            return
+        yield ("chunk", 0, 2, payload[:10])  # always truncated
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 1
+    data = _json(capsys)
+    assert data["done"] == 2 and data["failed"] == 1 and data["retried"] == 1
+    assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # a + b, c excluded
+    assert data["gpu_seconds"] == pytest.approx(5.0, abs=0.2)    # b 2 s + a retry 3 s
+    # a failed parallel 16 s + b 18 s + c failed parallel 16 s + a retry 19 s + c retry 16 s
+    assert data["container_seconds"] == pytest.approx(85.0, abs=1.0)
+    assert data["cost_usd"] == pytest.approx(
+        cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
+    assert data["rtf"] == pytest.approx(1.0, abs=0.05)
+    assert "incomplete" in data["failed_files"][str(folder / "c.wav")]
+
+
+def test_parallel_ctrl_c_sets_cancel_cleans_parts_and_reports_cancelled(tmp_path, monkeypatch,
+                                                                        capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_cancel=True)
+    seen_cancel = []
+    closed = []
+    lock = threading.Lock()
+
+    def stream(a, kw):
+        with lock:
+            seen_cancel.append(kw.get("cancel"))
+        try:
+            yield ("chunk", 0, 2, payload[:10])
+            raise KeyboardInterrupt
+        finally:
+            with lock:
+                closed.append(True)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 130
+    data = _json(capsys)
+    assert data["cancelled"] is True and data["done"] == 0
+    assert seen_cancel and all(isinstance(ev, threading.Event) for ev in seen_cancel)
+    assert any(ev.is_set() and ev() for ev in seen_cancel)  # Ctrl-C wired to the server's cancel
+    assert closed  # streams were closed
+    assert not _parts(out)
+    assert not (out / "a.enhanced.flac").exists()
+
+
+def test_parallel_reads_each_file_inside_its_task(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, *[f"f{i}.wav" for i in range(4)])
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    reads = []
+    lock = threading.Lock()
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        data = orig_read_bytes(self)
+        with lock:
+            reads.append(self.name)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    reads_at_first_call = []
+
+    def stream(a, kw):
+        with lock:
+            if not reads_at_first_call:
+                reads_at_first_call.append(list(reads))
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    assert len(backend.stream_calls) == 4
+    assert len(reads_at_first_call) == 1
+    assert len(reads_at_first_call[0]) <= 2  # at most `parallel` files read at once
+    assert len(reads_at_first_call[0]) < 4   # not the whole group up front
+    assert len(reads) == 4                   # every file read exactly once, inside its task
+
+
+def test_parallel_server_error_is_not_retried(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "a.wav", 1.0)
+    _wav(folder / "b.wav", 2.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    a_bytes = (folder / "a.wav").read_bytes()
+
+    def stream(a, kw):
+        if a[0] == a_bytes:
+            yield json.dumps({"stage": "error", "message": "boom"})
+            return
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 1
+    data = _json(capsys)
+    assert data["done"] == 1 and data["failed"] == 1 and data["retried"] == 0
+    assert data["failed_files"][str(folder / "a.wav")] == "boom"
+    assert len(backend.stream_calls) == 2  # no retry for a server-side error
+
+
+def test_parallel_auth_error_stops_without_a_retry(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    def stream(a, kw):
+        raise RuntimeError("Workspace not found - invalid modal token")
+        yield  # pragma: no cover
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "modal setup" in captured.err
+    data = json.loads(captured.out)
+    assert data["retried"] == 0 and data["failed"] == 2
+    assert len(backend.stream_calls) <= 2  # no retry pass after an auth error
 
 
 def test_mp4_is_an_allowed_output_extension(tmp_path, monkeypatch):
