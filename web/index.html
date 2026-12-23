@@ -2250,7 +2250,8 @@
       const next = f.status === 'done' ? 'done' : f.status === 'error' ? 'error'
         : f.status === 'cancelled' ? 'error' : 'running';
       if (q.status !== next) { q.status = next; changed = true; }
-      if (f.error) q.error = f.error;
+      if (f.status === 'cancelled') q.error = 'cancelled';  // stopped, not a failed enhancement
+      else if (f.error) q.error = f.error;
       q.progress = f.status === 'done' ? 100 : Math.max(q.progress || 0, Math.min(100, (f.progress || 0) * 100));
       if (f.status === 'done' && !batch.results.has(q.id) && !batch.fetching.has(q.id)) {
         batch.fetching.add(q.id);
@@ -2287,8 +2288,7 @@
         stageEl.textContent = 'enhancing';
       }
       // a queue of files that all fail at once is a broken connection, not bad audio
-      const trailing = [...st.files].reverse().findIndex((f) => f.status !== 'error');
-      const streak = trailing < 0 ? st.files.length : trailing;
+      const streak = trailingFailures(st.files);
       if (streak >= 3 && !batch.tripped) {
         batch.tripped = true;
         fetch(`${batch.apiBase}/batch/${batch.id}/cancel`, { method: 'POST' }).catch(() => {});
@@ -2296,6 +2296,15 @@
         notice(`Paused after 3 files failed in a row (${st.files.find((f) => f.error)?.error || 'see the rows'}). Fix the cause, then Retry failed.`);
       }
     }
+  }
+
+  // consecutive failures at the end of the run, counting only files that finished:
+  // anything still pending or running has not failed (yet) and must not reset the streak
+  function trailingFailures(files) {
+    const settled = files.filter((f) => f.status === 'done' || f.status === 'error');
+    let n = 0;
+    while (n < settled.length && settled[settled.length - 1 - n].status === 'error') n += 1;
+    return n;
   }
 
   async function collectBatchResult(i, f) {
@@ -2325,6 +2334,7 @@
     const files = st.files || [];
     const done = files.filter((f) => f.status === 'done').length;
     const failed = files.filter((f) => f.status === 'error').length;
+    const cancelledN = files.filter((f) => f.status === 'cancelled').length;
     const stopped = st.stage === 'cancelled';
     const audio = files.reduce((s, f) => s + (f.duration || 0), 0);
     const elapsed = st.elapsed || batchElapsed();
@@ -2334,7 +2344,7 @@
     if (lastIndex != null) await showBatchResult(lastIndex);  // the newest result drives the A/B scope
     const rows = [
       ['batch', batch.id],
-      ['files', `${done} enhanced · ${failed} failed${stopped ? ' · stopped' : ''}`],
+      ['files', `${done} enhanced · ${failed} failed${cancelledN ? ` · ${cancelledN} cancelled` : ''}${stopped ? ' · stopped' : ''}`],
       ['gpu', st.gpu === 'stub' ? 'stub · input echoed' : st.gpu],
       ['audio', fmtClock(audio)],
       ['gpu time', `${elapsed.toFixed(1)} s`],
@@ -2345,7 +2355,7 @@
     receipt.innerHTML = `<div class="receipt-grid">${rows.map(([k, v]) => `<span>${esc(k)}</span><b>${esc(v)}</b>`).join('')}</div>`;
     receiptText = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
     copyReceipt.setAttribute('aria-disabled', 'false');
-    batch.summary = `${done} enhanced${failed ? ` · ${failed} failed` : ''}${stopped ? ' · stopped' : ''}`;
+    batch.summary = `${done} enhanced${failed ? ` · ${failed} failed` : ''}${cancelledN ? ` · ${cancelledN} cancelled` : ''}${stopped ? ' · stopped' : ''}`;
     $('#batchMeta').textContent = batch.summary;
     logLine(`batch ${stopped ? 'stopped' : 'done'} · ${done} enhanced · ${failed} failed · ${through} · $${cost.toFixed(2)}`);
     // retire the queue: results stay downloadable, the next load must not restore it
@@ -2384,7 +2394,8 @@
     st.files.forEach((f, i) => {
       const q = batch.items[i];
       if (!q) return;
-      q.status = f.status === 'done' ? 'done' : f.status === 'error' ? 'error' : 'running';
+      q.status = f.status === 'done' ? 'done' : f.status === 'error' || f.status === 'cancelled' ? 'error' : 'running';
+      q.error = f.status === 'cancelled' ? 'cancelled' : (f.error || '');
       q.progress = (f.progress || 0) * 100;
       q.dur = f.duration || 0;
     });

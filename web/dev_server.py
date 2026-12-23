@@ -57,6 +57,7 @@ MAX_BODY = 512 * 1048576
 MAX_JOBS = 50
 MAX_STORE = 1024 * 1048576  # keep at most 1 GiB of audio in memory
 MAX_BATCH_FILES = 500
+MAX_BATCHES = 20  # batch results live in temp dirs, not only in memory
 EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
 TERMINAL = ("done", "error", "unknown", "cancelled")
 
@@ -91,10 +92,9 @@ def _evict_locked() -> None:
             continue  # never evict a live job
         total -= len(FILES.pop(k, b""))
         JOBS.pop(k, None)
-    if total <= MAX_STORE:
-        return
+    # finished batches keep their results in temp dirs: cap the count, not just memory
     for k in list(BATCHES):
-        if total <= MAX_STORE:
+        if len(BATCHES) <= MAX_BATCHES and total <= MAX_STORE:
             break
         b = BATCHES[k]
         if b.get("stage") not in TERMINAL or _recently_finished(b):
@@ -261,7 +261,9 @@ def _settle_outputs(batch_id: str, out_dir: Path, cancelled: bool, message: str 
             if found and found.is_file() and found.stat().st_size > 0:
                 f.update(status="done", progress=1.0, out_path=str(found),
                          out_size=found.stat().st_size, error="")
-            elif f["status"] != "cancelled":
+            elif cancelled and not f.get("error"):  # stopped on purpose, not a failure
+                f["status"] = "cancelled"
+            else:
                 f["status"] = "error"
                 f["error"] = f.get("error") or message or "no output produced"
     _batch_finish(batch_id, cancelled, message)
@@ -995,7 +997,6 @@ class Handler(BaseHTTPRequestHandler):
             gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
             batch_id = uuid.uuid4().hex[:12]
             with LOCK:
-                _evict_locked()
                 BATCHES[batch_id] = {
                     "stage": "collecting", "dir": tempfile.mkdtemp(prefix="reuse_batch_"),
                     "params": params, "fmt": fmt, "gpu": gpu, "created": time.time(),
@@ -1006,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                                "duration": 0.0, "data": None, "out_path": "", "out_size": 0,
                                "fmt": fmt} for i, n in enumerate(names)],
                 }
+                _evict_locked()  # the new batch is collecting, so only finished ones go
             return self._json({"batch": batch_id, "total": len(names),
                                "gpu": gpu if MODAL_MODE else "stub"})
         if path.startswith("/batch/"):

@@ -6,8 +6,10 @@ fake walker is made instant by replacing dev_server's time reference.
 """
 import json
 import io
+import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -531,6 +533,47 @@ def test_eviction_keeps_a_just_finished_result(monkeypatch):
     assert "old" not in ds.JOBS and "old" not in ds.FILES
 
 
+def test_evict_caps_finished_batches_and_removes_their_dirs(monkeypatch, http_server):
+    monkeypatch.setattr(ds, "MAX_BATCHES", 3)
+    dirs = {}
+    with ds.LOCK:
+        for i in range(3):
+            d = tempfile.mkdtemp(prefix="reuse_test_batch_")
+            (Path(d) / "out").mkdir()
+            (Path(d) / "out" / "0001.enhanced.flac").write_bytes(b"x")
+            dirs[f"old{i}"] = d
+            ds.BATCHES[f"old{i}"] = {
+                "stage": "done", "dir": d, "params": {}, "fmt": "flac", "gpu": "L40S",
+                "created": time.time() - 100 + i, "started": time.time() - 100,
+                "finished": time.time() - 3600, "elapsed": 1.0, "index": 0, "message": "",
+                "log": [], "files": [{"name": "a.wav", "suffix": ".wav", "size": 1,
+                                      "status": "done", "progress": 1.0, "error": "",
+                                      "duration": 1.0, "data": None, "out_path": "",
+                                      "out_size": 1, "fmt": "flac"}],
+            }
+
+    code, body, _ = _request(f"{http_server}/batch?filename=new.wav", "POST", b"")
+
+    assert code == 200
+    assert json.loads(body)["batch"] in ds.BATCHES
+    assert len(ds.BATCHES) == 3                      # capped at MAX_BATCHES
+    assert "old0" not in ds.BATCHES                  # oldest finished batch evicted first
+    assert not Path(dirs["old0"]).exists()           # its temp dir went with it
+    assert "old1" in ds.BATCHES and "old2" in ds.BATCHES
+    assert Path(dirs["old1"]).exists()
+
+
+def test_evict_keeps_a_just_finished_batch(monkeypatch):
+    monkeypatch.setattr(ds, "MAX_BATCHES", 1)
+    with ds.LOCK:
+        ds.BATCHES["fresh"] = {"stage": "done", "finished": time.time(), "dir": "", "files": []}
+        ds.BATCHES["old"] = {"stage": "done", "finished": time.time() - 3600, "dir": "", "files": []}
+
+    ds._evict_locked()
+
+    assert "fresh" in ds.BATCHES and "old" not in ds.BATCHES
+
+
 # ---------------------------------------------------------------- batch runner
 def test_parse_progress_reads_the_cli_bar():
     assert ds._parse_progress("  [3/12] ████░░░░ 45.0%   12.0/30.0 s   ") == (3, 0.45)
@@ -691,6 +734,85 @@ def test_modal_batch_honours_a_cancel_before_spawn():
 
     assert b["stage"] == "cancelled"
     assert "b1" not in ds.CANCELED
+
+
+def test_cancelled_batch_marks_unfinished_files_cancelled():
+    b = _make_batch(["a.wav", "b.wav", "c.wav", "d.wav"], [b"A", b"B", b"C", b"D"])
+    out_dir = Path(b["dir"]) / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "0001.enhanced.flac").write_bytes(b"OK")
+    b["files"][0]["status"] = "done"
+    b["files"][1]["status"] = "running"
+    b["files"][2]["status"] = "pending"
+    b["files"][3].update(status="error", error="decode failed")  # failed before the cancel
+
+    ds._settle_outputs("b1", out_dir, cancelled=True)
+
+    st = ds._batch_view(b)
+    assert st["stage"] == "cancelled"
+    assert [f["status"] for f in st["files"]] == ["done", "cancelled", "cancelled", "error"]
+    assert [f["error"] for f in st["files"]] == ["", "", "", "decode failed"]
+
+
+def test_modal_batch_cancel_mid_run_marks_unfinished_files_cancelled(monkeypatch):
+    class FakeProc:
+        returncode = 1
+
+        def __init__(self, cmd, **kw):
+            self.stdout = io.StringIO("[1/3] ████░░░░ 45.0%   12.0/30.0 s   \n")
+
+        def poll(self):
+            return 1
+
+        def wait(self):
+            with ds.LOCK:
+                ds.CANCELED.add("b1")  # the cancel endpoint remembered the request
+            return 1
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    b = _make_batch(["a.wav", "b.wav", "c.wav"], [b"A", b"B", b"C"])
+
+    ds._run_modal_batch("b1")
+
+    st = ds._batch_view(b)
+    assert st["stage"] == "cancelled"
+    assert [f["status"] for f in st["files"]] == ["cancelled"] * 3
+    assert all(f["error"] == "" for f in st["files"])
+    assert "b1" not in ds.CANCELED
+
+
+def _trailing_failures(cases):
+    """Run the console's own trailingFailures() from web/index.html under node."""
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    m = re.search(r"function trailingFailures\(files\) \{.*?\n  \}", src, re.S)
+    assert m, "trailingFailures() not found in web/index.html"
+    script = (m.group(0) + "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+              "process.stdout.write(JSON.stringify(cases.map(trailingFailures)));\n")
+    out = subprocess.run(["node", "-e", script], input=json.dumps(cases),
+                         capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_failure_breaker_counts_only_settled_files():
+    def files(*statuses):
+        return [{"status": s} for s in statuses]
+
+    cases = [
+        files("error", "error", "error", "pending", "pending"),  # mid-batch: must trip
+        files("done", "error", "error", "error", "pending"),     # trailing errors before pending
+        files("error", "error", "done", "error", "running"),     # a success breaks the streak
+        files("error", "error", "pending"),                      # only two so far
+        files("done", "done"),
+        files("error", "error", "error"),
+    ]
+    assert _trailing_failures(cases) == [3, 3, 1, 2, 0, 3]
 
 
 def test_modal_job_releases_the_uploaded_input(monkeypatch):
