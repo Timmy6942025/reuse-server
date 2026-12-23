@@ -180,14 +180,14 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             return job_id in DELETED
 
     try:
-        time.sleep(STUB_TICK * 16)
+        time.sleep(STUB_TICK * 8)
         if gone():
             return
         with LOCK:
             if job_id in DELETED:
                 return
             JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
-        time.sleep(STUB_TICK * 16)
+        time.sleep(STUB_TICK * 8)
         total = 24
         for i in range(total + 1):
             time.sleep(STUB_TICK)
@@ -206,7 +206,7 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             if job_id in DELETED:
                 return
             JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
-        time.sleep(STUB_TICK * 8)
+        time.sleep(STUB_TICK * 4)
         if cancelled() or gone():
             return
         with LOCK:
