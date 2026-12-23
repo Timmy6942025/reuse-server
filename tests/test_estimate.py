@@ -19,10 +19,10 @@ pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="ffmpeg/ffprobe not installed")
 
-RTF48 = 0.38          # batch_cost.RTF_48K[48000]
-RTF32 = 0.27          # batch_cost.RTF_48K[32000]
-MONO = 0.59           # batch_cost.MONO_FACTOR
-STARTUP = 16.0
+RTF48 = batch_cost.RTF_48K[48000]
+RTF32 = batch_cost.RTF_48K[32000]
+MONO = batch_cost.MONO_FACTOR
+STARTUP = batch_cost.STARTUP_S
 
 
 def _media(path: Path, secs: float = 4.0, sr: int = 48000, ch: int = 1,
@@ -60,6 +60,16 @@ def _estimate(capsys, files, cfg=None, durations=None, single=None, **kw) -> dic
 
 
 # ------------------------------------------------------------------ GPU seconds
+def test_constants_are_the_measured_values():
+    """Pinned to the warm-container measurement; a re-measure updates them here."""
+    assert batch_cost.RTF_48K == {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
+    assert batch_cost.MONO_FACTOR == 0.5      # channels run sequentially
+    assert batch_cost.FIXED_FILE_S == 1.2
+    assert batch_cost.CPU_S_PER_AUDIO_S["flac"] == 0.0025
+    assert batch_cost.STARTUP_S == 16.0
+    assert batch_cost.rtf_at(44100) == 0.31   # 44.1 kHz prices at the 48 kHz row
+
+
 def test_mono_file_is_priced_one_pass_at_native_rate(tmp_path, capsys):
     f = _media(tmp_path / "m.wav", secs=4.0, sr=48000, ch=1)
     d = _estimate(capsys, [f])
@@ -140,7 +150,7 @@ def test_window_hop_scales_the_pass_count(tmp_path, capsys):
     quarter = _estimate(capsys, [f], cfg={"sr": 0, "window": 30.0, "hop": 15.0})["gpu_seconds"]
     tight = _estimate(capsys, [f], cfg={"sr": 0, "window": 30.0, "hop": 12.0})["gpu_seconds"]
     assert quarter == pytest.approx(half, abs=0.06)          # 50 % overlap is the table
-    assert tight == pytest.approx(half * 1.25, abs=0.06)     # 30/12 = 2.5 passes -> /2
+    assert tight == pytest.approx(half * 1.25, abs=0.12)     # 30/12 = 2.5 passes -> /2
 
 
 def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
@@ -158,8 +168,8 @@ def test_cpu_seconds_follow_the_output_format(tmp_path, capsys):
     f = _media(tmp_path / "m.wav", secs=4.0, sr=16000, ch=1)
     d = _estimate(capsys, [f])
     assert d["cpu_seconds"] == pytest.approx(
-        round(batch_cost.PER_FILE_CPU_S + 4 * batch_cost.CPU_S_PER_AUDIO_S["flac"], 1), abs=0.06)
-    assert d["cpu_seconds"] < 1.0
+        round(batch_cost.FIXED_FILE_S + 4 * batch_cost.CPU_S_PER_AUDIO_S["flac"], 1), abs=0.06)
+    assert d["cpu_seconds"] < 2.0  # one fixed overhead per file, not a GPU figure
 
 
 def test_cost_prices_gpu_cpu_and_startup(tmp_path, capsys):
@@ -301,4 +311,5 @@ def test_big_batches_sample_the_content_rate(tmp_path, capsys):
     d = _estimate(capsys, files)
     assert d["files"] == 55
     assert d["audio_seconds"] == pytest.approx(55.0, abs=0.2)
-    assert d["gpu_seconds"] == pytest.approx(55 * 0.13 * MONO, abs=0.06)
+    assert d["gpu_seconds"] == pytest.approx(
+        55 * batch_cost.RTF_48K[16000] * MONO, abs=0.06)

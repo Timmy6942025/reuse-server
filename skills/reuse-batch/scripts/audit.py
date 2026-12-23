@@ -45,11 +45,11 @@ class _Fallback:
     GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
     STARTUP_S = 16.0
     CPU_RAM_FACTOR = 1.05
-    RTF_48K = {48000: 0.38, 32000: 0.27, 24000: 0.20, 16000: 0.13}
-    MONO_FACTOR = 0.59
-    PER_FILE_CPU_S = 0.15
-    CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0036, "mp3": 0.010,
-                         "m4a": 0.013, "mp4": 0.010, "opus": 0.010, "ogg": 0.0036}
+    RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
+    MONO_FACTOR = 0.5
+    FIXED_FILE_S = 1.2
+    CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0025, "mp3": 0.010,
+                         "m4a": 0.013, "mp4": 0.010, "opus": 0.010, "ogg": 0.0025}
     GB_PER_HOUR = {"wav": 1.38, "flac": 0.38, "mp3": 0.06, "m4a": 0.06,
                    "mp4": 0.09, "opus": 0.06, "ogg": 0.06}
 
@@ -253,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         out_ch = 1 if args.mono else info["channels"]
         passes = C.MONO_FACTOR if one_pass else out_ch / 2  # the GPU rate is stereo
         g = info["seconds"] * rtf_at(rate) * passes
-        c = C.PER_FILE_CPU_S + info["seconds"] * C.CPU_S_PER_AUDIO_S.get(ext, 0.0036)
+        c = C.FIXED_FILE_S + info["seconds"] * C.CPU_S_PER_AUDIO_S.get(ext, 0.0025)
         b["gpu_seconds"] += g
         b["one_pass"] = one_pass
         b["rate"] = rate

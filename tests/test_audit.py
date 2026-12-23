@@ -102,7 +102,7 @@ def test_video_is_priced_for_its_audio_track(tmp_path):
 def test_identical_multichannel_channels_are_one_pass(tmp_path):
     m = _load()
     import soundfile as sf
-    sr, secs, ch = 48000, 1.0, 6
+    sr, secs, ch = 48000, 4.0, 6
     t = np.arange(int(sr * secs)) / sr
     x = 0.2 * np.sin(2 * np.pi * 220 * t).astype(np.float32)
     same = np.stack([x] * ch, axis=1)
@@ -159,5 +159,5 @@ def test_embedded_constants_match_the_cli_model():
     m = _load()
     fb = m._Fallback
     for name in ("GPU_PRICE", "STARTUP_S", "CPU_RAM_FACTOR", "RTF_48K", "MONO_FACTOR",
-                 "PER_FILE_CPU_S", "CPU_S_PER_AUDIO_S", "GB_PER_HOUR"):
+                 "FIXED_FILE_S", "CPU_S_PER_AUDIO_S", "GB_PER_HOUR"):
         assert getattr(fb, name) == getattr(batch_cost, name), name

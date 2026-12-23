@@ -6,20 +6,22 @@ runner imports `price_seconds` and `STARTUP_S` to price measured
 container-seconds instead of wall time.
 
 Every rate here is L40S, bf16, 50 % overlap, 2 channels unless the name says
-otherwise; `docs/performance.md` records how the GPU rates were measured.
+otherwise. The GPU rate and the per-channel linearity are measured on a warm
+container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
+including decode and FLAC encode, which is what the table below carries.
 """
 from __future__ import annotations
 
 GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
 STARTUP_S = 16.0          # per container call (cold start on `modal run`)
 CPU_RAM_FACTOR = 1.05     # CPU/RAM while the container runs (~5%)
-RTF_48K = {48000: 0.38, 32000: 0.27, 24000: 0.20, 16000: 0.13}
+RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
 
-MONO_FACTOR = 0.59        # one pass instead of two (measured 13.6 s vs 23.0 s)
+MONO_FACTOR = 0.5         # channels run sequentially: one pass is half a stereo pass
 AMP_FACTOR_NONE = 1.12    # bf16 off costs ~12 %
-PER_FILE_CPU_S = 0.15     # probe/decode setup, encode, mux: per file, not per second
-CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0036, "mp3": 0.010,
-                     "m4a": 0.013, "mp4": 0.010, "opus": 0.010, "ogg": 0.0036}
+FIXED_FILE_S = 1.2        # per file: decode setup, encode, mux (30 s file ~1.5 s total)
+CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0025, "mp3": 0.010,
+                     "m4a": 0.013, "mp4": 0.010, "opus": 0.010, "ogg": 0.0025}
 # gigabytes per hour of audio as 2-channel 48 kHz output (the sizes measured in
 # the audit: wav 230 MB, flac 63 MB, mp3 9.6 MB, m4a 9.7 MB per 600 s stereo)
 GB_PER_HOUR = {"wav": 1.38, "flac": 0.38, "mp3": 0.06, "m4a": 0.06,
@@ -53,7 +55,7 @@ def overlap_factor(window: float, hop: float, duration_s: float) -> float:
 
 def cpu_seconds(audio_s: float, files: int, ext: str = "flac") -> float:
     """Decode/encode CPU time for `files` files holding `audio_s` seconds."""
-    return files * PER_FILE_CPU_S + audio_s * CPU_S_PER_AUDIO_S.get(ext, 0.0036)
+    return files * FIXED_FILE_S + audio_s * CPU_S_PER_AUDIO_S.get(ext, 0.0025)
 
 
 def output_gb(audio_s: float, channels: int = 2, rate: int = 48000, ext: str = "flac") -> float:
