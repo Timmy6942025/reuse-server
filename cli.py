@@ -38,7 +38,7 @@ from pathlib import Path
 # summary and the audit script cannot drift apart
 from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, STARTUP_S,  # noqa: E402
                         GPU_PRICE, cpu_seconds, output_gb, overlap_factor,
-                        price_seconds, rtf_at)
+                        price_seconds, rtf_at, window_hop)
 
 
 def _version_string() -> str:
@@ -191,6 +191,20 @@ def _audio_duration(path: Path) -> float | None:
     return None
 
 
+def _has_video(path: Path) -> bool:
+    """A real video stream (not cover art): what --out-ext mp4 needs."""
+    if path.suffix.lower() not in _VIDEO_CONTAINERS:
+        return False
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+             "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: let the server decide rather than refuse a video
+    return bool(r.stdout.strip())
+
+
 def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
               single: bool | None = None) -> int:
     """Dry run: what a batch would cost, without launching anything.
@@ -211,6 +225,17 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
         single = durations is not None  # the single-file path always passes them
     ext = (getattr(args, "out_ext", None) or "flac").lower()
     amp = AMP_FACTOR_NONE if getattr(args, "amp", "bf16") == "none" else 1.0
+    if single:
+        max_bytes = 256 * 1048576  # one file is one group whatever the budget
+    else:
+        try:
+            max_bytes = _max_group_bytes()
+        except ValueError as e:
+            msg = str(e)
+            print(f"error: {msg}", file=sys.stderr)
+            if as_json:
+                print(json.dumps({"dry_run": True, "files": len(files), "error": msg}))
+            return 2
 
     bad: list[Path] = []
     secs: dict[Path, float] = {}
@@ -293,15 +318,40 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
                               "unreadable": [str(f) for f in bad], "error": msg}))
         return 2
 
+    if cfg["window"] <= 0 and cfg["hop"] > 0:
+        for f in secs:
+            w, _ = window_hop(0, cfg["hop"], secs[f])
+            if cfg["hop"] > w:
+                msg = (f"hop ({cfg['hop']:g} s) must not exceed the automatic window "
+                       f"({w:g} s) for {f.name}")
+                print(f"error: {msg}", file=sys.stderr)
+                if as_json:
+                    print(json.dumps({"dry_run": True, "files": len(files),
+                                      "audio_seconds": round(audio_s, 1),
+                                      "unreadable": [str(f) for f in bad], "error": msg}))
+                return 2
+
+    if ext == "mp4":
+        audio_only = [f for f in secs if not _has_video(f)]
+        if audio_only:
+            names = ", ".join(f.name for f in audio_only[:3])
+            if len(audio_only) > 3:
+                names += ", ..."
+            msg = f"--out-ext mp4 needs a video stream; audio-only input(s): {names}"
+            print(f"error: {msg}", file=sys.stderr)
+            if as_json:
+                print(json.dumps({"dry_run": True, "files": len(files),
+                                  "audio_seconds": round(audio_s, 1),
+                                  "unreadable": [str(f) for f in bad],
+                                  "audio_only": [str(f) for f in audio_only], "error": msg}))
+            return 2
+
     # the runner caps fan-out at 10 containers and at a group's file count
     parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
     if single:
         parallel = 1
-    try:
-        max_bytes = int(float(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576)
-    except ValueError:
-        max_bytes = 256 * 1048576
-    groups = list(_groups(files, max_bytes))
+    readable = [f for f in files if f in work]
+    groups = list(_groups(readable, max_bytes))
     n_groups = len(groups)
     biggest_group = max((len(g) for g in groups), default=1)
     parallel_eff = min(parallel, biggest_group)
@@ -313,7 +363,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     startup_s = STARTUP_S * containers
     wall = 0.0
     for g in groups:
-        w = [work[f] for f in g if f in work]
+        w = [work[f] for f in g]
         wall += STARTUP_S + max(max(w, default=0.0), sum(w) / min(parallel, len(g)))
     cost = price_seconds(gpu_s + cpu_s + startup_s, getattr(args, "gpu", "L40S"))
     dual_n = sum(1 for v in identical.values() if v)
@@ -759,6 +809,11 @@ class _ManifestWriter:
                 ent = files.get(key)
                 if isinstance(ent, dict) and ent.get("output") and ent.get("output") != name:
                     files.pop(key, None)
+        claimed = {name: {str(f.resolve()), str(f)} for f, name in self.names.items()}
+        for key, ent in list(files.items()):  # another input's claim on the same output
+            out = ent.get("output") if isinstance(ent, dict) else None
+            if out and out in claimed and key not in claimed[out]:
+                files.pop(key, None)
         self.man["files"] = files
         _save_manifest(self.out_dir, {"version": 1, "files": files})
 
@@ -1049,6 +1104,7 @@ class _Abort(Exception):
 
 LOCK = ".reuse-batch.lock"
 _LOCK_STALE_S = 12 * 3600
+_LOCK_CORRUPT_GRACE_S = 60
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1089,7 +1145,12 @@ def _pid_alive_windows(pid: int) -> bool:
 
 
 def _break_stale_lock(path: Path) -> bool:
-    """A crashed run must not wedge the folder: break its lock when it is gone."""
+    """A crashed run must not wedge the folder: break its lock when it is gone.
+
+    A live same-host holder is never broken on age. A lock from another host
+    (or with no usable host) is broken after 12 h; an empty or corrupt lock is
+    broken after a short grace, so a lock caught mid-write is not stolen.
+    """
     try:
         info = json.loads(path.read_text() or "{}")
         if not isinstance(info, dict):
@@ -1100,14 +1161,20 @@ def _break_stale_lock(path: Path) -> bool:
         age = time.time() - path.stat().st_mtime
     except OSError:
         return False
-    same_host = str(info.get("host") or "") in ("", socket.gethostname())
     try:
         pid = int(info.get("pid") or 0)
     except (TypeError, ValueError):  # a handwritten or truncated lock file
         pid = 0
-    dead = same_host and not _pid_alive(pid)
-    if not dead and age < _LOCK_STALE_S:
-        return False
+    if pid <= 0:  # empty, truncated or corrupt: only stale after a short grace
+        if age < _LOCK_CORRUPT_GRACE_S:
+            return False
+    else:
+        same_host = str(info.get("host") or "") in ("", socket.gethostname())
+        if same_host:
+            if _pid_alive(pid):
+                return False  # the holder is alive: never break a live lock on age
+        elif age < _LOCK_STALE_S:
+            return False  # another host: only age can prove it gone
     _unlink(path)
     return not path.exists()
 
@@ -1211,7 +1278,7 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "audio_seconds": 0.0, "gpu_seconds": 0.0, "container_seconds": 0.0,
                "throughput": 0.0, "rtf": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
-               "cancelled": False}
+               "cancelled": False, "cancelled_files": 0}
     payload.update(fields)
     return payload
 
@@ -1269,9 +1336,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     def overall() -> tuple[float, str]:
         with state_lock:
             if audio_s > 0 and durations:
-                frac = audio_s / sum(durations.values())
+                failed = {Path(p) for p in failed_paths}
+                denom = sum(v for f, v in durations.items() if f not in failed)
+                frac = audio_s / denom if denom > 0 else 1.0
             else:
-                frac = len(completed) / total if total else 0.0
+                remaining = total - len(failed_paths)
+                frac = len(completed) / remaining if remaining > 0 else (1.0 if total else 0.0)
             frac = max(0.0, min(1.0, frac))
             el = time.time() - t0
             eta = f"eta {_fmt_s(el / frac - el)}" if 0.03 < frac < 1 else ""
@@ -1297,13 +1367,25 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             except Exception as e:
                 fail(f, f"unreadable: {_short_err(e)}")
                 continue
+            if f.suffix.lower() in _VIDEO_CONTAINERS:
+                dur = _audio_duration(f) or dur  # crop the audio track, not the picture
             if dur <= 0:
                 fail(f, "no audio in file")
                 continue
             if args.start >= dur or (args.end > 0 and args.end <= args.start):
                 fail(f, f"empty crop: {args.start:g}-{args.end or dur:g} s of {dur:g} s")
                 continue
-            durations[f] = max(0.0, min(args.end or dur, dur) - args.start)
+            eff = max(0.0, min(args.end or dur, dur) - args.start)
+            if cfg["window"] <= 0 and cfg["hop"] > 0:
+                w, _ = window_hop(0, cfg["hop"], eff)
+                if cfg["hop"] > w:
+                    fail(f, f"hop ({cfg['hop']:g} s) must not exceed the automatic window "
+                            f"({w:g} s)")
+                    continue
+            if ext == "mp4" and not _has_video(f):
+                fail(f, "MP4 output needs a video input - this file has no video stream")
+                continue
+            durations[f] = eff
             runnable.append(f)
         return runnable
 
@@ -1450,6 +1532,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         accepts_cancel = _accepts_cancel(pool.run_stream)
 
         def stream_one(f: Path) -> dict:
+            nonlocal containers, container_s
             res = {"file": f, "status": "error", "error": "", "retry": False,
                    "auth": False, "interrupt": False, "container": False,
                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
@@ -1470,6 +1553,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             res["part"] = part
             t_call = time.monotonic()
             res["container"] = True
+            with state_lock:
+                containers += 1  # counted when the call starts, even if it is cancelled
             stream = None
 
             def on_event(ev: dict) -> None:
@@ -1538,6 +1623,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         close()  # a closed stream cancels the server at its next window
                     except Exception:
                         pass
+                wall = res.get("wall") or max(0.0, time.monotonic() - t_call)
+                res["wall"] = wall
+                server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
+                with state_lock:
+                    container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
+                                    else max(wall, STARTUP_S))
 
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel,
                                                    thread_name_prefix="reuse-batch")
@@ -1558,11 +1649,6 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                            "gpu": 0.0, "elapsed": 0.0, "wall": 0.0, "part": None}
                 wall = res.get("wall", 0.0)
                 server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
-                if res.get("container"):
-                    with state_lock:
-                        containers += 1
-                        container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
-                                        else max(wall, STARTUP_S))
                 if res.get("interrupt"):
                     cancel_event.set()
                     raise KeyboardInterrupt
@@ -1700,18 +1786,23 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     man.flush()
             except _OutDirBusy:
                 pass  # a newer run owns the folder; its merge keeps what it could read
+            except OSError as e:
+                flush_err = f"cannot write the manifest: {e}"
+                print(f"\nwarning: {flush_err}", file=sys.stderr)
+                error = f"{error}; {flush_err}" if error else flush_err
         for part in list(parts):
             _unlink(part)
         for part in out_dir.rglob(f"*.part.{os.getpid()}"):
             _unlink(part)
         wall = time.time() - t0
-        failed = len(failed_paths)
+        cancelled_files = sum(1 for msg in failed_paths.values() if msg == "cancelled")
+        failed = len(failed_paths) - cancelled_files
         if container_s <= 0.0 and containers:
             container_s = STARTUP_S * containers  # died before a call returned
         cost = price_seconds(container_s, gpu)
         if cancelled:
-            print(f"\ncancelled after {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
-                  file=sys.stderr)
+            print(f"\ncancelled after {_fmt_s(wall)}: {done} enhanced, "
+                  f"{cancelled_files} cancelled, {failed} failed -> {out_dir}", file=sys.stderr)
         else:
             print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
                   f"{_throughput(audio_s, wall)} · {gpu} ~${cost:.2f}", file=sys.stderr)
@@ -1724,6 +1815,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 rtf=round(gpu_s / audio_s, 3) if audio_s > 0 else 0.0,
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
                 containers=containers, cancelled=cancelled,
+                cancelled_files=cancelled_files,
                 **({"error": error} if error else {}))))
         if failed_paths:
             print("failed files:", file=sys.stderr)
@@ -1828,6 +1920,9 @@ def cmd_enhance(args) -> int:
     ext = args.out_ext
 
     if not _require_reusemac():
+        if getattr(args, "json", False) and batch:
+            print(json.dumps(_summary_json(Path(args.out_dir or "enhanced"), args,
+                                           error="the 'reusemac' package is not installed")))
         return 2
     cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
     if args.preset:
@@ -1912,6 +2007,12 @@ def cmd_enhance(args) -> int:
                         and ent.get("mtime") == int(st.st_mtime)
                         and ent.get("output") == names[f]):
                     return False
+                mine = {str(f.resolve()), str(f)}
+                for key, other in (man.get("files") or {}).items():
+                    if key in mine or not isinstance(other, dict):
+                        continue
+                    if other.get("output") == names[f]:
+                        return False  # another input claims this output: not provably ours
                 out_size = ent.get("out_size")
                 return out_size in (None, size)  # a short result is never "finished"
 
@@ -1964,11 +2065,19 @@ def cmd_enhance(args) -> int:
     except Exception as e:
         print(f"error: cannot read {src}: {_short_err(e)}", file=sys.stderr)
         return 2
+    if src.suffix.lower() in _VIDEO_CONTAINERS:
+        dur = _audio_duration(src) or dur  # crop the audio track, not the picture
     if args.start >= dur or (args.end > 0 and args.end <= args.start):
         print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
         return 2
+    eff = max(0.0, min(args.end or dur, dur) - args.start)
+    if cfg["window"] <= 0 and cfg["hop"] > 0:
+        w, _ = window_hop(0, cfg["hop"], eff)
+        if cfg["hop"] > w:
+            print(f"error: hop ({cfg['hop']:g} s) must not exceed the automatic window "
+                  f"({w:g} s)", file=sys.stderr)
+            return 2
     if getattr(args, "dry_run", False):
-        eff = max(0.0, min(args.end or dur, dur) - args.start)
         return _estimate([src], cfg, args, durations={src: eff})
     if dst.exists():
         if dst.resolve() == src.resolve():

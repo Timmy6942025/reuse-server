@@ -155,10 +155,11 @@ measured model, and make the web queue share the CLI's one-container batch.
   `MAX_BATCHES=20` (oldest finished evicted with temp dirs), 60 s grace,
   deadline scaled from total audio (floor 30 min, cap 4 h). MP4 batches are
   refused unless the CLI has `--out-ext mp4`.
-- **Blood YouTube prototype (PR #7).** `blood/yt/` is a ~500-line native Blood
-  0.0.20 downloader (2.0 MB binary): VISIONOS InnerTube client + `visitorData`
-  for direct googlevideo URLs, 10 MiB `Range` requests, `ffmpeg -c copy` mux,
-  single/playlist/channel inputs, audio/video modes. ~2-3x faster than yt-dlp
+- **Blood YouTube prototype (PR #7).** `blood/yt/` is a ~1,000-line native Blood
+  0.0.20 downloader (1,152 lines including tests; 2.0 MB binary): VISIONOS
+  InnerTube client + `visitorData` for direct googlevideo URLs, 10 MiB `Range`
+  requests, `ffmpeg -c copy` mux, single/playlist/channel inputs, audio/video
+  modes. ~2-3x faster than yt-dlp
   on small/playlist inputs, but breaks on kids/live/members-only/age-restricted
   videos and past the first playlist/channel page, has no Windows target, and
   depends on one undocumented client - kept as an opt-in prototype behind

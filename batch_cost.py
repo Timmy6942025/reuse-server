@@ -8,7 +8,7 @@ container-seconds instead of wall time.
 Every rate here is L40S, bf16, 50 % overlap, 2 channels unless the name says
 otherwise. The GPU rate and the per-channel linearity are measured on a warm
 container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
-including decode and FLAC encode, which is what the table below carries.
+including decode and FLAC encode; the table below rounds that to 0.31.
 """
 from __future__ import annotations
 

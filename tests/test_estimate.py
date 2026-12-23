@@ -342,3 +342,69 @@ def test_big_batches_sample_the_content_rate(tmp_path, capsys):
     assert d["audio_seconds"] == pytest.approx(55.0, abs=0.2)
     assert d["gpu_seconds"] == pytest.approx(
         55 * batch_cost.RTF_48K[16000] * MONO, abs=0.06)
+
+
+# ---------------------------------------------------------------- audit edge fixes
+def test_hop_larger_than_the_auto_window_is_refused(tmp_path, capsys):
+    short = _media(tmp_path / "short.wav", secs=10.0, sr=16000, ch=1)
+    rc = cli._estimate([short], {"sr": 0, "window": 0.0, "hop": 20.0}, _args(json=True))
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "hop (20 s) must not exceed the automatic window (10 s)" in out.err
+    assert "automatic window" in json.loads(out.out)["error"]
+
+    long = _media(tmp_path / "long.wav", secs=60.0, sr=16000, ch=1)
+    rc = cli._estimate([long], {"sr": 0, "window": 0.0, "hop": 20.0}, _args(json=True))
+    out = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(out.out)["settings"]["hop"] == 20.0
+
+
+def test_mp4_output_rejects_audio_only_inputs(tmp_path, capsys):
+    f = _media(tmp_path / "a.wav", secs=2.0, ch=1)
+    rc = cli._estimate([f], {"sr": 0, "window": 0.0, "hop": 0.0},
+                       _args(json=True, out_ext="mp4"))
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "audio-only" in out.err
+    data = json.loads(out.out)
+    assert "audio-only" in data["error"]
+    assert [Path(p).name for p in data["audio_only"]] == ["a.wav"]
+
+
+def test_unreadable_files_do_not_inflate_groups_or_containers(tmp_path, capsys, monkeypatch):
+    good = _media(tmp_path / "good.wav", secs=4.0, ch=2)
+    bad = tmp_path / "broken.wav"
+    bad.write_bytes(b"not audio at all")
+    d = _estimate(capsys, [good, bad], parallel=2, single=False)
+    assert d["files"] == 2
+    assert [Path(p).name for p in d["unreadable"]] == ["broken.wav"]
+    assert d["groups"] == 1 and d["containers"] == 1
+    assert d["startup_seconds"] == pytest.approx(STARTUP)
+    assert d["wall_seconds"] == pytest.approx(STARTUP + _per_file_work(4.0), rel=0.02)
+
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.001")
+    d = _estimate(capsys, [good, bad], parallel=2, single=False)
+    assert d["groups"] == 1 and d["containers"] == 1  # the bad file is not a group
+
+
+def test_dry_run_rejects_invalid_reuse_batch_mb(tmp_path, capsys, monkeypatch):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _media(folder / "a.wav", secs=1.0, ch=1)
+    out = tmp_path / "out"
+    for bad in ("-5", "abc"):
+        monkeypatch.setenv("REUSE_BATCH_MB", bad)
+        rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--dry-run", "--json"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "REUSE_BATCH_MB" in json.loads(captured.out)["error"]
+        assert "REUSE_BATCH_MB" in captured.err
+
+    monkeypatch.setenv("REUSE_BATCH_MB", "abc")
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--dry-run"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "REUSE_BATCH_MB" in captured.err
+
+    one = _media(tmp_path / "one.wav", secs=1.0, ch=1)
+    assert cli.main(["enhance", str(one), str(tmp_path / "o.wav"), "--dry-run"]) == 0
