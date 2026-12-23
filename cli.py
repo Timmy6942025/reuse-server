@@ -14,16 +14,21 @@ Jobs run on the GPU through your account and stop when the command exits.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import hashlib
 import json
 import math
 import os
-from importlib.metadata import PackageNotFoundError, version
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 # the batch cost model lives in one module so the dry-run estimate, the batch
@@ -623,33 +628,142 @@ def cmd_web(args) -> int:
         return 130
 
 
+@functools.lru_cache(maxsize=1)
+def _pipeline_version() -> str:
+    """The build that produced a result: an upgrade must re-run, not trust.
+
+    `--skip-existing` exists so a resumed batch does not pay twice; it must not
+    keep outputs the current code would not produce any more.
+    """
+    return _version_string()
+
+
 def _settings_hash(cfg: dict, args, ext: str) -> str:
     """What a result depends on: same hash means the stored file is current."""
     payload = json.dumps({"sr": cfg["sr"], "window": cfg["window"], "hop": cfg["hop"],
                           "amp": args.amp, "mono": bool(args.mono), "start": args.start,
-                          "end": args.end, "ext": ext,
+                          "end": args.end, "ext": ext, "pipeline": _pipeline_version(),
                           "silence": not args.no_silence_skip}, sort_keys=True)
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
 
 
 def _load_manifest(out_dir: Path) -> dict:
+    """The batch manifest; {} when missing, and a copy kept when unreadable."""
+    path = out_dir / MANIFEST
     try:
-        man = json.loads((out_dir / MANIFEST).read_text())
-        if isinstance(man, dict) and isinstance(man.get("files"), dict):
-            return man
-    except Exception:
-        pass
-    return {"version": 1, "files": {}}
+        raw = path.read_text()
+    except FileNotFoundError:
+        return {"version": 1, "files": {}}
+    except OSError as e:
+        print(f"warning: cannot read {path}: {e}", file=sys.stderr)
+        return {"version": 1, "files": {}}
+    try:
+        man = json.loads(raw)
+        if not (isinstance(man, dict) and isinstance(man.get("files"), dict)):
+            raise ValueError("not a batch manifest")
+    except Exception as e:
+        bad = out_dir / (MANIFEST + ".bad")
+        try:
+            bad.write_text(raw)  # never silently overwrite the only record of what was done
+        except OSError:
+            pass
+        print(f"warning: {path} is unreadable ({type(e).__name__}: {e}); kept {bad.name}\n"
+              "  every output in this folder is treated as unverified", file=sys.stderr)
+        return {"version": 1, "files": {}}
+    return man
 
 
 def _save_manifest(out_dir: Path, man: dict) -> None:
-    tmp = out_dir / (MANIFEST + ".tmp")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / f"{MANIFEST}.{os.getpid()}.tmp"  # one temp per process, never shared
     tmp.write_text(json.dumps(man, indent=1, sort_keys=True))
     tmp.replace(out_dir / MANIFEST)
 
 
+def _manifest_entry(man: dict, f: Path) -> dict | None:
+    """Canonical absolute key first, then the cwd-relative key older runs wrote."""
+    files = man.get("files") or {}
+    ent = files.get(str(f.resolve()))
+    if not isinstance(ent, dict):
+        ent = files.get(str(f))
+    return ent if isinstance(ent, dict) else None
+
+
+def _input_gone(key: str, entry: dict) -> bool:
+    """Prune only what can be proved gone: a relative legacy key cannot be judged."""
+    for raw in (key, str(entry.get("input") or "")):
+        if raw and Path(raw).is_absolute():
+            return not Path(raw).exists()
+    return False
+
+
+class _ManifestWriter:
+    """The out_dir's record of finished work, written at boundaries, not per file.
+
+    Each flush re-reads the file so entries another run wrote are merged instead
+    of dropped; every key is the input's resolved path, so resume works from any
+    working directory.
+    """
+
+    FLUSH_EVERY = 25
+
+    def __init__(self, out_dir: Path, names: dict[Path, str], settings: str):
+        self.out_dir = out_dir
+        self.names = names
+        self.settings = settings
+        self.man = _load_manifest(out_dir)
+        self._dirty = 0
+        self.pending = False  # records not on disk yet
+
+    def entry(self, f: Path) -> dict | None:
+        return _manifest_entry(self.man, f)
+
+    def done(self, f: Path, out_size: int = 0) -> None:
+        self._write(f, "done", "", out_size)
+
+    def failed(self, f: Path, error: str) -> None:
+        self._write(f, "failed", error, 0)
+
+    def _write(self, f: Path, status: str, error: str, out_size: int) -> None:
+        try:
+            st = f.stat()
+        except OSError:
+            st = None
+        key = str(f.resolve())
+        legacy = str(f)
+        if legacy != key:
+            self.man["files"].pop(legacy, None)  # the same file, recorded twice by an old run
+        self.man["files"][key] = {
+            "input": str(f), "output": self.names.get(f, ""), "settings": self.settings,
+            "status": status, "size": st.st_size if st else 0,
+            "mtime": int(st.st_mtime) if st else 0, "out_size": int(out_size),
+            "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        self._dirty += 1
+        self.pending = True
+        if self._dirty >= self.FLUSH_EVERY:
+            self.flush()
+
+    def flush(self) -> None:
+        self._dirty = 0
+        self.pending = False
+        files = dict(_load_manifest(self.out_dir).get("files") or {})
+        files.update(self.man["files"])
+        files = {k: v for k, v in files.items()
+                 if isinstance(v, dict) and not _input_gone(k, v)}
+        for f, name in self.names.items():  # a renamed output makes its entry stale
+            for key in {str(f.resolve()), str(f)}:
+                ent = files.get(key)
+                if isinstance(ent, dict) and ent.get("output") and ent.get("output") != name:
+                    files.pop(key, None)
+        self.man["files"] = files
+        _save_manifest(self.out_dir, {"version": 1, "files": files})
+
+
 AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma",
              ".aiff", ".aif", ".mp4", ".mov", ".mkv", ".webm"}
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm"}
+_OUTPUT_NAME = re.compile(r"\.enhanced(-\d+)?\.[A-Za-z0-9]+$", re.IGNORECASE)
 
 
 def _collect(inputs: list[str]) -> list[Path]:
@@ -658,7 +772,17 @@ def _collect(inputs: list[str]) -> list[Path]:
     for raw in inputs:
         p = Path(raw)
         if p.is_dir():
-            out += sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXT)
+            found: list[Path] = []
+            for root, dirs, names in os.walk(p, followlinks=False):
+                for name in sorted(dirs):
+                    if Path(root, name).is_symlink():
+                        print(f"warning: not following the symlinked folder {Path(root, name)} "
+                              "(pass it directly to include it)", file=sys.stderr)
+                dirs.sort()
+                found += [Path(root, name) for name in names
+                          if Path(name).suffix.lower() in AUDIO_EXT
+                          and Path(root, name).is_file()]
+            out += sorted(found)
         elif p.is_file():
             out.append(p)
         else:
@@ -672,9 +796,14 @@ def _collect(inputs: list[str]) -> list[Path]:
     return uniq
 
 
+def _name_key(name: str) -> str:
+    """Collision key for an output name: macOS/Windows also fold case and Unicode."""
+    return unicodedata.normalize("NFC", name).casefold().rstrip(". ")
+
+
 def _batch_names(files: list[Path], ext: str, rel: dict[Path, Path] | None = None) -> dict[Path, str]:
     """<stem>.enhanced.<ext> (optionally under the input's relative folder),
-    de-duplicated within the batch."""
+    de-duplicated within the batch - on the name the filesystem will see."""
     used: set[str] = set()
     names = {}
     for f in files:
@@ -682,9 +811,9 @@ def _batch_names(files: list[Path], ext: str, rel: dict[Path, Path] | None = Non
         prefix = "" if str(folder) in ("", ".") else f"{folder}/"
         base = prefix + f.stem + ".enhanced"
         name, i = f"{base}.{ext}", 1
-        while name in used:
+        while _name_key(name) in used:
             name, i = f"{base}-{i}.{ext}", i + 1
-        used.add(name)
+        used.add(_name_key(name))
         names[f] = name
     return names
 
@@ -726,272 +855,761 @@ def _groups(files: list[Path], max_bytes: int):
         yield cur
 
 
-def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, encoded: bool = True,
-                 suffix: str = "") -> bool:
-    """Atomic write: a failed encode never leaves a file that resume trusts.
+def _previous_outputs(files: list[Path], inputs: list[str]) -> tuple[list[Path], list[Path]]:
+    """Split out a previous run's outputs: re-enhancing them compounds forever."""
+    roots = {Path(r).resolve() for r in inputs if Path(r).exists()}
 
-    `data` is the result bytes, or the .part file a streamed result was written to.
+    def from_an_output_folder(f: Path) -> bool:
+        parent = f.resolve().parent
+        while parent not in roots:  # the input root itself is never "an output folder"
+            if (parent / MANIFEST).exists():
+                return True
+            if parent == parent.parent:
+                break
+            parent = parent.parent
+        return False
+
+    keep, dropped = [], []
+    for f in files:
+        if _OUTPUT_NAME.search(f.name) or from_an_output_folder(f):
+            dropped.append(f)
+        else:
+            keep.append(f)
+    return keep, dropped
+
+
+def _max_group_bytes() -> int:
+    """Input bytes shipped per container call (REUSE_BATCH_MB); 0 = one file per call."""
+    raw = os.environ.get("REUSE_BATCH_MB")
+    if raw is None or not str(raw).strip():
+        return 256 * 1048576
+    try:
+        mb = float(raw)
+    except ValueError:
+        raise ValueError(f"REUSE_BATCH_MB must be a number of megabytes (got {raw!r})") from None
+    if not math.isfinite(mb) or mb < 0:
+        raise ValueError(f"REUSE_BATCH_MB must be 0 or more megabytes (got {raw!r})") from None
+    return int(mb * 1048576)
+
+
+_NAME_MAX = 255
+_PATH_MAX = 1024 if sys.platform == "darwin" else 4096
+
+
+def _too_long(dst: Path) -> bool:
+    """An unwritable path is a local fact: learn it before paying for a container."""
+    if len(os.fsencode(dst)) + 12 > _PATH_MAX:
+        return True
+    return any(len(os.fsencode(part)) > _NAME_MAX for part in dst.parts[1:])
+
+
+def _part_path(dst: Path) -> Path:
+    """Per-process .part: two runs can never interleave writes to one file."""
+    return dst.with_name(f"{dst.name}.part.{os.getpid()}")
+
+
+def _unlink(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, suffix: str = "") -> bool:
+    """Atomic write: a short or failed transfer never leaves a file resume trusts.
+
+    `data` is the result bytes, or the .part file a streamed result was written
+    to. Returns False when there is nothing to save; a local write error
+    propagates as OSError so the caller records it without paying for a retry.
     """
     dst = out_dir / names[f]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.with_suffix(dst.suffix + ".part")
-    if isinstance(data, Path):
-        part = data
-    else:
+    part = Path(data) if isinstance(data, Path) else _part_path(dst)
+    if not isinstance(data, Path):
         part.write_bytes(data)
-    if encoded:  # the server already produced the requested format
-        ok = part.stat().st_size > 0
-        if ok:
-            part.replace(dst)
-    else:
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(part), str(dst)],
-                           capture_output=True, text=True)
-        part.unlink(missing_ok=True)
-        ok = r.returncode == 0 and dst.exists() and dst.stat().st_size > 0
-        if not ok:
-            dst.unlink(missing_ok=True)
-            print(f"\n  {f.name}: ffmpeg failed: {r.stderr[-160:]}", file=sys.stderr)
-    if not ok:
-        part.unlink(missing_ok=True)
+    try:
+        size = part.stat().st_size
+    except FileNotFoundError:
         return False
+    if size == 0:
+        _unlink(part)
+        return False
+    part.replace(dst)
     print(f"\n  {f.name} -> {dst}{suffix}", file=sys.stderr)
     return True
 
 
-def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | None = None) -> int:
-    """Enhance a whole list on Modal, in bounded chunks.
+class _OutDirBusy(RuntimeError):
+    """Another run holds the output folder's lock."""
 
-    Every chunk reuses the same warm container, so startup is paid once for
-    the whole folder regardless of its size.
+
+class _Abort(Exception):
+    """A local condition that stops the run: nothing else can succeed."""
+
+    def __init__(self, message: str, rc: int = 1):
+        super().__init__(message)
+        self.rc = rc
+
+
+LOCK = ".reuse-batch.lock"
+_LOCK_STALE_S = 12 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    """Is the lock holder still running, without ever signalling it?
+
+    Windows has no signal 0 (`os.kill` there terminates the target), so it is
+    asked through OpenProcess instead.
+    """
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # EPERM: the process exists but belongs to someone else
+        return True
+    return True
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    """OpenProcess + GetExitCodeProcess: STILL_ACTIVE (259) means it is running."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: alive, not ours to query
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _break_stale_lock(path: Path) -> bool:
+    """A crashed run must not wedge the folder: break its lock when it is gone."""
+    try:
+        info = json.loads(path.read_text() or "{}")
+        if not isinstance(info, dict):
+            info = {}
+    except (OSError, ValueError):
+        info = {}
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    same_host = str(info.get("host") or "") in ("", socket.gethostname())
+    try:
+        pid = int(info.get("pid") or 0)
+    except (TypeError, ValueError):  # a handwritten or truncated lock file
+        pid = 0
+    dead = same_host and not _pid_alive(pid)
+    if not dead and age < _LOCK_STALE_S:
+        return False
+    _unlink(path)
+    return not path.exists()
+
+
+@contextlib.contextmanager
+def _out_dir_lock(out_dir: Path):
+    """One writer per output folder: a second run would mix .part files and manifests."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / LOCK
+    payload = json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                          "started": int(time.time())})
+    fd = None
+    for attempt in (0, 1):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            break
+        except FileExistsError:
+            if attempt == 0 and _break_stale_lock(path):
+                continue
+            raise _OutDirBusy(f"another batch is already writing to {out_dir} "
+                              f"(lock: {path})") from None
+    try:
+        if fd is not None:
+            os.write(fd, payload.encode())
+            os.close(fd)
+        yield
+    finally:
+        try:
+            if path.read_text() == payload:
+                path.unlink()
+        except OSError:
+            pass
+
+
+_NOT_SIGNED_IN = ("not signed in to Modal - run `modal setup` "
+                  "(or use the web console's Sign in with Modal)")
+_AUTH_HINTS = ("token", "auth", "workspace", "credential", "not signed in", "no modal")
+
+
+def _is_auth_error(e: Exception) -> bool:
+    msg = str(e).lower()
+    return any(h in msg for h in _AUTH_HINTS)
+
+
+_TRANSIENT = ("connection reset", "connection aborted", "connection refused", "timed out",
+              "timeout", "temporarily unavailable", "service unavailable", "broken pipe",
+              "container died", "preempted", "lost connection", "stream terminated",
+              "internal failure", "remote error", "deadline exceeded", " 502", " 503", " 504")
+
+
+def _is_retryable(e: Exception) -> bool:
+    """Only transport/container failures: retrying a local write error burns GPU time."""
+    if _is_auth_error(e):
+        return False  # setup problem: a second attempt fails the same way
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    if isinstance(e, OSError):
+        return False  # ENOSPC/ENAMETOOLONG/EACCES: the file was never going to land
+    name = type(e).__name__.lower()
+    if "timeout" in name or "connection" in name or "disconnect" in name:
+        return True
+    msg = str(e).lower()
+    return any(h in msg for h in _TRANSIENT)
+
+
+def _explain(e: Exception) -> str:
+    """The user-facing line for a failed run: a fix when the cause is recognised."""
+    if isinstance(e, _OutDirBusy):
+        return f"error: {e}"
+    if _is_auth_error(e):
+        return f"error: {_NOT_SIGNED_IN}"
+    return f"error: {type(e).__name__}: {str(e)[:300]}"
+
+
+def _require_modal() -> bool:
+    """A missing dependency or a broken app import should read as a fix, not a traceback."""
+    try:
+        import modal_app  # noqa: F401
+        return True
+    except Exception as e:
+        missing = getattr(e, "name", "") or ""
+        if missing.split(".")[0] == "modal":
+            print("error: the 'modal' package is not installed for this python.\n"
+                  "  pip install modal\n"
+                  "  then: modal setup", file=sys.stderr)
+        elif isinstance(e, ModuleNotFoundError):
+            print(f"error: cannot import {missing or 'modal_app'} - install the client:\n"
+                  "  From a reuse-server checkout:  pip install -e .\n"
+                  "  Or anywhere: pip install \"reuse-server @ git+https://github.com/Timmy6942025/reuse-server\"",
+                  file=sys.stderr)
+        else:
+            print(f"error: modal_app failed to load: {type(e).__name__}: {str(e)[:200]}",
+                  file=sys.stderr)
+        return False
+
+
+def _summary_json(out_dir: Path, args, **fields) -> dict:
+    """One shape for every batch --json object, so drivers need no special cases."""
+    payload = {"out_dir": str(out_dir), "done": 0, "failed": 0, "seconds": 0.0,
+               "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
+               "audio_seconds": 0.0, "gpu_seconds": 0.0, "throughput": 0.0,
+               "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
+               "cancelled": False}
+    payload.update(fields)
+    return payload
+
+
+def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | None = None,
+               *, skipped: int = 0) -> int:
+    """Enhance a whole list on Modal, one `run_batch` call per group of files.
+
+    Startup is paid once per group rather than once per file; a group that dies
+    costs only its own files, and the summary always prints. The out_dir lock
+    makes this run the folder's only writer.
     """
     from modal_app import Enhance, app
 
-    ext = args.out_ext
+    ext = getattr(args, "out_ext", None) or "flac"
     names = names or _batch_names(files, ext)
-    sh = _settings_hash(cfg, args, ext)
-    man = _load_manifest(out_dir)
-    failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
-    retryable: list[Path] = []  # infrastructure failures only: worth one more try
+    man = _ManifestWriter(out_dir, names, _settings_hash(cfg, args, ext))
+    as_json = bool(getattr(args, "json", False))
+    gpu = getattr(args, "gpu", "L40S")
+    silence = not args.no_silence_skip
+    requested_parallel = getattr(args, "parallel", 1) or 1
+    parallel = max(1, min(requested_parallel, 10))
+    live = sys.stderr.isatty() or bool(getattr(args, "progress", False))
 
-    def record(f: Path, status: str, error: str = "") -> None:
-        try:
-            st = f.stat()
-        except OSError:
-            st = None
-        man["files"][str(f)] = {
-            "input": str(f), "output": names[f], "settings": sh, "status": status,
-            "size": st.st_size if st else 0, "mtime": int(st.st_mtime) if st else 0,
-            "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-        _save_manifest(out_dir, man)
-    try:
-        max_bytes = int(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576
-    except ValueError:
-        print("error: REUSE_BATCH_MB must be a number of megabytes", file=sys.stderr)
-        return 2
-    # Starter allows 10 concurrent GPUs, Team 50: never promise more than 10.
-    parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    live = sys.stderr.isatty() or getattr(args, "progress", False)  # a bar is for terminals and UIs
-    done = 0
     failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
-    audio_s = 0.0      # summed from the server's per-file reports, never guessed
-    cur_audio = 0.0
-    last_gpu = 0.0     # cumulative GPU seconds at the end of the previous file
-    cur_gpu = 0.0
-    offset = 0
-    cur = ""
+    retryable: list[Path] = []         # transport/container failures only: worth one more try
+    parts: set[Path] = set()           # .part files this run must not leave behind
+    completed: set[Path] = set()       # saved by this run (a stale manifest entry is not enough)
+    durations: dict[Path, float] = {}  # probed locally, used for progress and throughput
+    pos = {f: i + 1 for i, f in enumerate(files)}
     total = len(files)
-    try:
-        with app.run():
-            for group in _groups(files, max_bytes):
-                # the path is the item id (names alone can collide)
-                items = []
-                for f in group:
-                    try:
-                        items.append((str(f), f.suffix.lower(), f.read_bytes()))
-                    except OSError as e:  # one unreadable file must not stop the batch
-                        msg = f"unreadable: {e}"
-                        failed_paths[str(f)] = msg
-                        record(f, "failed", msg)
-                        print(f"\n  {f.name}: {msg}", file=sys.stderr)
-                if not items:
-                    offset += len(group)
-                    continue
-                if parallel > 1:
-                    # fan out across containers (faster wall time, one startup each);
-                    # spawn+get avoids the map/async-merge teardown race
-                    pool = Enhance.with_options(gpu=args.gpu, max_containers=parallel)()
-                    by_name = {str(f): f for f in group}
-                    it = iter(items)
-                    inflight: list = []  # (file, call): at most `parallel` at a time
+    done = retried = containers = 0
+    audio_s = gpu_s = container_s = 0.0
+    cancelled = False
+    held: list[bool] = []  # only flush the manifest while (or after) holding the lock
+    t0 = time.time()
 
-                    def spawn_one() -> None:
-                        for name, suffix, data in it:
-                            f = by_name[name]
-                            try:
-                                call = pool.run_sync.spawn(
-                                    data, suffix, sr=cfg["sr"], window=cfg["window"],
-                                    hop=cfg["hop"], silence_skip=not args.no_silence_skip,
-                                    mono=args.mono, amp=args.amp, start=args.start,
-                                    end=args.end, out_fmt=ext)
-                            except Exception as e:  # record it, keep the batch alive
-                                msg = f"{type(e).__name__}: {str(e)[:160]}"
-                                failed_paths[str(f)] = msg
-                                record(f, "failed", msg)
-                                print(f"\n  {f.name}: {msg}", file=sys.stderr)
-                                continue
-                            inflight.append((f, call))
-                            return
+    def out_of(f: Path) -> Path:
+        return out_dir / names[f]
 
-                    for _ in range(parallel):
-                        spawn_one()
-                    while inflight:
-                        f, call = inflight.pop(0)
-                        try:
-                            data = call.get()
-                        except Exception as e:
-                            msg = f"{type(e).__name__}: {str(e)[:160]}"
-                            failed_paths[str(f)] = msg
-                            retryable.append(f)
-                            record(f, "failed", msg)  # resume/retry must know about it
-                            print(f"\n  {f.name}: {msg}", file=sys.stderr)
-                            spawn_one()
-                            continue
-                        if _save_result(f, data, out_dir, names):
-                            done += 1
-                            record(f, "done")
-                        else:
-                            failed_paths[str(f)] = "encode failed"
-                            record(f, "failed", "encode failed")
-                        spawn_one()
-                    offset += len(group)
+    def fail(f: Path, msg: str, retry: bool = False) -> None:
+        failed_paths[str(f)] = msg
+        if retry and f not in retryable:
+            retryable.append(f)
+        man.failed(f, msg)
+        _unlink(_part_path(out_of(f)))
+        _unlink(out_of(f).with_suffix(out_of(f).suffix + ".part"))  # an older run's leftover
+        print(f"\n  {f.name}: {msg[:160]}", file=sys.stderr)
+
+    def overall() -> tuple[float, str]:
+        if audio_s > 0 and durations:
+            frac = audio_s / sum(durations.values())
+        else:
+            frac = len(completed) / total if total else 0.0
+        frac = max(0.0, min(1.0, frac))
+        el = time.time() - t0
+        eta = f"eta {_fmt_s(el / frac - el)}" if 0.03 < frac < 1 else ""
+        return frac, eta
+
+    def progress(tag: str, frac: float, extra: str) -> None:
+        sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  {extra}   ")
+        sys.stderr.flush()
+
+    def preflight() -> list[Path]:
+        """Probe once, locally: a bad crop or an impossible path never costs a container."""
+        from reusemac.audio import probe
+
+        runnable = []
+        for f in files:
+            dst = out_of(f)
+            if _too_long(dst):
+                fail(f, f"output path is too long ({len(os.fsencode(dst))} bytes)")
+                continue
+            try:
+                dur = probe(f).duration_s
+            except Exception as e:
+                fail(f, f"unreadable: {_short_err(e)}")
+                continue
+            if dur <= 0:
+                fail(f, "no audio in file")
+                continue
+            if args.start >= dur or (args.end > 0 and args.end <= args.start):
+                fail(f, f"empty crop: {args.start:g}-{args.end or dur:g} s of {dur:g} s")
+                continue
+            durations[f] = max(0.0, min(args.end or dur, dur) - args.start)
+            runnable.append(f)
+        return runnable
+
+    def stream_group(group: list[Path], items: list) -> None:
+        nonlocal done, audio_s, gpu_s, container_s, containers
+        by_name = {str(f): f for f in group}
+        ev_audio: dict[Path, float] = {}
+        ev_gpu: dict[Path, float] = {}
+        cur_elapsed: dict[Path, float] = {}
+        exact: set[Path] = set()  # files whose GPU seconds the server reported
+        st: dict[Path, dict] = {f: {"seen": 0, "expected": 0, "part": None} for f in group}
+        saw_elapsed = 0.0
+        prior_elapsed = 0.0  # cumulative `elapsed` when the previous file finished
+        t_call = time.monotonic()
+        containers += 1
+
+        def drop(f: Path) -> None:
+            _unlink(st[f]["part"])
+
+        def finish(f: Path) -> None:
+            nonlocal done, audio_s, gpu_s, prior_elapsed
+            s = st[f]
+            if s["seen"] < s["expected"]:
+                fail(f, f"incomplete stream: {s['seen']}/{s['expected']} chunks", retry=True)
+                drop(f)
+                return
+            if s["part"] is None:
+                fail(f, "incomplete stream: no data arrived", retry=True)
+                return
+            audio = ev_audio.get(f) or durations.get(f, 0.0)
+            gpu_file = ev_gpu.get(f, 0.0)
+            suffix = f"  ({audio:.1f} s audio · {gpu_file:.1f} s gpu)" if gpu_file else ""
+            try:
+                ok = _save_result(f, s["part"], out_dir, names, suffix=suffix)
+            except OSError as e:  # ENOSPC, EACCES, IsADirectory: never worth a retry
+                fail(f, f"cannot write output: {e}")
+                drop(f)
+                return
+            if not ok:
+                fail(f, "the job returned no audio", retry=True)
+                drop(f)
+                return
+            done += 1
+            completed.add(f)
+            audio_s += audio
+            gpu_s += gpu_file
+            prior_elapsed = max(prior_elapsed, cur_elapsed.get(f, 0.0))
+            try:
+                man.done(f, out_size=out_of(f).stat().st_size)
+            except OSError:
+                man.done(f)
+
+        try:
+            stream = Enhance.with_options(gpu=gpu)().run_batch.remote_gen(
+                items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
+                end=args.end, out_fmt=ext)
+            for item in stream:
+                if isinstance(item, tuple) and item and item[0] == "chunk":
+                    _, name, ci, ctotal, data = item
+                    f = by_name.get(str(name))
+                    if f is None:
+                        continue  # not a file we sent: ignore it, never crash the group
+                    if f in completed or str(f) in failed_paths:
+                        continue  # already settled: ignore a late or repeated chunk
+                    s = st[f]
+                    s["expected"] = max(s["expected"], int(ctotal))
+                    if ci == 0 or s["part"] is None:
+                        part = _part_path(out_of(f))
+                        part.parent.mkdir(parents=True, exist_ok=True)
+                        parts.add(part)
+                        s["part"] = part
+                        mode = "wb"
+                    else:
+                        mode = "ab"
+                    with open(s["part"], mode) as fh:  # bounded memory: one chunk at a time
+                        fh.write(data)
+                    s["seen"] = max(s["seen"], int(ci) + 1)
+                    if s["seen"] >= s["expected"]:
+                        finish(f)  # done means complete
                     continue
-                last_gpu = cur_gpu = 0.0  # each group is a fresh call: elapsed restarts at 0
+                ev = json.loads(item)
+                stage = ev.get("stage")
+                f = by_name.get(str(ev.get("file"))) if ev.get("file") else None
+                if stage == "error":
+                    msg = str(ev.get("message") or "unknown error")
+                    if f is not None:
+                        fail(f, msg)  # a server-side error is a real failure, not a retry
+                        drop(f)
+                    else:
+                        print(f"\n  error: {msg[:160]}", file=sys.stderr)
+                    continue
+                if f is not None and stage in ("enhancing", "done"):
+                    if ev.get("duration"):
+                        ev_audio[f] = max(ev_audio.get(f, 0.0), float(ev["duration"]))
+                    if ev.get("gpu_s"):
+                        ev_gpu[f] = float(ev["gpu_s"])  # the server measured this file
+                        exact.add(f)
+                    elif ev.get("elapsed") and f not in exact:
+                        # `elapsed` is cumulative for the call, so a file owns the
+                        # part after the previous file finished
+                        cur_elapsed[f] = max(cur_elapsed.get(f, 0.0), float(ev["elapsed"]))
+                        ev_gpu[f] = max(0.0, cur_elapsed[f] - prior_elapsed)
+                        saw_elapsed = max(saw_elapsed, cur_elapsed[f])
+                if stage != "enhancing" or not live:
+                    continue
+                ofrac, eta = overall()
+                progress(f"[{pos.get(f, 1)}/{total}]", float(ev.get("progress") or 0.0),
+                         f"{float(ev.get('processed') or 0):6.1f}/{float(ev.get('duration') or 0):.1f} s"
+                         f" · {len(completed)}/{total} files · audio {ofrac * 100:.0f}%"
+                         + (f" · {eta}" if eta else "")
+                         + (f" · {f.name}" if f is not None else ""))
+        except Exception as e:
+            container_s += max(0.0, time.monotonic() - t_call)
+            msg = f"{type(e).__name__}: {str(e)[:160]}"
+            print(f"\n  group failed: {msg}", file=sys.stderr)
+            if _is_auth_error(e):
+                raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
+            transient = _is_retryable(e)
+            for f in group:
+                if f in completed or str(f) in failed_paths:
+                    continue
+                fail(f, msg, retry=transient)
+                drop(f)
+            return
+        container_s += max(time.monotonic() - t_call, saw_elapsed + STARTUP_S)
+        for f in group:  # the stream ended early: whatever is not finished is incomplete
+            if f in completed or str(f) in failed_paths:
+                continue
+            fail(f, "incomplete stream: the container stopped early", retry=True)
+            drop(f)
+
+    def parallel_group(group: list[Path], items: list) -> None:
+        nonlocal done, audio_s, gpu_s, container_s, containers
+        pool = Enhance.with_options(gpu=gpu, max_containers=parallel)()
+        by_name = {str(f): f for f in group}
+        it = iter(items)
+        inflight: list = []  # (file, call, spawned_at): at most `parallel` at a time
+
+        def spawn_one() -> None:
+            nonlocal containers
+            for name, suffix, data in it:
+                f = by_name[name]
+                t_spawn = time.monotonic()
                 try:
-                    stream = Enhance.with_options(gpu=args.gpu)().run_batch.remote_gen(
-                        items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
-                        silence_skip=not args.no_silence_skip, mono=args.mono,
-                        amp=args.amp, start=args.start, end=args.end, out_fmt=ext)
-                    for item in stream:
-                        if isinstance(item, tuple) and item and item[0] == "chunk":
-                            _, name, ci, ctotal, data = item
-                            src = next(f for f in group if str(f) == name)
-                            out_path = out_dir / names[src]
-                            out_path.parent.mkdir(parents=True, exist_ok=True)
-                            part = out_path.with_suffix(out_path.suffix + ".part")
-                            with open(part, "wb" if ci == 0 else "ab") as fh:  # bounded memory
-                                fh.write(data)
-                            if ci + 1 < ctotal:
-                                continue  # more of this file is coming
-                            gpu_s = max(0.0, cur_gpu - last_gpu)
-                            last_gpu = cur_gpu
-                            suffix = f"  ({cur_audio:.1f} s audio · {gpu_s:.1f} s gpu)" if cur_gpu else ""
-                            if _save_result(src, part, out_dir, names, suffix=suffix):
-                                done += 1
-                                audio_s += cur_audio
-                                cur_audio = 0.0
-                                record(src, "done")
-                            else:
-                                failed_paths[str(src)] = "encode failed"
-                                record(src, "failed", "encode failed")
-                            continue
-                        ev = json.loads(item)
-                        if ev.get("stage") == "error":
-                            msg = str(ev.get("message") or "unknown error")
-                            failed_path = Path(str(ev.get("file") or "?"))
-                            failed_paths[str(failed_path)] = msg
-                            cur_audio = 0.0  # the next file's reports must not inherit these
-                            record(failed_path, "failed", msg) if failed_path.exists() else None
-                            print(f"\n  {failed_path.name}: {msg[:160]}", file=sys.stderr)
-                            continue
-                        if ev.get("stage") != "enhancing":
-                            continue
-                        cur_audio = max(cur_audio, float(ev.get("duration") or 0))
-                        cur_gpu = max(cur_gpu, float(ev.get("elapsed") or 0))
-                        if not live:
-                            continue  # the per-file result lines are the progress
-                        tag = f"[{offset + ev.get('index', 0) + 1}/{total}]"
-                        if tag != cur:
-                            cur = tag
-                            sys.stderr.write("\n" if tag != f"[1/{total}]" else "")
-                        frac = ev.get("progress") or 0.0
-                        sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  "
-                                         f"{ev.get('processed', 0):6.1f}/{ev.get('duration', 0):.1f} s   ")
-                        sys.stderr.flush()
-                except Exception as e:
-                    # a crashed or timed-out group costs only its own files
-                    msg = f"{type(e).__name__}: {str(e)[:160]}"
-                    print(f"\n  group failed: {msg}", file=sys.stderr)
+                    call = pool.run_sync.spawn(data, suffix, sr=cfg["sr"], window=cfg["window"],
+                                               hop=cfg["hop"], silence_skip=silence,
+                                               mono=args.mono, amp=args.amp, start=args.start,
+                                               end=args.end, out_fmt=ext)
+                except Exception as e:  # record it, keep the batch alive
+                    fail(f, f"{type(e).__name__}: {str(e)[:160]}", retry=_is_retryable(e))
+                    if _is_auth_error(e):
+                        raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
+                    continue
+                containers += 1
+                inflight.append((f, call, t_spawn))
+                return
+
+        for _ in range(parallel):
+            spawn_one()
+        while inflight:
+            f, call, t_spawn = inflight.pop(0)
+            try:
+                data = call.get()
+            except Exception as e:
+                container_s += max(0.0, time.monotonic() - t_spawn)
+                fail(f, f"{type(e).__name__}: {str(e)[:160]}", retry=_is_retryable(e))
+                if _is_auth_error(e):
+                    raise _Abort(f"error: {_NOT_SIGNED_IN}", rc=1) from e
+                spawn_one()
+                continue
+            wall = max(0.0, time.monotonic() - t_spawn)
+            container_s += wall
+            gpu_s += max(0.0, wall - STARTUP_S)  # no per-file telemetry on this path
+            try:
+                ok = _save_result(f, data, out_dir, names)
+            except OSError as e:
+                fail(f, f"cannot write output: {e}")
+                spawn_one()
+                continue
+            if ok:
+                done += 1
+                completed.add(f)
+                audio_s += durations.get(f, 0.0)
+                try:
+                    man.done(f, out_size=out_of(f).stat().st_size)
+                except OSError:
+                    man.done(f)
+            else:
+                fail(f, "the job returned no audio", retry=True)
+            if live:
+                ofrac, eta = overall()
+                progress(f"[{pos.get(f, 1)}/{total}]", ofrac,
+                         f"{len(completed)}/{total} files · {len(failed_paths)} failed"
+                         + (f" · {eta}" if eta else "") + f" · {f.name}")
+            spawn_one()
+
+    def retry_pass() -> None:
+        """One more try for transport/container failures, one file at a time."""
+        nonlocal done, retried, audio_s, gpu_s, container_s, containers
+        if not retryable:
+            return
+        print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
+        try:
+            pool1 = Enhance.with_options(gpu=gpu, **_retry_policy())()
+        except Exception as e:
+            print(f"  {_explain(e)}", file=sys.stderr)
+            return
+        for i, f in enumerate(list(retryable), 1):
+            if f in completed:
+                continue
+            print(f"  retrying {i}/{len(retryable)}: {f.name}", file=sys.stderr)
+            try:
+                payload = f.read_bytes()
+            except OSError as e:
+                fail(f, f"unreadable: {e}")
+                continue
+            part = _part_path(out_of(f))
+            part.parent.mkdir(parents=True, exist_ok=True)
+            parts.add(part)
+            seen = expected = 0
+            audio = elapsed = 0.0
+            t_call = time.monotonic()
+            containers += 1
+            try:
+                stream = pool1.run_stream.remote_gen(
+                    payload, f.suffix.lower(), sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                    silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
+                    end=args.end, out_fmt=ext)
+                for item in stream:
+                    if isinstance(item, tuple) and item and item[0] == "chunk":
+                        _, ci, ctotal, chunk = item
+                        expected = max(expected, int(ctotal))
+                        with open(part, "wb" if ci == 0 else "ab") as fh:
+                            fh.write(chunk)
+                        seen = max(seen, int(ci) + 1)
+                        continue
+                    ev = json.loads(item)
+                    if ev.get("stage") == "error":
+                        raise RuntimeError(str(ev.get("message") or "unknown error"))
+                    if ev.get("stage") in ("enhancing", "done"):
+                        audio = max(audio, float(ev.get("duration") or 0.0))
+                        elapsed = max(elapsed, float(ev.get("gpu_s") or ev.get("elapsed") or 0.0))
+            except Exception as e:  # one failure must never abandon the rest of the queue
+                container_s += max(0.0, time.monotonic() - t_call)
+                _unlink(part)
+                print(f"  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
+                continue  # stays failed, already recorded
+            wall = max(0.0, time.monotonic() - t_call)
+            container_s += wall
+            gpu_s += elapsed or max(0.0, wall - STARTUP_S)
+            if seen < expected:
+                _unlink(part)
+                fail(f, f"incomplete stream: {seen}/{expected} chunks")
+                continue
+            try:
+                ok = _save_result(f, part, out_dir, names)
+            except OSError as e:
+                fail(f, f"cannot write output: {e}")
+                continue
+            if not ok:
+                fail(f, "the job returned no audio")
+                continue
+            retried += 1
+            done += 1
+            completed.add(f)
+            failed_paths.pop(str(f), None)
+            audio_s += audio or durations.get(f, 0.0)
+            try:
+                man.done(f, out_size=out_of(f).stat().st_size)
+            except OSError:
+                man.done(f)
+
+    def summary(rc: int, error: str = "") -> int:
+        """The human summary and the --json object: always printed, whatever happened."""
+        nonlocal container_s
+        if held and man.pending:  # the normal path already flushed inside the lock
+            try:
+                with _out_dir_lock(out_dir):
+                    man.flush()
+            except _OutDirBusy:
+                pass  # a newer run owns the folder; its merge keeps what it could read
+        for part in list(parts):
+            _unlink(part)
+        for part in out_dir.rglob(f"*.part.{os.getpid()}"):
+            _unlink(part)
+        wall = time.time() - t0
+        failed = len(failed_paths)
+        if container_s <= 0.0 and (containers or wall > 30):
+            container_s = max(wall, 0.0) * max(1, containers)  # died before a call returned
+        cost = price_seconds(container_s, gpu)
+        if cancelled:
+            print(f"\ncancelled after {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}",
+                  file=sys.stderr)
+        else:
+            print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
+                  f"{_throughput(audio_s, wall)} · {gpu} ~${cost:.2f}", file=sys.stderr)
+        if as_json:
+            print(json.dumps(_summary_json(
+                out_dir, args, done=done, failed=failed, seconds=round(wall, 1),
+                cost_usd=round(cost, 4), audio_seconds=round(audio_s, 1),
+                gpu_seconds=round(gpu_s, 1),
+                throughput=round(audio_s / wall, 2) if wall > 0 else 0.0,
+                failed_files=dict(failed_paths), skipped=skipped, retried=retried,
+                containers=containers, cancelled=cancelled,
+                **({"error": error} if error else {}))))
+        if failed_paths:
+            print("failed files:", file=sys.stderr)
+            for path, err in failed_paths.items():
+                print(f"  {Path(path).name}: {err[:160]}", file=sys.stderr)
+        return rc
+
+    try:
+        with _out_dir_lock(out_dir):
+            held.append(True)
+            if requested_parallel > 10:
+                print("note: capping --parallel at 10 (Modal's Starter plan allows 10 "
+                      "concurrent GPUs)", file=sys.stderr)
+            try:
+                max_bytes = _max_group_bytes()
+            except ValueError as e:
+                raise _Abort(f"error: {e}", rc=2) from None
+            runnable = preflight()
+            if not runnable:
+                raise _Abort(f"error: every one of the {total} input file(s) cannot be enhanced "
+                             "(see the errors above) - nothing was launched", rc=2)
+            groups = list(_groups(runnable, max_bytes))
+            budget_mb = f"{max_bytes / 1048576:.3g}"
+            if len(runnable) > 1 and all(len(g) == 1 for g in groups):
+                print(f"note: REUSE_BATCH_MB={budget_mb} starts one container per file - "
+                      "raise it to share one warm container", file=sys.stderr)
+            for f in runnable:
+                try:
+                    size = f.stat().st_size
+                except OSError:
+                    continue
+                if max_bytes and size > max_bytes:
+                    print(f"note: {f.name} is {size / 1048576:.1f} MB - larger than the {budget_mb} MB "
+                          "group budget, so it is sent whole and memory will spike", file=sys.stderr)
+            with app.run():
+                for group in groups:
+                    items = []
                     for f in group:
-                        if (man["files"].get(str(f)) or {}).get("status") == "done":
-                            continue
-                        failed_paths.setdefault(str(f), msg)
-                        retryable.append(f)
-                        record(f, "failed", msg)
-                offset += len(group)
-            if retryable:
-                print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
-                pool1 = Enhance.with_options(gpu=args.gpu, **_retry_policy())()
-                for f in retryable:
-                    out_path = out_dir / names[f]
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    part = out_path.with_suffix(out_path.suffix + ".part")
-                    try:
-                        stream = pool1.run_stream.remote_gen(
-                            f.read_bytes(), f.suffix.lower(), sr=cfg["sr"], window=cfg["window"],
-                            hop=cfg["hop"], silence_skip=not args.no_silence_skip,
-                            mono=args.mono, amp=args.amp, start=args.start, end=args.end,
-                            out_fmt=ext)
-                        for item in stream:
-                            if isinstance(item, tuple) and item and item[0] == "chunk":
-                                _, ci, _ct, chunk = item
-                                with open(part, "wb" if ci == 0 else "ab") as fh:
-                                    fh.write(chunk)
-                            elif not isinstance(item, tuple):
-                                ev = json.loads(item)
-                                if ev.get("stage") == "error":
-                                    raise RuntimeError(ev.get("message") or "error")
-                    except Exception:
-                        continue  # stays failed, already recorded
-                    if _save_result(f, part, out_dir, names):
-                        done += 1
-                        failed_paths.pop(str(f), None)
-                        record(f, "done")
+                        try:
+                            items.append((str(f), f.suffix.lower(), f.read_bytes()))
+                        except OSError as e:  # one unreadable file must not stop the batch
+                            fail(f, f"unreadable: {e}")
+                    if not items:
+                        continue
+                    if parallel > 1:
+                        parallel_group(group, items)
+                    else:
+                        stream_group(group, items)
+                    man.flush()  # a group boundary is a checkpoint
+                retry_pass()  # still inside app.run(): the retry pool is called from here
+            man.flush()
+    except _Abort as a:
+        if a.rc == 1:  # auth/config: nothing else can work, so do not spend more
+            for f in files:
+                if f not in completed and str(f) not in failed_paths:
+                    fail(f, str(a))
+        print(f"\n{a}", file=sys.stderr)
+        return summary(a.rc, str(a))
+    except _OutDirBusy as e:
+        print(f"\nerror: {e}", file=sys.stderr)
+        return summary(2, str(e))
     except KeyboardInterrupt:
-        print("\ncancelled", file=sys.stderr)
-        return 130
+        cancelled = True
+        for f in files:
+            if f not in completed and str(f) not in failed_paths:
+                failed_paths[str(f)] = "cancelled"
+        return summary(130, "cancelled")
     except Exception as e:
-        print(f"\nerror: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
-        if getattr(args, "json", False):
-            print(json.dumps({"out_dir": str(out_dir), "done": done,
-                              "failed": len(failed_paths),
-                              "seconds": round(time.time() - t0, 1),
-                              "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
-                              "error": f"{type(e).__name__}: {str(e)[:300]}"}))
-        return 1
-    wall = time.time() - t0
-    failed = len(failed_paths)
-    price = {"L40S": 1.99, "H100": 4.29}.get(getattr(args, "gpu", "L40S"), 1.99)
-    # parallel runs bill N containers at once; wall time alone would understate them
-    containers = min(parallel, len(files)) if parallel > 1 else 1
-    cost = wall / 3600 * price * containers
-    print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
-          f"{_throughput(audio_s, wall)} · {getattr(args, 'gpu', 'L40S')} ~${cost:.2f}",
-          file=sys.stderr)
-    if getattr(args, "json", False):
-        print(json.dumps({"out_dir": str(out_dir), "done": done, "failed": failed,
-                          "seconds": round(wall, 1), "gpu": getattr(args, "gpu", "L40S"),
-                          "cost_usd": round(cost, 4)}))
-    if failed_paths:
-        print("failed files:", file=sys.stderr)
-        for path, err in failed_paths.items():
-            print(f"  {Path(path).name}: {err[:160]}", file=sys.stderr)
-    return 0 if failed == 0 else 1
+        msg = _explain(e)
+        print(f"\n{msg}", file=sys.stderr)
+        return summary(1, msg)
+    return summary(0 if not failed_paths else 1)
 
 
 def cmd_enhance(args) -> int:
+    parser = getattr(args, "_parser", None)
+    args.skip_existing = bool(getattr(args, "skip_existing", False))
+    args.preserve_tree = bool(getattr(args, "preserve_tree", False))
+    paths = list(args.input)
+    # Grammar: two paths = IN OUT (the classic single-file form); a folder,
+    # more than two paths or --out-dir = batch (two files need --out-dir).
+    batch = bool(args.out_dir) or len(paths) > 2 or any(Path(i).is_dir() for i in paths)
+    out_ext = getattr(args, "out_ext", None)
+    parallel_given = getattr(args, "parallel", None)
+    trust_existing = bool(getattr(args, "trust_existing", False))
+    force = bool(getattr(args, "force", False))
+
+    if not batch:
+        for flag, given in (("--out-ext", out_ext is not None),
+                            ("--skip-existing", bool(args.skip_existing)),
+                            ("--preserve-tree", bool(args.preserve_tree))):
+            if given:
+                msg = f"{flag} only applies to a batch: pass a folder or --out-dir"
+                if parser is not None:
+                    parser.error(msg)  # usage + exit 2, like any other invalid argument
+                print(f"error: {msg}", file=sys.stderr)
+                return 2
+        if parallel_given is not None:
+            print("note: --parallel only applies to a batch - running one file", file=sys.stderr)
+    args.out_ext = out_ext or "flac"
+    args.parallel = parallel_given or 1
+    ext = args.out_ext
+
     if not _require_reusemac():
         return 2
     cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
@@ -1004,75 +1622,111 @@ def cmd_enhance(args) -> int:
     if args.hop is not None:
         cfg["hop"] = args.hop
 
+    def bad(msg: str) -> int:
+        """A local refusal: exit 2, and never a prose-only answer to --json."""
+        print(f"error: {msg}", file=sys.stderr)
+        if getattr(args, "json", False) and batch:
+            print(json.dumps(_summary_json(Path(args.out_dir or "enhanced"), args, error=msg)))
+        return 2
+
     # validate locally: a bad config must not cost a GPU startup first
     if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 48000:
-        print("error: --sr must be 0 (auto) or between 8000 and 48000", file=sys.stderr)
-        return 2
+        return bad("--sr must be 0 (auto) or between 8000 and 48000")
     if cfg["window"] > 30:
-        print("error: --window max is 30 s (GPU memory)", file=sys.stderr)
-        return 2
+        return bad("--window max is 30 s (GPU memory)")
     if cfg["window"] > 0 and cfg["hop"] > cfg["window"]:
         # a preset hop must not outlive an explicit --window override
         cfg["hop"] = cfg["window"] / 2
     if cfg["window"] == 0 and cfg["hop"] > 30:
-        print("error: --hop max is 30 s with an automatic window", file=sys.stderr)
-        return 2
-    # Grammar: two paths = IN OUT (the classic single-file form); a folder,
-    # more than two paths or --out-dir = batch (two files need --out-dir).
-    paths = list(args.input)
-    batch = bool(args.out_dir) or len(paths) > 2 or any(Path(i).is_dir() for i in paths)
+        return bad("--hop max is 30 s with an automatic window")
+
     if batch:
         out_dir = Path(args.out_dir or "enhanced")
         if out_dir.exists() and not out_dir.is_dir():
-            print(f"error: {out_dir} is not a folder", file=sys.stderr)
-            return 2
+            return bad(f"{out_dir} is not a folder")
         if not args.dry_run:  # a dry run creates nothing
             try:
                 out_dir.mkdir(parents=True, exist_ok=True)
             except OSError as e:
-                print(f"error: cannot use {out_dir} as the output folder: {e}", file=sys.stderr)
-                return 2
-        files = _collect(paths)
-        # a previous run's outputs are never this run's input (out_dir inside input)
+                return bad(f"cannot use {out_dir} as the output folder: {e}")
+        collected = _collect(paths)
         root = out_dir.resolve()
-        files = [f for f in files if not f.resolve().is_relative_to(root)]
+        files = [f for f in collected if not f.resolve().is_relative_to(root)]
+        if collected and not files:
+            return bad(f"all {len(collected)} input file(s) are inside the output folder {out_dir} "
+                       "- pick an --out-dir outside it")
+        files, previous = _previous_outputs(files, paths)
+        if previous:
+            print(f"skipping {len(previous)} previous output(s) (*.enhanced.* or in an output folder)",
+                  file=sys.stderr)
         if not files:
-            print("error: no audio files found", file=sys.stderr)
-            return 2
+            return bad("no audio files found"
+                       + (f" ({len(previous)} previous output(s) were skipped)" if previous else ""))
+        video = [f for f in files if f.suffix.lower() in VIDEO_EXT]
+        if video and ext not in VIDEO_EXT:
+            print(f"note: {len(video)} input(s) are video - --out-ext {ext} keeps the enhanced "
+                  "audio only (use --out-ext mp4 to keep the picture)", file=sys.stderr)
         rel = _rel_paths(paths, files) if args.preserve_tree else None
-        names = _batch_names(files, args.out_ext, rel)  # once: a resumed run must not renumber
+        names = _batch_names(files, ext, rel)  # once: a resumed run must not renumber
+        skipped = 0
         if args.skip_existing:
             man = _load_manifest(out_dir)
-            sh = _settings_hash(cfg, args, args.out_ext)
+            sh = _settings_hash(cfg, args, ext)
+            have_manifest = (out_dir / MANIFEST).exists()
 
             def finished(f: Path) -> bool:
                 dst = out_dir / names[f]
-                if not (dst.exists() and dst.stat().st_size > 0):
+                try:
+                    size = dst.stat().st_size
+                except OSError:
                     return False
-                ent = man["files"].get(str(f))
+                if size <= 0:
+                    return False
+                ent = _manifest_entry(man, f)
                 if ent is None:
-                    # a legacy batch (no manifest) may trust the name; a manifest
-                    # that lacks this file means no finished run produced it
-                    return not (out_dir / MANIFEST).exists()
-                st = f.stat()
-                return (ent.get("status") == "done" and ent.get("settings") == sh
+                    # nothing recorded this file: only an explicit --trust-existing may vouch
+                    return trust_existing and not have_manifest
+                try:
+                    st = f.stat()
+                except OSError:
+                    return False
+                if not (ent.get("status") == "done" and ent.get("settings") == sh
                         and ent.get("size") == st.st_size
                         and ent.get("mtime") == int(st.st_mtime)
-                        and ent.get("output") == names[f])
+                        and ent.get("output") == names[f]):
+                    return False
+                out_size = ent.get("out_size")
+                return out_size in (None, size)  # a short result is never "finished"
 
             keep = [f for f in files if not finished(f)]
             skipped = len(files) - len(keep)
             if skipped:
                 print(f"skipping {skipped} finished files in {out_dir}", file=sys.stderr)
+            if skipped and not have_manifest:  # now a manifest-backed batch output folder
+                for f in files if trust_existing else []:
+                    dst = out_dir / names[f]
+                    try:
+                        st, size = f.stat(), dst.stat().st_size
+                    except OSError:
+                        continue
+                    man["files"][str(f.resolve())] = {
+                        "input": str(f), "output": names[f], "settings": sh, "status": "done",
+                        "size": st.st_size, "mtime": int(st.st_mtime), "out_size": size}
+                _save_manifest(out_dir, man)
             files = keep
             if not files:
                 if args.json:
-                    print(json.dumps({"out_dir": str(out_dir), "done": 0, "failed": 0,
-                                      "seconds": 0.0, "gpu": args.gpu, "cost_usd": 0.0}))
+                    print(json.dumps(_summary_json(out_dir, args, skipped=skipped)))
                 return 0
         if getattr(args, "dry_run", False):
             return _estimate(files, cfg, args)
-        return _run_batch(files, out_dir, cfg, args, names)
+        if not _require_modal():
+            if args.json:
+                print(json.dumps(_summary_json(out_dir, args,
+                                               error="the Modal client is not available")))
+            return 2
+        return _run_batch(files, out_dir, cfg, args, names, skipped=skipped)
+
     if len(paths) != 2:
         print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
               file=sys.stderr)
@@ -1099,6 +1753,23 @@ def cmd_enhance(args) -> int:
     if getattr(args, "dry_run", False):
         eff = max(0.0, min(args.end or dur, dur) - args.start)
         return _estimate([src], cfg, args, durations={src: eff})
+    if dst.exists():
+        if dst.resolve() == src.resolve():
+            print(f"error: refusing to overwrite the input file {src} - pass a different output",
+                  file=sys.stderr)
+            return 2
+        if dst.is_dir():
+            print(f"error: {dst} is a folder - pass a file name, or --out-dir for a batch",
+                  file=sys.stderr)
+            return 2
+        if not force:
+            hint = ("  (two paths mean INPUT OUTPUT; use --out-dir for a batch)"
+                    if dst.suffix.lower() in AUDIO_EXT else "")
+            print(f"error: {dst} already exists - pass --force to overwrite it.{hint}",
+                  file=sys.stderr)
+            return 2
+    if not _require_modal():
+        return 2
 
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
     want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
@@ -1169,13 +1840,8 @@ def cmd_enhance(args) -> int:
         print("\ncancelled", file=sys.stderr)
         return 130
     except Exception as e:
-        msg = str(e)
         print(file=sys.stderr)
-        if "token" in msg.lower() or "auth" in msg.lower() or "workspace" in msg.lower():
-            print("error: not signed in to Modal - run `modal setup` "
-                  "(or use the web console's Sign in with Modal)", file=sys.stderr)
-        else:
-            print(f"error: {type(e).__name__}: {msg[:300]}", file=sys.stderr)
+        print(_explain(e), file=sys.stderr)
         return 1
 
     print(file=sys.stderr)
@@ -1196,10 +1862,9 @@ def cmd_enhance(args) -> int:
             return 1
     wall = time.time() - t0
     if args.json:
-        price = _GPU_PRICE.get(args.gpu, 1.99)
         print(json.dumps({"output": str(dst), "seconds": round(wall, 1),
                           "audio_seconds": round(dur, 1), "gpu": args.gpu,
-                          "cost_usd": round(wall / 3600 * price, 4)}))
+                          "cost_usd": round(price_seconds(wall, args.gpu), 4)}))
     else:
         print(f"done in {_fmt_s(wall)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
     return 0
@@ -1223,15 +1888,20 @@ def main(argv=None) -> int:
     e.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
     e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     e.add_argument("--no-silence-skip", action="store_true")
+    e.add_argument("--force", action="store_true",
+                   help="INPUT OUTPUT: overwrite the output if it already exists")
     e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
-    e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a"], default="flac",
-                   help="batch output format (default flac, lossless)")
-    e.add_argument("--preserve-tree", action="store_true",
+    e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a", "mp4"], default=None,
+                   help="batch output format (default flac, lossless; mp4 keeps a video's picture)")
+    e.add_argument("--preserve-tree", action="store_true", default=None,
                    help="batch mode: mirror the input folders in the output folder")
-    e.add_argument("--skip-existing", action="store_true",
-                   help="batch mode: skip files whose output already exists")
-    e.add_argument("--parallel", type=int, default=1, metavar="N",
-                   help="batch mode: run up to N files at once on N containers "
+    e.add_argument("--skip-existing", action="store_true", default=None,
+                   help="batch mode: skip files the manifest says are already current")
+    e.add_argument("--trust-existing", action="store_true",
+                   help="batch mode: with --skip-existing, trust outputs that have no manifest "
+                        "entry (a folder from an older reuse)")
+    e.add_argument("--parallel", type=int, default=None, metavar="N",
+                   help="batch mode: run up to N files at once on N containers, max 10 "
                         "(faster, not cheaper - each pays its own startup)")
     e.add_argument("--dry-run", action="store_true",
                    help="print the plan and cost estimate without launching anything")
@@ -1242,7 +1912,7 @@ def main(argv=None) -> int:
     e.add_argument("--progress", action="store_true",
                    help="keep the live progress bar even when stderr is not a terminal "
                         "(for UIs that parse it)")
-    e.set_defaults(func=cmd_enhance)
+    e.set_defaults(func=cmd_enhance, _parser=e)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
     a.add_argument("input", nargs="+")

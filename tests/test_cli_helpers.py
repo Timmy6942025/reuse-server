@@ -131,7 +131,7 @@ def test_preset_hop_is_clamped_to_explicit_window(tmp_path, monkeypatch):
     _wav(folder / "a.wav")
     captured = {}
 
-    def fake_run_batch(files, out_dir, cfg, args, names=None):
+    def fake_run_batch(files, out_dir, cfg, args, names=None, **kw):
         captured.update(cfg)
         captured["files"] = files
         return 0
@@ -146,17 +146,34 @@ def test_preset_hop_is_clamped_to_explicit_window(tmp_path, monkeypatch):
     assert len(captured["files"]) == 1
 
 
-def test_skip_existing_returns_without_running_modal(tmp_path, monkeypatch):
+def test_skip_existing_without_a_manifest_re_runs_unless_trusted(tmp_path, monkeypatch, capsys):
     folder = tmp_path / "in"
     folder.mkdir()
     _wav(folder / "a.wav")
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.enhanced.flac").write_bytes(b"done")
+    runs = []
 
-    monkeypatch.setattr(cli, "_run_batch",
-                        lambda *a: pytest.fail("_run_batch must not run when all outputs exist"))
+    def fake_run_batch(files, out_dir, cfg, args, names=None, **kw):
+        runs.append(kw)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_batch", fake_run_batch)
+    # no manifest: nothing vouches for the file, so the settings may have changed
     assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"]) == 0
+    assert len(runs) == 1
+
+    # --trust-existing is the explicit "this folder is fine" escape hatch
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing",
+                     "--trust-existing", "--json"]) == 0
+    assert len(runs) == 1
+    assert "skipping 1 finished files" in capsys.readouterr().err
+
+    # and the trusted folder is now manifest-backed: no flag needed next time
+    assert (out / cli.MANIFEST).exists()
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"]) == 0
+    assert len(runs) == 1
 
 
 def test_secs_rejects_negative():
@@ -350,3 +367,127 @@ def test_update_skips_the_skill_refresh_when_skills_did_not_change(tmp_path, mon
     monkeypatch.setattr(cli.subprocess, "run",
                         lambda *a, **k: pytest.fail("must not touch the network"))
     cli._refresh_skills(tmp_path, "aaa", "bbb")
+
+
+# ---------------------------------------------------------------- names
+def test_batch_names_fold_case_and_unicode_collisions():
+    files = [Path("/x/A.wav"), Path("/y/a.wav"), Path("/z/a.mp3")]
+    names = cli._batch_names(files, "flac")
+    assert [names[f] for f in files] == [
+        "A.enhanced.flac", "a.enhanced-1.flac", "a.enhanced-2.flac"]  # kept as written
+
+
+def test_batch_names_fold_nfd_and_trailing_dots():
+    composed, decomposed = Path("/x/caf\u00e9.wav"), Path("/y/cafe\u0301.wav")
+    names = cli._batch_names([composed, decomposed], "flac")
+    assert names[composed] == "caf\u00e9.enhanced.flac"
+    assert names[decomposed] == "cafe\u0301.enhanced-1.flac"
+
+
+def test_previous_outputs_excludes_enhanced_names_and_output_folders(tmp_path):
+    root = tmp_path / "in"
+    (root / "done").mkdir(parents=True)
+    (root / "done" / cli.MANIFEST).write_text("{}")
+    fresh = root / "song.wav"
+    fresh.write_bytes(b"")
+    enhanced = root / "song.enhanced.flac"
+    enhanced.write_bytes(b"")
+    numbered = root / "song.enhanced-2.wav"
+    numbered.write_bytes(b"")
+    in_output_folder = root / "done" / "x.wav"
+    in_output_folder.write_bytes(b"")
+
+    keep, dropped = cli._previous_outputs([fresh, enhanced, numbered, in_output_folder],
+                                          [str(root)])
+    assert keep == [fresh]
+    assert dropped == [enhanced, numbered, in_output_folder]
+
+
+# ---------------------------------------------------------------- env + limits
+def test_max_group_bytes_parses_and_rejects(monkeypatch):
+    monkeypatch.delenv("REUSE_BATCH_MB", raising=False)
+    assert cli._max_group_bytes() == 256 * 1048576
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.5")
+    assert cli._max_group_bytes() == 524288
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")
+    assert cli._max_group_bytes() == 0
+    for bad in ("-5", "lots", "nan", "inf"):
+        monkeypatch.setenv("REUSE_BATCH_MB", bad)
+        with pytest.raises(ValueError):
+            cli._max_group_bytes()
+
+
+def test_too_long_checks_the_whole_path(tmp_path):
+    assert not cli._too_long(tmp_path / "a.enhanced.flac")
+    assert cli._too_long(tmp_path / ("n" * 260 + ".enhanced.flac"))
+
+
+# ---------------------------------------------------------------- retry policy
+def test_retry_policy_classifies_transport_failures_only():
+    assert cli._is_retryable(RuntimeError("container died"))
+    assert cli._is_retryable(ConnectionResetError("reset by peer"))
+    assert cli._is_retryable(TimeoutError("timed out"))
+    assert not cli._is_retryable(OSError(28, "No space left on device"))
+    assert not cli._is_retryable(OSError(63, "File name too long"))
+    assert not cli._is_retryable(IsADirectoryError(21, "Is a directory"))
+    assert not cli._is_retryable(RuntimeError("invalid modal token"))  # setup, not transport
+
+
+def test_manifest_entry_reads_legacy_and_canonical_keys(tmp_path, monkeypatch):
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"")
+    man = {"files": {str(f): {"status": "done"}}}  # what an older run wrote
+    assert cli._manifest_entry(man, f)["status"] == "done"
+    man = {"files": {str(f.resolve()): {"status": "failed"}}}
+    assert cli._manifest_entry(man, f)["status"] == "failed"
+    assert cli._manifest_entry({"files": {}}, f) is None
+
+
+# ---------------------------------------------------------------- flag surface
+def test_batch_only_flags_are_rejected_for_one_file(tmp_path):
+    src = _wav(tmp_path / "in.wav")
+    dst = tmp_path / "out.flac"
+    for flag in (["--out-ext", "mp3"], ["--skip-existing"], ["--preserve-tree"]):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main(["enhance", str(src), str(dst), *flag])
+        assert exit_info.value.code == 2
+
+
+def test_parallel_with_one_file_notes_that_it_is_batch_only(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    monkeypatch.setattr(cli, "_estimate", lambda *a, **k: 0)
+    cli.main(["enhance", str(src), str(tmp_path / "out.flac"), "--parallel", "4", "--dry-run"])
+    assert "--parallel only applies to a batch" in capsys.readouterr().err
+
+
+def test_collect_warns_about_symlinked_folders(tmp_path, capsys):
+    real = tmp_path / "real"
+    real.mkdir()
+    _wav(real / "z.wav")
+    root = tmp_path / "in"
+    root.mkdir()
+    _wav(root / "a.wav")
+    try:
+        (root / "link").symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privileges here")
+
+    collected = cli._collect([str(root)])
+    assert collected == [root / "a.wav"]  # not followed
+    assert "symlinked folder" in capsys.readouterr().err
+
+
+def test_pid_alive_answers_without_signalling(tmp_path):
+    import os
+    assert cli._pid_alive(os.getpid()) is True
+    assert cli._pid_alive(999999) is False  # dead on every platform, no signal sent
+    assert cli._pid_alive(0) is True        # unknown: never break someone's lock on a guess
+
+
+def test_cli_runs_as_a_script():
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run([sys.executable, str(root / "cli.py"), "--version"],
+                       capture_output=True, text=True, cwd=str(root))
+    assert r.returncode == 0 and r.stdout.startswith("reuse ")  # `python -m cli` / `python cli.py`
