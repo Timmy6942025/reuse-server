@@ -34,4 +34,4 @@ Issues = "https://github.com/Timmy6942025/reuse-server/issues"
 reuse = "cli:main"
 
 [tool.setuptools]
-py-modules = ["cli", "modal_app", "pipeline", "server_cuda"]
+py-modules = ["batch_cost", "cli", "modal_app", "pipeline", "server_cuda"]

@@ -26,6 +26,13 @@ import tempfile
 import time
 from pathlib import Path
 
+# the batch cost model lives in one module so the dry-run estimate, the batch
+# summary and the audit script cannot drift apart
+from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, STARTUP_S,  # noqa: E402
+                        GPU_PRICE, cpu_seconds, output_gb, overlap_factor,
+                        price_seconds, rtf_at)
+
+
 def _version_string() -> str:
     """Package version, plus the commit when running from a checkout.
 
@@ -116,20 +123,32 @@ def _fmt_s(x: float) -> str:
     return f"{x:.0f} s" if x < 120 else f"{x / 60:.1f} min"
 
 
-# end-to-end GPU seconds per audio second on L40S, bf16, 50 % overlap, stereo
-_RTF_48K = {48000: 0.38, 32000: 0.27, 24000: 0.20, 16000: 0.13}
-_GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
-_STARTUP_S = 16.0
-_PER_FILE_S = 2.5
+_GPU_PRICE = GPU_PRICE  # legacy name: the single-file path prices with it
+
+_ANALYZE_LIMIT = 50       # content checks per file: sample bigger batches instead
+_VIDEO_CONTAINERS = {".mp4", ".mov", ".mkv", ".webm"}
 
 
-def _dual_mono(path: Path, threshold_db: float = -50.0) -> bool | None:
-    """True when L-R is near silence (two channels carrying one signal)."""
+def _dual_mono(path: Path, threshold_db: float = -50.0, seconds: float | None = None,
+               channels: int = 2) -> bool | None:
+    """True when every channel carries channel 0's signal (dual/multi mono).
+
+    `seconds` bounds the check to the first N seconds of a long file; the
+    margin matches the server's own test (`pipeline._dual_mono_raw`), so the
+    estimate and the run agree on which files get processed once.
+    """
+    if channels < 2:
+        return None
+    expr = "abs(val(0)-val(1))"
+    for c in range(2, channels):  # max() takes two arguments: fold them
+        expr = f"max({expr},abs(val(0)-val({c})))"
+    cmd = ["ffmpeg", "-nostats", "-v", "info"]
+    if seconds:
+        cmd += ["-t", f"{seconds:g}"]
+    cmd += ["-i", str(path), "-map", "0:a:0", "-af",
+            f"aeval=exprs='{expr}':c=mono,volumedetect", "-f", "null", "-"]
     try:
-        r = subprocess.run(
-            ["ffmpeg", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0",
-             "-af", "pan=mono|c0=c0-c1,volumedetect", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=120)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
         return None  # missing/hung ffmpeg must not take the whole analyze down
     for line in r.stderr.splitlines():
@@ -144,55 +163,203 @@ def _dual_mono(path: Path, threshold_db: float = -50.0) -> bool | None:
     return None
 
 
-def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None) -> int:
-    """Dry run: what a batch would cost, without launching anything."""
-    from reusemac.audio import probe
+def _audio_duration(path: Path) -> float | None:
+    """Audio-stream length of a video container (the picture is often longer)."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=duration:format=duration", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60)
+        d = json.loads(r.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    streams = d.get("streams") or []
+    for raw in (streams[0].get("duration") if streams else None,
+                (d.get("format") or {}).get("duration")):
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
+              single: bool | None = None) -> int:
+    """Dry run: what a batch would cost, without launching anything.
+
+    Prices each file in its own bucket - `(one pass?, predicted rate)` - using
+    what the run will actually do: mono files and identical-channel files cost
+    one pass, `--sr 0` picks 32 kHz for band-limited content, an automatic
+    window follows the file's length. Wall and cost include a container
+    startup per group/file, the per-file CPU work and the group cap on
+    `--parallel`, so the dry run and the summary price the same work. Above
+    `_ANALYZE_LIMIT` files the content checks run on an evenly spaced sample
+    and the unsampled files are priced at the sample's most common rate.
+    """
+    from reusemac.audio import analyze, probe, recommend_sr
+
+    as_json = getattr(args, "json", False)
+    if single is None:
+        single = durations is not None  # the single-file path always passes them
+    ext = (getattr(args, "out_ext", None) or "flac").lower()
+    amp = AMP_FACTOR_NONE if getattr(args, "amp", "bf16") == "none" else 1.0
 
     bad: list[Path] = []
-    if durations is None:
-        durations = {}
-        for f in files:
+    secs: dict[Path, float] = {}
+    chans: dict[Path, int] = {}
+    for f in files:
+        try:
+            info = probe(f)
+        except Exception:
+            bad.append(f)
+            continue
+        dur = max(0.0, float(info.duration_s))
+        if f.suffix.lower() in _VIDEO_CONTAINERS:
+            dur = _audio_duration(f) or dur  # keep the audio track, not the picture
+        expect = durations.get(f) if durations is not None else None
+        secs[f] = max(0.0, float(expect)) if expect is not None else \
+            max(0.0, min(args.end or dur, dur) - args.start)
+        chans[f] = max(1, int(info.channels))
+
+    # predicted processing rate: explicit --sr, else the recommend_sr rule
+    rates: dict[Path, int] = {}
+    sampled = False
+    if cfg["sr"]:
+        rates = {f: int(cfg["sr"]) for f in secs}
+    else:
+        picks = list(secs)
+        sample = picks
+        if len(picks) > _ANALYZE_LIMIT:  # one decode per file is not free on a big folder
+            step = len(picks) / _ANALYZE_LIMIT
+            sample = [picks[int(i * step)] for i in range(_ANALYZE_LIMIT)]
+            sampled = True
+        decided: dict[Path, int] = {}
+        for f in sample:
             try:
-                d = probe(f).duration_s
+                decided[f] = int(recommend_sr(analyze(f, max_seconds=30.0))[0])
             except Exception:
-                bad.append(f)
-                continue
-            durations[f] = max(0.0, min(args.end or d, d) - args.start)  # crop applies
-    audio_s = sum(durations.values())
-    rate = cfg["sr"] or 48000
-    rtf = _RTF_48K.get(min(_RTF_48K, key=lambda r: abs(r - rate)), 0.38)
-    overlap = (cfg["window"] / cfg["hop"]) if cfg["window"] > 0 and cfg["hop"] > 0 else 2.0
-    factor = max(0.1, overlap / 2)  # the table is measured at 50 % overlap
-    rtf *= factor
-    if args.mono:
-        rtf *= 0.55          # measured 13.6 s vs 23.0 s
-    if args.amp == "none":
-        rtf *= 1.12
-    gpu_s = audio_s * rtf
-    parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))  # the runner caps at 10
-    wall = gpu_s / parallel + _STARTUP_S + _PER_FILE_S * len(files)
-    price = _GPU_PRICE.get(args.gpu, 1.99)
-    cost = gpu_s / 3600 * price * 1.08  # + CPU/RAM while the container runs
-    if getattr(args, "json", False):
+                decided[f] = 48000  # unanalyzable content: price the safe rate
+        n_analyzed = len(sample)
+        if sampled:
+            common = max(set(decided.values()), key=list(decided.values()).count)
+            rates = {f: decided.get(f, common) for f in secs}
+        else:
+            rates = decided
+
+    # one pass: mono output, a mono file, or identical channels anywhere
+    identical: dict[Path, bool | None] = {}
+    for f, c in chans.items():
+        if c < 2 or args.mono:
+            continue
+        identical[f] = _dual_mono(f, seconds=30.0, channels=c)
+    one_pass = {f: bool(args.mono) or chans[f] == 1 or bool(identical.get(f)) for f in secs}
+
+    gpu_s = cpu_s = out_gb = 0.0
+    works: list[float] = []
+    buckets: dict[tuple[bool, int], dict] = {}
+    for f, s in secs.items():
+        rate = rates[f]
+        out_ch = 1 if args.mono else chans[f]
+        passes = MONO_FACTOR if one_pass[f] else out_ch / 2  # the table is stereo
+        f_gpu = (s * rtf_at(rate) * passes * amp
+                 * overlap_factor(cfg["window"], cfg["hop"], s))
+        f_cpu = cpu_seconds(s, 1, ext)
+        gpu_s += f_gpu
+        cpu_s += f_cpu
+        works.append(f_gpu + f_cpu)
+        out_gb += output_gb(s, out_ch, rate, ext)
+        b = buckets.setdefault((one_pass[f], rate),
+                               {"files": 0, "audio_s": 0.0, "gpu_s": 0.0, "channels": 0})
+        b["files"] += 1
+        b["audio_s"] += s
+        b["gpu_s"] += f_gpu
+        b["channels"] = max(b["channels"], 1 if args.mono else chans[f])
+    audio_s = sum(secs.values())
+
+    if files and audio_s <= 0:
+        msg = (f"0 s of estimated audio from {len(files)} file(s) - check --start/--end "
+               f"and that the files are readable")
+        print(f"error: {msg}", file=sys.stderr)
+        if as_json:
+            print(json.dumps({"dry_run": True, "files": len(files), "audio_seconds": 0.0,
+                              "unreadable": [str(f) for f in bad], "error": msg}))
+        return 2
+
+    # the runner caps fan-out at 10 containers and at a group's file count
+    parallel = max(1, min(getattr(args, "parallel", 1) or 1, 10))
+    if single:
+        parallel = 1
+    try:
+        max_bytes = int(float(os.environ.get("REUSE_BATCH_MB", "256")) * 1048576)
+    except ValueError:
+        max_bytes = 256 * 1048576
+    groups = list(_groups(files, max_bytes))
+    n_groups = len(groups)
+    biggest_group = max((len(g) for g in groups), default=1)
+    parallel_eff = min(parallel, biggest_group)
+    # serial: one container per group, reused across the group; parallel: one per file
+    containers = n_groups if parallel == 1 else len(files)
+    startup_s = STARTUP_S * containers
+    wall = STARTUP_S * n_groups + max(max(works, default=0.0),
+                                      (gpu_s + cpu_s) / parallel_eff)
+    cost = price_seconds(gpu_s + cpu_s + startup_s, getattr(args, "gpu", "L40S"))
+    dual_n = sum(1 for v in identical.values() if v)
+
+    ordered = sorted(buckets.items(), key=lambda kv: -kv[1]["audio_s"])
+    if as_json:
         print(json.dumps({
             "dry_run": True, "files": len(files), "unreadable": [str(f) for f in bad],
             "audio_seconds": round(audio_s, 1),
-            "settings": {"sr": rate, "mono": bool(args.mono), "amp": args.amp,
-                         "window": cfg["window"], "hop": cfg["hop"], "gpu": args.gpu},
-            "gpu_seconds": round(gpu_s, 1), "cost_usd": round(cost, 3),
+            "settings": {"sr": cfg["sr"], "mono": bool(args.mono), "amp": args.amp,
+                         "window": cfg["window"], "hop": cfg["hop"], "gpu": args.gpu,
+                         "out_ext": ext},
+            "gpu_seconds": round(gpu_s, 1), "cpu_seconds": round(cpu_s, 1),
+            "startup_seconds": round(startup_s, 1), "cost_usd": round(cost, 3),
             "wall_seconds": round(wall, 1), "parallel": parallel,
+            "parallel_effective": parallel_eff, "containers": containers,
+            "groups": n_groups, "output_gb": round(out_gb, 3),
+            "dual_mono_files": dual_n,
+            "buckets": [{"rate": rate, "one_pass": one, "files": b["files"],
+                         "audio_seconds": round(b["audio_s"], 1),
+                         "gpu_seconds": round(b["gpu_s"], 1)}
+                        for (one, rate), b in ordered],
         }))
         return 0
+
     h, rem = divmod(int(audio_s), 3600)
     print(f"dry run: {len(files)} file(s) · {h} h {rem // 60:02d} min audio"
+          + (f" · {dual_n} dual-mono" if dual_n else "")
           + (f" · {len(bad)} unreadable" if bad else ""))
-    print(f"settings: {rate} Hz · {'mono' if args.mono else 'per channel'}"
+    print(f"settings: {cfg['sr'] or 'auto'} Hz · {'mono' if args.mono else 'per channel'}"
           f" · amp {args.amp} · window/hop "
           f"{cfg['window'] or 'auto'}/{cfg['hop'] or 'auto'} s · {args.gpu}")
+    if sampled:
+        print(f"note: sampled {n_analyzed} of {len(files)} files for the content rate")
+    print("buckets:")
+    for (one, rate), b in ordered:
+        kind = "1 pass" if one else f"{b['channels']} ch"
+        share = b["gpu_s"] / max(gpu_s, 1e-9) * 100
+        print(f"  {rate / 1000:5g} kHz · {kind:6s} · {b['audio_s'] / 60:6.1f} min · "
+              f"{b['files']:3d} file(s) · {share:3.0f}% of GPU")
     print(f"estimate: ~{gpu_s / 60:.1f} GPU-min ≈ ${cost:.2f} · wall ~{wall / 60:.1f} min"
           f" (parallel {parallel})")
+    if parallel > 1 and parallel_eff < parallel:
+        print(f"note: REUSE_BATCH_MB={max_bytes // 1048576} MB limits a group to "
+              f"{biggest_group} file(s), so only {parallel_eff} of {parallel} "
+              f"containers can run at once")
+    if startup_s:
+        print(f"startup: {STARTUP_S:.0f} s × {containers} container(s) = "
+              f"{_fmt_s(startup_s)} ({startup_s / max(gpu_s + cpu_s + startup_s, 1e-9) * 100:.0f}% "
+              f"of the bill)")
+    print(f"output: ~{out_gb:.2f} GB as {ext}"
+          + (f" · {out_gb / max(audio_s / 3600, 1e-9):.2f} GB per audio-hour" if audio_s else ""))
+    if out_gb > OUTPUT_WARN_GB:
+        print(f"warning: ~{out_gb:.0f} GB of output - check the free space in the output folder",
+              file=sys.stderr)
+    if single and getattr(args, "parallel", 1) > 1:
+        print("note: --parallel is batch-only; this run uses one container")
     if not cfg["sr"]:
-        print("note: --sr 0 picks the rate from content; band-limited speech runs at 32 kHz = 0.71x")
+        print("note: --sr 0 picks the rate from content (the buckets above show what each costs)")
     print("nothing was launched (remove --dry-run to run)")
     return 0
 

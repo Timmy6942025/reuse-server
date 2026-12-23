@@ -1,0 +1,304 @@
+"""The dry-run estimate: `cli._estimate`'s arithmetic, pinned numerically.
+
+Every case here checks a number the user is quoted before spending money, so
+the tests read the formula rather than the printed prose: GPU seconds, CPU
+seconds, wall time, cost, group/fan-out caps and the output-size estimate.
+"""
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import batch_cost
+import cli
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed")
+
+RTF48 = 0.38          # batch_cost.RTF_48K[48000]
+RTF32 = 0.27          # batch_cost.RTF_48K[32000]
+MONO = 0.59           # batch_cost.MONO_FACTOR
+STARTUP = 16.0
+
+
+def _media(path: Path, secs: float = 4.0, sr: int = 48000, ch: int = 1,
+           dual: bool = False) -> Path:
+    """Broadband audio: white noise keeps `recommend_sr` at the native rate."""
+    import soundfile as sf
+    rng = np.random.default_rng(7)
+    x = (0.05 * rng.standard_normal(int(sr * secs))).astype(np.float32)
+    if ch == 1:
+        sf.write(path, x, sr)
+    else:
+        y = x if dual else (0.05 * rng.standard_normal(int(sr * secs))).astype(np.float32)
+        sf.write(path, np.stack([x, y], axis=1), sr)
+    return path
+
+
+def _args(**kw):
+    base = dict(json=True, mono=False, amp="bf16", gpu="L40S", parallel=1,
+                start=0.0, end=0.0, out_ext="flac")
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _gpu(d: dict, want: float) -> None:
+    """gpu_seconds is printed to 0.1 s: compare at that resolution."""
+    assert d["gpu_seconds"] == pytest.approx(want, abs=0.051)
+
+
+def _estimate(capsys, files, cfg=None, durations=None, single=None, **kw) -> dict:
+    cfg = cfg or {"sr": 0, "window": 0.0, "hop": 0.0}
+    rc = cli._estimate(list(files), cfg, _args(**kw), durations=durations, single=single)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    return json.loads(out.out)
+
+
+# ------------------------------------------------------------------ GPU seconds
+def test_mono_file_is_priced_one_pass_at_native_rate(tmp_path, capsys):
+    f = _media(tmp_path / "m.wav", secs=4.0, sr=48000, ch=1)
+    d = _estimate(capsys, [f])
+    # 4 s x RTF(48k) x mono factor, 50 % overlap from the automatic 6 s window
+    _gpu(d, 4 * RTF48 * MONO)
+    assert d["dual_mono_files"] == 0
+    assert d["buckets"][0]["one_pass"] is True
+
+
+def test_dual_mono_is_priced_one_pass(tmp_path, capsys):
+    f = _media(tmp_path / "dual.wav", secs=4.0, ch=2, dual=True)
+    d = _estimate(capsys, [f])
+    assert d["dual_mono_files"] == 1
+    _gpu(d, 4 * RTF48 * MONO)
+
+
+def test_true_stereo_pays_two_passes(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    d = _estimate(capsys, [f])
+    assert d["dual_mono_files"] == 0
+    _gpu(d, 4 * RTF48)
+
+
+def test_mono_flag_does_not_discount_an_already_mono_file(tmp_path, capsys):
+    f = _media(tmp_path / "m.wav", secs=4.0, ch=1)
+    d = _estimate(capsys, [f], mono=True)
+    _gpu(d, 4 * RTF48 * MONO)
+
+
+def _multi(path: Path, ch: int, same: bool, secs: float = 4.0, sr: int = 48000) -> Path:
+    import soundfile as sf
+    rng = np.random.default_rng(3)
+    x = (0.05 * rng.standard_normal(int(sr * secs))).astype(np.float32)
+    y = (0.05 * rng.standard_normal(int(sr * secs))).astype(np.float32)
+    cols = [x if (same or i % 2 == 0) else y for i in range(ch)]
+    sf.write(path, np.stack(cols, axis=1), sr)
+    return path
+
+
+def test_extra_channels_cost_extra_passes(tmp_path, capsys):
+    same = _multi(tmp_path / "same6.flac", 6, same=True)
+    differ = _multi(tmp_path / "diff6.flac", 6, same=False)
+    one = _estimate(capsys, [same])
+    six = _estimate(capsys, [differ])
+    _gpu(one, 4 * RTF48 * MONO)
+    _gpu(six, 4 * RTF48 * 3)      # the table is stereo: 6 channels = 3 passes
+
+
+def test_a_60_db_difference_still_counts_as_identical(tmp_path, capsys):
+    import soundfile as sf
+    sr, secs = 48000, 2.0
+    t = np.arange(int(sr * secs)) / sr
+    x = (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    y = x + (0.2 * 10 ** (-60 / 20) * np.sin(2 * np.pi * 3000 * t)).astype(np.float32)
+    sf.write(tmp_path / "near.wav", np.stack([x, y], axis=1), sr)
+    d = _estimate(capsys, [tmp_path / "near.wav"])
+    assert d["dual_mono_files"] == 1
+
+
+def test_explicit_sr_prices_the_tabulated_rate(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    d = _estimate(capsys, [f], cfg={"sr": 32000, "window": 0.0, "hop": 0.0})
+    assert d["settings"]["sr"] == 32000
+    _gpu(d, 4 * RTF32)
+    assert d["buckets"][0]["rate"] == 32000
+
+
+def test_amp_none_costs_twelve_percent_more(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    bf16 = _estimate(capsys, [f])["gpu_seconds"]
+    none = _estimate(capsys, [f], amp="none")["gpu_seconds"]
+    assert none == pytest.approx(bf16 * batch_cost.AMP_FACTOR_NONE, abs=0.06)
+
+
+def test_window_hop_scales_the_pass_count(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    half = _estimate(capsys, [f])["gpu_seconds"]
+    quarter = _estimate(capsys, [f], cfg={"sr": 0, "window": 30.0, "hop": 15.0})["gpu_seconds"]
+    tight = _estimate(capsys, [f], cfg={"sr": 0, "window": 30.0, "hop": 12.0})["gpu_seconds"]
+    assert quarter == pytest.approx(half, abs=0.06)          # 50 % overlap is the table
+    assert tight == pytest.approx(half * 1.25, abs=0.06)     # 30/12 = 2.5 passes -> /2
+
+
+def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    dur = {f: 60.0}  # the server scales an auto window to 30 s at this length
+    base = _estimate(capsys, [f], durations=dur, single=False)
+    hop = _estimate(capsys, [f], durations=dur, single=False,
+                    cfg={"sr": 0, "window": 0.0, "hop": 6.0})
+    assert base["gpu_seconds"] == pytest.approx(60 * RTF48, abs=0.06)  # 30/15 = 50 %
+    assert hop["gpu_seconds"] == pytest.approx(base["gpu_seconds"] * 2.5, abs=0.2)
+
+
+# ---------------------------------------------------------------- CPU and cost
+def test_cpu_seconds_follow_the_output_format(tmp_path, capsys):
+    f = _media(tmp_path / "m.wav", secs=4.0, sr=16000, ch=1)
+    d = _estimate(capsys, [f])
+    assert d["cpu_seconds"] == pytest.approx(
+        round(batch_cost.PER_FILE_CPU_S + 4 * batch_cost.CPU_S_PER_AUDIO_S["flac"], 1), abs=0.06)
+    assert d["cpu_seconds"] < 1.0
+
+
+def test_cost_prices_gpu_cpu_and_startup(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    d = _estimate(capsys, [f])
+    expected = batch_cost.price_seconds(d["gpu_seconds"] + d["cpu_seconds"]
+                                        + d["startup_seconds"], "L40S")
+    assert d["cost_usd"] == pytest.approx(expected, abs=5e-4)  # printed to 0.001
+    assert d["startup_seconds"] == pytest.approx(STARTUP)
+
+
+def test_h100_costs_more_than_l40s(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    l40 = _estimate(capsys, [f])["cost_usd"]
+    h100 = _estimate(capsys, [f], gpu="H100")["cost_usd"]
+    assert h100 > l40 * 2.0  # H100 is 2.16x the L40S price
+
+
+# ------------------------------------------------------------------ wall, groups
+def test_parallel_trades_startup_for_wall_time(tmp_path, capsys):
+    files = [_media(tmp_path / f"{i}.wav", secs=4.0, ch=2) for i in range(4)]
+    dur = {f: 60.0 for f in files}  # 15 s of GPU each, so the wall is GPU bound
+    serial = _estimate(capsys, files, durations=dur, single=False, parallel=1)
+    wide = _estimate(capsys, files, durations=dur, single=False, parallel=4)
+    assert wide["gpu_seconds"] == pytest.approx(serial["gpu_seconds"], rel=1e-6)
+    assert wide["wall_seconds"] < serial["wall_seconds"]        # fan-out helps wall
+    assert wide["cost_usd"] > serial["cost_usd"]                # never the bill
+    assert wide["containers"] == 4 and serial["containers"] == 1
+    assert wide["parallel_effective"] == 4
+
+
+def test_group_cap_limits_the_fan_out(tmp_path, capsys, monkeypatch):
+    files = [_media(tmp_path / f"{i}.wav", secs=1.0, ch=2) for i in range(3)]
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.001")  # 1 KiB: one file per group
+    d = _estimate(capsys, files, parallel=8, single=False)
+    assert d["groups"] == 3
+    assert d["parallel_effective"] == 1
+    assert d["parallel"] == 8
+    # four containers were asked for, one can run: the startup is serial again
+    assert d["wall_seconds"] >= 3 * STARTUP
+
+
+def test_group_cap_note_is_printed(tmp_path, capsys, monkeypatch):
+    d = tmp_path / "in"
+    d.mkdir()
+    _media(d / "a.wav", secs=1.0)
+    _media(d / "b.wav", secs=1.0)
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.001")
+    rc = cli.main(["enhance", str(d), "--out-dir", str(tmp_path / "o"), "--dry-run",
+                   "--parallel", "4"])
+    cap = capsys.readouterr().out
+    assert rc == 0
+    assert "REUSE_BATCH_MB=0 MB limits a group to 1 file(s)" in cap
+    assert "only 1 of 4 containers can run at once" in cap
+
+
+def test_single_file_forces_one_container(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    d = _estimate(capsys, [f], durations={f: 4.0}, parallel=4)
+    assert d["parallel"] == 1 and d["parallel_effective"] == 1
+
+
+def test_single_file_warns_that_parallel_is_batch_only(tmp_path, capsys):
+    w = _media(tmp_path / "a.wav", secs=1.0)
+    rc = cli.main(["enhance", str(w), str(tmp_path / "o.wav"), "--dry-run", "--parallel", "4"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "--parallel is batch-only" in out
+    assert "(parallel 1)" in out
+
+
+# ---------------------------------------------------------------- output sizing
+def test_output_size_follows_format_channels_and_rate(tmp_path, capsys):
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    flac = _estimate(capsys, [f], durations={f: 3600.0}, out_ext="flac")
+    wav = _estimate(capsys, [f], durations={f: 3600.0}, out_ext="wav")
+    mp3 = _estimate(capsys, [f], durations={f: 3600.0}, out_ext="mp3")
+    assert flac["output_gb"] == pytest.approx(0.38, rel=1e-6)   # 1 h stereo 48 kHz
+    assert wav["output_gb"] == pytest.approx(1.38, rel=1e-6)
+    assert mp3["output_gb"] == pytest.approx(0.06, rel=1e-6)
+    mono = _estimate(capsys, [f], durations={f: 3600.0}, mono=True)
+    assert mono["output_gb"] == pytest.approx(0.19, rel=1e-6)   # half the channels
+
+
+def test_output_size_warning_above_twenty_gb(tmp_path, capsys):
+    d = tmp_path / "in"
+    d.mkdir()
+    f = _media(d / "a.wav", secs=1.0, ch=2)
+    rc = cli._estimate([f], {"sr": 0, "window": 0.0, "hop": 0.0},
+                       _args(json=False, out_ext="wav"), durations={f: 60 * 3600.0})
+    err = capsys.readouterr().err
+    assert rc == 0
+    assert "check the free space" in err
+
+
+# ------------------------------------------------------------- unreadable, empty
+def test_unreadable_files_are_reported_not_priced(tmp_path, capsys):
+    good = _media(tmp_path / "a.wav", secs=4.0, ch=2)
+    bad = tmp_path / "broken.wav"
+    bad.write_bytes(b"not audio at all")
+    d = _estimate(capsys, [good, bad])
+    assert [Path(p).name for p in d["unreadable"]] == ["broken.wav"]
+    _gpu(d, 4 * RTF48)
+
+
+def test_zero_seconds_of_audio_is_an_error(tmp_path, capsys):
+    f = _media(tmp_path / "a.wav", secs=1.0)
+    rc = cli._estimate([f], {"sr": 0, "window": 0.0, "hop": 0.0},
+                       _args(json=True, start=60.0, end=0.0))
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "0 s of estimated audio" in out.err
+    assert json.loads(out.out)["audio_seconds"] == 0.0
+
+
+def test_crop_is_applied_to_each_file(tmp_path, capsys):
+    files = [_media(tmp_path / f"{i}.wav", secs=4.0, ch=2) for i in range(2)]
+    d = _estimate(capsys, files, start=1.0, end=3.0)
+    assert d["audio_seconds"] == pytest.approx(4.0)  # 2 s of each file
+    _gpu(d, 4 * RTF48)
+
+
+# ------------------------------------------------------------------- json shape
+def test_json_keeps_its_old_keys_and_adds_plan_detail(tmp_path, capsys):
+    files = [_media(tmp_path / f"{i}.wav", secs=2.0, ch=2) for i in range(2)]
+    d = _estimate(capsys, files)
+    for key in ("dry_run", "files", "unreadable", "audio_seconds", "settings",
+                "gpu_seconds", "cost_usd", "wall_seconds", "parallel"):
+        assert key in d
+    for key in ("buckets", "groups", "parallel_effective", "output_gb",
+                "startup_seconds", "cpu_seconds", "dual_mono_files", "containers"):
+        assert key in d
+    assert d["dry_run"] is True and d["files"] == 2
+    assert sum(b["files"] for b in d["buckets"]) == 2
+
+
+def test_big_batches_sample_the_content_rate(tmp_path, capsys):
+    files = [_media(tmp_path / f"{i}.wav", secs=1.0, sr=16000, ch=1) for i in range(55)]
+    d = _estimate(capsys, files)
+    assert d["files"] == 55
+    assert d["audio_seconds"] == pytest.approx(55.0, abs=0.2)
+    assert d["gpu_seconds"] == pytest.approx(55 * 0.13 * MONO, abs=0.06)
