@@ -116,9 +116,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    batch mode `--json` emits one summary object with `out_dir`, `done`,
    `failed` (excludes cancelled files), `seconds`, `gpu`, `cost_usd`,
    `audio_seconds`, `gpu_seconds`, `container_seconds`, `throughput`, `rtf`
-   (GPU seconds per audio second), `failed_files`, `skipped`, `retried`,
-   `containers`, `cancelled`, `cancelled_files`, plus `error` on an early
-   failure.
+   (GPU seconds per audio second), `estimated_gpu_seconds`, `estimate_ratio`,
+   `failed_files`, `skipped`, `retried`, `containers`, `distinct_containers`,
+   `cancelled`, `cancelled_files`, plus `error` on an early failure.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -134,10 +134,11 @@ source is 0.5x that (channels run sequentially). `--amp none` adds ~12 %.
 These come from the shared `batch_cost.py` model: RTF 0.31 at 48 kHz, 0.22 at
 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap, measured
 0.317 steady state / 0.327 incl. decode + FLAC encode); per-file CPU 1.2 s +
-2.5 ms/audio-s for FLAC; startup 16 s per container (measured 21.3 s from call
-to first container event including a 55 MB upload; ~7 s on a snapshot-enabled
-deployment) dominates very short clips. If a run would be large or repeated,
-say what it will roughly cost before starting it.
+2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative upper
+bound: measured 8.8 s call -> first event ephemeral with a small upload, 21.3 s
+in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
+snapshot-restored deployed app) dominates very short clips. If a run would be
+large or repeated, say what it will roughly cost before starting it.
 
 ## Web console
 

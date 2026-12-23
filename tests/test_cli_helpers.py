@@ -721,3 +721,20 @@ def test_calibrate_defaults_to_enhanced_then_cwd(tmp_path, monkeypatch, capsys):
     data = json.loads(capsys.readouterr().out)
     assert rc == 0 and data["entries_used"] == 1
     assert data["dir"] == "."
+
+
+def test_calibrate_normalizes_short_file_overlap_and_cpu(tmp_path, capsys):
+    root = tmp_path / "out"
+    # 15 s stereo 48k: one exact pass (overlap 0.5), model GPU 15*0.31*0.5=2.325,
+    # model CPU 1.2 + 15*0.0025=1.2375, server gpu_s=3.5625 -> GPU-only 2.325
+    entry = {**_actual("a.wav", 3.5625, 15.0), "overlap": 0.5, "cpu_s": 1.2375}
+    _manifest(root, {"a": entry})
+    rc = cli.main(["calibrate", str(root), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    b = data["buckets"][0]
+    assert b["actual_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert b["model_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert b["ratio"] == pytest.approx(1.0, abs=1e-3)
+    assert b["suggested_rtf"] == pytest.approx(0.31, abs=1e-4)
+    assert data["suggested_rtf_48k"] == {"48000": 0.31}

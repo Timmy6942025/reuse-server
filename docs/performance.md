@@ -235,12 +235,26 @@ Measured, 30 s stereo clip at 48 kHz, fp32:
 | deployed, GPU snapshot: restored hits | 14.6 / 14.6 s | ~7 s |
 
 GPU memory snapshots capture the CUDA context and compiled kernels as well, so
-restored containers start in ~7 s instead of ~11-20 s - and the first window
-itself is faster too (cudnn autotune and kernel JIT already happened inside the
-snapshot): the 30 s clip's job time dropped from ~15 s to ~7.8 s. Memory
-snapshots only apply to deployed apps: `modal deploy modal_app.py`, not
-`modal run`. The jobs Dict and the results Volume expire entries older than
-7 days on each run.
+restored containers start much faster - and the first window itself is faster
+too (cudnn autotune and kernel JIT already happened inside the snapshot): the
+30 s clip's job time dropped from ~15 s to ~7.8 s. Memory snapshots only apply
+to deployed apps: `modal deploy modal_app.py`, not `modal run`. The jobs Dict
+and the results Volume expire entries older than 7 days on each run.
+
+Direct measurement (Dec 2026, 2 s / 384 KB file, `run_stream` call -> first
+container event; the ~7 s figure above was inferred from wall minus job time):
+
+| path | call -> first event | notes |
+|---|---|---|
+| ephemeral `modal run` | 8.76 s | process launch -> first event 12.39 s including `app.run()` 3.51 s; 3 MB CLI batches imply ~10-11 s |
+| deployed GPU snapshot: first hit | 10.50 s | creates the snapshot; call -> end 11.66 s |
+| deployed GPU snapshot: restored hits | 1.77 s / 3.92 s | total calls 2.89 s / 5.11 s; deploy 2.96 s cached |
+
+`STARTUP_S = 16` stays a conservative upper bound for `modal run` (REUS-14's
+21.3 s included a 55 MB upload); the deployed snapshot constant is 4 s.
+`scaledown_window=10` idle billing is not in the model: the deployed app's 3
+calls were active ~19.4 s but billed L40S-equivalent 52.6 s (two ~10 s idle
+periods plus stop overhead).
 
 ## Quality notes for the server path
 
@@ -277,18 +291,28 @@ The dry run, the batch summary and the audit script share `batch_cost.py`:
   stereo). A 5.1 file is 3x stereo unless its channels are identical.
 - `--amp none` is `AMP_FACTOR_NONE = 1.12` (measured 0.515 -> 0.461 single
   pass, ~12 %). Overlap is linear in `(window / hop) / 2` relative to the
-  measured 50 % overlap (floor 0.1); auto window/hop is 50 % overlap.
+  measured 50 % overlap (floor 0.1); auto window/hop is 50 % overlap. A file
+  whose duration fits in one window (including the automatic window for files
+  up to 30 s) runs one exact pass (`plan_windows` returns a single window), so
+  its overlap factor is 0.5.
 - Per-file CPU/encode: `FIXED_FILE_S = 1.2` s + `CPU_S_PER_AUDIO_S` per
   audio-second - wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013, mp4 0.010,
   opus 0.010, ogg 0.0025. Measured: 1.5 s for a 30 s FLAC file, 2.5 s for
   240 s (~1.2 s fixed + ~2.5 ms/audio-s); m4a/mp3 encodes are ~3-4x slower
   than FLAC.
-- `STARTUP_S = 16` s per container call (`modal run`; ~7 s for a
-  snapshot-restored deployment). Measured 21.3 s from call to first container
-  event including the 54.9 MB upload; the model keeps 16 s as the container
-  constant and prices upload through the container count. A container is
-  reused for the files it holds in a group, so startup is billed per container
-  (`STARTUP_S * sum(min(parallel, group size))`), not per file.
+- `STARTUP_S = 16` s per container call (`modal run`; a conservative upper
+  bound). Measured call -> first container event: 8.76 s ephemeral with a
+  384 KB upload (12.39 s from process launch including `app.run()` 3.51 s;
+  3 MB CLI batches imply ~10-11 s), and 21.3 s in REUS-14 including the
+  54.9 MB upload. A deployed app with GPU snapshots restores in 1.77-3.92 s
+  call -> first event (first hit 10.50 s while creating the snapshot; deploy
+  2.96 s cached); the deployed snapshot constant is 4 s. The model keeps 16 s
+  as the container constant and prices upload through the container count. A
+  container is reused for the files it holds in a group, so startup is billed
+  per container (`STARTUP_S * sum(min(parallel, group size))`), not per file.
+  `scaledown_window=10` idle billing is not in the model: a deployed app stays
+  billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
+  billed L40S-equivalent 52.6 s).
 - `price_seconds(container_s, gpu) = container_s / 3600 * GPU_PRICE[gpu] *
   CPU_RAM_FACTOR` with `GPU_PRICE = {"L40S": 1.99, "H100": 4.29}` and
   `CPU_RAM_FACTOR = 1.05` (CPU/RAM while the container is up).
@@ -299,7 +323,11 @@ The dry run, the batch summary and the audit script share `batch_cost.py`:
 - The batch runner prices measured container-seconds instead of the model:
   serial is each call's wall (at least its last server `elapsed` +
   `STARTUP_S`), parallel is each call's spawn-to-result wall (at least server
-  `elapsed`/`gpu_s` + `STARTUP_S`), and retries add their own call.
+  `elapsed`/`gpu_s` + `STARTUP_S`); a parallel call that reuses an idle
+  container within `SCALEDOWN_S = 10` s is billed its measured wall instead of
+  a second startup. Retries add their own call. `containers` counts container
+  calls; `distinct_containers` counts containers started (cold starts,
+  matching the dry-run's `containers`).
 - **Not in the model**: a cold single-file run also pays a one-off cudnn
   autotune / kernel JIT (~5-8 s), which disappears once the kernels are warm -
   batch runs and later files don't pay it. The estimate is a steady-state
@@ -313,18 +341,21 @@ measured (+5.9 %, the residual is the 55 MB upload and 36 MB download).
 
 Every finished `.reuse-batch.json` entry records the measured per-file `gpu_s`
 and `audio_s` alongside the bucket it ran in (`rate`, effective `channels`,
-`amp`; additive fields, old manifests still read). The batch `--json` summary
-adds `estimated_gpu_seconds` (the model's prediction for the files in the run)
-and `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
-unknown).
+`amp`, `overlap`, `cpu_s`; additive fields, old manifests still read). The
+batch `--json` summary adds `estimated_gpu_seconds` (the model's prediction
+for the files in the run), `estimate_ratio` (measured `gpu_seconds` /
+`estimated_gpu_seconds`, 0 when unknown) and `distinct_containers`
+(containers started; `containers` counts calls).
 
 `reuse calibrate [DIR] [--json]` is the offline feedback loop: it scans
 `.reuse-batch.json` manifests under DIR (default `./enhanced` if it exists,
 else cwd), aggregates actual `gpu_s` / `audio_s` by bucket, compares actual RTF
-with `batch_cost.rtf_at` (scaled by `channels / 2` or `MONO_FACTOR` and
-`AMP_FACTOR_NONE`), and prints a table (bucket, files, audio hours, actual RTF,
-model RTF, ratio, suggested RTF) plus suggested `RTF_48K` constants normalized
-to stereo bf16 and weighted by audio-seconds. It needs no GPU or network; old
+with `batch_cost.rtf_at` (scaled by `channels / 2` or `MONO_FACTOR`, by
+`AMP_FACTOR_NONE`, and by the recorded `overlap`; the recorded `cpu_s` is
+subtracted from the server's per-file `gpu_s` when present so actual RTF is
+GPU-only), and prints a table (bucket, files, audio hours, actual RTF, model
+RTF, ratio, suggested RTF) plus suggested `RTF_48K` constants normalized to
+stereo bf16 and weighted by audio-seconds. It needs no GPU or network; old
 manifests without actuals are skipped and counted, and no usable data prints
 "no data" and exits 0 (a missing DIR exits 2). It never edits `batch_cost.py`
 automatically - update `RTF_48K` by hand after reviewing the suggestion.
@@ -336,7 +367,9 @@ The 48 kHz stereo bf16 50 % overlap rate is measured (0.317 steady state /
 from `batch_cost.py`: mono/identical channels 0.5x (channels run
 sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. Wall and cost
 include 16 s startup and per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a
-single 10-min file.
+single 10-min file. The 16 s startup is conservative: measured ephemeral
+startup is 8.8-11 s and a snapshot-restored deployed app is 1.8-3.9 s call ->
+first event (plus up to 10 s scaledown idle billing after the last call).
 
 | config | RTF | 10-min file | cost |
 |---|---|---|---|

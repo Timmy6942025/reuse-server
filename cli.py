@@ -37,9 +37,9 @@ from pathlib import Path
 # the batch cost model lives in one module so the dry-run estimate, the batch
 # summary and the audit script cannot drift apart
 from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, RTF_48K,  # noqa: E402
-                        STARTUP_S, GPU_PRICE, cpu_seconds, file_gpu_seconds,
-                        model_rtf, output_gb, overlap_factor, price_seconds,
-                        rtf_at, window_hop)
+                        SCALEDOWN_S, STARTUP_S, GPU_PRICE, cpu_seconds,
+                        file_gpu_seconds, model_rtf, output_gb, overlap_factor,
+                        price_seconds, rtf_at, window_hop)
 
 
 def _version_string() -> str:
@@ -291,6 +291,7 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
         work[f] = f_gpu + f_cpu
         out_gb += output_gb(s, out_ch, rate, ext)
         per_file[f] = {"audio_s": s, "rate": rate, "channels": eff_ch,
+                       "overlap": overlap_factor(cfg["window"], cfg["hop"], s),
                        "gpu_s": f_gpu, "cpu_s": f_cpu}
         b = buckets.setdefault((one_pass[f], rate),
                                {"files": 0, "audio_s": 0.0, "gpu_s": 0.0, "channels": 0})
@@ -545,7 +546,10 @@ def _calibrate(root: Path) -> dict:
 
     Reads only `.reuse-batch.json` files (recursively, including `root`), so it
     works offline on existing output folders. Entries without recorded actuals
-    (old manifests) or without bucket metadata are counted and skipped.
+    (old manifests) or without bucket metadata are counted and skipped. When an
+    entry records `cpu_s` (the model's decode/encode seconds), it is subtracted
+    from the server's per-file `gpu_s` so actual RTF is GPU-only; `overlap`
+    (default 1.0 for old entries) normalizes the one-pass short-file factor.
     """
     manifests: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -587,20 +591,33 @@ def _calibrate(root: Path) -> dict:
                 no_bucket += 1
                 continue
             amp = str(ent.get("amp") or "bf16")
+            try:
+                overlap = float(ent.get("overlap") or 1.0)
+                cpu_s = float(ent.get("cpu_s") or 0.0)
+            except (TypeError, ValueError):
+                overlap, cpu_s = 1.0, 0.0
+            if not (math.isfinite(overlap) and overlap > 0):
+                overlap = 1.0
+            if not (math.isfinite(cpu_s) and cpu_s >= 0):
+                cpu_s = 0.0
+            gpu_only = gpu - cpu_s if cpu_s and gpu > cpu_s else gpu
+            passes = MONO_FACTOR if channels <= 1 else channels / 2.0
+            amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
             b = buckets.setdefault((rate, channels, amp),
-                                   {"files": 0, "audio_s": 0.0, "gpu_s": 0.0})
+                                   {"files": 0, "audio_s": 0.0, "gpu_s": 0.0,
+                                    "model_gpu_s": 0.0, "norm_audio_s": 0.0})
             b["files"] += 1
             b["audio_s"] += audio
-            b["gpu_s"] += gpu
+            b["gpu_s"] += gpu_only
+            b["model_gpu_s"] += audio * model_rtf(rate, channels, amp) * overlap
+            b["norm_audio_s"] += audio * passes * amp_factor * overlap
             used += 1
     rows = []
     by_key: dict[int, dict] = {}
     for (rate, channels, amp), b in buckets.items():
-        passes = MONO_FACTOR if channels <= 1 else channels / 2.0
-        amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
         actual = b["gpu_s"] / b["audio_s"]
-        model = model_rtf(rate, channels, amp)
-        suggested = actual / (passes * amp_factor)
+        model = b["model_gpu_s"] / b["audio_s"]
+        suggested = b["gpu_s"] / b["norm_audio_s"] if b["norm_audio_s"] > 0 else 0.0
         key = min(RTF_48K, key=lambda r: abs(r - rate))
         rows.append({
             "rate": rate, "channels": channels, "amp": amp,
@@ -616,7 +633,7 @@ def _calibrate(root: Path) -> dict:
         })
         agg = by_key.setdefault(key, {"gpu_s": 0.0, "norm_audio_s": 0.0})
         agg["gpu_s"] += b["gpu_s"]
-        agg["norm_audio_s"] += b["audio_s"] * passes * amp_factor
+        agg["norm_audio_s"] += b["norm_audio_s"]
     rows.sort(key=lambda r: (-r["audio_seconds"], r["rate"], r["channels"], r["amp"]))
     suggested_48k = {}
     for key in sorted(by_key, reverse=True):
@@ -952,9 +969,11 @@ class _ManifestWriter:
 
     def done(self, f: Path, out_size: int = 0, *, gpu_s: float | None = None,
              audio_s: float | None = None, rate: int | None = None,
-             channels: int | None = None, amp: str | None = None) -> None:
+             channels: int | None = None, amp: str | None = None,
+             overlap: float | None = None, cpu_s: float | None = None) -> None:
         self._write(f, "done", "", out_size, gpu_s=gpu_s, audio_s=audio_s,
-                    rate=rate, channels=channels, amp=amp)
+                    rate=rate, channels=channels, amp=amp,
+                    overlap=overlap, cpu_s=cpu_s)
 
     def failed(self, f: Path, error: str) -> None:
         self._write(f, "failed", error, 0)
@@ -962,7 +981,8 @@ class _ManifestWriter:
     def _write(self, f: Path, status: str, error: str, out_size: int, *,
                gpu_s: float | None = None, audio_s: float | None = None,
                rate: int | None = None, channels: int | None = None,
-               amp: str | None = None) -> None:
+               amp: str | None = None, overlap: float | None = None,
+               cpu_s: float | None = None) -> None:
         try:
             st = f.stat()
         except OSError:
@@ -987,6 +1007,10 @@ class _ManifestWriter:
             entry["channels"] = int(channels)
         if amp is not None:
             entry["amp"] = str(amp)
+        if overlap is not None:
+            entry["overlap"] = round(float(overlap), 4)
+        if cpu_s is not None:
+            entry["cpu_s"] = round(float(cpu_s), 3)
         self.man["files"][key] = entry
         self._dirty += 1
         self.pending = True
@@ -1481,6 +1505,7 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "throughput": 0.0, "rtf": 0.0,
                "estimated_gpu_seconds": 0.0, "estimate_ratio": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
+               "distinct_containers": 0,
                "cancelled": False, "cancelled_files": 0}
     payload.update(fields)
     return payload
@@ -1516,7 +1541,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     durations: dict[Path, float] = {}  # probed locally, used for progress and throughput
     pos = {f: i + 1 for i, f in enumerate(files)}
     total = len(files)
-    done = retried = containers = 0
+    done = retried = containers = distinct_containers = 0
     audio_s = gpu_s = container_s = 0.0
     estimated_gpu_s = 0.0
     plan_files: dict[Path, dict] = {}
@@ -1533,7 +1558,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         extra = dict(gpu_s=gpu_file, audio_s=audio,
                      rate=rate or meta.get("rate"),
                      channels=channels or meta.get("channels"),
-                     amp=getattr(args, "amp", "bf16"))
+                     amp=getattr(args, "amp", "bf16"),
+                     overlap=meta.get("overlap"), cpu_s=meta.get("cpu_s"))
         try:
             man.done(f, out_size=out_of(f).stat().st_size, **extra)
         except OSError:
@@ -1607,7 +1633,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         return runnable
 
     def stream_group(group: list[Path], items: list) -> None:
-        nonlocal done, audio_s, gpu_s, container_s, containers
+        nonlocal done, audio_s, gpu_s, container_s, containers, distinct_containers
         by_name = {str(f): f for f in group}
         ev_audio: dict[Path, float] = {}
         ev_gpu: dict[Path, float] = {}
@@ -1620,6 +1646,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         prior_elapsed = 0.0  # cumulative `elapsed` when the previous file finished
         t_call = time.monotonic()
         containers += 1
+        distinct_containers += 1  # serial groups are sequential calls, each a new container
 
         def drop(f: Path) -> None:
             _unlink(st[f]["part"])
@@ -1746,13 +1773,36 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         `parallel` files rather than the whole group, and each result streams
         to its own .part file chunk by chunk.
         """
-        nonlocal done, audio_s, gpu_s, container_s, containers
+        nonlocal done, audio_s, gpu_s, container_s, containers, distinct_containers
         pool = Enhance.with_options(gpu=gpu, max_containers=parallel)()
         cancel_event = _CancelFlag()
         accepts_cancel = _accepts_cancel(pool.run_stream)
+        slots: list[dict] = []  # one per container started in this group
+
+        def acquire_slot() -> tuple[int, bool]:
+            """Pick a container slot: (index, cold start?). Reuse an idle warm slot."""
+            now = time.monotonic()
+            with state_lock:
+                idle = [i for i, s in enumerate(slots) if not s["busy"]]
+                if idle:
+                    i = max(idle, key=lambda j: slots[j]["last_done"])
+                    warm = (now - slots[i]["last_done"]) <= SCALEDOWN_S
+                    slots[i]["busy"] = True
+                    return i, not warm
+                if len(slots) < parallel:
+                    slots.append({"busy": True, "last_done": 0.0})
+                    return len(slots) - 1, True
+                return -1, True  # defensive: all lanes busy, bill a cold call
+
+        def release_slot(i: int) -> None:
+            if i < 0:
+                return
+            with state_lock:
+                slots[i]["busy"] = False
+                slots[i]["last_done"] = time.monotonic()
 
         def stream_one(f: Path) -> dict:
-            nonlocal containers, container_s
+            nonlocal containers, container_s, distinct_containers
             res = {"file": f, "status": "error", "error": "", "retry": False,
                    "auth": False, "interrupt": False, "container": False,
                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
@@ -1773,8 +1823,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             res["part"] = part
             t_call = time.monotonic()
             res["container"] = True
+            slot, cold = acquire_slot()
             with state_lock:
                 containers += 1  # counted when the call starts, even if it is cancelled
+                if cold:
+                    distinct_containers += 1
             stream = None
 
             def on_event(ev: dict) -> None:
@@ -1846,9 +1899,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 wall = res.get("wall") or max(0.0, time.monotonic() - t_call)
                 res["wall"] = wall
                 server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
+                release_slot(slot)
                 with state_lock:
-                    container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
-                                    else max(wall, STARTUP_S))
+                    if cold:
+                        container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
+                                        else max(wall, STARTUP_S))
+                    else:
+                        container_s += max(wall, server_s)
 
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel,
                                                    thread_name_prefix="reuse-batch")
@@ -1915,7 +1972,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     def retry_pass() -> None:
         """One more try for transport/container failures, one file at a time."""
-        nonlocal done, retried, audio_s, gpu_s, container_s, containers
+        nonlocal done, retried, audio_s, gpu_s, container_s, containers, distinct_containers
         if not retryable:
             return
         print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
@@ -1942,6 +1999,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             parts.add(part)
             t_call = time.monotonic()
             containers += 1
+            distinct_containers += 1  # the retry pool is a separate call: bill a cold start
             stream = None
             try:
                 stream = pool1.run_stream.remote_gen(
@@ -2032,7 +2090,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 estimate_ratio=(round(gpu_s / estimated_gpu_s, 3)
                                 if estimated_gpu_s > 0 else 0.0),
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
-                containers=containers, cancelled=cancelled,
+                containers=containers, distinct_containers=distinct_containers,
+                cancelled=cancelled,
                 cancelled_files=cancelled_files,
                 **({"error": error} if error else {}))))
         if failed_paths:

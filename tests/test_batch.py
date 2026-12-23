@@ -955,6 +955,39 @@ def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, mo
     assert "x realtime" in captured.err and "~$" in captured.err
 
 
+def test_parallel_warm_container_reuse_is_not_billed_a_second_startup(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav", "c.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    lock = threading.Lock()
+    started = {"n": 0}
+    both = threading.Event()
+
+    def stream(a, kw):
+        with lock:
+            started["n"] += 1
+            n = started["n"]
+            if n >= 2:
+                both.set()
+        if n <= 2 and not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
+        yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
+                          "duration": 1.0, "elapsed": 4.0})
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    data = _json(capsys)
+    assert data["done"] == 3
+    assert data["containers"] == 3           # calls
+    assert data["distinct_containers"] == 2  # containers started (matches dry-run)
+    # two cold calls pay STARTUP_S; the third reuses a warm container and bills its wall
+    assert data["container_seconds"] == pytest.approx(
+        2 * (4.0 + cli.STARTUP_S) + 4.0, abs=0.5)
+
+
 def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, capsys):
     folder = tmp_path / "in"
     folder.mkdir()
@@ -995,8 +1028,10 @@ def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, ca
     assert data["done"] == 2 and data["failed"] == 1 and data["retried"] == 1
     assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # a + b, c excluded
     assert data["gpu_seconds"] == pytest.approx(5.0, abs=0.2)    # b 2 s + a retry 3 s
-    # a failed parallel 16 s + b 18 s + c failed parallel 16 s + a retry 19 s + c retry 16 s
-    assert data["container_seconds"] == pytest.approx(85.0, abs=1.0)
+    # a failed parallel 16 s + b 18 s + c reuses a's warm container (~0 s)
+    # + a retry 19 s + c retry 16 s
+    assert data["containers"] == 5 and data["distinct_containers"] == 4
+    assert data["container_seconds"] == pytest.approx(69.0, abs=1.0)
     assert data["cost_usd"] == pytest.approx(
         cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
     assert data["rtf"] == pytest.approx(1.0, abs=0.05)
@@ -1512,11 +1547,12 @@ def test_manifest_records_per_file_actuals(tmp_path):
     f.write_bytes(b"x")
     writer = cli._ManifestWriter(out, {f: "a.enhanced.flac"}, "sh")
     writer.done(f, out_size=5, gpu_s=3.4567, audio_s=10.0, rate=48000,
-                channels=2, amp="bf16")
+                channels=2, amp="bf16", overlap=0.5, cpu_s=1.225)
     writer.flush()
     ent = cli._load_manifest(out)["files"][str(f.resolve())]
     assert ent["gpu_s"] == 3.457 and ent["audio_s"] == 10.0
     assert ent["rate"] == 48000 and ent["channels"] == 2 and ent["amp"] == "bf16"
+    assert ent["overlap"] == 0.5 and ent["cpu_s"] == 1.225
     # an old manifest without actuals still reads
     old = {"version": 1, "files": {str(f.resolve()): {"input": str(f), "status": "done"}}}
     assert cli._manifest_entry(old, f)["status"] == "done"
@@ -1550,6 +1586,7 @@ def test_batch_manifest_records_measured_gpu_and_audio(tmp_path, monkeypatch, ca
     assert ea["gpu_s"] == 5.0 and ea["audio_s"] == 1.0
     assert eb["gpu_s"] == 7.0 and eb["audio_s"] == 1.0
     assert ea["rate"] == 48000 and ea["channels"] == 1 and ea["amp"] == "bf16"
+    assert ea["overlap"] == 0.5 and ea["cpu_s"] > 0
 
 
 def test_parallel_manifest_records_actuals(tmp_path, monkeypatch, capsys):
