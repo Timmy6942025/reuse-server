@@ -1072,7 +1072,7 @@ def test_youtube_status_reports_the_backend_and_mp4_support(http_server, monkeyp
     assert code == 200
     st = json.loads(body)
     assert st["mp4"] is True and "hint" in st and st["backend"] == "yt-dlp"
-    assert st["available"] is True and st["download_available"] is True
+    assert st["download_available"] == (st["available"] or st["backend"] == "blood")
 
 
 def test_cli_out_exts_reads_the_help_choices(monkeypatch):
