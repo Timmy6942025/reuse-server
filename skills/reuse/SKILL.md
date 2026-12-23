@@ -167,9 +167,9 @@ deadline scales from total audio (floor 30 min, cap 4 h). MP4 batches need a
 CLI with `--out-ext mp4` (this checkout has it).
 
 **YouTube input**: under the drop zone, **or upload from YouTube** expands a
-paste box for a video, playlist/series or channel link; pick **Audio only**
-(WAV hand-off from yt-dlp, m4a from Blood) or **Video · mp4** (MP4 hand-off,
-keeps the picture). Playlists
+single paste box for a video, playlist/series or channel link; press Enter and
+the box splits into **Video · MP4** (MP4 hand-off, keeps the picture) and
+**Audio only** (WAV hand-off from yt-dlp, m4a from Blood) buttons. Playlists
 and channels resolve first with select-all/per-item checkboxes; downloads run
 server-side and join the same batch. Resolution and downloading use yt-dlp, an
 optional extra: `pip install "reuse-server[youtube]"` (or `pip install

@@ -371,7 +371,7 @@
   @media (hover: hover) { .linkish:hover { color: var(--text); border-bottom-color: var(--text); } }
   .linkish:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 2px; }
 
-  /* youtube input: the link under the drop zone expands into a paste panel */
+  /* youtube input: the link under the drop zone expands into one paste box */
   .yt-wrap {
     display: grid; grid-template-rows: 0fr; margin-block: -8px;
     transition: grid-template-rows .18s var(--ease), margin .18s var(--ease);
@@ -380,22 +380,18 @@
   .yt-inner { overflow: hidden; min-height: 0; }
   .yt-panel {
     display: grid; gap: 8px;
-    padding: 10px;
-    border: 1px solid var(--line); border-radius: var(--radius-sm);
-    background: var(--panel-2);
     opacity: 0; transform: translateY(-4px);
     transition: opacity .18s var(--ease), transform .18s var(--ease);
   }
   .yt-wrap[data-open="true"] .yt-panel { opacity: 1; transform: none; }
-  @media (prefers-reduced-motion: reduce) {
-    .yt-wrap, .yt-panel { transition: none; }
-    .yt-panel { transform: none; }
+  .yt-box { display: grid; }
+  .yt-row, .yt-choice {
+    grid-area: 1 / 1;
+    transition: opacity .16s var(--ease);
   }
-  .yt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .yt-mode button { padding: 4px 9px; font-size: 9px; letter-spacing: .06em; }
-  .yt-row { display: flex; gap: 6px; }
+  .yt-row { display: flex; }
   .yt-row input {
-    flex: 1; min-width: 0; min-height: 34px;
+    flex: 1; min-width: 0; width: 100%; min-height: 34px;
     font-family: var(--mono); font-size: 11px; letter-spacing: .01em;
     color: var(--text); background: var(--panel);
     border: 1px solid var(--control-line); border-radius: var(--radius-sm);
@@ -405,13 +401,25 @@
   .yt-row input::placeholder { color: var(--faint); opacity: 1; }
   .yt-row input:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; border-color: var(--amber); }
   .yt-row input[aria-invalid="true"] { border-color: var(--red); }
-  .yt-row .btn { min-height: 34px; padding: 0 14px; font-size: 11px; }
-  .yt-panel .hint { font-size: 10.5px; letter-spacing: .01em; color: var(--faint); line-height: 1.45; }
+  .yt-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .yt-choice .btn { min-width: 0; min-height: 34px; padding: 0 10px; font-size: 10.5px; box-sizing: border-box; }
+  .yt-panel[data-stage="input"] .yt-choice,
+  .yt-panel[data-stage="choice"] .yt-row { opacity: 0; pointer-events: none; }
+  .yt-panel[data-stage="list"] .yt-box { display: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .yt-wrap, .yt-panel, .yt-box, .yt-row, .yt-choice, .yt-row input { transition: none; }
+    .yt-panel { transform: none; }
+  }
   .yt-status { font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em; color: var(--muted); }
   .yt-status:empty { display: none; }
   .yt-status.err { color: var(--red); }
   .yt-status b { color: var(--text-2); font-weight: 500; }
-  .yt-list-wrap { display: grid; gap: 6px; }
+  .yt-list-wrap {
+    display: grid; gap: 6px;
+    padding: 10px;
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--panel-2);
+  }
   .yt-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .yt-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
   .yt-check input { accent-color: var(--amber); width: 13px; height: 13px; margin: 0; }
@@ -439,8 +447,6 @@
   .yt-dur { flex: none; font-family: var(--mono); font-size: 9.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
   .yt-list-foot { display: flex; align-items: center; gap: 10px; }
   .yt-list-foot .btn { min-height: 30px; padding: 0 12px; font-size: 10px; }
-  .yt-foot { display: flex; justify-content: flex-start; }
-  .yt-foot .linkish { font-size: 10px; }
 
   .queue-panel .sec-label b { color: var(--text-2); font-weight: 500; margin-left: 4px; }
   .queue-panel .sec-label .linkish { text-transform: none; letter-spacing: .01em; }
@@ -1263,19 +1269,16 @@
       </div>
       <div class="yt-wrap" id="ytWrap" data-open="false" inert aria-hidden="true">
         <div class="yt-inner">
-          <div class="yt-panel" id="ytPanel" role="region" aria-label="YouTube input">
-            <div class="yt-head">
-              <span class="micro">YouTube</span>
-              <div class="seg mini yt-mode" id="ytMode" role="radiogroup" aria-label="YouTube output">
-                <button type="button" id="ytAudio" role="radio" aria-checked="true" data-q="audio" tabindex="0">Audio only</button>
-                <button type="button" id="ytVideo" role="radio" aria-checked="false" data-q="video" tabindex="-1">Video · mp4</button>
+          <div class="yt-panel" id="ytPanel" role="region" aria-label="YouTube input" data-stage="input">
+            <div class="yt-box">
+              <div class="yt-row" id="ytInputRow">
+                <input id="ytUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video, playlist or channel link" aria-label="YouTube link">
+              </div>
+              <div class="yt-choice" id="ytChoice" role="group" aria-label="YouTube output" inert aria-hidden="true">
+                <button class="btn" id="ytVideo" type="button" data-q="video">Video · MP4</button>
+                <button class="btn" id="ytAudio" type="button" data-q="audio">Audio only</button>
               </div>
             </div>
-            <div class="yt-row">
-              <input id="ytUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Video, playlist or channel link" aria-label="YouTube link" aria-describedby="ytHint">
-              <button class="btn" id="ytAdd" type="button">Add</button>
-            </div>
-            <span class="hint" id="ytHint">video · playlist · channel · audio only, or video to keep the picture (MP4)</span>
             <div class="yt-status" id="ytStatus" role="status" aria-live="polite"></div>
             <div class="yt-list-wrap" id="ytListWrap" hidden>
               <div class="yt-list-head">
@@ -1287,10 +1290,6 @@
                 <button class="btn" id="ytQueue" type="button">Add to queue</button>
                 <button class="linkish" id="ytCancel" type="button">Cancel</button>
               </div>
-            </div>
-            <div class="yt-foot">
-              <button class="linkish" id="pickFolder" type="button">or select a whole folder</button>
-              <input type="file" id="folder" webkitdirectory directory multiple hidden>
             </div>
           </div>
         </div>
@@ -2781,7 +2780,11 @@
   let ytQuality = 'audio';
   let ytResolved = null;   // the playlist listing on screen
   let ytBusy = false;
+  let ytStage = 'input';   // input -> choice -> list
+  let ytGen = 0;           // bumps on close so a late resolve cannot reopen the panel
 
+  const YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+    'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
   const safeName = (t) => (String(t || 'YouTube').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ')
     .replace(/\s+/g, ' ').trim().slice(0, 80) || 'YouTube');
   const fmtDur = (s) => {
@@ -2796,6 +2799,38 @@
     el.classList.toggle('err', !!isErr && !!html);
   }
 
+  function ytLinkError(raw) {
+    const url = String(raw || '').trim();
+    if (!url) return 'paste a YouTube link first';
+    if (!/^https?:\/\//i.test(url)) {
+      if (/^[A-Za-z0-9_-]{11}$/.test(url)) return '';
+      return 'that is not a link - paste a YouTube video, playlist or channel URL';
+    }
+    let host = '';
+    try { host = new URL(url).hostname.toLowerCase(); } catch { return 'that is not a valid link'; }
+    if (!YT_HOSTS.has(host)) return `${host || 'that host'} is not YouTube - paste a youtube.com or youtu.be link`;
+    return '';
+  }
+
+  function setYtStage(stage) {
+    ytStage = stage === 'choice' || stage === 'list' ? stage : 'input';
+    $('#ytPanel').dataset.stage = ytStage;
+    const row = $('#ytInputRow'), choice = $('#ytChoice');
+    row.inert = ytStage !== 'input';
+    row.setAttribute('aria-hidden', String(ytStage !== 'input'));
+    choice.inert = ytStage !== 'choice';
+    choice.setAttribute('aria-hidden', String(ytStage !== 'choice'));
+    $('#ytListWrap').hidden = ytStage !== 'list';
+  }
+
+  function ytSetBusy(on) {
+    ytBusy = on;
+    const missing = ytInfo.available === false;
+    $('#ytUrl').disabled = missing;
+    $('#ytVideo').disabled = missing || on;
+    $('#ytAudio').disabled = missing || on;
+  }
+
   function ytOpen(open) {
     const wrap = $('#ytWrap');
     wrap.dataset.open = String(open);
@@ -2803,8 +2838,16 @@
     wrap.setAttribute('aria-hidden', String(!open));
     $('#ytToggle').setAttribute('aria-expanded', String(open));
     if (open) {
+      setYtStage('input');
       $('#ytUrl').focus();
       checkYouTube();  // yt-dlp may have been installed since the page loaded
+    } else {
+      ytGen++;
+      ytSetBusy(false);
+      ytResolved = null;
+      setYtStage('input');
+      ytStatus('');
+      $('#ytUrl').setAttribute('aria-invalid', 'false');
     }
   }
 
@@ -2816,20 +2859,30 @@
     } catch { return; }
     mp4Batch = !!ytInfo.mp4;
     const missing = ytInfo.available === false;
-    $('#ytAdd').disabled = missing;
-    $('#ytUrl').disabled = missing;
+    ytSetBusy(ytBusy);
     if (missing) ytStatus(`YouTube input needs yt-dlp - ${esc(ytInfo.hint || 'pip install yt-dlp')}`, true);
     else if ($('#ytStatus').classList.contains('err')) ytStatus('');
   }
 
-  function setYtQuality(q) {
+  function ytSubmit() {
+    const input = $('#ytUrl');
+    const bad = ytLinkError(input.value);
+    if (bad) {
+      input.setAttribute('aria-invalid', 'true');
+      ytStatus(esc(bad), true);
+      input.focus();
+      return;
+    }
+    input.setAttribute('aria-invalid', 'false');
+    ytStatus('');
+    setYtStage('choice');
+    $('#ytVideo').focus();
+  }
+
+  function ytChoose(q) {
+    if (ytBusy) return;
     ytQuality = q === 'video' ? 'video' : 'audio';
-    $('#ytMode').querySelectorAll('button[data-q]').forEach((b) => {
-      const on = b.dataset.q === ytQuality;
-      b.setAttribute('aria-checked', String(on));
-      b.classList.toggle('on', on);
-      b.tabIndex = on ? 0 : -1;
-    });
+    ytResolve();
   }
 
   function updateYtCount() {
@@ -2860,7 +2913,7 @@
       updateYtCount();
     }));
     $('#ytAll').checked = true;
-    $('#ytListWrap').hidden = false;
+    setYtStage('list');
     updateYtCount();
     ytStatus(`<b>${esc(view.title)}</b> · ${view.count}${view.truncated ? '+' : ''} entries · pick what to enhance`);
     $('#ytQueue').focus();
@@ -2868,16 +2921,10 @@
 
   async function ytResolve() {
     const url = $('#ytUrl').value.trim();
-    if (!url) {
-      ytStatus('paste a YouTube link first', true);
-      $('#ytUrl').focus();
-      return;
-    }
     if (ytBusy) return;
-    ytBusy = true;
-    $('#ytAdd').disabled = true;
+    const gen = ytGen;
+    ytSetBusy(true);
     $('#ytUrl').setAttribute('aria-invalid', 'false');
-    $('#ytListWrap').hidden = true;
     ytResolved = null;
     ytStatus('resolving…');
     try {
@@ -2889,20 +2936,25 @@
         throw new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
       }
       const view = await r.json();
+      if (gen !== ytGen) return;
       if (view.kind === 'video') {
         const e = view.entries[0];
         addYouTube([{ url: e.url, title: e.title, duration: e.duration, thumbnail: e.thumbnail }]);
-        ytStatus(`added <b>${esc(e.title)}</b> · ${fmtDur(e.duration)} · ${ytQuality === 'video' ? 'video · mp4' : 'audio only'}`);
+        ytStatus(`added <b>${esc(e.title)}</b> · ${fmtDur(e.duration)} · ${ytQuality === 'video' ? 'video · MP4' : 'audio only'}`);
         $('#ytUrl').value = '';
+        setYtStage('input');
+        $('#ytUrl').focus();
       } else {
         showYtList(view);
       }
     } catch (err) {
+      if (gen !== ytGen) return;
       $('#ytUrl').setAttribute('aria-invalid', 'true');
       ytStatus(esc(err.message || 'could not resolve that link'), true);
+      setYtStage('input');
+      $('#ytUrl').focus();
     } finally {
-      ytBusy = false;
-      $('#ytAdd').disabled = ytInfo.available === false;
+      if (gen === ytGen) ytSetBusy(false);
     }
   }
 
@@ -2999,24 +3051,27 @@
     ytOpen(open);
     if (!open) $('#ytToggle').focus();
   });
-  $('#ytAdd').addEventListener('click', ytResolve);
   $('#ytUrl').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); ytResolve(); }
-    else if (e.key === 'Escape') { ytOpen(false); $('#ytToggle').focus(); }
+    if (e.key === 'Enter') { e.preventDefault(); ytSubmit(); }
   });
   $('#ytUrl').addEventListener('input', () => $('#ytUrl').setAttribute('aria-invalid', 'false'));
-  $('#ytMode').addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-q]');
-    if (!b) return;
-    setYtQuality(b.dataset.q);
-    b.focus();
+  $('#ytPanel').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); ytOpen(false); $('#ytToggle').focus(); }
   });
-  $('#ytMode').addEventListener('keydown', (e) => {
+  $('#ytChoice').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-q]');
+    if (!b || b.disabled) return;
+    ytChoose(b.dataset.q);
+  });
+  $('#ytChoice').addEventListener('keydown', (e) => {
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
     e.preventDefault();
-    const next = ytQuality === 'audio' ? 'video' : 'audio';
-    setYtQuality(next);
-    $('#ytMode').querySelector(`[data-q="${next}"]`).focus();
+    const btns = [...$('#ytChoice').querySelectorAll('button[data-q]')];
+    if (!btns.length) return;
+    const cur = btns.indexOf(document.activeElement);
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? btns.length - 1
+      : (cur + (e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1) + btns.length) % btns.length;
+    btns[next].focus();
   });
   $('#ytAll').addEventListener('change', () => {
     $('#ytList').querySelectorAll('input[type="checkbox"]').forEach((b) => { b.checked = $('#ytAll').checked; });
@@ -3027,19 +3082,21 @@
     const chosen = [...$('#ytList').querySelectorAll('input[type="checkbox"]')]
       .filter((b) => b.checked).map((b) => ytResolved.entries[Number(b.dataset.i)]);
     if (!chosen.length) return;
+    const title = ytResolved.title;
     addYouTube(chosen.map((e) => ({ url: e.url, title: e.title, duration: e.duration, thumbnail: e.thumbnail })));
-    ytStatus(`added <b>${chosen.length}</b> from <b>${esc(ytResolved.title)}</b> to the queue`);
-    $('#ytListWrap').hidden = true;
+    ytStatus(`added <b>${chosen.length}</b> from <b>${esc(title)}</b> to the queue`);
     ytResolved = null;
     $('#ytUrl').value = '';
-  });
-  $('#ytCancel').addEventListener('click', () => {
-    $('#ytListWrap').hidden = true;
-    ytResolved = null;
-    ytStatus('');
+    setYtStage('input');
     $('#ytUrl').focus();
   });
-  setYtQuality('audio');
+  $('#ytCancel').addEventListener('click', () => {
+    ytResolved = null;
+    ytStatus('');
+    setYtStage('input');
+    $('#ytUrl').focus();
+  });
+  setYtStage('input');
 
   function clearFile() {
     pickSeq++;
@@ -3105,17 +3162,9 @@
 
   drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
-  const folderInput = $('#folder');
-  const AUDIO_RE = /\.(wav|mp3|m4a|flac|ogg|opus|aac|wma|aiff?|mp4|mov|mkv|webm)$/i;
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
     fileInput.value = '';
-    enqueue(files);
-  });
-  $('#pickFolder').addEventListener('click', () => folderInput.click());
-  folderInput.addEventListener('change', () => {
-    const files = [...folderInput.files].filter((f) => AUDIO_RE.test(f.name) || (f.type || '').startsWith('audio/'));
-    folderInput.value = '';
     enqueue(files);
   });
   ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));

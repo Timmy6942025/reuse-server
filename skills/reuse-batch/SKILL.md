@@ -243,10 +243,11 @@ grace); the batch deadline scales from total audio (floor 30 min, cap 4 h).
 MP4 batches need a CLI with `--out-ext mp4` (this checkout has it; older CLIs
 refuse `fmt=mp4` with 400 and run video one at a time).
 
-YouTube input: "or upload from YouTube" takes a video, playlist/series or
-channel link; Audio only hands off WAV (m4a from the Blood backend); yt-dlp
-video downloads are remuxed to MP4, while the Blood backend's video download
-can be mp4, webm or mkv depending on the selected codecs;
+YouTube input: "or upload from YouTube" expands a single paste box for a
+video, playlist/series or channel link; Enter splits it into Video · MP4 and
+Audio only buttons. Audio only hands off WAV (m4a from the Blood backend);
+yt-dlp video downloads are remuxed to MP4, while the Blood backend's video
+download can be mp4, webm or mkv depending on the selected codecs;
 playlists/channels resolve through yt-dlp with select-all/per-item checkboxes;
 downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
 `GET/DELETE /youtube/download/{id}`, `POST /batch/{id}/ingest`,
