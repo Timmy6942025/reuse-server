@@ -428,17 +428,20 @@ class Console:
 
 
 @pytest.fixture(scope="module")
-def stub_server():
+def stub_server(tmp_path_factory):
     port = _free_port()
+    log_path = tmp_path_factory.mktemp("stub") / "server.log"
+    log = open(log_path, "wb")
     proc = subprocess.Popen(
         [sys.executable, str(WEB / "dev_server.py"), "--stub", "--port", str(port),
          "--stub-tick", STUB_TICK],
-        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=log)
     base = f"http://127.0.0.1:{port}"
-    deadline = time.time() + 20
+    deadline = time.time() + 30
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"stub server exited: {proc.stderr.read()[-2000:]}")
+            log.flush()
+            raise RuntimeError(f"stub server exited: {log_path.read_text(errors='replace')[-2000:]}")
         try:
             with urllib.request.urlopen(base + "/store", timeout=1) as r:
                 if r.status == 200:
@@ -447,13 +450,15 @@ def stub_server():
             time.sleep(0.1)
     else:
         proc.kill()
-        raise RuntimeError("stub server never came up")
+        log.flush()
+        raise RuntimeError(f"stub server never came up: {log_path.read_text(errors='replace')[-2000:]}")
     yield base
     proc.terminate()
     try:
         proc.wait(timeout=5)
     except Exception:
         proc.kill()
+    log.close()
 
 
 @pytest.fixture

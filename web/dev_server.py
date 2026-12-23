@@ -44,6 +44,7 @@ import re
 import os
 import queue
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -1177,6 +1178,21 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         shutil.rmtree(d, ignore_errors=True)
 
 
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse-DNS lookup in server_bind.
+
+    http.server.HTTPServer.server_bind calls socket.getfqdn(host), which can
+    stall for many seconds on macOS (and on CI runners) before the first
+    request is served. Binding to 127.0.0.1 needs no FQDN.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 600  # a stalled connection must not pin a handler thread forever
 
@@ -1706,6 +1722,6 @@ if __name__ == "__main__":
     STUB_TICK = max(0.001, args.stub_tick)
     if args.passthrough:
         PASSTHROUGH = Path(args.passthrough)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv = _Server(("127.0.0.1", args.port), Handler)
     print(f"serving http://127.0.0.1:{args.port}  ({'modal' if MODAL_MODE else 'stub'} job API)")
     srv.serve_forever()

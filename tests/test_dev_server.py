@@ -17,7 +17,6 @@ import time
 import urllib.error
 import urllib.request
 import wave
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -90,7 +89,7 @@ class _FastTime:
 @pytest.fixture
 def http_server(monkeypatch):
     monkeypatch.setattr(ds, "time", _FastTime())
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), ds.Handler)
+    srv = ds._Server(("127.0.0.1", 0), ds.Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
@@ -126,6 +125,21 @@ def _wav_bytes(seconds: float = 1.0, sr: int = 8000) -> bytes:
 def test_probe_duration_falls_back_to_size_for_non_audio():
     assert ds._probe_duration(b"definitely not audio") == pytest.approx(2.0)
     assert ds._probe_duration(b"\x00" * 120000) == pytest.approx(10.0)
+
+
+def test_server_bind_skips_the_reverse_dns_lookup(monkeypatch):
+    import socket as socket_mod
+
+    def boom(*args, **kwargs):
+        raise AssertionError("server_bind must not call socket.getfqdn")
+
+    monkeypatch.setattr(socket_mod, "getfqdn", boom)
+    srv = ds._Server(("127.0.0.1", 0), ds.Handler)
+    try:
+        assert srv.server_name == "127.0.0.1"
+        assert srv.server_port == srv.server_address[1] > 0
+    finally:
+        srv.server_close()
 
 
 @pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
@@ -2409,7 +2423,8 @@ def _run_youtube_console(driver):
     with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
         path = Path(td) / "youtube.js"
         path.write_text(script, encoding="utf-8")
-        out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     return json.loads(out.stdout)
 
