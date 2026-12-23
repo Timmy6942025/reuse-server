@@ -7,7 +7,9 @@ fake walker is made instant by replacing dev_server's time reference.
 import json
 import io
 import shutil
+import signal
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -28,12 +30,20 @@ def clean_state():
     """Each test gets an empty job store; the module's state is restored after."""
     with ds.LOCK:
         jobs, files = dict(ds.JOBS), dict(ds.FILES)
+        batches = dict(ds.BATCHES)
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
         ds.JOBS.clear()
         ds.FILES.clear()
+        ds.BATCHES.clear()
         ds.CANCELED.clear()
         ds.PROCS.clear()
     yield
+    with ds.LOCK:
+        for b in ds.BATCHES.values():  # no temp dir left behind by a test batch
+            if b.get("dir"):
+                shutil.rmtree(b["dir"], ignore_errors=True)
+        ds.BATCHES.clear()
+        ds.BATCHES.update(batches)
     with ds.LOCK:
         ds.JOBS.clear()
         ds.JOBS.update(jobs)
@@ -318,3 +328,396 @@ def test_metadata_probe_failure_keeps_the_result(monkeypatch):
     assert ds.JOBS["j1"]["stage"] == "done"   # ffprobe failing must not discard the audio
     assert ds.FILES["j1"] == b"FLACDATA"
     assert "--progress" in cmd_seen["cmd"]     # the console parses the bar
+
+
+# ---------------------------------------------------------------- batch API
+def _batch(http, names, payloads=None, **params):
+    """Create a batch and upload its files; returns (batch id, status json)."""
+    qs = "&".join(f"filename={n}" for n in names)
+    for k, v in params.items():
+        qs += f"&{k}={v}"
+    code, body, _ = _request(f"{http}/batch?{qs}", "POST", b"")
+    assert code == 200, body
+    batch = json.loads(body)["batch"]
+    for i, data in enumerate(payloads if payloads is not None else [_wav_bytes(0.2)] * len(names)):
+        code, body, _ = _request(f"{http}/batch/{batch}/upload?index={i}", "POST", data)
+        assert code == 200, body
+    return batch
+
+
+def _wait_stage(http, batch, want=("done", "error", "cancelled"), timeout=10):
+    deadline = time.monotonic() + timeout
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http}/batch/{batch}")[1])
+        if st["stage"] in want:
+            return st
+        time.sleep(0.01)
+    raise AssertionError(f"batch never reached {want}: {st}")
+
+
+def test_http_batch_stub_lifecycle(http_server):
+    payloads = [_wav_bytes(0.3), _wav_bytes(0.2), _wav_bytes(0.1)]
+    batch = _batch(http_server, ["a.wav", "b.wav", "c.wav"], payloads)
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+
+    st = _wait_stage(http_server, batch)
+    assert st["stage"] == "done" and st["total"] == 3 and st["done"] == 3 and st["failed"] == 0
+    assert [f["status"] for f in st["files"]] == ["done"] * 3
+    assert st["files"][0]["progress"] == 1.0
+    assert st["elapsed"] >= 0 and st["audio"] > 0
+
+    status, data, headers = _request(f"{http_server}/batch/{batch}/file/1/result")
+    assert status == 200 and data == payloads[1]      # the stub echoes each input
+    assert headers["Content-Type"] == "audio/wav"
+    status, part, headers = _request(f"{http_server}/batch/{batch}/file/1/result",
+                                     headers={"Range": "bytes=0-9"})
+    assert status == 206 and part == payloads[1][:10]
+
+
+def test_batch_start_needs_every_upload(http_server):
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+    _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", _wav_bytes(0.1))
+
+    code, body, _ = _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+
+    assert code == 409
+    assert "still uploading" in json.loads(body)["detail"]
+    assert json.loads(_request(f"{http_server}/batch/{batch}")[1])["stage"] == "collecting"
+
+
+def test_batch_upload_validation(http_server):
+    batch = _batch(http_server, ["a.wav", "b.wav"], [_wav_bytes(0.1), _wav_bytes(0.1)])
+
+    assert _request(f"{http_server}/batch/{batch}/upload?index=7", "POST", b"x")[0] == 400
+    assert _request(f"{http_server}/batch/{batch}/upload?index=nope", "POST", b"x")[0] == 400
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"x")
+    assert code == 409 and json.loads(body)["detail"] == "file already uploaded"
+
+    _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=1", "POST", b"x")
+    assert code == 409 and json.loads(body)["detail"] == "batch already started"
+
+
+def test_batch_creation_needs_filenames_and_is_capped(http_server):
+    assert _request(f"{http_server}/batch", "POST", b"")[0] == 400
+    names = "&".join(f"filename={i}.wav" for i in range(ds.MAX_BATCH_FILES + 1))
+    code, body, _ = _request(f"{http_server}/batch?{names}", "POST", b"")
+    assert code == 400 and "at most" in json.loads(body)["detail"]
+
+
+def test_batch_unknown_id_is_404(http_server):
+    assert _request(f"{http_server}/batch/nope")[0] == 404
+    assert _request(f"{http_server}/batch/nope/file/0/result")[0] == 404
+    assert _request(f"{http_server}/batch/nope/start", "POST", b"")[0] == 404
+
+
+def test_batch_result_before_the_run_is_409(http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    assert _request(f"{http_server}/batch/{batch}/file/0/result")[0] == 409
+
+
+def test_batch_cancel_before_the_runner_spawns(http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    code, body, _ = _request(f"{http_server}/batch/{batch}/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    st = json.loads(_request(f"{http_server}/batch/{batch}")[1])
+    assert st["stage"] == "cancelled"
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 409
+
+
+def test_batch_cancel_mid_run_sends_sigint(http_server):
+    class FakeProc:
+        def __init__(self):
+            self.signals = []
+
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            self.signals.append(sig)
+
+        def kill(self):
+            pass
+
+    proc = FakeProc()
+    ds.JOBS.pop("x", None)
+    with ds.LOCK:
+        ds.BATCHES["busy"] = {"stage": "running", "files": [], "dir": "", "params": {},
+                              "fmt": "flac", "gpu": "L40S"}
+        ds.PROCS["busy"] = proc
+
+    code, body, _ = _request(f"{http_server}/batch/busy/cancel", "POST", b"")
+
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    assert proc.signals == [signal.SIGINT]
+    assert "busy" in ds.CANCELED  # the runner sees it at its next tick
+
+
+def test_batch_delete_frees_the_store_and_its_results(http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+    _wait_stage(http_server, batch)
+    out_dir = Path(ds.BATCHES[batch]["dir"])
+
+    code, body, _ = _request(f"{http_server}/batch/{batch}", "DELETE")
+
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert batch not in ds.BATCHES and not out_dir.exists()
+    assert _request(f"{http_server}/batch/{batch}")[0] == 404
+
+
+def test_delete_job_frees_its_bytes(http_server):
+    with ds.LOCK:
+        ds.JOBS["gone"] = {"stage": "done"}
+        ds.FILES["gone"] = b"x" * 10
+
+    code, body, _ = _request(f"{http_server}/jobs/gone", "DELETE")
+
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert "gone" not in ds.JOBS and "gone" not in ds.FILES
+    assert json.loads(_request(f"{http_server}/jobs/gone")[1]) == {"stage": "unknown"}
+
+
+def test_store_clear_keeps_live_work(http_server):
+    with ds.LOCK:
+        ds.JOBS["old"] = {"stage": "done"}
+        ds.FILES["old"] = b"x" * 10
+        ds.JOBS["live"] = {"stage": "enhancing"}
+        ds.FILES["live"] = b"y" * 10
+        ds.BATCHES["b"] = {"stage": "done", "files": [], "dir": "", "params": {},
+                           "fmt": "flac", "gpu": "L40S"}
+
+    code, body, _ = _request(f"{http_server}/store/clear", "POST", b"")
+
+    assert code == 200
+    assert json.loads(body)["freed"] == 10
+    assert "old" not in ds.JOBS and "b" not in ds.BATCHES
+    assert ds.FILES.get("live") == b"y" * 10
+
+
+def test_store_view_reports_the_budget(monkeypatch, http_server):
+    monkeypatch.setattr(ds, "MAX_STORE", 1234)
+    with ds.LOCK:
+        ds.FILES["j"] = b"x" * 10
+
+    st = json.loads(_request(f"{http_server}/store")[1])
+
+    assert st == {"bytes": 10, "max": 1234, "jobs": 0, "batches": 0}
+
+
+def test_batch_upload_over_the_store_budget_is_507(monkeypatch, http_server):
+    monkeypatch.setattr(ds, "MAX_STORE", 10)
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"x" * 200)
+
+    assert code == 507 and "storage is full" in json.loads(body)["detail"]
+
+
+def test_eviction_keeps_a_just_finished_result(monkeypatch):
+    monkeypatch.setattr(ds, "MAX_STORE", 10)
+    with ds.LOCK:
+        ds.JOBS["fresh"] = {"stage": "done", "finished": time.time()}
+        ds.FILES["fresh"] = b"x" * 100
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600}
+        ds.FILES["old"] = b"y" * 100
+
+    ds._evict_locked()
+
+    assert "fresh" in ds.JOBS                 # the page may still be fetching it
+    assert "old" not in ds.JOBS and "old" not in ds.FILES
+
+
+# ---------------------------------------------------------------- batch runner
+def test_parse_progress_reads_the_cli_bar():
+    assert ds._parse_progress("  [3/12] ████░░░░ 45.0%   12.0/30.0 s   ") == (3, 0.45)
+    # IMPL-ORCH may append fields after the percentage: order must still win
+    assert ds._parse_progress("[2/9] ██ 12.5%  4.0/30.0 s · eta 1:20 · take.wav") == (2, 0.125)
+    assert ds._parse_progress("[1/1] 100%") == (1, 1.0)
+    assert ds._parse_progress("  take.wav -> /tmp/out/take.enhanced.flac") is None
+    assert ds._parse_progress("batch done in 3 s: 2 enhanced, 0 failed") is None
+
+
+def test_batch_deadline_scales_with_the_audio():
+    short = ds._batch_deadline([1.0, 2.0])
+    long = ds._batch_deadline([3600.0])
+    assert short == 1800                       # never less than the old flat 30 min
+    assert long > short and long <= 4 * 3600
+    assert ds._batch_deadline([1e9]) == 4 * 3600
+
+
+def _fake_batch(monkeypatch, writes):
+    """A fake `reuse enhance …` process: `writes(cmd)` decides which outputs exist."""
+    seen = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            seen["cmd"] = cmd
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            writes(cmd, out_dir)
+            self.stdout = io.StringIO(
+                "\n[1/3] ████░░░░ 45.0%   12.0/30.0 s   \n"
+                "[2/3] ██░░░░░░ 20.0%   3.0/15.0 s   \n")
+            self.killed = False
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return self.returncode
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    return seen
+
+
+def _make_batch(names, payloads, **params):
+    with ds.LOCK:
+        ds.BATCHES["b1"] = {
+            "stage": "queued", "dir": tempfile.mkdtemp(prefix="reuse_test_batch_"),
+            "params": params, "fmt": "flac", "gpu": "L40S", "created": time.time(),
+            "started": time.time(), "elapsed": 0.0, "index": 0, "message": "", "log": [],
+            "files": [{"name": n, "suffix": Path(n).suffix, "size": len(p), "status": "pending",
+                       "progress": 0.0, "error": "", "duration": 1.0, "data": p,
+                       "out_path": "", "out_size": 0, "fmt": "flac"}
+                      for n, p in zip(names, payloads)],
+        }
+    return ds.BATCHES["b1"]
+
+
+def test_modal_batch_runs_one_process_for_the_queue(monkeypatch):
+    def writes(cmd, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for i in (1, 2, 3):  # the CLI names outputs after the staged inputs
+            (out_dir / f"{i:04d}.enhanced.flac").write_bytes(b"FLAC" + bytes([i]))
+
+    seen = _fake_batch(monkeypatch, writes)
+    b = _make_batch(["a.wav", "b.wav", "c.wav"], [b"A", b"B", b"C"], sr=48000, gpu="L40S")
+    batch_dir = b["dir"]
+
+    ds._run_modal_batch("b1")
+
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("enhance") + 1:cmd.index("enhance") + 4] == [
+        str(Path(batch_dir) / "in" / "0001.wav"), str(Path(batch_dir) / "in" / "0002.wav"),
+        str(Path(batch_dir) / "in" / "0003.wav")]
+    assert "--out-dir" in cmd and "--progress" in cmd and "--out-ext" in cmd
+    st = ds._batch_view(ds.BATCHES["b1"])
+    assert st["stage"] == "done" and st["done"] == 3 and st["failed"] == 0
+    assert b["files"][1]["out_path"].endswith("0002.enhanced.flac")
+    assert b["files"][0]["data"] is None      # staged to disk, not held twice
+    assert Path(b["files"][0]["out_path"]).read_bytes() == b"FLAC\x01"
+
+
+def test_modal_batch_progress_lines_update_per_file_state(monkeypatch):
+    def writes(cmd, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    _fake_batch(monkeypatch, writes)
+    b = _make_batch(["a.wav", "b.wav", "c.wav"], [b"A", b"B", b"C"])
+
+    ds._run_modal_batch("b1")
+
+    # the bar reported 45 % of file 1 then 20 % of file 2; with no outputs at all
+    # nothing is done, so the batch is an error rather than a silent success
+    assert b["files"][0]["progress"] == 0.45
+    assert b["files"][1]["progress"] == 0.2
+    assert [f["status"] for f in b["files"]] == ["error"] * 3
+    assert ds._batch_view(b)["stage"] == "error"
+
+
+def test_modal_batch_keeps_good_files_when_some_fail(monkeypatch):
+    def writes(cmd, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "0001.enhanced.flac").write_bytes(b"OK")
+        (out_dir / "0003.enhanced.flac").write_bytes(b"")  # empty output: not done
+
+    _fake_batch(monkeypatch, writes)
+    b = _make_batch(["a.wav", "b.wav", "c.wav"], [b"A", b"B", b"C"])
+
+    ds._run_modal_batch("b1")
+    st = ds._batch_view(b)
+
+    assert st["stage"] == "done" and st["done"] == 1 and st["failed"] == 2
+    assert b["files"][1]["error"] == "no output produced"
+
+
+def test_modal_batch_reports_a_failed_run(monkeypatch):
+    class FakeProc:
+        returncode = 2
+        stdout = io.StringIO("error: not signed in - run `modal setup`\n")
+
+        def __init__(self, cmd, **kw):
+            pass
+
+        def poll(self):
+            return 2
+
+        def wait(self):
+            return 2
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    b = _make_batch(["a.wav"], [b"A"])
+
+    ds._run_modal_batch("b1")
+
+    st = ds._batch_view(b)
+    assert st["stage"] == "error"
+    assert "not signed in" in st["message"]
+
+
+def test_modal_batch_honours_a_cancel_before_spawn():
+    b = _make_batch(["a.wav"], [b"A"])
+    with ds.LOCK:
+        ds.CANCELED.add("b1")
+
+    ds._run_modal_batch("b1")
+
+    assert b["stage"] == "cancelled"
+    assert "b1" not in ds.CANCELED
+
+
+def test_modal_job_releases_the_uploaded_input(monkeypatch):
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            i = cmd.index("enhance")
+            Path(cmd[i + 2]).write_bytes(b"FLACDATA")
+            self.stdout = io.StringIO("[1/1] 100%\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    ds.JOBS["j9"] = {"stage": "submitted"}
+
+    ds._run_modal_job("j9", b"audio" * 1000, ".wav", {})
+
+    assert ds.JOBS["j9"]["stage"] == "done"
+    assert ds.FILES["j9"] == b"FLACDATA"       # only the result is held

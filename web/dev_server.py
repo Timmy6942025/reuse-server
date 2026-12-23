@@ -4,15 +4,23 @@
     python web/dev_server.py --stub          # fake backend for UI work (free)
     python web/dev_server.py --passthrough enhanced.flac
 
-By default POST /enhance shells out to `modal run` on this repo: real
+By default POST /enhance shells out to the reuse CLI on this repo: real
 enhancement through your own Modal account, no public web endpoint involved.
 The page can link an account (GET /modal/status, POST /modal/login/start,
 POST /modal/token); ffmpeg is used through the CLI.
 
-With --stub the server implements the same contract
-(POST /enhance -> {job}, GET /jobs/{id}, GET /jobs/{id}/result) with a fake
-walker that echoes the input, so the telemetry log can be exercised without
-spending GPU credits.
+Two job shapes:
+
+* single file - POST /enhance (raw body) -> {job}, GET /jobs/{id},
+  GET /jobs/{id}/result. One container, one startup.
+* batch - POST /batch (the filenames), POST /batch/{id}/upload?index=N per
+  file, POST /batch/{id}/start, then GET /batch/{id} for per-file progress
+  and GET /batch/{id}/file/{i}/result for each result. One CLI batch
+  invocation for the whole queue: one container, one startup, warmed across
+  files - the same economics as `reuse enhance a b c --out-dir DIR`.
+
+With --stub both shapes work against a fake walker that echoes the input, so
+the console can be exercised end to end without spending GPU credits.
 
 This is a single-user local tool: it binds to 127.0.0.1 only.
 """
@@ -28,6 +36,7 @@ import queue
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -37,6 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 JOBS: dict[str, dict] = {}
 FILES: dict[str, bytes] = {}
+BATCHES: dict[str, dict] = {}
 PASSTHROUGH: Path | None = None
 PROCS: dict[str, subprocess.Popen] = {}   # live `modal run` processes, for cancel
 CANCELED: set[str] = set()
@@ -46,18 +56,55 @@ LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-i
 MAX_BODY = 512 * 1048576
 MAX_JOBS = 50
 MAX_STORE = 1024 * 1048576  # keep at most 1 GiB of audio in memory
+MAX_BATCH_FILES = 500
+EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
+TERMINAL = ("done", "error", "unknown", "cancelled")
+
+
+def _store_bytes() -> int:
+    """Bytes currently parked in memory: single jobs plus inputs still uploading."""
+    return sum(len(v) for v in FILES.values()) + sum(
+        len(f["data"]) for b in BATCHES.values() for f in b["files"] if f.get("data"))
+
+
+def _recently_finished(rec: dict) -> bool:
+    """A result finished moments ago may still be on its way to the page."""
+    fin = rec.get("finished")
+    return bool(fin) and time.time() - fin < EVICT_GRACE_S
+
+
+def _drop_batch(batch_id: str) -> None:
+    """Forget a batch and its staged files/outputs on disk (call under LOCK)."""
+    b = BATCHES.pop(batch_id, None)
+    if b and b.get("dir"):
+        shutil.rmtree(b["dir"], ignore_errors=True)
 
 
 def _evict_locked() -> None:
-    """Drop finished jobs (oldest first) until count and bytes are in budget."""
-    total = sum(len(v) for v in FILES.values())
+    """Drop finished jobs and batches (oldest first) until count and bytes are in budget."""
+    total = _store_bytes()
     for k in list(JOBS):
         if len(JOBS) <= MAX_JOBS and total <= MAX_STORE:
             break
-        if (JOBS.get(k) or {}).get("stage") not in ("done", "error", "unknown"):
+        st = JOBS.get(k) or {}
+        if st.get("stage") not in TERMINAL or _recently_finished(st):
             continue  # never evict a live job
         total -= len(FILES.pop(k, b""))
         JOBS.pop(k, None)
+    if total <= MAX_STORE:
+        return
+    for k in list(BATCHES):
+        if total <= MAX_STORE:
+            break
+        b = BATCHES[k]
+        if b.get("stage") not in TERMINAL or _recently_finished(b):
+            continue  # its results live on disk; only finished batches go
+        total -= sum(len(f["data"]) for f in b["files"] if f.get("data"))
+        _drop_batch(k)
+
+
+def _store_view() -> dict:
+    return {"bytes": _store_bytes(), "max": MAX_STORE, "jobs": len(JOBS), "batches": len(BATCHES)}
 
 
 def _probe_duration(payload: bytes) -> float:
@@ -122,6 +169,308 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
                    "duration": round(duration, 1), "window": 30.0, "hop": 15.0,
                    "fmt": fmt, "gpu": "stub", "size": len(FILES.get(job_id, b""))})
         JOBS[job_id] = st
+
+
+PROGRESS_RE = re.compile(r"\[\s*(\d+)\s*/\s*(\d+)\s*\].*?(\d+(?:\.\d+)?)\s*%")
+FAILED_RE = re.compile(r"^\s*(\S+)\s*:\s+(.+?)\s*$")
+STAGED_RE = re.compile(r"^\d{4}\.")
+
+
+def _parse_progress(line: str) -> tuple[int, float] | None:
+    """`(1-based file index, fraction)` from the CLI's `[i/N] … 45.0%` batch bar."""
+    m = PROGRESS_RE.search(line)
+    if not m:
+        return None
+    return max(1, int(m.group(1))), min(1.0, max(0.0, float(m.group(3)) / 100.0))
+
+
+def _batch_deadline(durations: list[float]) -> float:
+    """Kill deadline for one batch: scaled to its audio, never a flat 30 min.
+
+    ~0.6 GPU-seconds per audio-second (stereo bf16 at 48 kHz) plus startup,
+    tripled for slow files, floored at 30 min and capped at the CLI's 4 h.
+    """
+    est = sum(max(0.0, d) for d in durations) * 0.6 + 60.0
+    return min(4 * 3600, max(1800, 3 * est + 900))
+
+
+def _batch_touch(batch_id: str, **fields) -> None:
+    """Update a batch record under the lock (progress writes never race a reader)."""
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is not None:
+            b.update(fields)
+
+
+def _batch_view(b: dict) -> dict:
+    """JSON-safe snapshot: results stay on disk, only their metadata crosses."""
+    files = [{"name": f["name"], "size": f["size"], "status": f["status"],
+              "progress": round(f.get("progress", 0.0), 4), "error": f.get("error", ""),
+              "duration": f.get("duration", 0.0), "out_size": f.get("out_size", 0),
+              "fmt": f.get("fmt", "")} for f in b["files"]]
+    return {
+        "stage": b["stage"], "index": b.get("index", 0), "total": len(files), "files": files,
+        "done": sum(1 for f in files if f["status"] == "done"),
+        "failed": sum(1 for f in files if f["status"] == "error"),
+        "audio": round(sum(f["duration"] for f in files), 2),
+        "elapsed": b.get("elapsed", 0.0), "gpu": b.get("gpu", "L40S"), "fmt": b.get("fmt", "flac"),
+        "message": b.get("message", ""), "log": b.get("log", [])[-12:],
+    }
+
+
+def _batch_stage_for(files: list[dict]) -> str:
+    """done when anything succeeded (partial failure is normal); error otherwise."""
+    return "done" if any(f["status"] == "done" for f in files) else "error"
+
+
+def _batch_finish(batch_id: str, cancelled: bool, message: str = "") -> None:
+    """Settle stage, file statuses and the wall clock for a finished batch."""
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None:
+            return
+        started = b.get("started") or time.time()
+        b["elapsed"] = round(time.time() - started, 1)
+        b["finished"] = time.time()
+        if cancelled:
+            b["stage"] = "cancelled"
+            for f in b["files"]:
+                if f["status"] in ("pending", "running"):
+                    f["status"] = "cancelled"
+        else:
+            for f in b["files"]:
+                if f["status"] in ("pending", "running"):
+                    f["status"] = "error"
+                    f["error"] = f.get("error") or message or "not enhanced"
+            b["stage"] = _batch_stage_for(b["files"])
+            if b["stage"] == "error" and message:
+                b["message"] = message
+        b["index"] = max(0, len(b["files"]) - 1)
+
+
+def _settle_outputs(batch_id: str, out_dir: Path, cancelled: bool, message: str = "") -> None:
+    """A file is done only when its output exists: never trust the exit code alone."""
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None:
+            return
+        for i, f in enumerate(b["files"]):
+            if f["status"] == "done":
+                continue
+            found = next(iter(sorted(out_dir.glob(f"{i + 1:04d}.enhanced.*"))), None)
+            if found and found.is_file() and found.stat().st_size > 0:
+                f.update(status="done", progress=1.0, out_path=str(found),
+                         out_size=found.stat().st_size, error="")
+            elif f["status"] != "cancelled":
+                f["status"] = "error"
+                f["error"] = f.get("error") or message or "no output produced"
+    _batch_finish(batch_id, cancelled, message)
+
+
+def _batch_note(batch_id: str, line: str) -> None:
+    """One CLI log line: progress, a finished file, or a per-file failure."""
+    line = line.strip()
+    m = _parse_progress(line)
+    if m:
+        idx, frac = m
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            if b is None or not 1 <= idx <= len(b["files"]):
+                return
+            f = b["files"][idx - 1]
+            if f["status"] != "done":
+                f["status"] = "running"
+                f["progress"] = frac
+            b["index"] = idx - 1
+            b["elapsed"] = round(time.time() - (b.get("started") or time.time()), 1)
+        return
+    m = FAILED_RE.match(line)
+    if m and STAGED_RE.match(m.group(1)):
+        name, msg = m.group(1), m.group(2)
+        idx = int(name[:4]) - 1
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            if b is None or not 0 <= idx < len(b["files"]):
+                return
+            f = b["files"][idx]
+            if f["status"] != "done":
+                f["error"] = msg[:300]
+
+
+def _run_modal_batch(batch_id: str) -> None:
+    """The queue as ONE CLI batch run: one container, one startup, warm chunks."""
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None:
+            return
+        if batch_id in CANCELED:
+            CANCELED.discard(batch_id)
+            b["stage"] = "cancelled"
+            b["finished"] = time.time()
+            return
+        d, params, fmt, gpu = b["dir"], dict(b["params"]), b["fmt"], b["gpu"]
+        files = b["files"]
+    t0 = time.time()
+    killer = None
+    try:
+        in_dir, out_dir = Path(d) / "in", Path(d) / "out"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        srcs = []
+        for i, f in enumerate(files):
+            p = in_dir / f"{i + 1:04d}{f['suffix']}"
+            p.write_bytes(f.get("data") or b"")
+            with LOCK:
+                f["data"] = None  # the runner's copy is on disk: never hold it twice
+                f["src"] = str(p)
+            srcs.append(str(p))
+        cmd = _reuse_cmd("enhance", *srcs, "--out-dir", str(out_dir), "--out-ext", fmt,
+                         "--sr", str(int(params.get("sr") or 48000)),
+                         "--window", str(float(params.get("window") or 0)),
+                         "--hop", str(float(params.get("hop") or 0)),
+                         "--amp", str(params.get("amp") or "bf16"),
+                         "--start", str(float(params.get("start") or 0)),
+                         "--end", str(float(params.get("end") or 0)),
+                         "--gpu", gpu, "--progress")  # the console parses the bar
+        if str(params.get("mono")).lower() == "true":
+            cmd.append("--mono")
+        _batch_touch(batch_id, stage="running", started=t0, elapsed=0.0,
+                     log=["$ " + " ".join(cmd[1:])])
+        proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        with LOCK:
+            PROCS[batch_id] = proc
+            cancelled_early = batch_id in CANCELED
+            deadline = BATCHES.get(batch_id, {}).get("deadline") or _batch_deadline(
+                [f.get("duration", 0.0) for f in files])
+        if cancelled_early:  # asked to stop before the process was even registered
+            proc.send_signal(signal.SIGINT)
+        timed_out = {"hit": False}
+
+        def kill_on_deadline() -> None:
+            timed_out["hit"] = True
+            proc.kill()
+
+        killer = threading.Timer(max(60.0, deadline - (time.time() - t0)), kill_on_deadline)
+        killer.start()
+        log: list[str] = []
+        last = ""
+        lines: queue.Queue = queue.Queue()
+
+        def reader():
+            buf = ""
+            try:
+                while True:
+                    ch = proc.stdout.read(1)
+                    if not ch:
+                        break
+                    buf += ch
+                    parts = re.split(r"[\r\n]", buf)
+                    buf = parts.pop()
+                    for ln in parts:
+                        lines.put(ln)
+                if buf:
+                    lines.put(buf)
+            finally:
+                lines.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+        while True:
+            try:
+                line = lines.get(timeout=2)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if line is None:
+                break
+            text = line.strip()
+            if not text or text == last:
+                continue
+            last = text
+            log = (log + [text])[-300:]
+            _batch_touch(batch_id, log=log, elapsed=round(time.time() - t0, 1))
+            _batch_note(batch_id, text)
+        rc = proc.wait()
+        with LOCK:
+            cancelled = batch_id in CANCELED
+            if cancelled:
+                CANCELED.discard(batch_id)
+        tail = " | ".join(log[-3:])
+        message = "" if rc == 0 else (tail or f"exit {rc}")
+        if timed_out["hit"]:
+            message = f"timed out after {int(deadline)} s" + (f" · {tail}" if tail else "")
+        _settle_outputs(batch_id, out_dir, cancelled, message)
+        if rc != 0 and not cancelled:
+            _batch_touch(batch_id, message=message[:300])
+    except Exception as e:
+        with LOCK:
+            cancelled = batch_id in CANCELED
+            CANCELED.discard(batch_id)
+        _batch_finish(batch_id, cancelled, f"{type(e).__name__}: {e}"[:300])
+    finally:
+        if killer is not None:
+            killer.cancel()
+        with LOCK:
+            PROCS.pop(batch_id, None)
+
+
+def _walk_batch(batch_id: str) -> None:
+    """Stub batch: per-file stage shape like _walk_job, no GPU, results echoed.
+
+    Keeps the console's batch path exercisable (progress, per-file results,
+    summary) without spending credits.
+    """
+    TICKS = 24
+    t0 = time.time()
+    with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None:
+            return
+        if batch_id in CANCELED:
+            CANCELED.discard(batch_id)
+            b["stage"] = "cancelled"
+            b["finished"] = time.time()
+            return
+        b["stage"] = "running"
+        b["started"] = t0
+        out_dir = Path(b["dir"]) / "out"
+        fmt = b["fmt"]
+        files = b["files"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def cancelled() -> bool:
+        with LOCK:
+            if batch_id not in CANCELED:
+                return False
+            CANCELED.discard(batch_id)
+            return True
+
+    for i, f in enumerate(files):
+        if cancelled():
+            _batch_finish(batch_id, True)
+            return
+        suffix = (f.get("suffix") or ".wav").lstrip(".")
+        echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a") else fmt
+        with LOCK:
+            f["status"] = "running"
+            b["index"] = i
+        for k in range(TICKS + 1):
+            time.sleep(0.06)
+            if cancelled():
+                _batch_finish(batch_id, True)
+                return
+            with LOCK:
+                f["progress"] = round(k / TICKS, 4)
+                b["elapsed"] = round(time.time() - t0, 1)
+        dst = out_dir / f"{i + 1:04d}.enhanced.{echo_fmt}"
+        dst.write_bytes(f.get("data") or b"")
+        with LOCK:
+            size = dst.stat().st_size
+            f.update(status="done", progress=1.0, out_path=str(dst), out_size=size,
+                     fmt=echo_fmt, data=None)
+            b["elapsed"] = round(time.time() - t0, 1)
+    _batch_finish(batch_id, False)
 
 
 def _modal_cmd(*args: str) -> list[str]:
@@ -269,6 +618,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
     try:
         src = Path(d) / ("input" + (suffix or ".wav"))
         src.write_bytes(payload)
+        with LOCK:
+            FILES.pop(job_id, None)  # the runner's copy is on disk: never hold it twice
         fmt = params.get("fmt")
         fmt = fmt if fmt in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
         dst = Path(d) / f"out.{fmt}"
@@ -358,6 +709,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         hop = float(params.get("hop") or 0) or window / 2
         with LOCK:
             JOBS[job_id] = {"stage": "done", "elapsed": round(time.time() - t0, 1), "gpu": gpu,
+                            "finished": time.time(),
                             "duration": round(dur, 1), "window": round(window, 1), "hop": round(hop, 1),
                             "sample_rate": out_sr, "channels": ch,
                             "size": len(data), "fmt": fmt}
@@ -365,6 +717,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         with LOCK:
             cancelled = job_id in CANCELED
             JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
+                            "finished": time.time(),
                             "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:300]}
     finally:
         with LOCK:
@@ -407,13 +760,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
-        """Payload with single-range support (browsers' <audio> wants 206)."""
-        n = len(payload)
+    def _send_range(self, n: int, ctype: str, read, head: bool = False) -> None:
+        """Send the requested window of an n-byte payload; `read(a, b)` returns it.
+
+        Single-range support (the page's <audio> wants 206), 416 when unsatisfiable.
+        """
         rng = self.headers.get("Range") or ""
         m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
-        start, end = 0, n - 1
-        status = 200
+        start, end, status = 0, n - 1, 200
         if m and (m.group(1) or m.group(2)):
             if m.group(1):
                 start = int(m.group(1))
@@ -435,7 +789,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{n}")
         self.end_headers()
         if not head:
-            self.wfile.write(payload[start:end + 1])
+            self.wfile.write(read(start, end + 1))
+
+    def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
+        self._send_range(len(payload), ctype, lambda a, b: payload[a:b], head)
+
+    def _send_file(self, path: Path, ctype: str, head: bool = False) -> None:
+        """A result served from disk: a 512 MB batch output never sits in memory twice."""
+        try:
+            with open(path, "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+
+                def read(a: int, b: int) -> bytes:
+                    fh.seek(a)
+                    return fh.read(b - a)
+
+                self._send_range(size, ctype, read, head)
+        except OSError:
+            self.send_error(404)
 
     def _body(self) -> bytes | None:
         """Validated request body; sends the error response itself and returns None."""
@@ -492,6 +863,45 @@ class Handler(BaseHTTPRequestHandler):
                                     head=self.command == "HEAD")
         if path == "/modal/status":
             return self._json(modal_status())
+        if path == "/store":
+            with LOCK:
+                return self._json(_store_view())
+        if path.startswith("/batch/"):
+            parts = path.strip("/").split("/")
+            if (not parts[1] or len(parts) not in (2, 5)
+                    or (len(parts) == 5 and (parts[2] != "file" or parts[4] != "result"))):
+                return self.send_error(404)
+            batch_id = parts[1]
+            with LOCK:
+                b = BATCHES.get(batch_id)
+                view = _batch_view(b) if b else None
+                entry = None
+                if view is not None and len(parts) == 5:
+                    try:
+                        i = int(parts[3])
+                    except ValueError:
+                        return self.send_error(404)
+                    if not 0 <= i < len(b["files"]):
+                        return self.send_error(404)
+                    entry = dict(b["files"][i])
+            if view is None:
+                return self._json({"stage": "unknown", "detail": "no such batch"}, 404)
+            if len(parts) == 2:
+                return self._json(view)
+            if entry["status"] != "done" or not entry.get("out_path"):
+                return self._json({"detail": "file not finished"}, 409)
+            out = Path(entry["out_path"])
+            if PASSTHROUGH and PASSTHROUGH.is_file():
+                out = PASSTHROUGH
+            ctype = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+                     "mp4": "video/mp4"}.get(entry.get("fmt") or "", "audio/flac")
+            if out is PASSTHROUGH:
+                ctype = mimetypes.guess_type(out.name)[0] or ctype
+                try:
+                    return self._send_media(out.read_bytes(), ctype, head=self.command == "HEAD")
+                except OSError:
+                    return self.send_error(404)
+            return self._send_file(out, ctype, head=self.command == "HEAD")
         if path.startswith("/jobs/"):
             parts = path.strip("/").split("/")
             if (len(parts) not in (2, 3) or not parts[1]
@@ -549,7 +959,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 proc = PROCS.get(job_id)
                 st = JOBS.get(job_id) or {}
-                live_job = bool(st) and st.get("stage") not in ("done", "error", "unknown")
+                live_job = bool(st) and st.get("stage") not in TERMINAL
                 if live_job:
                     CANCELED.add(job_id)  # remembered: the job may not have spawned yet
                 cancelled = live_job
@@ -558,6 +968,107 @@ class Handler(BaseHTTPRequestHandler):
                 proc.send_signal(signal.SIGINT)
                 threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
             return self._json({"cancelled": cancelled})
+        if path == "/store/clear":
+            freed = 0
+            with LOCK:
+                for k in [k for k, v in JOBS.items() if (v or {}).get("stage") in TERMINAL]:
+                    freed += len(FILES.pop(k, b""))
+                    JOBS.pop(k, None)
+                for k in [k for k, b in BATCHES.items() if b.get("stage") in TERMINAL]:
+                    freed += sum(len(f["data"]) for f in BATCHES[k]["files"] if f.get("data"))
+                    _drop_batch(k)
+                view = _store_view()
+            return self._json({"freed": freed, **view})
+        if path == "/batch":
+            q = parse_qs(urlparse(self.path).query)
+            names = [n for n in (q.get("filename") or []) if n.strip()]
+            if not names:
+                return self._json({"detail": "a batch needs at least one filename"}, 400)
+            if len(names) > MAX_BATCH_FILES:
+                return self._json({"detail": f"at most {MAX_BATCH_FILES} files per batch"}, 400)
+            params = {k: (q.get(k) or [None])[0] for k in
+                      ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
+            fmt = params.get("fmt") if params.get("fmt") in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
+            if fmt == "mp4":  # re-muxing the video is a per-file job, not a batch one
+                return self._json({"detail": "MP4 output runs one file at a time - "
+                                             "choose FLAC, WAV, MP3 or M4A to batch"}, 400)
+            gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
+            batch_id = uuid.uuid4().hex[:12]
+            with LOCK:
+                _evict_locked()
+                BATCHES[batch_id] = {
+                    "stage": "collecting", "dir": tempfile.mkdtemp(prefix="reuse_batch_"),
+                    "params": params, "fmt": fmt, "gpu": gpu, "created": time.time(),
+                    "started": None, "elapsed": 0.0, "index": 0, "message": "", "log": [],
+                    "files": [{"name": (Path(n).name or f"file{i + 1}"),
+                               "suffix": (Path(n).suffix.lower() or ".wav"),
+                               "size": 0, "status": "pending", "progress": 0.0, "error": "",
+                               "duration": 0.0, "data": None, "out_path": "", "out_size": 0,
+                               "fmt": fmt} for i, n in enumerate(names)],
+                }
+            return self._json({"batch": batch_id, "total": len(names),
+                               "gpu": gpu if MODAL_MODE else "stub"})
+        if path.startswith("/batch/"):
+            parts = path.strip("/").split("/")
+            if not parts[1] or len(parts) != 3 or parts[2] not in ("upload", "start", "cancel"):
+                return self.send_error(404)
+            batch_id, action = parts[1], parts[2]
+            with LOCK:
+                b = BATCHES.get(batch_id)
+            if b is None:
+                return self._json({"detail": "no such batch"}, 404)
+            if action == "upload":
+                q = parse_qs(urlparse(self.path).query)
+                payload = self._body()  # always drained, even when the write is refused
+                if payload is None:
+                    return
+                try:
+                    index = int((q.get("index") or [""])[0])
+                except ValueError:
+                    return self._json({"detail": "index must be an integer"}, 400)
+                with LOCK:
+                    if b["stage"] != "collecting":
+                        return self._json({"detail": "batch already started"}, 409)
+                    if not 0 <= index < len(b["files"]):
+                        return self._json({"detail": "index out of range"}, 400)
+                    entry = b["files"][index]
+                    if entry["data"] is not None:
+                        return self._json({"detail": "file already uploaded"}, 409)
+                    _evict_locked()
+                    if _store_bytes() + len(payload) > MAX_STORE:
+                        return self._json({"detail": "server storage is full - clear results and retry"}, 507)
+                    entry["data"] = payload
+                    entry["size"] = len(payload)
+                duration = _probe_duration(payload)  # ffprobe is slow: never under the lock
+                with LOCK:
+                    entry["duration"] = round(duration, 2)
+                return self._json({"ok": True, "index": index, "received": len(payload),
+                                   "duration": round(duration, 2)})
+            if action == "start":
+                self._body()
+                with LOCK:
+                    if b["stage"] != "collecting":
+                        return self._json({"detail": "batch already started"}, 409)
+                    missing = [i for i, f in enumerate(b["files"]) if f["data"] is None]
+                    if missing:
+                        return self._json({"detail": f"{len(missing)} file(s) still uploading"}, 409)
+                    b.update(stage="queued", started=time.time(), elapsed=0.0,
+                             deadline=_batch_deadline([f["duration"] for f in b["files"]]))
+                threading.Thread(target=_run_modal_batch if MODAL_MODE else _walk_batch,
+                                 args=(batch_id,), daemon=True).start()
+                return self._json({"batch": batch_id, "stage": "queued",
+                                   "gpu": b["gpu"] if MODAL_MODE else "stub"})
+            with LOCK:  # cancel
+                live = b["stage"] not in TERMINAL
+                if live:
+                    CANCELED.add(batch_id)  # remembered: the runner may not have spawned yet
+                proc = PROCS.get(batch_id)
+            if proc is not None and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
+            if live and proc is None:  # nothing running yet: settle it here
+                _batch_finish(batch_id, True)
+            return self._json({"cancelled": live})
         if path != "/enhance":
             return self.send_error(404)
         q = parse_qs(urlparse(self.path).query)
@@ -567,8 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
         job_id = uuid.uuid4().hex[:12]
         with LOCK:
             _evict_locked()  # finished jobs first
-            if sum(len(v) for v in FILES.values()) + len(payload) > MAX_STORE:
-                return self._json({"detail": "server storage is full - finish or clear jobs"}, 507)
+            if _store_bytes() + len(payload) > MAX_STORE:
+                return self._json({"detail": "server storage is full - clear finished results and retry"}, 507)
             FILES[job_id] = payload
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0}
         if MODAL_MODE:
@@ -584,6 +1095,35 @@ class Handler(BaseHTTPRequestHandler):
         fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else "wav"
         threading.Thread(target=_walk_job, args=(job_id, duration, fmt), daemon=True).start()
         self._json({"job": job_id, "gpu": "stub"})
+
+    def do_DELETE(self):
+        if not self._allowed_origin():
+            self.close_connection = True
+            return self.send_error(403, "cross-origin request refused")
+        path = self.path.split("?")[0]
+        parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "jobs" and parts[1]:
+            with LOCK:
+                had = parts[1] in JOBS or parts[1] in FILES
+                FILES.pop(parts[1], None)
+                JOBS.pop(parts[1], None)
+            return self._json({"deleted": had})
+        if len(parts) == 2 and parts[0] == "batch" and parts[1]:
+            with LOCK:
+                b = BATCHES.get(parts[1])
+                had = b is not None
+                if b is not None and b["stage"] not in TERMINAL:
+                    CANCELED.add(parts[1])  # deleting a live batch stops its run too
+                    proc = PROCS.get(parts[1])
+                else:
+                    proc = None
+                if had:
+                    _drop_batch(parts[1])
+            if proc is not None and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
+            return self._json({"deleted": had})
+        return self.send_error(404)
 
 
 if __name__ == "__main__":
