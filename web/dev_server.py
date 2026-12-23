@@ -307,8 +307,10 @@ def _mp4_batch() -> bool:
 def youtube_status() -> dict:
     """What the console can offer: is yt-dlp here, which downloader, can a batch write MP4."""
     ok = yt.available()
-    return {"available": ok, "backend": yt.effective_backend(), "version": yt.version() if ok else "",
-            "hint": "" if ok else yt.INSTALL_HINT, "mp4": _mp4_batch()}
+    backend = yt.effective_backend()
+    return {"available": ok, "backend": backend, "version": yt.version() if ok else "",
+            "hint": "" if ok else yt.INSTALL_HINT, "mp4": _mp4_batch(),
+            "download_available": ok or backend == "blood"}
 
 
 def _ingest_view(rec: dict) -> dict:
@@ -683,6 +685,8 @@ def _walk_batch(batch_id: str) -> None:
             CANCELED.discard(batch_id)
             b["stage"] = "cancelled"
             b["finished"] = time.time()
+            for f in b["files"]:
+                f["data"] = None
             return
         if b is not None:
             b["stage"] = "running"
@@ -751,6 +755,11 @@ def _walk_batch(batch_id: str) -> None:
                 b["elapsed"] = round(time.time() - t0, 1)
         _batch_finish(batch_id, False)
     finally:
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            if b is not None:
+                for f in b["files"]:
+                    f["data"] = None
         _batch_cleanup_deleted(batch_id)
 
 

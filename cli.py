@@ -1906,7 +1906,8 @@ def cmd_enhance(args) -> int:
     if not batch:
         for flag, given in (("--out-ext", out_ext is not None),
                             ("--skip-existing", bool(args.skip_existing)),
-                            ("--preserve-tree", bool(args.preserve_tree))):
+                            ("--preserve-tree", bool(args.preserve_tree)),
+                            ("--trust-existing", trust_existing)):
             if given:
                 msg = f"{flag} only applies to a batch: pass a folder or --out-dir"
                 if parser is not None:

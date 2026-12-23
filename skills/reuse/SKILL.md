@@ -82,10 +82,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      time, not cheaper - each pays its own startup; measured gains ~1.0x-1.5x
      on skewed durations, better on uniform batches, never assume N-fold).
      `--progress` keeps the live bar when stderr is not a TTY. Batch-only flags
-     (`--out-ext`, `--skip-existing`, `--preserve-tree`) are a usage error in
-     single-file mode; `--parallel` there is a note. For a big or mixed folder,
-     read the `reuse-batch` skill first: it has the free audit script,
-     bucketing, a cost table and launch hygiene.
+     (`--out-ext`, `--skip-existing`, `--preserve-tree`, `--trust-existing`)
+     are a usage error in single-file mode; `--parallel` there is a note. For a
+     big or mixed folder, read the `reuse-batch` skill first: it has the free
+     audit script, bucketing, a cost table and launch hygiene.
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
    - `--dry-run` prints the plan, settings and cost estimate for any enhance
@@ -114,10 +114,11 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    object on stdout (output path, seconds, audio seconds, GPU, cost) while
    progress stays on stderr - use it when an agent consumes the result. In
    batch mode `--json` emits one summary object with `out_dir`, `done`,
-   `failed`, `seconds`, `gpu`, `cost_usd`, `audio_seconds`, `gpu_seconds`,
-   `container_seconds`, `throughput`, `rtf` (GPU seconds per audio second),
-   `failed_files`, `skipped`, `retried`, `containers`, `cancelled`, plus
-   `error` on an early failure.
+   `failed` (excludes cancelled files), `seconds`, `gpu`, `cost_usd`,
+   `audio_seconds`, `gpu_seconds`, `container_seconds`, `throughput`, `rtf`
+   (GPU seconds per audio second), `failed_files`, `skipped`, `retried`,
+   `containers`, `cancelled`, `cancelled_files`, plus `error` on an early
+   failure.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -216,8 +217,9 @@ Local console batch/YouTube API (`web/dev_server.py`, on `127.0.0.1`):
 - **A Modal web endpoint is public by default.** Never leave `modal serve` or
   `modal deploy` running without telling the user; stop it when done
   (`modal app stop reuse-server`). CLI runs are ephemeral and private.
-- Window is capped at 30 s - bigger windows can OOM the GPU; a hop larger
-  than the window is clamped to window/2.
+- Window is capped at 30 s - bigger windows can OOM the GPU. With an explicit
+  `--window`, a larger `--hop` is clamped to window/2; with an automatic window,
+  `--hop` over 30 s or over a file's automatic window is rejected (exit 2).
 - The model is not gain-invariant: enhance at the original level. Don't
   normalize, limit or compress first, and don't power-normalize a downmix
   (the tool mean-mixes on purpose).
@@ -226,8 +228,8 @@ Local console batch/YouTube API (`web/dev_server.py`, on `127.0.0.1`):
 - First run downloads ~38 MB of weights from Hugging Face (needs network).
 - Single-file mode refuses to overwrite an existing OUTPUT unless `--force` is
   passed (and always refuses `dst == src` or a folder destination). Batch-only
-  flags (`--out-ext`, `--skip-existing`, `--preserve-tree`) are a usage error
-  on a single file; `--parallel` there is a note.
+  flags (`--out-ext`, `--skip-existing`, `--preserve-tree`, `--trust-existing`)
+  are a usage error on a single file; `--parallel` there is a note.
 - `--parallel` is capped at 10 containers (Modal's Starter plan allows 10
   concurrent GPUs) and is faster, not cheaper: every extra container pays its
   own startup. Measured wall-time gains are ~1.0x-1.5x on skewed durations,

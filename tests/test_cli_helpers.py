@@ -448,7 +448,8 @@ def test_manifest_entry_reads_legacy_and_canonical_keys(tmp_path, monkeypatch):
 def test_batch_only_flags_are_rejected_for_one_file(tmp_path):
     src = _wav(tmp_path / "in.wav")
     dst = tmp_path / "out.flac"
-    for flag in (["--out-ext", "mp3"], ["--skip-existing"], ["--preserve-tree"]):
+    for flag in (["--out-ext", "mp3"], ["--skip-existing"], ["--preserve-tree"],
+                 ["--trust-existing"]):
         with pytest.raises(SystemExit) as exit_info:
             cli.main(["enhance", str(src), str(dst), *flag])
         assert exit_info.value.code == 2

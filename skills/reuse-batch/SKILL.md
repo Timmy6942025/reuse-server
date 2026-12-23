@@ -176,8 +176,10 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `--trust-existing` lets `--skip-existing` vouch for existing outputs and
   anchors them into a fresh manifest.
 - The output folder is single-writer: `out_dir/.reuse-batch.lock` refuses a
-  second concurrent run (exit 2); a dead owner's lock or one older than 12 h is
-  broken automatically. Results are written to per-process `.part.<pid>` files
+  second concurrent run (exit 2); a lock whose same-host owner is gone is
+  broken automatically, a live same-host holder is never broken on age, a lock
+  from another host is broken after 12 h, and an empty or corrupt lock after a
+  60 s grace. Results are written to per-process `.part.<pid>` files
   and renamed only when every chunk arrived; `.part` files are swept on
   success, failure and Ctrl-C. Ctrl-C exits 130, prints the summary, and
   `--json` reports `"cancelled": true`.
@@ -205,20 +207,22 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `-1`, `-2` on the filesystem's own case/Unicode-folded name. Previous outputs
   (`*.enhanced.*`, or inside a folder holding `.reuse-batch.json`) are skipped
   with one note.
-- Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`) are a
-  usage error in single-file mode; `--parallel` there is a note. `--force` is
-  the single-file overwrite guard (an existing OUTPUT is refused without it).
+- Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`,
+  `--trust-existing`) are a usage error in single-file mode; `--parallel` there
+  is a note. `--force` is the single-file overwrite guard (an existing OUTPUT is
+  refused without it).
 
 ## Verify the run
 
 - The batch summary reports throughput and cost from measured container-seconds
   (e.g. `2.0 audio-min in 65 s (1.8x realtime) · L40S ~$0.04`). Compare it with
   the estimate. `--json` gives the summary as one JSON object on stdout:
-  `out_dir`, `done`, `failed`, `seconds`, `gpu`, `cost_usd`, `audio_seconds`,
-  `gpu_seconds`, `container_seconds`, `throughput`, `rtf` (GPU seconds per
-  audio second; the human `x realtime` is its reciprocal), `failed_files`,
-  `skipped`, `retried`, `containers`, `cancelled`, plus `error` on an early
-  failure. Early exits still emit the JSON object.
+  `out_dir`, `done`, `failed` (excludes cancelled files), `seconds`, `gpu`,
+  `cost_usd`, `audio_seconds`, `gpu_seconds`, `container_seconds`,
+  `throughput`, `rtf` (GPU seconds per audio second; the human `x realtime` is
+  its reciprocal), `failed_files`, `skipped`, `retried`, `containers`,
+  `cancelled`, `cancelled_files`, plus `error` on an early failure. Early exits
+  still emit the JSON object.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so
@@ -240,8 +244,9 @@ MP4 batches need a CLI with `--out-ext mp4` (this checkout has it; older CLIs
 refuse `fmt=mp4` with 400 and run video one at a time).
 
 YouTube input: "or upload from YouTube" takes a video, playlist/series or
-channel link; Audio only hands off WAV (m4a from the Blood backend), Video ·
-mp4 hands off MP4;
+channel link; Audio only hands off WAV (m4a from the Blood backend); yt-dlp
+video downloads are remuxed to MP4, while the Blood backend's video download
+can be mp4, webm or mkv depending on the selected codecs;
 playlists/channels resolve through yt-dlp with select-all/per-item checkboxes;
 downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
 `GET/DELETE /youtube/download/{id}`, `POST /batch/{id}/ingest`,
