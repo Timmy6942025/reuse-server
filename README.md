@@ -305,9 +305,10 @@ a CLI with `--out-ext mp4` (this checkout has it); an older CLI refuses
 
 ### YouTube input
 
-Under the drop zone, **or upload from YouTube** expands a paste box for a
-video, playlist/series or channel link. Pick **Audio only** (enhanced audio
-output) or **Video · mp4** (keeps the picture). A playlist or channel resolves
+Under the drop zone, **or upload from YouTube** expands a single paste box for
+a video, playlist/series or channel link. Paste a link and press Enter: the
+box splits into **Video · MP4** (keeps the picture) and **Audio only**
+(enhanced audio output) buttons. A playlist or channel resolves
 to its entries first - title, duration, thumbnail - with select-all and
 per-item checkboxes; the chosen ones join the queue as items with their own
 download progress, and a single video is added directly. Downloads run

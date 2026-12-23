@@ -2152,3 +2152,294 @@ process.stdout.write(JSON.stringify({ cross, normal }));
 ''')
     assert out["cross"] == {"b1": 0, "b2": 0}, out
     assert out["normal"] == {"b1": 1, "has": True}, out
+
+
+# ---------------------------------------------------------------- youtube console (node)
+_YT_PRELUDE = r'''
+const __log = { focus: [], fetches: [], downloads: [] };
+function __fakeEl(id) {
+  return {
+    id: id || '', hidden: false, disabled: false, inert: false, value: '', checked: false,
+    textContent: '', innerHTML: '', dataset: {}, __on: {}, __attrs: {}, style: {},
+    classList: {
+      __set: new Set(),
+      add(c) { this.__set.add(c); }, remove(c) { this.__set.delete(c); },
+      contains(c) { return this.__set.has(c); },
+      toggle(c, force) {
+        if (force === undefined) force = !this.__set.has(c);
+        if (force) this.__set.add(c); else this.__set.delete(c);
+        return force;
+      },
+    },
+    setAttribute(k, v) { this.__attrs[k] = String(v); },
+    getAttribute(k) { return k in this.__attrs ? this.__attrs[k] : null; },
+    removeAttribute(k) { delete this.__attrs[k]; },
+    addEventListener(type, fn) { (this.__on[type] = this.__on[type] || []).push(fn); },
+    querySelector() { return __fakeEl(); },
+    querySelectorAll() { return []; },
+    closest(sel) { return sel === 'button[data-q]' && this.dataset.q ? this : null; },
+    focus() { document.activeElement = this; __log.focus.push(this.id); },
+    click() { (this.__on.click || []).forEach((fn) => fn({ target: this, preventDefault(){} })); },
+    contains() { return false; },
+  };
+}
+const __els = new Map();
+function $(sel) {
+  if (!__els.has(sel)) __els.set(sel, __fakeEl(sel.startsWith('#') ? sel.slice(1) : sel));
+  return __els.get(sel);
+}
+const document = { activeElement: null, querySelector(sel) { return $(sel); }, querySelectorAll() { return []; } };
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtBytes = (n) => String(n) + ' B';
+const toast = () => {};
+let ytInfo = { available: true, hint: '', mp4: true, version: '' };
+let mp4Batch = false;
+let queue = [], busy = false, queueDone = false, batch = null, file = null;
+const outfmtSel = { value: 'flac' };
+let renderQueue = () => {}, saveQueue = () => {}, updateEstimate = () => {};
+const qid = () => 'q' + Math.random().toString(36).slice(2, 8);
+let __fetchHandler = async (url, opts) => ({ ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) });
+let fetch = async (url, opts = {}) => {
+  __log.fetches.push({ url: String(url), method: (opts.method || 'GET').toUpperCase(), body: opts.body || '' });
+  return __fetchHandler(String(url), opts);
+};
+const __deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
+function fire(el, type, ev = {}) {
+  ev.preventDefault = ev.preventDefault || (() => {});
+  (el.__on[type] || []).forEach((fn) => fn(ev));
+}
+$('#ytVideo').dataset.q = 'video';
+$('#ytAudio').dataset.q = 'audio';
+$('#ytChoice').querySelectorAll = (sel) => sel === 'button[data-q]' ? [$('#ytVideo'), $('#ytAudio')] : [];
+const __ytBoxes = [];
+const __ytList = $('#ytList');
+Object.defineProperty(__ytList, 'innerHTML', {
+  get() { return this.__html || ''; },
+  set(v) {
+    this.__html = String(v);
+    __ytBoxes.length = 0;
+    for (const m of String(v).matchAll(/data-i="(\d+)"/g)) {
+      const cb = __fakeEl('cb' + m[1]);
+      cb.dataset.i = m[1]; cb.checked = true;
+      __ytBoxes.push(cb);
+    }
+  },
+});
+__ytList.querySelectorAll = (sel) => sel === 'input[type="checkbox"]' ? __ytBoxes : [];
+'''
+
+
+def _run_youtube_console(driver):
+    """Run a driver against the console's own YouTube block from web/index.html under node."""
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    start = src.index("  /* ---------- youtube input: resolve a link, pick entries, download into the queue ---------- */")
+    end = src.index("  function clearFile() {")
+    script = _YT_PRELUDE + "\n" + src[start:end] + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
+        path = Path(td) / "youtube.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_youtube_input_splits_into_quality_buttons_and_adds_single_video():
+    out = _run_youtube_console(r'''
+downloadYouTube = async (q) => { __log.downloads.push(q); };
+const out = {};
+fire($('#ytToggle'), 'click');
+out.open = { open: $('#ytWrap').dataset.open, stage: $('#ytPanel').dataset.stage,
+  focus: document.activeElement && document.activeElement.id,
+  choiceInert: $('#ytChoice').inert, rowInert: $('#ytInputRow').inert,
+  listHidden: $('#ytListWrap').hidden };
+$('#ytUrl').value = '   ';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+out.empty = { stage: $('#ytPanel').dataset.stage, status: $('#ytStatus').innerHTML,
+  err: $('#ytStatus').classList.contains('err'), invalid: $('#ytUrl').getAttribute('aria-invalid'),
+  focus: document.activeElement && document.activeElement.id };
+$('#ytUrl').value = 'https://example.com/watch?v=abc';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+out.invalid = { stage: $('#ytPanel').dataset.stage, status: $('#ytStatus').innerHTML,
+  err: $('#ytStatus').classList.contains('err'), invalid: $('#ytUrl').getAttribute('aria-invalid') };
+$('#ytUrl').value = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+out.choice = { stage: $('#ytPanel').dataset.stage, rowInert: $('#ytInputRow').inert,
+  choiceInert: $('#ytChoice').inert, focus: document.activeElement && document.activeElement.id,
+  status: $('#ytStatus').innerHTML, invalid: $('#ytUrl').getAttribute('aria-invalid') };
+fire($('#ytChoice'), 'keydown', { key: 'ArrowRight' });
+out.arrowRight = document.activeElement && document.activeElement.id;
+fire($('#ytChoice'), 'keydown', { key: 'ArrowLeft' });
+out.arrowLeft = document.activeElement && document.activeElement.id;
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/resolve') {
+    return { ok: true, status: 200, json: async () => ({ kind: 'video', entries: [
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Song', duration: 65, thumbnail: '' }] }),
+      text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+fire($('#ytChoice'), 'click', { target: $('#ytAudio') });
+await new Promise((r) => globalThis.setTimeout(r, 10));
+out.audio = { stage: $('#ytPanel').dataset.stage, status: $('#ytStatus').innerHTML,
+  value: $('#ytUrl').value, focus: document.activeElement && document.activeElement.id,
+  queue: queue.map((q) => ({ title: q.yt.title, quality: q.yt.quality })),
+  downloads: __log.downloads.map((q) => ({ title: q.yt.title, quality: q.yt.quality })),
+  resolveBody: JSON.parse(__log.fetches.filter((f) => f.url === '/youtube/resolve').pop().body) };
+$('#ytUrl').value = 'dQw4w9WgXcQ';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+fire($('#ytChoice'), 'click', { target: $('#ytVideo') });
+await new Promise((r) => globalThis.setTimeout(r, 10));
+out.video = { stage: $('#ytPanel').dataset.stage, status: $('#ytStatus').innerHTML,
+  queue: queue.map((q) => ({ title: q.yt.title, quality: q.yt.quality })),
+  downloads: __log.downloads.map((q) => ({ title: q.yt.title, quality: q.yt.quality })) };
+$('#ytUrl').value = 'https://youtu.be/dQw4w9WgXcQ';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+fire($('#ytPanel'), 'keydown', { key: 'Escape' });
+out.escape = { open: $('#ytWrap').dataset.open, expanded: $('#ytToggle').getAttribute('aria-expanded'),
+  stage: $('#ytPanel').dataset.stage, focus: document.activeElement && document.activeElement.id,
+  status: $('#ytStatus').innerHTML };
+process.stdout.write(JSON.stringify(out));
+''')
+    assert out["open"] == {"open": "true", "stage": "input", "focus": "ytUrl",
+                           "choiceInert": True, "rowInert": False, "listHidden": True}, out
+    assert out["empty"]["stage"] == "input" and out["empty"]["err"] is True, out
+    assert out["empty"]["status"] == "paste a YouTube link first", out
+    assert out["empty"]["invalid"] == "true" and out["empty"]["focus"] == "ytUrl", out
+    assert out["invalid"]["stage"] == "input" and out["invalid"]["err"] is True, out
+    assert "not YouTube" in out["invalid"]["status"] and out["invalid"]["invalid"] == "true", out
+    assert out["choice"] == {"stage": "choice", "rowInert": True, "choiceInert": False,
+                             "focus": "ytVideo", "status": "", "invalid": "false"}, out
+    assert out["arrowRight"] == "ytAudio" and out["arrowLeft"] == "ytVideo", out
+    assert out["audio"]["stage"] == "input" and out["audio"]["value"] == "", out
+    assert out["audio"]["focus"] == "ytUrl", out
+    assert "added" in out["audio"]["status"] and "audio only" in out["audio"]["status"], out
+    assert out["audio"]["queue"] == [{"title": "Song", "quality": "audio"}], out
+    assert out["audio"]["downloads"] == [{"title": "Song", "quality": "audio"}], out
+    assert out["audio"]["resolveBody"] == {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}, out
+    assert out["video"]["stage"] == "input" and "video · MP4" in out["video"]["status"], out
+    assert out["video"]["queue"] == [{"title": "Song", "quality": "audio"},
+                                     {"title": "Song", "quality": "video"}], out
+    assert out["video"]["downloads"] == out["video"]["queue"], out
+    assert out["escape"] == {"open": "false", "expanded": "false", "stage": "input",
+                             "focus": "ytToggle", "status": ""}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_youtube_playlist_resolves_and_adds_with_chosen_quality():
+    out = _run_youtube_console(r'''
+downloadYouTube = async (q) => { __log.downloads.push(q); };
+fire($('#ytToggle'), 'click');
+$('#ytUrl').value = 'https://www.youtube.com/playlist?list=PL123';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/resolve') {
+    return { ok: true, status: 200, json: async () => ({ kind: 'playlist', title: 'Mix', count: 2, truncated: false,
+      entries: [
+        { url: 'https://www.youtube.com/watch?v=a', title: 'One', duration: 60, thumbnail: '' },
+        { url: 'https://www.youtube.com/watch?v=b', title: 'Two', duration: 120, thumbnail: '' },
+      ] }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+fire($('#ytChoice'), 'click', { target: $('#ytVideo') });
+await new Promise((r) => globalThis.setTimeout(r, 10));
+const out = {};
+out.list = { stage: $('#ytPanel').dataset.stage, listHidden: $('#ytListWrap').hidden,
+  rowInert: $('#ytInputRow').inert, choiceInert: $('#ytChoice').inert,
+  status: $('#ytStatus').innerHTML, focus: document.activeElement && document.activeElement.id,
+  count: $('#ytCount').textContent, queueText: $('#ytQueue').textContent, queueDisabled: $('#ytQueue').disabled,
+  boxes: __ytBoxes.length };
+__ytBoxes[1].checked = false;
+fire(__ytBoxes[1], 'change');
+out.partial = { count: $('#ytCount').textContent, queueText: $('#ytQueue').textContent,
+  all: $('#ytAll').checked };
+fire($('#ytQueue'), 'click');
+out.added = { stage: $('#ytPanel').dataset.stage, listHidden: $('#ytListWrap').hidden,
+  status: $('#ytStatus').innerHTML, value: $('#ytUrl').value,
+  focus: document.activeElement && document.activeElement.id,
+  queue: queue.map((q) => ({ title: q.yt.title, quality: q.yt.quality })),
+  downloads: __log.downloads.map((q) => ({ title: q.yt.title, quality: q.yt.quality })) };
+$('#ytUrl').value = 'https://www.youtube.com/playlist?list=PL123';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+fire($('#ytChoice'), 'click', { target: $('#ytAudio') });
+await new Promise((r) => globalThis.setTimeout(r, 10));
+out.reopened = { stage: $('#ytPanel').dataset.stage, listHidden: $('#ytListWrap').hidden };
+fire($('#ytCancel'), 'click');
+out.cancelled = { stage: $('#ytPanel').dataset.stage, listHidden: $('#ytListWrap').hidden,
+  status: $('#ytStatus').innerHTML, focus: document.activeElement && document.activeElement.id };
+process.stdout.write(JSON.stringify(out));
+''')
+    assert out["list"]["stage"] == "list" and out["list"]["listHidden"] is False, out
+    assert out["list"]["rowInert"] is True and out["list"]["choiceInert"] is True, out
+    assert "Mix" in out["list"]["status"] and "2 entries" in out["list"]["status"], out
+    assert out["list"]["focus"] == "ytQueue" and out["list"]["boxes"] == 2, out
+    assert out["list"]["count"] == "2 of 2 selected · 3:00", out
+    assert out["list"]["queueText"] == "Add 2 to queue" and out["list"]["queueDisabled"] is False, out
+    assert out["partial"] == {"count": "1 of 2 selected · 1:00", "queueText": "Add 1 to queue",
+                              "all": False}, out
+    assert out["added"]["stage"] == "input" and out["added"]["listHidden"] is True, out
+    assert out["added"]["status"] == "added <b>1</b> from <b>Mix</b> to the queue", out
+    assert out["added"]["value"] == "" and out["added"]["focus"] == "ytUrl", out
+    assert out["added"]["queue"] == [{"title": "One", "quality": "video"}], out
+    assert out["added"]["downloads"] == out["added"]["queue"], out
+    assert out["reopened"] == {"stage": "list", "listHidden": False}, out
+    assert out["cancelled"] == {"stage": "input", "listHidden": True, "status": "",
+                                "focus": "ytUrl"}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_youtube_resolve_error_returns_to_input_and_late_answer_is_ignored():
+    out = _run_youtube_console(r'''
+downloadYouTube = async (q) => { __log.downloads.push(q); };
+fire($('#ytToggle'), 'click');
+$('#ytUrl').value = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/resolve') {
+    return { ok: false, status: 400, json: async () => ({ detail: 'not YouTube' }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+};
+fire($('#ytChoice'), 'click', { target: $('#ytAudio') });
+await new Promise((r) => globalThis.setTimeout(r, 10));
+const out = {};
+out.error = { stage: $('#ytPanel').dataset.stage, status: $('#ytStatus').innerHTML,
+  err: $('#ytStatus').classList.contains('err'), invalid: $('#ytUrl').getAttribute('aria-invalid'),
+  value: $('#ytUrl').value, focus: document.activeElement && document.activeElement.id,
+  queue: queue.length, videoDisabled: $('#ytVideo').disabled, audioDisabled: $('#ytAudio').disabled };
+const gate = __deferred();
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/resolve') {
+    return { ok: true, status: 200, json: async () => { await gate.promise; return { kind: 'video', entries: [
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Late', duration: 10, thumbnail: '' }] }; },
+      text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+};
+fire($('#ytUrl'), 'keydown', { key: 'Enter' });
+fire($('#ytChoice'), 'click', { target: $('#ytVideo') });
+fire($('#ytPanel'), 'keydown', { key: 'Escape' });
+gate.resolve();
+await new Promise((r) => globalThis.setTimeout(r, 10));
+out.late = { open: $('#ytWrap').dataset.open, stage: $('#ytPanel').dataset.stage,
+  queue: queue.length, downloads: __log.downloads.length, status: $('#ytStatus').innerHTML };
+process.stdout.write(JSON.stringify(out));
+''')
+    assert out["error"] == {"stage": "input", "status": "not YouTube", "err": True, "invalid": "true",
+                            "value": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "focus": "ytUrl",
+                            "queue": 0, "videoDisabled": False, "audioDisabled": False}, out
+    assert out["late"] == {"open": "false", "stage": "input", "queue": 0, "downloads": 0,
+                           "status": ""}, out
+
+
+def test_console_youtube_markup_is_one_paste_box_then_two_quality_buttons():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    assert "or select a whole folder" not in html
+    assert 'id="pickFolder"' not in html and 'id="folder"' not in html
+    assert "folderInput" not in html and "AUDIO_RE" not in html
+    assert 'id="ytAdd"' not in html and 'id="ytMode"' not in html and 'id="ytHint"' not in html
+    assert 'id="ytUrl"' in html and 'id="ytChoice"' in html and 'class="yt-box"' in html
+    assert ">Video · MP4</button>" in html and ">Audio only</button>" in html
+    assert html.index('id="ytVideo"') < html.index('id="ytAudio"')
+    assert "yt-head" not in html and "yt-foot" not in html

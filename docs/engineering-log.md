@@ -165,8 +165,9 @@ measured model, and make the web queue share the CLI's one-container batch.
   depends on one undocumented client - kept as an opt-in prototype behind
   yt-dlp.
 - **YouTube input + queue polish + opt-in Blood backend (PR #8).** The console
-  gets "or upload from YouTube" (video/playlist/channel), Audio only vs
-  Video · mp4, playlist/channel resolve with select-all/per-item, queue rows
+  gets "or upload from YouTube" (video/playlist/channel): a single paste box
+  expands under the drop zone, Enter splits it into Video · MP4 / Audio only
+  buttons, playlist/channel resolve with select-all/per-item, queue rows
   with source/status/progress, cancel/retry/reload restore. `web/youtube.py`
   wraps yt-dlp (`bestaudio` -> WAV, `bestvideo+bestaudio` -> MP4) with readable
   failure messages; `REUSE_YT_BACKEND=blood` + `REUSE_BLOOD_YT` opts into
