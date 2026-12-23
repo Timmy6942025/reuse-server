@@ -75,7 +75,7 @@ reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24/12 s win
 reuse enhance in.wav out.wav --preset fast         # 32 kHz, auto windows, ~1.4x cheaper
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
-reuse enhance in.wav out.wav --amp none            # exact fp32 (~10 % slower)
+reuse enhance in.wav out.wav --amp none            # exact fp32 (~12 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
@@ -92,46 +92,174 @@ reuse enhance recordings/ --dry-run                # plan + cost estimate, launc
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
 | `--mono` | off | mix to mono instead of per-channel |
 | `--start` / `--end` | full file | crop, in seconds |
+| `--force` | off | single file: overwrite an existing OUTPUT (without it an existing output is refused) |
 | `--json` | off | machine-readable result on stdout (progress stays on stderr) |
+| `--progress` | off | keep the live progress bar even when stderr is not a terminal (for UIs that parse it) |
 
 The output format follows the output extension: `flac` (lossless default),
 `wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video
 input and replaces its sound with the enhanced audio (it errors if the input
-has no video). Two paths mean INPUT OUTPUT; a folder, more than two paths, or
-`--out-dir` mean a batch.
+has no video). Encoder ceilings are checked before the GPU pass: `mp3` takes at
+most 2 channels / 48 kHz, `m4a` and `mp4` at most 8 channels / 96 kHz. Two
+paths mean INPUT OUTPUT; a folder, more than two paths, or `--out-dir` mean a
+batch (in a batch, `--out-ext` picks the format, including `mp4`).
 
 ### Batches
 
 ```bash
-reuse enhance recordings/ --out-dir enhanced/            # a whole folder, recursively
-reuse enhance a.wav b.wav c.wav                          # several files: batch to ./enhanced
-reuse enhance recordings/ --out-dir enhanced/ --out-ext wav   # or mp3 / m4a
-reuse enhance recordings/ --out-dir enhanced/ --skip-existing  # resume a batch
-reuse enhance recordings/ --out-dir enhanced/ --preserve-tree  # mirror sub-folders
-reuse enhance recordings/ --out-dir enhanced/ --parallel 4     # 4 files at once
+reuse enhance recordings/ --out-dir enhanced/                    # a whole folder, recursively
+reuse enhance a.wav b.wav c.wav                                  # several files: batch to ./enhanced
+reuse enhance recordings/ --out-dir enhanced/ --out-ext wav      # flac (default) / wav / mp3 / m4a / mp4
+reuse enhance recordings/ --out-dir enhanced/ --skip-existing    # resume an interrupted batch
+reuse enhance recordings/ --out-dir enhanced/ --skip-existing --trust-existing  # trust outputs from an older run
+reuse enhance recordings/ --out-dir enhanced/ --preserve-tree    # mirror sub-folders
+reuse enhance recordings/ --out-dir enhanced/ --parallel 4       # up to 4 files at once on 4 containers (cap 10)
+reuse enhance recordings/ --out-dir enhanced/ --progress         # live bar even when stderr is not a TTY
 ```
 
 Several inputs or a folder switch to batch mode automatically; `--out-dir`
-defaults to `./enhanced`.
+defaults to `./enhanced`. Batch-only flags are rejected in single-file mode:
+`--out-ext`, `--skip-existing` and `--preserve-tree` are a usage error (exit
+2), while `--parallel` prints a note that it is batch-only and runs one
+container. `--force` is the single-file overwrite guard (an existing OUTPUT is
+refused without it, and `dst == src` or a folder destination is always
+refused); `--trust-existing` only pairs with `--skip-existing`.
 
-Every file in a batch shares **one container**: model load, CUDA init and
-kernel JIT are paid once instead of once per file - that is where the savings
-come from, and they matter most for short files (startup is 15-20 s of a CLI
-run; a 10-minute file is ~4 min of processing). Outputs are
-`<stem>.enhanced.<ext>` (lossless FLAC by default), de-duplicated with `-1`
-suffixes, and one bad file does not stop the batch.
+Every file in a batch shares **one container per group**: model load, CUDA
+init and kernel JIT are paid once for the files the container holds, not once
+per file - that is where the savings come from, and they matter most for short
+files (startup is 16 s in the cost model; a 10-minute stereo 48 kHz file is
+~190 s of GPU time). `REUSE_BATCH_MB` (default 256, a float; `0` = one file
+per call) is the **per-container input budget**: files are packed in order
+into groups whose total input bytes stay within it, and each group goes to one
+container call. A single file larger than the budget is sent whole (with a
+warning that memory will spike); if the budget forces one file per group in
+serial mode, the run prints a note that it is starting one container per file
+- raise the budget to share one warm container. Results stream back from the
+container in 8 MB chunks (`("chunk", name, index, total, data)`), so the
+client writes results to disk as they arrive and the server reads each result
+back from disk rather than holding it in RAM. `run_batch` keeps its signature
+and event/chunk protocol; `index_offset` and `files_total` are additive
+parameters for sharded calls, and the per-file `done` event carries `size`,
+`format` and `gpu_s`.
 
-Batches stream in bounded chunks (`REUSE_BATCH_MB`, default 256): a multi-GB
-folder is read, sent, enhanced and written back a chunk at a time, so memory
-stays flat however big the folder is. The container stays warm across chunks.
+Outputs are `<stem>.enhanced.<ext>` (lossless FLAC by default; `--out-ext`
+also takes `wav`, `mp3`, `m4a` and `mp4`), de-duplicated with `-1`, `-2`
+suffixes on the name the filesystem will see (Unicode NFC + case folding, so
+macOS/Windows case collisions cannot share one output). `--preserve-tree`
+mirrors nested input folders. Previous outputs (`*.enhanced.*`, or anything
+inside a folder holding a `.reuse-batch.json` manifest) are skipped with one
+note. Video inputs in a batch keep only their enhanced audio unless
+`--out-ext mp4`, which copies the picture and replaces the sound (it needs a
+video stream and errors on audio-only input); choosing an audio-only format
+for video inputs prints a one-line note suggesting `--out-ext mp4`.
 
-The web console's file picker also accepts multiple files: they run one after
-another on the same warm container, each landing in the run history.
+One bad file does not stop the batch. Before any container starts, a local
+pre-flight probes every file: unreadable files, empty files, invalid crops and
+over-long output paths are recorded failed locally (an all-invalid batch exits
+2 with "every one of the N input file(s) cannot be enhanced"). Transport and
+container failures get one retry pass; local write errors, server-side
+per-file errors and auth/config errors are never retried, and an auth error
+aborts the batch instead of burning more startups. Each result is written to a
+per-process `.part.<pid>` file and renamed into place only after every chunk
+arrived - done means complete, and a short stream is recorded failed and
+retried. `.part.<pid>` files are swept on success, failure and Ctrl-C.
 
-`--parallel N` fans the batch out across up to N containers: faster wall time,
-but not cheaper per file, since every extra container pays its own startup.
-`--skip-existing` resumes an interrupted batch. GPU choice does not change
-with batching: L40S stays cheapest per audio-hour.
+The output folder is single-writer: `out_dir/.reuse-batch.lock` (pid, host,
+started) refuses a second concurrent run with exit 2 and a clear message; a
+lock whose owner is gone (or is older than 12 h) is broken automatically.
+`.reuse-batch.json` records each finished file under its resolved absolute
+path (legacy relative keys still read), with the settings hash (including the
+pipeline version, so upgrading invalidates old outputs), the input size/mtime,
+the output name and the output size. Flushes merge with a fresh read under the
+lock (every 25 records, at group boundaries and at exit) and prune entries
+whose input is gone or whose output name no longer matches this run. A corrupt
+manifest is copied to `.reuse-batch.json.bad` with a warning and never
+trusted. `--skip-existing` skips a file only when the manifest says `done`,
+the settings hash, input size/mtime and output name match, and the output size
+matches; with no manifest at all, `--trust-existing` lets `--skip-existing`
+vouch for existing outputs and anchors them into a fresh manifest.
+
+`--parallel N` runs each file as its own streamed `run_stream` call on a
+bounded thread pool of N workers (`max_containers=N`, capped at 10 - Modal's
+Starter plan allows 10 concurrent GPUs - with a note when clamped). A slow
+file never blocks the others, memory stays bounded by `parallel` files, and
+`--progress` works in parallel (the parseable `[i/N] ... %` prefix is
+unchanged; lines add files done, overall audio %, ETA and the file name).
+Wall-time gain depends on how even the durations are: measured about 1.0x-1.5x
+on skewed durations, better on uniform batches - never assume N-fold, and
+every extra container pays its own startup, so parallel is faster but not
+cheaper per file. GPU choice does not change with batching: L40S stays
+cheapest per audio-hour.
+
+Ctrl-C stops the run cleanly: open streams close (the server stops at its next
+window), `.part` files are unlinked, the summary prints, `--json` emits
+`"cancelled": true`, and the exit code is 130.
+
+The summary prints throughput and cost from measured container-seconds
+(`2.0 audio-min in 65 s (1.8x realtime) · L40S ~$0.04`). `--json` emits one
+object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
+`seconds`, `gpu`, `cost_usd`, `audio_seconds`, `gpu_seconds`,
+`container_seconds`, `throughput`, `rtf` (GPU seconds per audio second,
+matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
+`failed_files`, `skipped`, `retried`, `containers`, `cancelled`, plus `error`
+on an early failure. Early exits in batch mode still emit the JSON object.
+
+`--dry-run` prints the plan and cost estimate without launching anything:
+per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
+wall and cost including startup per container and CPU work, output size (with
+a warning above 20 GB), and notes when `REUSE_BATCH_MB` limits parallel
+fan-out or `--parallel` was given for a single file. `--json` adds `buckets`,
+`groups`, `parallel_effective`, `containers`, `output_gb`, `startup_seconds`,
+`cpu_seconds`, `dual_mono_files` and `settings.out_ext` to the older keys.
+Dry-run buckets come from probing each file, sampling content analysis above
+50 files, pricing identical channels (any channel count) and mono files as one
+pass, and pricing video inputs by their audio stream.
+
+### Cost model
+
+The dry-run estimate, the batch summary and the audit script all price work
+from one module, `batch_cost.py`:
+
+- `GPU_PRICE = {"L40S": 1.99, "H100": 4.29}` $/h and `CPU_RAM_FACTOR = 1.05`
+  (GPU + CPU/RAM while a container is up).
+- `STARTUP_S = 16` s per container call (the `modal run` cold start; a
+  snapshot-restored deployment is ~7 s). Measured startup from call to first
+  container event was 21.3 s including a 55 MB upload; the model keeps 16 s as
+  the container constant and prices upload through the container count.
+- GPU seconds per stereo audio-second (`RTF_48K`, L40S, bf16, 50 % overlap):
+  `48000: 0.31`, `32000: 0.22`, `24000: 0.16`, `16000: 0.105` (measured 0.317
+  steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
+  Channels run sequentially, so a mono output, a mono file or identical
+  channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
+  stereo passes (the table is stereo). `--amp none` costs
+  `AMP_FACTOR_NONE = 1.12`. Overlap scales linearly with `(window / hop) / 2`
+  (auto window/hop is 50 % overlap; floor 0.1).
+- Per-file CPU/encode work: `FIXED_FILE_S = 1.2` s + `2.5 ms` per audio-second
+  for FLAC (`CPU_S_PER_AUDIO_S`: wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013,
+  mp4 0.010, opus 0.010, ogg 0.0025).
+- Cost: `price_seconds(container_seconds, gpu)` = container-seconds / 3600 ×
+  price × 1.05. A container is reused for the files it holds in a group, so
+  the estimate bills `STARTUP_S × Σ min(parallel, group size)` startups; wall
+  per group is `STARTUP_S + max(longest file, group work / min(parallel, group
+  size))`.
+- Output size: `GB_PER_HOUR` for 2-channel 48 kHz (`wav` 1.38, `flac` 0.38,
+  `mp3` 0.06, `m4a` 0.06, `mp4` 0.09, `opus` 0.06, `ogg` 0.06), scaled by
+  `channels / 2` and, for wav/flac/ogg, `rate / 48000`; a warning fires
+  above `OUTPUT_WARN_GB = 20` GB.
+- The batch runner prices measured container-seconds: serial is each call's
+  wall (at least its last server `elapsed` + `STARTUP_S`), parallel is each
+  call's spawn-to-result wall (at least server `elapsed`/`gpu_s` +
+  `STARTUP_S`), and retries add their own call. `audio_seconds` comes from the
+  server's duration event or the local probe in every path.
+
+`skills/reuse-batch/scripts/audit.py` is the free local pre-flight for a
+folder: it probes audio-stream durations, detects identical channels at any
+channel count (one pass), prices each bucket from `batch_cost.py` (per-bucket
+GPU minutes and cost, archive totals including startup, CPU, wall and output
+size, using the CLI's `REUSE_BATCH_MB` group count), reports unreadable files
+and skips previous outputs (`--include-enhanced` keeps them). `--json` gives
+the same data for scripting; flags: `--gpu`, `--mono`, `--sr`, `--out-ext`.
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
@@ -140,9 +268,17 @@ installed command is `modal run modal_app.py --input in.wav --output out.wav`.
 
 `web/index.html` is a single-page console: drop audio, pick rate / GPU /
 precision / channels, crop, watch live activity, A/B the input against the
-enhanced result, and flip the scope between waveform and spectrogram. Finished
-runs are kept in the browser (last 8) in a drawer behind the logo button, so a
-reload - even mid-run - reattaches instead of losing the job.
+enhanced result, and flip the scope between waveform and spectrogram. Drop more
+than one file (or add YouTube links) and the queue runs as **one batch job**
+through the local batch API - one CLI batch invocation on one warm container,
+per-row progress parsed from the CLI bar, per-row download links, a "Download
+all (this batch)" zip with CLI-style `-1`/`-2` naming, one cost confirmation
+per batch and a batch receipt (done/failed, elapsed, ETA, audio, throughput,
+cost). Three consecutive failed files stop the batch with a banner and
+`Retry failed`; cancelled files show as cancelled, not as failures. A reload
+mid-run reattaches to the live batch. A single file keeps the streaming
+single-job path. Finished runs are kept in the browser (last 8) in a drawer
+behind the logo button, protected while a batch is in flight.
 
 ```bash
 reuse web                         # local console, real GPU jobs through your account
@@ -157,6 +293,13 @@ copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
 there writes the normal Modal config, so your terminal is signed in too.
 `--stub` swaps the GPU for a fake backend while you work on the UI.
 
+The local server keeps at most 1 GiB of results in memory, 500 files per batch
+and 20 batches (the oldest finished batch and its temp dirs are evicted, with a
+60 s grace period before a just-finished result can go). A batch's kill
+deadline scales from its total audio (floor 30 min, cap 4 h). MP4 batches need
+a CLI with `--out-ext mp4` (this checkout has it); an older CLI refuses
+`fmt=mp4` with a 400 and the console runs video items one at a time.
+
 ### YouTube input
 
 Under the drop zone, **or upload from YouTube** expands a paste box for a
@@ -166,9 +309,11 @@ to its entries first - title, duration, thumbnail - with select-all and
 per-item checkboxes; the chosen ones join the queue as items with their own
 download progress, and a single video is added directly. Downloads run
 server-side through `web/youtube.py` and land in the same one-container batch
-as uploaded files: video items batch together as MP4 when the CLI supports
-`--out-ext mp4`, and run one at a time otherwise. A failed download can be
-retried from its row; one in progress can be cancelled.
+as uploaded files: audio downloads are handed off as WAV (m4a from the Blood
+backend), video downloads as MP4, and video items batch together as MP4 when
+the CLI supports `--out-ext mp4` (this checkout does; older CLIs run them one
+at a time). A failed download can be retried from its row; one in progress can
+be cancelled.
 
 Resolution and downloading use [yt-dlp](https://github.com/yt-dlp/yt-dlp), an
 optional extra:
@@ -179,7 +324,7 @@ pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 
 Without it the console shows that install hint instead of a traceback. The
 native Blood prototype can take over downloads (links still resolve through
-yt-dlp):
+yt-dlp, which has the listing mode):
 
 ```bash
 REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
@@ -187,7 +332,13 @@ REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
 
 `REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
 missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
-stays the default.
+stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~500-line
+Blood 0.0.20 downloader (build with `blood build -o blood-yt` there) that uses
+the VISIONOS InnerTube client and 10 MiB range requests, handles single videos,
+Shorts, playlists and channels (first page), and muxes video with `ffmpeg -c
+copy`. It does not work on "made for kids", live, members-only or
+age-restricted videos, has no Windows target, and depends on one undocumented
+YouTube client, so it stays opt-in; see [`blood/yt/README.md`](blood/yt/README.md).
 
 > **A Modal web endpoint is public by default.** Anyone with the URL can submit
 > jobs on your account. The GPU class is capped at one container
@@ -196,7 +347,7 @@ stays the default.
 
 ## HTTP API
 
-The web function (`modal_app.py::web`) exposes:
+The web function (`modal_app.py::web`) exposes the single-file API:
 
 | | |
 |---|---|
@@ -204,6 +355,26 @@ The web function (`modal_app.py::web`) exposes:
 | `GET /jobs/{id}` | live stage, progress and final metadata |
 | `GET /jobs/{id}/result` | the enhanced file (409 until done) |
 | `POST /jobs/{id}/cancel` | ask a running job to stop |
+
+The local console (`reuse web` / `web/dev_server.py`) adds the batch and
+YouTube API on `127.0.0.1`:
+
+| | |
+|---|---|
+| `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=` | create a batch (up to 500 files; `fmt=mp4` needs a CLI with `--out-ext mp4`) |
+| `POST /batch/{id}/upload?index=N` | raw bytes for slot N |
+| `POST /batch/{id}/ingest?index=N` | body `{"ingest": "<id>"}` - move a finished YouTube download into slot N |
+| `POST /batch/{id}/start` | run one CLI batch invocation (`reuse enhance ... --out-dir ... --out-ext ... --progress`) |
+| `GET /batch/{id}` | stage, per-file status/progress, elapsed, audio, log tail |
+| `GET /batch/{id}/file/{i}/result` (and `/source`) | result (range supported) / the input file |
+| `POST /batch/{id}/cancel` | SIGINT a live run (unfinished files settle as `cancelled`) |
+| `DELETE /batch/{id}` | drop a batch (cancels a live run) |
+| `GET /youtube/status` | yt-dlp availability/version, effective backend, whether MP4 batches are supported |
+| `POST /youtube/resolve` | body `{"url"}` -> video or playlist/channel listing |
+| `POST /youtube/download` | body `{"url", "quality": "audio"\|"video", "title"}` -> `{"ingest": id}` |
+| `GET /youtube/download/{id}` (and `/source`), `DELETE /youtube/download/{id}` | poll, fetch, cancel a download |
+| `POST /enhance`, `GET /jobs/{id}`, `GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}` | single-file jobs |
+| `GET /store`, `POST /store/clear` | store usage and clearing finished results |
 
 ## How it works
 
@@ -246,11 +417,15 @@ Measured on this project at 48 kHz (see [docs/performance.md](docs/performance.m
 | L4 | 24 s windows, 50 % overlap | 1.68 | ~17 min | ~$0.21 |
 | A100 40 GB | single pass | 0.564 | ~6 min | ~$0.21 |
 
-The default settings (stereo, bf16, 50 % overlap) cost more than the
-single-channel baseline: measured RTF ≈ 0.38 at 48 kHz - a 10-min stereo file
-in ~3.8 min for ~$0.13, or ~$0.09 at 32 kHz, where band-limited input runs by
-default. Mono input is ~0.6x that (measured 13.6 s vs 23.0 s for the same
-file); `--amp none` adds ~10 %.
+The default settings (stereo, bf16, 50 % overlap) measured on a warm L40S
+container at 48 kHz: **RTF 0.317 steady state (0.327 including decode + FLAC
+encode)** - a 10-min stereo file is ~190 s of GPU time, ~210 s wall including
+startup and encode, for ~$0.12. Band-limited input at 32 kHz is 0.22 (~2.2 min
+GPU, ~2.5 min wall, ~$0.09), 24 kHz 0.16, 16 kHz 0.105. Channels run
+sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
+`--amp none` (fp32) adds ~12 %. Startup is 16 s per container in the cost model
+(measured 21.3 s from call to first container event including a 55 MB upload;
+~7 s on a snapshot-restored deployment).
 
 ## Pricing (Modal, Dec 2026)
 
@@ -277,10 +452,12 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 ```
 cli.py            the `reuse` command
+batch_cost.py     shared batch cost model (estimate, batch summary, audit script)
 modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
-web/              console frontend + local dev server
+web/              console frontend + local dev server + YouTube adapter
+blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 experiments/      kernel/serving research and measurements
 docs/             performance log and engineering log

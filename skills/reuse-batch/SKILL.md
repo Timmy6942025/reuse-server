@@ -1,6 +1,6 @@
 ---
 name: reuse-batch
-description: How to audit, split, cost-estimate and safely run multi-file or folder batches with reuse-server (the `reuse` CLI on Modal GPUs) without wasting GPU money or wall-clock time. Use this whenever a user points at a directory, an archive of recordings, a playlist of sermons/podcasts/interviews, or any long file list to enhance or clean up; whenever they ask how much a batch will cost or how long it will take; whenever they want it faster or cheaper; and before any `reuse enhance` with `--out-dir`, `--parallel`, `--preserve-tree` or more than a couple of files. Also use it for questions about dual-mono detection, `--mono`, `--sr 0`, `--preset fast`, band-limited input, `REUSE_BATCH_MB` streaming.
+description: How to audit, split, cost-estimate and safely run multi-file or folder batches with reuse-server (the `reuse` CLI on Modal GPUs) without wasting GPU money or wall-clock time. Use this whenever a user points at a directory, an archive of recordings, a playlist of sermons/podcasts/interviews, or any long file list to enhance or clean up; whenever they ask how much a batch will cost or how long it will take; whenever they want it faster or cheaper; and before any `reuse enhance` with `--out-dir`, `--parallel`, `--preserve-tree`, `--skip-existing`, `--trust-existing`, `--out-ext` or more than a couple of files. Also use it for questions about dual-mono detection, `--mono`, `--sr 0`, `--preset fast`, band-limited input, `REUSE_BATCH_MB` group budgets, the batch manifest/lock, the web batch/YouTube API, and the audit script.
 ---
 
 # Running RE-USE on folders and file lists
@@ -16,13 +16,25 @@ so an interruption is not a disaster.
 Never start a batch blind. Run the bundled audit over the target:
 
 ```bash
-python skills/reuse-batch/scripts/audit.py recordings/ [more/ ...] [--json]
+python skills/reuse-batch/scripts/audit.py recordings/ [more/ ...] [--json] \
+  [--gpu L40S|H100] [--mono] [--sr N] [--out-ext flac|wav|mp3|m4a|mp4] [--include-enhanced]
 ```
 
-It needs only ffprobe and ffmpeg, and per bucket of files sharing the same
-(rate, channels, codec, dual-mono) it reports the file count, audio hours, the
-rate/channel/codec spread, and unreadable files (which would otherwise burn a
-GPU startup before failing). `--json` gives the same data for scripting.
+It needs only ffprobe and ffmpeg (stdlib, no numpy, no reuse install) and prices
+from the same `batch_cost.py` constants as the CLI's `--dry-run` (it imports
+`batch_cost` from a checkout and falls back to an embedded copy pinned to it).
+Per bucket of files sharing `(rate, channels, codec, dual-mono)` it reports the
+file count, audio hours, GPU-minutes, cost and flags; plus archive totals:
+`estimated_gpu_seconds`, `estimated_cpu_seconds`, `estimated_startup_seconds`,
+`estimated_cost_usd`, `estimated_wall_seconds` and `output_gb`. Durations are
+the audio stream's own, so a video with a short narration track is priced for
+the narration. Identical channels at any channel count cost one pass (the same
+-50 dB margin the server uses, first 30 s). A stream with no rate/channels is
+reported unreadable rather than priced as 0 s. Previous outputs (`*.enhanced.*`,
+or anything inside a folder holding `.reuse-batch.json`) are skipped unless
+`--include-enhanced` is passed. `--json` gives the same data for scripting.
+`--sr` defaults to 0 (native rate; band-limited speech runs at 32 kHz = 0.71x,
+so the estimate is an upper bound until `--sr` is pinned).
 
 Optionally run `reuse analyze` on one or two representative files per bucket
 (it takes whole folders too and prints a per-bucket summary; `--json` for
@@ -44,8 +56,9 @@ is for sizing and de-risking the job:
 - **Unreadable files**: they would otherwise burn a GPU startup each before
   failing - fix or drop them first.
 - **Format outliers**: mixed rates/channels/codecs are fine (each file is
-  handled on its own), but more than two channels still cost one pass per
-  channel, and they change what the output looks like.
+  handled on its own), but more than two channels cost `channels / 2` stereo
+  passes (a 5.1 file is 3x stereo) unless the channels are identical (one pass
+  at any channel count), and they change what the output looks like.
 - **When to still override**: `--mono` when you want a mono deliverable (dual
   mono already processes once but keeps the layout), and an explicit `--sr`
   only when you want to skip the per-file analysis pass.
@@ -72,40 +85,69 @@ The CLI can do the arithmetic for you without launching anything:
 reuse enhance recordings/ --out-dir enhanced/ --mono --sr 0 --dry-run
 ```
 
-It prints the file count, audio hours, the settings it would use, the estimated
-GPU minutes, dollars and wall time - and exits. Show that output to the user
-and get a yes before dropping `--dry-run`.
+It prints the file count, audio hours, the settings it would use, a per-bucket
+`(1 pass or N ch, rate)` breakdown with share of GPU, estimated GPU minutes,
+dollars and wall time (including startup per container and CPU work), output
+size (with a warning above 20 GB), and exits. Show that output to the user and
+get a yes before dropping `--dry-run`. `--json` adds `buckets`, `groups`,
+`parallel_effective`, `containers`, `output_gb`, `startup_seconds`,
+`cpu_seconds`, `dual_mono_files` and `settings.out_ext` to the older keys.
+
+The model is `batch_cost.py`, shared by the dry run, the batch summary and the
+audit script:
+
+- GPU seconds per stereo audio-second at L40S, bf16, 50 % overlap: 48 kHz
+  **0.31**, 32 kHz **0.22**, 24 kHz **0.16**, 16 kHz **0.105** (measured 0.317
+  steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
+- Channels run sequentially: mono output, mono files and identical channels
+  cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
+  passes (the table is stereo). `--amp none` costs **1.12x**. Overlap scales
+  linearly with `(window / hop) / 2` (auto window/hop is 50 % overlap; floor
+  0.1).
+- Per-file CPU/encode work: **1.2 s fixed + 2.5 ms per audio-second** for FLAC
+  (wav 1.5 ms, mp3 10 ms, m4a 13 ms, mp4 10 ms, opus 10 ms, ogg 2.5 ms per
+  audio-second).
+- Cost: container-seconds / 3600 × $/h × **1.05** (GPU + CPU/RAM while the
+  container is up). `STARTUP_S = 16` s per container call (measured 21.3 s
+  from call to first container event including a 55 MB upload; ~7 s on a
+  snapshot-restored deployment). A container is reused for the files it holds
+  in a group, so startup is billed per container, not per file.
+- Output size: 2-channel 48 kHz GB/hour - wav 1.38, flac 0.38, mp3 0.06,
+  m4a 0.06, mp4 0.09, opus 0.06, ogg 0.06 - scaled by `channels / 2` and (for
+  wav/flac/ogg) `rate / 48000`; a warning fires above 20 GB.
 
 Convert audio hours to GPU hours with the RTF (GPU seconds per audio second),
-then to dollars at $1.99/h for L40S:
+then to dollars at $1.99/h for L40S (×1.05 for CPU/RAM):
 
-    GPU hours = audio hours x RTF          cost = GPU hours x $1.99
+    GPU hours = audio hours x RTF          cost = GPU hours x $1.99 x 1.05
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| wideband, stereo, 48 kHz, 50 % overlap | ~0.38 | ~3.8 GPU-h, ~$8 | ~19 GPU-h, ~$38 |
-| `--mono` | ~0.23 | ~2.3 GPU-h, ~$5 | ~11.5 GPU-h, ~$23 |
-| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo | ~0.27 | ~2.7 GPU-h, ~$5 | ~14 GPU-h, ~$27 |
-| `--mono --sr 0` (typical speech archive) | ~0.16 | ~1.6 GPU-h, ~$3 | ~8 GPU-h, ~$16 |
-| `--amp none` (fp32), stereo | ~0.43 | ~4.3 GPU-h, ~$9 | ~21.5 GPU-h, ~$43 |
+| wideband, stereo, 48 kHz, 50 % overlap | 0.31 | ~3.1 GPU-h, ~$6.5 | ~15.5 GPU-h, ~$32 |
+| `--mono` (48 kHz) | 0.155 | ~1.55 GPU-h, ~$3.2 | ~7.8 GPU-h, ~$16 |
+| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo | 0.22 | ~2.2 GPU-h, ~$4.6 | ~11 GPU-h, ~$23 |
+| `--mono --sr 0` (typical speech archive, 32 kHz mono) | 0.11 | ~1.1 GPU-h, ~$2.3 | ~5.5 GPU-h, ~$11.5 |
+| `--amp none` (fp32), stereo, 48 kHz | 0.35 | ~3.5 GPU-h, ~$7.3 | ~17.4 GPU-h, ~$36 |
 
-These come from the measured rows in `docs/performance.md`: stereo 48 kHz is
-the baseline, 32 kHz is 0.71x, fp32 is 1.12x, and mono is ~0.6x of stereo (13.6 s
-vs 23.0 s measured on the same file; the dry-run estimator is slightly
-conservative at 0.55x). `--sr 0` is the default - the rate comes from the
+These come from the measured RTF table in `docs/performance.md` and
+`batch_cost.py`: 32 kHz is 0.71x of 48 kHz, fp32 is 1.12x, and mono is 0.5x
+(channels run sequentially). `--sr 0` is the default - the rate comes from the
 content, so wideband files run at their own rate (the estimate assumes 48 kHz)
 and band-limited ones at 32 kHz. H100 is not faster for this model and costs
 about twice as much, so stay on the L40S default.
 
-Wall-clock time is not the GPU time. Add the startup (about 16 s per container
-on `modal run`) plus about 2.5 s per file, and divide the GPU time by
-`--parallel N` only if you use it.
+Wall-clock time is not the GPU time. Add the startup (16 s per container on
+`modal run`; measured 21.3 s including a 55 MB upload) plus per-file CPU work
+(1.2 s + 2.5 ms/audio-s for FLAC), and divide only the GPU work by
+`--parallel N` - and do not promise N-fold: measured wall-time gains are about
+1.0x-1.5x on skewed durations, better on uniform batches. Every parallel
+container pays its own startup.
 
 The GPU line is most of the bill, but not all of it: Modal also bills CPU and
-RAM while the container runs, and egress when results are downloaded (roughly
-$0.06-$0.10/h and $0.04/GiB at list prices; check modal.com/pricing). That is
-noise for a normal run and worth mentioning for multi-dozen-hour lossless
-archives.
+RAM while the container runs (the model folds this in as ×1.05), and egress
+when results are downloaded (roughly $0.04/GiB at list prices; check
+modal.com/pricing). That is noise for a normal run and worth mentioning for
+multi-dozen-hour lossless archives.
 
 The Starter plan includes $30/month of compute, about 15 L40S GPU hours. If
 the estimate approaches or exceeds that, say so before launching.
@@ -126,49 +168,113 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 ```
 
 - `--skip-existing` is not optional for big batches. The `.reuse-batch.json`
-  manifest records each file's settings and size, so an interrupted run
-  resumes, and a changed setting re-runs instead of silently keeping stale
-  output.
-- `--parallel N` fans out to N containers: wall time drops roughly N-fold,
-  while total GPU work stays the same plus N startups. Use 4-8 for multi-hour
-  archives; skip it for small ones, where startup dominates.
-  `REUSE_BATCH_MB` (default 256) bounds each worker's streaming chunks.
-- `--out-ext`: FLAC is the lossless default. For many-dozen-hour speech
-  archives, m4a or mp3 keeps disk and egress sane unless the user asked for
-  lossless.
+  manifest records each file's resolved path, settings hash (including the
+  pipeline version), input size/mtime, output name and output size; an
+  interrupted run resumes, and a changed setting or upgraded pipeline re-runs
+  instead of silently keeping stale output. A corrupt manifest is copied to
+  `.reuse-batch.json.bad` and never trusted; with no manifest at all,
+  `--trust-existing` lets `--skip-existing` vouch for existing outputs and
+  anchors them into a fresh manifest.
+- The output folder is single-writer: `out_dir/.reuse-batch.lock` refuses a
+  second concurrent run (exit 2); a dead owner's lock or one older than 12 h is
+  broken automatically. Results are written to per-process `.part.<pid>` files
+  and renamed only when every chunk arrived; `.part` files are swept on
+  success, failure and Ctrl-C. Ctrl-C exits 130, prints the summary, and
+  `--json` reports `"cancelled": true`.
+- `--parallel N` runs each file as its own streamed `run_stream` call on a
+  bounded thread pool of N workers (`max_containers=N`, capped at 10 - Modal's
+  Starter plan allows 10 concurrent GPUs). A slow file never blocks the others,
+  memory stays bounded by N files, and `--progress` works in parallel. It is
+  faster, not cheaper: every extra container pays its own startup. Measured
+  wall-time gains are about 1.0x-1.5x on skewed durations, better on uniform
+  batches - never promise N-fold. Use 4-8 for multi-hour archives; skip it for
+  small ones, where startup dominates.
+- `REUSE_BATCH_MB` (default 256, a float; 0 = one file per call) is the
+  per-container input budget: files are packed in order into groups whose
+  total input bytes stay within it, and each group goes to one container call.
+  A single file larger than the budget is sent whole with a warning; if the
+  budget forces one file per group in serial mode, the run notes it is starting
+  one container per file - raise it to share one warm container.
+- `--out-ext`: FLAC is the lossless default; `wav`, `mp3`, `m4a` and `mp4` are
+  also available. For many-dozen-hour speech archives, m4a or mp3 keeps disk
+  and egress sane unless the user asked for lossless. `mp4` keeps a video's
+  picture (needs a video stream; errors on audio-only input); video inputs with
+  an audio-only `--out-ext` get a note that only the enhanced audio is kept.
 - `--preserve-tree` mirrors nested input folders so same-named files from
-  different subfolders do not collide.
+  different subfolders do not collide. Output names are de-duplicated with
+  `-1`, `-2` on the filesystem's own case/Unicode-folded name. Previous outputs
+  (`*.enhanced.*`, or inside a folder holding `.reuse-batch.json`) are skipped
+  with one note.
+- Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`) are a
+  usage error in single-file mode; `--parallel` there is a note. `--force` is
+  the single-file overwrite guard (an existing OUTPUT is refused without it).
 
 ## Verify the run
 
-- The batch summary reports throughput and cost (e.g. `2.0 audio-min in 65 s
-  (1.8x realtime) · L40S ~$0.04`). Compare it with the estimate. `--json` gives
-  the summary as one JSON object on stdout (`out_dir`, `done`, `failed`,
-  `seconds`, `gpu`, `cost_usd`) - use it when an agent drives the batch.
+- The batch summary reports throughput and cost from measured container-seconds
+  (e.g. `2.0 audio-min in 65 s (1.8x realtime) · L40S ~$0.04`). Compare it with
+  the estimate. `--json` gives the summary as one JSON object on stdout:
+  `out_dir`, `done`, `failed`, `seconds`, `gpu`, `cost_usd`, `audio_seconds`,
+  `gpu_seconds`, `container_seconds`, `throughput`, `rtf` (GPU seconds per
+  audio second; the human `x realtime` is its reciprocal), `failed_files`,
+  `skipped`, `retried`, `containers`, `cancelled`, plus `error` on an early
+  failure. Early exits still emit the JSON object.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so
   also make sure the level matches the input.
 
+## Web console batch and YouTube
+
+The console's queue runs more than one file as one batch job through the local
+batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
+`POST /batch/{id}/start`, `GET /batch/{id}`, `GET /batch/{id}/file/{i}/result`,
+`POST /batch/{id}/cancel`, `DELETE /batch/{id}`), one CLI batch invocation on
+one warm container. Per-row progress is parsed from the CLI bar (`[i/N] ... %`),
+results are served from disk with range support, "Download all (this batch)"
+zips with CLI-style `-1`/`-2` naming, three consecutive failed files stop the
+batch, and a reload reattaches to a live batch. The store holds at most 1 GiB
+in memory, 500 files per batch and 20 batches (oldest finished evicted, 60 s
+grace); the batch deadline scales from total audio (floor 30 min, cap 4 h).
+MP4 batches need a CLI with `--out-ext mp4` (this checkout has it; older CLIs
+refuse `fmt=mp4` with 400 and run video one at a time).
+
+YouTube input: "or upload from YouTube" takes a video, playlist/series or
+channel link; Audio only hands off WAV (m4a from the Blood backend), Video ·
+mp4 hands off MP4;
+playlists/channels resolve through yt-dlp with select-all/per-item checkboxes;
+downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
+`GET/DELETE /youtube/download/{id}`, `POST /batch/{id}/ingest`,
+`GET /youtube/status`) and join the same batch. yt-dlp is an optional extra:
+`pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); without it the
+console shows the install hint. `REUSE_YT_BACKEND=blood` opts into the native
+`blood-yt` prototype (`REUSE_BLOOD_YT` or `blood-yt` on PATH; build from
+`blood/yt/` with `blood build -o blood-yt`); links still resolve through
+yt-dlp, and any blood-yt failure falls back to yt-dlp, which stays the default.
+The prototype is fragile (one undocumented InnerTube client, no kids/live/
+members-only/age-restricted videos, first playlist/channel page only, no
+Windows target) - keep yt-dlp as the default.
+
 ## Cost that is free, and cost that is not
 
-Only three savings cost nothing: batching (startup paid once), one pass on
-dual mono (identical channels - now automatic), and `--sr 0` on band-limited
-speech
-(the restored band fits below 16 kHz, measured as not audibly different).
-Everything else trades something: `--parallel` buys wall time with extra
-startups, m4a/mp3 buys disk and egress with lossy encoding, `--amp none` buys
-exact fp32 with ~12 % more time. If a saving is not in that list, do not
-invent it.
+Only three savings cost nothing: batching (startup paid once per container
+group), one pass on dual mono (identical channels - now automatic at any
+channel count), and `--sr 0` on band-limited speech (the restored band fits
+below 16 kHz, measured as not audibly different). Everything else trades
+something: `--parallel` buys wall time with extra startups, m4a/mp3 buys disk
+and egress with lossy encoding, `--amp none` buys exact fp32 with ~12 % more
+time. If a saving is not in that list, do not invent it.
 
 Two format cases deserve a look before launching:
 
 - More than two channels are processed per channel by default, so a 5.1 file
-  costs 6x. If the user only needs a mono deliverable, `--mono`; otherwise
-  check whether the extra channels carry anything before paying for them.
-- Video inputs in a batch produce audio-only outputs, because batch
-  `--out-ext` has no mp4. Use single-file mode with an mp4 output when the
-  picture has to survive.
+  costs 3x a stereo file (`channels / 2` stereo passes) unless its channels are
+  identical (one pass). If the user only needs a mono deliverable, `--mono`;
+  otherwise check whether the extra channels carry anything before paying for
+  them.
+- Video inputs in a batch keep only their enhanced audio unless `--out-ext
+  mp4` (which needs a video stream and errors on audio-only input). Use
+  `--out-ext mp4` when the picture has to survive.
 
 ## Pitfalls
 
@@ -176,7 +282,8 @@ Two format cases deserve a look before launching:
   batch.
 - `--mono` mean-mixes channels. On true stereo it destroys the image. Use it
   when the audit says dual mono, or when the user explicitly wants mono.
-- `--parallel` on a single file does nothing useful. It is a batch flag.
+- `--parallel` is batch-only: on a single file it prints a note and runs one
+  container. It is capped at 10 containers.
 - `--sr 0` can pick 32 kHz on band-limited music. That is the point for
   speech, but not a default you should force on music.
 - One bad file does not stop a batch, but one bad setting applies to all of
