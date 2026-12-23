@@ -1,0 +1,176 @@
+/// Offline unit tests for URL parsing, playlist selection, player JSON parsing, format
+/// selection, filename sanitizing, CLI parsing, and JSON escaping.
+namespace blood_yt
+
+priv fn sample_player_json() -> str {
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"jNQXAC9IVRw\",\"title\":\"Me at the zoo\",\"author\":\"jawed\",\"lengthSeconds\":\"19\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"bitrate\":500000,\"width\":640,\"height\":360,\"qualityLabel\":\"360p\",\"contentLength\":\"123456\",\"url\":\"https://example.test/progressive\"}],\"adaptiveFormats\":[{\"itag\":140,\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":130171,\"contentLength\":\"309288\",\"url\":\"https://example.test/audio140\"},{\"itag\":251,\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":136544,\"contentLength\":\"3433755\",\"url\":\"https://example.test/audio251\"},{\"itag\":137,\"mimeType\":\"video/mp4; codecs=\\\"avc1.640028\\\"\",\"bitrate\":4334157,\"width\":1920,\"height\":1080,\"qualityLabel\":\"1080p\",\"contentLength\":\"80911999\",\"url\":\"https://example.test/video137\"},{\"itag\":136,\"mimeType\":\"video/mp4; codecs=\\\"avc1.4D401F\\\"\",\"bitrate\":1058310,\"width\":1280,\"height\":720,\"qualityLabel\":\"720p\",\"contentLength\":\"26455880\",\"url\":\"https://example.test/video136\"},{\"itag\":398,\"mimeType\":\"video/mp4; codecs=\\\"av01.0.05M.08\\\"\",\"bitrate\":1012348,\"width\":1280,\"height\":720,\"qualityLabel\":\"720p\",\"contentLength\":\"17593076\",\"url\":\"https://example.test/video398\"},{\"itag\":247,\"mimeType\":\"video/webm; codecs=\\\"vp9\\\"\",\"bitrate\":867871,\"width\":1280,\"height\":720,\"qualityLabel\":\"720p\",\"contentLength\":\"17686717\",\"url\":\"https://example.test/video247\"},{\"itag\":313,\"mimeType\":\"video/webm; codecs=\\\"vp9\\\"\",\"bitrate\":18076636,\"width\":3840,\"height\":2160,\"qualityLabel\":\"2160p\",\"contentLength\":\"358608461\",\"url\":\"https://example.test/video313\"},{\"itag\":999,\"mimeType\":\"video/mp4\",\"bitrate\":1,\"url\":\"\"}]}}"
+}
+
+test "parse_target handles watch, short, embed, shorts, and bare ids" {
+    let t1 = parse_target("https://www.youtube.com/watch?v=jNQXAC9IVRw")?
+    assert match t1 { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let t2 = parse_target("https://youtu.be/jNQXAC9IVRw?t=5")?
+    assert match t2 { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let t3 = parse_target("https://www.youtube.com/shorts/LlWtGlWPl18")?
+    assert match t3 { Target.Video { id } => id == "LlWtGlWPl18", _ => false }
+    let t4 = parse_target("https://www.youtube.com/embed/jNQXAC9IVRw")?
+    assert match t4 { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let t5 = parse_target("jNQXAC9IVRw")?
+    assert match t5 { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let t6 = parse_target("youtube.com/watch?v=jNQXAC9IVRw&list=PL123")?
+    assert match t6 { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+}
+
+test "parse_target handles playlist and channel URLs" {
+    let p = parse_target("https://www.youtube.com/playlist?list=PLIgpwT-VVWvs")?
+    assert match p { Target.Playlist { id } => id == "PLIgpwT-VVWvs", _ => false }
+    let c1 = parse_target("https://www.youtube.com/@jawed")?
+    assert match c1 { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+    let c2 = parse_target("https://www.youtube.com/@jawed/videos")?
+    assert match c2 { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+    let c3 = parse_target("https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A")?
+    assert match c3 { Target.Channel { url } => url == "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/videos", _ => false }
+    let c4 = parse_target("https://www.youtube.com/@jawed/featured")?
+    assert match c4 { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+}
+
+test "parse_target rejects non-YouTube and malformed URLs" {
+    assert try { let _ = parse_target("https://example.com/watch?v=jNQXAC9IVRw")?; false }
+        catch { Fault.Unsupported { .. } => true, _ => ? }
+    assert try { let _ = parse_target("https://www.youtube.com/watch?v=short")?; false }
+        catch { Fault.Unsupported { .. } => true, _ => ? }
+    assert try { let _ = parse_target("https://www.youtube.com/playlist")?; false }
+        catch { Fault.Unsupported { .. } => true, _ => ? }
+    assert try { let _ = parse_target("   ")?; false }
+        catch { Fault.Usage { .. } => true, _ => ? }
+}
+
+test "parse_items expands ranges and rejects bad specs" {
+    let items = parse_items("1,3,5-7")?
+    assert items.len() == 5
+    assert items[0] == 1 && items[1] == 3 && items[2] == 5 && items[4] == 7
+    let single = parse_items("2")?
+    assert single.len() == 1 && single[0] == 2
+    assert try { let _ = parse_items("0")?; false } catch { Fault.Usage { .. } => true, _ => ? }
+    assert try { let _ = parse_items("5-3")?; false } catch { Fault.Usage { .. } => true, _ => ? }
+    assert try { let _ = parse_items("abc")?; false } catch { Fault.Usage { .. } => true, _ => ? }
+}
+
+test "extract_initial_data finds balanced JSON with braces inside strings" {
+    let html = "<script>var ytInitialData = {\"a\":\"x}y{\",\"b\":{\"c\":1}};</script>"
+    let data = extract_initial_data(html) ?? ""
+    assert data == "{\"a\":\"x}y{\",\"b\":{\"c\":1}}"
+    assert extract_initial_data("<html>no data</html>") is .None
+}
+
+test "extract_video_ids dedupes and keeps order" {
+    let json = "{\"x\":{\"videoId\":\"jNQXAC9IVRw\"},\"y\":[{\"videoId\":\"LlWtGlWPl18\"},{\"videoId\":\"jNQXAC9IVRw\"},{\"videoId\":\"tooShort\"}]}"
+    let ids = extract_video_ids(json)
+    assert ids.len() == 2
+    assert ids[0] == "jNQXAC9IVRw" && ids[1] == "LlWtGlWPl18"
+}
+
+test "select_entries keeps playlist order and applies 1-based selection" {
+    let entries = entries_from_ids(["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"])
+    let all = select_entries(entries, Option.None)
+    assert all.len() == 3
+    let subset = select_entries(entries, .Some([3, 1]))
+    assert subset.len() == 2
+    assert subset[0].id == "aaaaaaaaaaa" && subset[1].id == "ccccccccccc"
+    let none = select_entries(entries, .Some([9]))
+    assert none.is_empty()
+}
+
+test "parse_player_response reads metadata and formats" {
+    let info = parse_player_response("jNQXAC9IVRw", sample_player_json())?
+    assert info.title == "Me at the zoo"
+    assert info.author == "jawed"
+    assert info.duration_s == 19
+    assert info.formats.len() == 8
+    assert info.formats[0].itag == 18
+    assert info.formats[0].content_length == 123456
+    assert info.formats[1].url == "https://example.test/audio140"
+}
+
+test "parse_player_response reports playability failures" {
+    let body = "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"This video is not available\"}}"
+    assert try { let _ = parse_player_response("XqZsoesa55w", body)?; false }
+        catch { Fault.Playability { status, reason } => status == "UNPLAYABLE" && reason == "This video is not available", _ => ? }
+    let no_sd = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"t\",\"lengthSeconds\":\"1\"}}"
+    assert try { let _ = parse_player_response("x", no_sd)?; false }
+        catch { Fault.NoFormats { .. } => true, _ => ? }
+}
+
+test "pick_audio prefers m4a then bitrate" {
+    let info = parse_player_response("jNQXAC9IVRw", sample_player_json())?
+    let a = match pick_audio(info.formats) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    assert a.itag == 140
+    assert audio_ext(a.mime) == "m4a"
+}
+
+test "pick_video respects max height, prefers h264, and falls back to lowest" {
+    let info = parse_player_response("jNQXAC9IVRw", sample_player_json())?
+    let v720 = match pick_video(info.formats, 720) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    assert v720.itag == 136 && v720.height == 720
+    let v1080 = match pick_video(info.formats, 1080) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    assert v1080.itag == 137 && v1080.height == 1080
+    let v144 = match pick_video(info.formats, 144) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    assert v144.itag == 18 && v144.height == 360
+    assert video_ext(v720.mime, "audio/mp4") == "mp4"
+    assert video_ext("video/webm; codecs=\"vp9\"", "audio/webm; codecs=\"opus\"") == "webm"
+    assert video_ext("video/webm; codecs=\"vp9\"", "audio/mp4") == "mkv"
+    assert video_only_ext(v720.mime) == "mp4"
+    assert video_only_ext("video/webm; codecs=\"vp9\"") == "webm"
+}
+
+test "safe_stem sanitizes titles and falls back to id" {
+    assert safe_stem("Me at the zoo", "jNQXAC9IVRw") == "Me at the zoo [jNQXAC9IVRw]"
+    assert safe_stem("A/B: C? D*", "jNQXAC9IVRw") == "A B C D [jNQXAC9IVRw]"
+    assert safe_stem("", "jNQXAC9IVRw") == "jNQXAC9IVRw"
+    assert safe_stem("🎵🎵", "jNQXAC9IVRw") == "jNQXAC9IVRw"
+}
+
+test "json_escape escapes quotes, backslashes, and controls" {
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
+    assert json_escape("plain") == "plain"
+    assert json_escape("\x01") == "\\u0001"
+}
+
+test "parse_args handles defaults, options, and errors" {
+    let o = parse_args(["https://www.youtube.com/watch?v=jNQXAC9IVRw"])?
+    assert o.url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    assert o.mode is Mode.Audio
+    assert o.out_dir == "."
+    assert o.max_height == 1080
+    assert o.items is .None
+    let o2 = parse_args(["jNQXAC9IVRw", "--mode", "video", "--out", "/tmp/x", "--items", "1-2,4", "--max-height", "720", "--json", "--keep-parts"])?
+    assert o2.mode is Mode.Video
+    assert o2.out_dir == "/tmp/x"
+    assert o2.max_height == 720
+    assert o2.json && o2.keep_parts
+    assert o2.items is .Some(v) && v.len() == 3
+    assert try { let _ = parse_args(["--mode", "bogus", "x"])?; false } catch { Fault.Usage { .. } => true, _ => ? }
+    assert try { let _ = parse_args(["--nope"])?; false } catch { Fault.Usage { .. } => true, _ => ? }
+    assert try { let _ = parse_args([])?; false } catch { Fault.Usage { .. } => true, _ => ? }
+    let help = parse_args(["--help"])?
+    assert help.help
+}
+
+test "player_request_body names the visionos client and video id" {
+    let body = player_request_body("jNQXAC9IVRw")
+    assert body.contains("\"clientName\":\"VISIONOS\"")
+    assert body.contains("\"videoId\":\"jNQXAC9IVRw\"")
+    assert body.contains("\"clientVersion\":\"1.02\"")
+}

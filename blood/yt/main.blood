@@ -1,0 +1,283 @@
+/// blood-yt: native YouTube downloader prototype (audio/video, single video, playlist, channel).
+namespace blood_yt
+
+pub const USAGE: str = "usage: blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height N] [--json] [--keep-parts]\n\nDownloads a YouTube video, playlist, or channel (first page of entries).\n  --mode audio|video   audio (default) saves the best audio stream; video muxes best video + audio with ffmpeg\n  --out DIR            output directory (default: .)\n  --items SPEC         1-based selection for playlists/channels, e.g. 1,3,5-7 (default: all)\n  --max-height N       max video height for --mode video (default: 1080)\n  --json               print a JSON summary\n  --keep-parts         keep intermediate video/audio files after muxing\n"
+
+@derive(Copy)
+pub enum Mode { Audio, Video }
+
+pub struct Options {
+    pub url: str = "",
+    pub mode: Mode = Mode.Audio,
+    pub out_dir: str = ".",
+    pub items: Option<Vec<u64>> = Option.None,
+    pub max_height: u64 = 1080,
+    pub json: bool = false,
+    pub keep_parts: bool = false,
+    pub help: bool = false,
+}
+
+pub struct Row {
+    pub id: str,
+    pub title: str,
+    pub path: str,
+    pub kind: str,
+    pub itag: u64,
+    pub audio_itag: u64,
+    pub bytes: u64,
+    pub duration_s: u64,
+}
+
+pub struct FailureRow {
+    pub id: str,
+    pub error: str,
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
+    let opts = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--keep-parts" {
+            opts.keep_parts = true
+        } else if a == "--mode" {
+            i += 1
+            if i >= args.len() { fail Fault.Usage { detail: "--mode needs a value (audio|video)" } }
+            let v = args[i]
+            if v == "audio" {
+                opts.mode = Mode.Audio
+            } else if v == "video" {
+                opts.mode = Mode.Video
+            } else {
+                fail Fault.Usage { detail: "unknown mode: $v (expected audio or video)" }
+            }
+        } else if a == "--out" {
+            i += 1
+            if i >= args.len() { fail Fault.Usage { detail: "--out needs a directory" } }
+            opts.out_dir = args[i].clone()
+        } else if a == "--items" {
+            i += 1
+            if i >= args.len() { fail Fault.Usage { detail: "--items needs a selection (e.g. 1,3,5-7)" } }
+            opts.items = .Some(parse_items(args[i])?)
+        } else if a == "--max-height" {
+            i += 1
+            if i >= args.len() { fail Fault.Usage { detail: "--max-height needs a number" } }
+            let n = try { std.num.parse_u64(args[i].trim())? } catch {
+                std.Malformed { .. } | std.Overflow {} => fail Fault.Usage { detail: "bad --max-height: ${args[i]}" },
+            }
+            opts.max_height = n
+        } else if a.starts_with("-") && a.len > 1 {
+            fail Fault.Usage { detail: "unknown option: $a" }
+        } else if opts.url.is_empty() {
+            opts.url = a.clone()
+        } else {
+            fail Fault.Usage { detail: "unexpected argument: $a" }
+        }
+        i += 1
+    }
+    if !opts.help && opts.url.is_empty() {
+        fail Fault.Usage { detail: "missing YouTube URL" }
+    }
+    opts
+}
+
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len + 8)
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 0x20 {
+            b.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            b.push_byte(hex.byte((c >> 4).to_u64()))
+            b.push_byte(hex.byte((c & 15).to_u64()))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn download_one(entry: Entry, opts: Options, visitor: str) -> Row needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let info = fetch_player(entry.id, visitor)?
+    match opts.mode {
+        Mode.Audio => {
+            let fmt = match pick_audio(info.formats) {
+                .Some(f) => f,
+                .None => fail Fault.NoFormats { detail: "no audio format for ${entry.id}" },
+            }
+            let ext = audio_ext(fmt.mime)
+            let stem = safe_stem(info.title, info.id)
+            let path = std.path.join(opts.out_dir, "${stem}.${ext}")
+            let bytes = download_file(fmt.url, path, fmt.content_length)?
+            Row {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                path,
+                kind: "audio",
+                itag: fmt.itag,
+                audio_itag: 0,
+                bytes,
+                duration_s: info.duration_s,
+            }
+        }
+        Mode.Video => {
+            let vfmt = match pick_video(info.formats, opts.max_height) {
+                .Some(f) => f,
+                .None => fail Fault.NoFormats { detail: "no video format for ${entry.id}" },
+            }
+            let afmt = match pick_audio(info.formats) {
+                .Some(f) => f,
+                .None => fail Fault.NoFormats { detail: "no audio format for ${entry.id}" },
+            }
+            let ext = video_ext(vfmt.mime, afmt.mime)
+            let stem = safe_stem(info.title, info.id)
+            let out_path = std.path.join(opts.out_dir, "${stem}.${ext}")
+            let vpath = std.path.join(opts.out_dir, ".${info.id}.video.${video_only_ext(vfmt.mime)}")
+            let apath = std.path.join(opts.out_dir, ".${info.id}.audio.${audio_ext(afmt.mime)}")
+            let _ = download_file(vfmt.url, vpath, vfmt.content_length)?
+            let _ = download_file(afmt.url, apath, afmt.content_length)?
+            mux(vpath, apath, out_path, ext == "mp4")?
+            if !opts.keep_parts {
+                let _ = try { std.sys.Fs.remove(vpath)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove(apath)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let bytes = file_size(out_path)?
+            Row {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                path: out_path,
+                kind: "video",
+                itag: vfmt.itag,
+                audio_itag: afmt.itag,
+                bytes,
+                duration_s: info.duration_s,
+            }
+        }
+    }
+}
+
+pub fn print_summary(opts: Options, rows: Vec<Row>, failures: Vec<FailureRow>) needs { std.sys.Stdio } {
+    if opts.json {
+        let out = std.text.with_capacity(256)
+        out.push("{\"ok\":")
+        out.push(if failures.is_empty() { "true" } else { "false" })
+        out.push(",\"mode\":")
+        out.push(if opts.mode is Mode.Audio { "\"audio\"" } else { "\"video\"" })
+        out.push(",\"out_dir\":\"")
+        out.push(json_escape(opts.out_dir))
+        out.push("\",\"downloaded\":[")
+        let first = true
+        for r in rows {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"id\":\"")
+            out.push(json_escape(r.id))
+            out.push("\",\"title\":\"")
+            out.push(json_escape(r.title))
+            out.push("\",\"path\":\"")
+            out.push(json_escape(r.path))
+            out.push("\",\"kind\":\"")
+            out.push(r.kind)
+            out.push("\",\"itag\":")
+            std.text.push_u64(mut out, r.itag)
+            out.push(",\"audio_itag\":")
+            std.text.push_u64(mut out, r.audio_itag)
+            out.push(",\"bytes\":")
+            std.text.push_u64(mut out, r.bytes)
+            out.push(",\"duration_s\":")
+            std.text.push_u64(mut out, r.duration_s)
+            out.push("}")
+        }
+        out.push("],\"failed\":[")
+        let ffirst = true
+        for f in failures {
+            if !ffirst { out.push(",") }
+            ffirst = false
+            out.push("{\"id\":\"")
+            out.push(json_escape(f.id))
+            out.push("\",\"error\":\"")
+            out.push(json_escape(f.error))
+            out.push("\"}")
+        }
+        out.push("]}\n")
+        std.sys.Stdio.write_out(out) ?? ()
+    } else {
+        for r in rows {
+            let line = "saved ${r.path} (${r.bytes} bytes, ${r.duration_s}s)\n"
+            std.sys.Stdio.write_out(line) ?? ()
+        }
+    }
+}
+
+pub fn run(opts: Options) -> u8 needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let target = parse_target(opts.url)?
+    let entries = match target {
+        Target.Video { id } => {
+            let v: Vec<Entry> = [Entry { id, title: "" }]
+            v
+        }
+        Target.Playlist { id } => enumerate_playlist(id)?,
+        Target.Channel { url } => enumerate_channel(url)?,
+    }
+    let selected = select_entries(entries, opts.items)
+    if selected.is_empty() { fail Fault.Usage { detail: "no videos selected" } }
+    match try { std.sys.Fs.make_dir_all(opts.out_dir)? } {
+        .Ok(_) => (),
+        .Err(e) => fail Fault.Io { detail: "${e}" },
+    }
+    let visitor = fetch_visitor_data()?
+    let rows: Vec<Row> = []
+    let failures: Vec<FailureRow> = []
+    for entry in selected {
+        match try { download_one(entry, opts, visitor)? } {
+            .Ok(row) => rows.push(row),
+            .Err(e) => {
+                let msg = e.describe()
+                std.sys.Stdio.eprintln("blood-yt: ${entry.id}: $msg")
+                failures.push(FailureRow { id: entry.id.clone(), error: msg })
+            }
+        }
+    }
+    print_summary(opts, rows, failures)
+    if failures.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let opts = match try { parse_args(args)? } {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-yt: ${e.describe()}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    if opts.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0
+    }
+    provide { http.Client.Host, http.tls.Live } {
+        match try { run(opts)? } {
+            .Ok(code) => code,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-yt: ${e.describe()}")
+                1
+            }
+        }
+    }
+}

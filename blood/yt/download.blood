@@ -1,0 +1,138 @@
+/// Streaming HTTP range downloader and ffmpeg muxing.
+namespace blood_yt
+
+const RANGE_CHUNK_BYTES: u64 = 10 * 1024 * 1024
+
+priv fn resolve_location(base: str, loc: str) -> str {
+    if loc.starts_with("http://") || loc.starts_with("https://") { return loc.clone() }
+    let scheme_end = base.find("://") ?? 0
+    let host_start = scheme_end + 3
+    let rest = base[host_start..]
+    let slash = rest.find("/") ?? rest.len
+    let origin = base[0..host_start + slash].clone()
+    if loc.starts_with("/") { "${origin}${loc}" } else { "${origin}/${loc}" }
+}
+
+priv fn open_range_stream(url: str, range: str) -> http.HttpStream
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Fault } {
+    let cur = url.clone()
+    let hops: u64 = 0
+    while hops < 6 {
+        let req = match try {
+            http.ClientRequest.get(cur)
+                .with_header("User-Agent", UA_VISION)?
+                .with_header("Accept-Encoding", "identity")?
+                .with_header("Range", range)?
+        } {
+            .Ok(r) => r,
+            .Err(_) => fail Fault.Http { detail: "invalid download request header" },
+        }
+        let s = match try { http.HttpStream.open(req, http.StreamConfig.default())? } {
+            .Ok(v) => v,
+            .Err(e) => fail Fault.Http { detail: e.describe() },
+        }
+        let status = s.status()
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            let loc = s.header("location") ?? ""
+            http.HttpStream.close(move s)
+            if loc.is_empty() { fail Fault.Http { detail: "redirect without Location" } }
+            cur = resolve_location(cur, loc)
+            hops += 1
+            continue
+        }
+        return s
+    }
+    fail Fault.Http { detail: "too many redirects" }
+}
+
+/// Downloads `url` into `path` in 10 MiB range requests (googlevideo throttles non-range
+/// requests) and returns the number of bytes written. Follows up to 5 redirects per request.
+pub fn download_file(url: str, path: str, expected_len: u64) -> u64
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } fails { Fault } {
+    let fd = match try { std.sys.Fs.open(path, std.sys.OpenHow.Truncate)? } {
+        .Ok(f) => f,
+        .Err(e) => fail Fault.Io { detail: "${e}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
+    let total: u64 = 0
+    let start: u64 = 0
+    while true {
+        let end: u64 = if expected_len > 0 {
+            let last = start + RANGE_CHUNK_BYTES - 1
+            if last >= expected_len { expected_len - 1 } else { last }
+        } else {
+            start + RANGE_CHUNK_BYTES - 1
+        }
+        let range = "bytes=${start}-${end}"
+        let s = open_range_stream(url, range)?
+        defer http.HttpStream.close(move s)
+        let status = s.status()
+        if status != 200 && status != 206 {
+            fail Fault.Http { detail: "download returned HTTP ${status}" }
+        }
+        let got: u64 = 0
+        while true {
+            let chunk = match try { s.next_chunk()? } {
+                .Ok(v) => v,
+                .Err(e) => fail Fault.Http { detail: e.describe() },
+            }
+            let bytes = match chunk {
+                .Some(c) => c,
+                .None => break,
+            }
+            match try { std.sys.Fs.write_all(fd, bytes)? } {
+                .Ok(_) => (),
+                .Err(e) => fail Fault.Io { detail: "${e}" },
+            }
+            got += bytes.len()
+        }
+        total += got
+        if status == 200 { break }
+        if got == 0 { break }
+        start += got
+        if expected_len > 0 && start >= expected_len { break }
+        if expected_len == 0 && got < RANGE_CHUNK_BYTES { break }
+    }
+    if expected_len > 0 && total != expected_len {
+        fail Fault.Http { detail: "short download: got $total of $expected_len bytes" }
+    }
+    total
+}
+
+pub fn mux(video_path: str, audio_path: str, out_path: str, faststart: bool) needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, video_path)
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, audio_path)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "copy")
+    if faststart {
+        std.sys.arg(mut cmd, "-movflags")
+        std.sys.arg(mut cmd, "+faststart")
+    }
+    std.sys.arg(mut cmd, out_path)
+    let out = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => o,
+        .Err(e) => fail Fault.Tool { detail: "ffmpeg: ${e}" },
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail Fault.Tool { detail: "ffmpeg failed: ${out.stderr.trim()}" }
+    }
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let fd = match try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } {
+        .Ok(f) => f,
+        .Err(e) => fail Fault.Io { detail: "${e}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try { std.sys.Fs.size(fd)? } {
+        .Ok(n) => n,
+        .Err(e) => fail Fault.Io { detail: "${e}" },
+    }
+}
