@@ -103,15 +103,21 @@ audit script:
   cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
   passes (the table is stereo). `--amp none` costs **1.12x**. Overlap scales
   linearly with `(window / hop) / 2` (auto window/hop is 50 % overlap; floor
-  0.1).
+  0.1); a file whose duration fits in one window (including the automatic
+  window for files up to 30 s) runs one exact pass, so its overlap factor is
+  0.5.
 - Per-file CPU/encode work: **1.2 s fixed + 2.5 ms per audio-second** for FLAC
   (wav 1.5 ms, mp3 10 ms, m4a 13 ms, mp4 10 ms, opus 10 ms, ogg 2.5 ms per
   audio-second).
 - Cost: container-seconds / 3600 × $/h × **1.05** (GPU + CPU/RAM while the
-  container is up). `STARTUP_S = 16` s per container call (measured 21.3 s
-  from call to first container event including a 55 MB upload; ~7 s on a
-  snapshot-restored deployment). A container is reused for the files it holds
-  in a group, so startup is billed per container, not per file.
+  container is up). `STARTUP_S = 16` s per container call (a conservative
+  upper bound for `modal run`: measured 8.8 s call -> first event ephemeral
+  with a 384 KB upload, ~10-11 s for 3 MB batches, 21.3 s in REUS-14 including
+  a 55 MB upload; 1.8-3.9 s call -> first event on a snapshot-restored
+  deployed app, first hit 10.5 s while creating the snapshot). A container is
+  reused for the files it holds in a group, so startup is billed per
+  container, not per file. `scaledown_window=10` idle billing is not in the
+  model: a deployed app stays billed for up to 10 s after its last call.
 - Output size: 2-channel 48 kHz GB/hour - wav 1.38, flac 0.38, mp3 0.06,
   m4a 0.06, mp4 0.09, opus 0.06, ogg 0.06 - scaled by `channels / 2` and (for
   wav/flac/ogg) `rate / 48000`; a warning fires above 20 GB.
@@ -136,12 +142,29 @@ content, so wideband files run at their own rate (the estimate assumes 48 kHz)
 and band-limited ones at 32 kHz. H100 is not faster for this model and costs
 about twice as much, so stay on the L40S default.
 
+Every finished manifest entry also records the measured `gpu_s` and `audio_s`
+with its bucket (`rate`, effective `channels`, `amp`, `overlap`, `cpu_s`), and
+the batch `--json` summary adds `estimated_gpu_seconds`, `estimate_ratio`
+(measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when unknown) and
+`distinct_containers` (containers started; `containers` counts calls). After a
+real run, `reuse calibrate [DIR] [--json]` reads `.reuse-batch.json` manifests
+under DIR (default `./enhanced` if it exists, else cwd), aggregates actual RTF
+by bucket, compares it with `batch_cost.rtf_at` (normalizing by channels, amp,
+the recorded `overlap`, and subtracting the recorded `cpu_s` when present so
+actual RTF is GPU-only), and prints a table plus suggested `RTF_48K`
+constants. It is offline (no GPU, no network), skips old manifests without
+actuals, exits 0 with "no data" when there is nothing usable (exit 2 only for
+a missing DIR), and never edits `batch_cost.py` automatically - apply suggested
+constants by hand after review.
+
 Wall-clock time is not the GPU time. Add the startup (16 s per container on
-`modal run`; measured 21.3 s including a 55 MB upload) plus per-file CPU work
-(1.2 s + 2.5 ms/audio-s for FLAC), and divide only the GPU work by
-`--parallel N` - and do not promise N-fold: measured wall-time gains are about
-1.0x-1.5x on skewed durations, better on uniform batches. Every parallel
-container pays its own startup.
+`modal run`; measured 8.8 s call -> first event ephemeral with a small upload,
+1.8-3.9 s snapshot-restored deployed) plus per-file CPU work (1.2 s + 2.5
+ms/audio-s for FLAC), and divide only the GPU work by `--parallel N` - and do
+not promise N-fold: measured wall-time gains are about 1.0x-1.5x on skewed
+durations, better on uniform batches. Every parallel container pays its own
+startup; a call that reuses an idle container within `SCALEDOWN_S = 10` s is
+billed its measured wall instead of a second startup.
 
 The GPU line is most of the bill, but not all of it: Modal also bills CPU and
 RAM while the container runs (the model folds this in as ×1.05), and egress
@@ -169,12 +192,14 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 
 - `--skip-existing` is not optional for big batches. The `.reuse-batch.json`
   manifest records each file's resolved path, settings hash (including the
-  pipeline version), input size/mtime, output name and output size; an
-  interrupted run resumes, and a changed setting or upgraded pipeline re-runs
-  instead of silently keeping stale output. A corrupt manifest is copied to
-  `.reuse-batch.json.bad` and never trusted; with no manifest at all,
-  `--trust-existing` lets `--skip-existing` vouch for existing outputs and
-  anchors them into a fresh manifest.
+  pipeline version), input size/mtime, output name and output size; done
+  entries also record the measured per-file `gpu_s` and `audio_s` with the
+  bucket (`rate`, effective `channels`, `amp`, `overlap`, `cpu_s`), additive
+  fields that old manifests simply lack. An interrupted run resumes, and a changed setting or
+  upgraded pipeline re-runs instead of silently keeping stale output. A
+  corrupt manifest is copied to `.reuse-batch.json.bad` and never trusted; with
+  no manifest at all, `--trust-existing` lets `--skip-existing` vouch for
+  existing outputs and anchors them into a fresh manifest.
 - The output folder is single-writer: `out_dir/.reuse-batch.lock` refuses a
   second concurrent run (exit 2); a lock whose same-host owner is gone is
   broken automatically, a live same-host holder is never broken on age, a lock
@@ -187,10 +212,12 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   bounded thread pool of N workers (`max_containers=N`, capped at 10 - Modal's
   Starter plan allows 10 concurrent GPUs). A slow file never blocks the others,
   memory stays bounded by N files, and `--progress` works in parallel. It is
-  faster, not cheaper: every extra container pays its own startup. Measured
-  wall-time gains are about 1.0x-1.5x on skewed durations, better on uniform
-  batches - never promise N-fold. Use 4-8 for multi-hour archives; skip it for
-  small ones, where startup dominates.
+  faster, not cheaper: every extra container pays its own startup, though a
+  call that reuses an idle container within `SCALEDOWN_S = 10` s is billed its
+  measured wall instead of a second startup. Measured wall-time gains are
+  about 1.0x-1.5x on skewed durations, better on uniform batches - never
+  promise N-fold. Use 4-8 for multi-hour archives; skip it for small ones,
+  where startup dominates.
 - `REUSE_BATCH_MB` (default 256, a float; 0 = one file per call) is the
   per-container input budget: files are packed in order into groups whose
   total input bytes stay within it, and each group goes to one container call.
@@ -220,9 +247,13 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `out_dir`, `done`, `failed` (excludes cancelled files), `seconds`, `gpu`,
   `cost_usd`, `audio_seconds`, `gpu_seconds`, `container_seconds`,
   `throughput`, `rtf` (GPU seconds per audio second; the human `x realtime` is
-  its reciprocal), `failed_files`, `skipped`, `retried`, `containers`,
-  `cancelled`, `cancelled_files`, plus `error` on an early failure. Early exits
-  still emit the JSON object.
+  its reciprocal), `estimated_gpu_seconds` (the model's GPU-seconds for the
+  files in this run), `estimate_ratio` (measured `gpu_seconds` /
+  `estimated_gpu_seconds`, 0 when the estimate is unknown), `failed_files`,
+  `skipped`, `retried`, `containers` (container calls), `distinct_containers`
+  (containers started, matching the dry-run's `containers`), `cancelled`,
+  `cancelled_files`, plus `error` on an early failure. Early exits still emit
+  the JSON object.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so

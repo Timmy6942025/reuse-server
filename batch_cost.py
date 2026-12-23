@@ -8,12 +8,16 @@ container-seconds instead of wall time.
 Every rate here is L40S, bf16, 50 % overlap, 2 channels unless the name says
 otherwise. The GPU rate and the per-channel linearity are measured on a warm
 container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
-including decode and FLAC encode; the table below rounds that to 0.31.
+including decode and FLAC encode; the table below rounds that to 0.31. A file
+whose duration fits in one window (including the automatic window for files up
+to 30 s) runs one exact pass, so `overlap_factor` is 0.5 for it.
 """
 from __future__ import annotations
 
 GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
-STARTUP_S = 16.0          # per container call (cold start on `modal run`)
+STARTUP_S = 16.0          # per container call (cold start on `modal run`; conservative)
+DEPLOYED_STARTUP_S = 4.0  # snapshot-restored deployed app (measured 1.8-3.9 s call -> first event)
+SCALEDOWN_S = 10.0        # modal_app.py scaledown_window: idle billing after the last call
 CPU_RAM_FACTOR = 1.05     # CPU/RAM while the container runs (~5%)
 RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
 
@@ -39,6 +43,24 @@ def rtf_at(rate: int) -> float:
     return RTF_48K[min(RTF_48K, key=lambda r: abs(r - rate))]
 
 
+def model_rtf(rate: int, channels: int = 2, amp: str = "bf16") -> float:
+    """Model GPU seconds per audio-second for a bucket (rate, channels, amp).
+
+    `channels` is the effective processed channel count: 1 for a mono output,
+    a mono file or identical channels (one pass), else the source channels.
+    """
+    passes = MONO_FACTOR if channels <= 1 else channels / 2.0
+    amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
+    return rtf_at(rate) * passes * amp_factor
+
+
+def file_gpu_seconds(audio_s: float, rate: int, channels: int = 2, amp: str = "bf16",
+                     window: float = 0.0, hop: float = 0.0) -> float:
+    """Model GPU seconds for one file with `channels` effective processed channels."""
+    return (audio_s * model_rtf(rate, channels, amp)
+            * overlap_factor(window, hop, audio_s))
+
+
 def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, float]:
     """The window/hop the server will actually use (0 = auto up to 30 s)."""
     if window <= 0:
@@ -50,6 +72,8 @@ def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, flo
 def overlap_factor(window: float, hop: float, duration_s: float) -> float:
     """Pass count relative to the 50 % overlap the GPU rates were measured at."""
     w, h = window_hop(window, hop, duration_s)
+    if duration_s <= w:
+        return 0.5  # the whole file fits in one window: plan_windows runs one exact pass
     return max(0.1, (w / h) / 2.0)
 
 

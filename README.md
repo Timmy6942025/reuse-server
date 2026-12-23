@@ -78,6 +78,7 @@ reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio ba
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~12 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
+reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse web                                         # local web console (from a checkout)
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
@@ -128,8 +129,10 @@ is always refused); `--trust-existing` only pairs with `--skip-existing`.
 Every file in a batch shares **one container per group**: model load, CUDA
 init and kernel JIT are paid once for the files the container holds, not once
 per file - that is where the savings come from, and they matter most for short
-files (startup is 16 s in the cost model; a 10-minute stereo 48 kHz file is
-~190 s of GPU time). `REUSE_BATCH_MB` (default 256, a float; `0` = one file
+files (startup is 16 s in the cost model; measured 8.8 s call -> first event
+ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed; a
+10-minute stereo 48 kHz file is ~190 s of GPU time). `REUSE_BATCH_MB` (default
+256, a float; `0` = one file
 per call) is the **per-container input budget**: files are packed in order
 into groups whose total input bytes stay within it, and each group goes to one
 container call. A single file larger than the budget is sent whole (with a
@@ -173,8 +176,11 @@ and an empty or corrupt lock after a 60 s grace.
 `.reuse-batch.json` records each finished file under its resolved absolute
 path (legacy relative keys still read), with the settings hash (including the
 pipeline version, so upgrading invalidates old outputs), the input size/mtime,
-the output name and the output size. Flushes merge with a fresh read under the
-lock (every 25 records, at group boundaries and at exit) and prune entries
+the output name and the output size. Done entries also record the measured
+per-file `gpu_s` and `audio_s` plus the bucket metadata (`rate`, effective
+`channels`, `amp`); these are additive, so old manifests still read and
+`reuse calibrate` can use them offline. Flushes merge with a fresh read under
+the lock (every 25 records, at group boundaries and at exit) and prune entries
 whose input is gone or whose output name no longer matches this run. A corrupt
 manifest is copied to `.reuse-batch.json.bad` with a warning and never
 trusted. `--skip-existing` skips a file only when the manifest says `done`,
@@ -204,9 +210,13 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 `seconds`, `gpu`, `cost_usd`, `audio_seconds`, `gpu_seconds`,
 `container_seconds`, `throughput`, `rtf` (GPU seconds per audio second,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
-`failed_files`, `skipped`, `retried`, `containers`, `cancelled`,
-`cancelled_files`, plus `error` on an early failure. Early exits in batch mode
-still emit the JSON object (including a missing `reusemac` or Modal client).
+`failed_files`, `skipped`, `retried`, `containers` (container calls),
+`distinct_containers` (containers started, i.e. cold starts, matching the
+dry-run's `containers`), `cancelled`, `cancelled_files`, `estimated_gpu_seconds`
+(the model's GPU-seconds for the files in this run) and `estimate_ratio`
+(measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
+unknown), plus `error` on an early failure. Early exits in batch mode still
+emit the JSON object (including a missing `reusemac` or Modal client).
 
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
@@ -227,9 +237,15 @@ from one module, `batch_cost.py`:
 - `GPU_PRICE = {"L40S": 1.99, "H100": 4.29}` $/h and `CPU_RAM_FACTOR = 1.05`
   (GPU + CPU/RAM while a container is up).
 - `STARTUP_S = 16` s per container call (the `modal run` cold start; a
-  snapshot-restored deployment is ~7 s). Measured startup from call to first
-  container event was 21.3 s including a 55 MB upload; the model keeps 16 s as
-  the container constant and prices upload through the container count.
+  conservative upper bound). Measured call -> first container event: 8.8 s
+  ephemeral with a 384 KB upload (12.4 s from process launch including
+  `app.run()` 3.5 s; 3 MB CLI batches imply ~10-11 s), and 21.3 s in REUS-14
+  including a 55 MB upload. A deployed app with GPU memory snapshots restores
+  in 1.8-3.9 s call -> first event (first hit 10.5 s while creating the
+  snapshot; deploy 3.0 s cached); the deployed snapshot constant is 4 s.
+  `scaledown_window=10` idle billing is not in the model: a deployed app stays
+  billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
+  billed L40S-equivalent 52.6 s).
 - GPU seconds per stereo audio-second (`RTF_48K`, L40S, bf16, 50 % overlap):
   `48000: 0.31`, `32000: 0.22`, `24000: 0.16`, `16000: 0.105` (measured 0.317
   steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
@@ -237,7 +253,9 @@ from one module, `batch_cost.py`:
   channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
   stereo passes (the table is stereo). `--amp none` costs
   `AMP_FACTOR_NONE = 1.12`. Overlap scales linearly with `(window / hop) / 2`
-  (auto window/hop is 50 % overlap; floor 0.1).
+  (auto window/hop is 50 % overlap; floor 0.1); a file whose duration fits in
+  one window (including the automatic window for files up to 30 s) runs one
+  exact pass, so its overlap factor is 0.5.
 - Per-file CPU/encode work: `FIXED_FILE_S = 1.2` s + `2.5 ms` per audio-second
   for FLAC (`CPU_S_PER_AUDIO_S`: wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013,
   mp4 0.010, opus 0.010, ogg 0.0025).
@@ -253,8 +271,17 @@ from one module, `batch_cost.py`:
 - The batch runner prices measured container-seconds: serial is each call's
   wall (at least its last server `elapsed` + `STARTUP_S`), parallel is each
   call's spawn-to-result wall (at least server `elapsed`/`gpu_s` +
-  `STARTUP_S`), and retries add their own call. `audio_seconds` comes from the
-  server's duration event or the local probe in every path.
+  `STARTUP_S`); a parallel call that reuses an idle container within
+  `SCALEDOWN_S = 10` s is billed its measured wall instead of a second
+  startup. Retries add their own call. `containers` counts container calls;
+  `distinct_containers` counts containers started (cold starts, matching the
+  dry-run's `containers`). `audio_seconds` comes from the server's duration
+  event or the local probe in every path.
+- Every finished manifest entry records the measured `gpu_s` and `audio_s`
+  with the bucket it ran in (`rate`, effective `channels`, `amp`, `overlap`,
+  `cpu_s`). The batch summary compares the run with the model: `--json` adds
+  `estimated_gpu_seconds` and `estimate_ratio` (measured `gpu_seconds` /
+  `estimated_gpu_seconds`, 0 when unknown) without changing existing fields.
 
 `skills/reuse-batch/scripts/audit.py` is the free local pre-flight for a
 folder: it probes audio-stream durations, detects identical channels at any
@@ -263,6 +290,21 @@ GPU minutes and cost, archive totals including startup, CPU, wall and output
 size, using the CLI's `REUSE_BATCH_MB` group count), reports unreadable files
 and skips previous outputs (`--include-enhanced` keeps them). `--json` gives
 the same data for scripting; flags: `--gpu`, `--mono`, `--sr`, `--out-ext`.
+
+`reuse calibrate [DIR] [--json]` is the offline feedback loop for the model:
+it scans `.reuse-batch.json` manifests under DIR (default `./enhanced` when it
+exists, else the current folder), aggregates the recorded `gpu_s` / `audio_s`
+by bucket (`rate`, `channels`, `amp`), compares each bucket's actual RTF with
+`batch_cost.rtf_at` (scaled by channels, amp and the recorded `overlap`; the
+recorded `cpu_s` is subtracted from the server's per-file `gpu_s` when present
+so actual RTF is GPU-only), and prints a table (bucket, files, audio hours,
+actual RTF, model RTF, ratio, suggested RTF) plus suggested `RTF_48K`
+constants (audio-weighted, normalized to stereo bf16). `--json` emits the same
+data (`buckets`, `suggested_rtf_48k`, `current_rtf_48k`, counts). It needs no
+GPU or network. Old manifests without recorded actuals are skipped and counted;
+with no usable data it prints a clear "no data" message and exits 0 (a DIR that
+does not exist exits 2). It only suggests constants - it never edits
+`batch_cost.py` automatically.
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
@@ -448,8 +490,10 @@ startup and encode, for ~$0.12. Band-limited input at 32 kHz is 0.22 (~2.2 min
 GPU, ~2.5 min wall, ~$0.09), 24 kHz 0.16, 16 kHz 0.105. Channels run
 sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
 `--amp none` (fp32) adds ~12 %. Startup is 16 s per container in the cost model
-(measured 21.3 s from call to first container event including a 55 MB upload;
-~7 s on a snapshot-restored deployment).
+(measured 8.8 s call -> first container event ephemeral with a 384 KB upload,
+~10-11 s for 3 MB batches; 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s
+call -> first event on a snapshot-restored deployed app, first hit 10.5 s while
+creating the snapshot).
 
 ## Pricing (Modal, Dec 2026)
 
@@ -460,11 +504,15 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 ## Deployment notes
 
-- Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to ~7 s,
-  but only apply to deployed apps: `modal deploy modal_app.py`, not
-  `modal run`. The GPU class enables GPU snapshots
-  (`experimental_options={"enable_gpu_snapshot": True}`); deploying is what
-  re-exposes the public web endpoint, so stop deployments you don't need.
+- Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to
+  1.8-3.9 s call -> first event on restored containers (first hit 10.5 s while
+  creating the snapshot; deploy 3.0 s cached), but only apply to deployed apps:
+  `modal deploy modal_app.py`, not `modal run`. The GPU class enables GPU
+  snapshots (`experimental_options={"enable_gpu_snapshot": True}`); deploying
+  is what re-exposes the public web endpoint, so stop deployments you don't
+  need. `scaledown_window=10` means a deployed app stays billed for up to 10 s
+  after its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
+  52.6 s).
 - The image ships the `reusemac` package from your local Python environment
   (`.add_local_python_source("reusemac")`), so fixes made in a `reusemac`
   checkout must be in the installed copy - push them upstream or

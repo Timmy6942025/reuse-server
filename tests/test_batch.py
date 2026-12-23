@@ -933,8 +933,18 @@ def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, mo
     out = tmp_path / "out"
     payload = _payload(tmp_path)
     backend = _backend(monkeypatch, payload)
+    lock = threading.Lock()
+    started = {"n": 0}
+    both = threading.Event()
 
     def stream(a, kw):
+        # hold both lanes open so both calls start a container before either ends
+        with lock:
+            started["n"] += 1
+            if started["n"] >= 2:
+                both.set()
+        if not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
         # no duration event: audio_seconds must come from the local probe
         yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 1.0,
                           "elapsed": 4.0})
@@ -947,12 +957,46 @@ def test_parallel_accounting_uses_probe_audio_and_container_seconds(tmp_path, mo
     data = json.loads(captured.out)
     assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # 2 s + 3 s local probe
     assert data["gpu_seconds"] == pytest.approx(8.0, abs=0.2)    # 4 s elapsed per call
+    assert data["containers"] == 2 and data["distinct_containers"] == 2
     assert data["container_seconds"] == pytest.approx(2 * (4.0 + cli.STARTUP_S), abs=0.5)
     assert data["cost_usd"] == pytest.approx(
         cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
     assert data["rtf"] == pytest.approx(data["gpu_seconds"] / data["audio_seconds"], abs=0.01)
     assert data["throughput"] > 0
     assert "x realtime" in captured.err and "~$" in captured.err
+
+
+def test_parallel_warm_container_reuse_is_not_billed_a_second_startup(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav", "c.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    lock = threading.Lock()
+    started = {"n": 0}
+    both = threading.Event()
+
+    def stream(a, kw):
+        with lock:
+            started["n"] += 1
+            n = started["n"]
+            if n >= 2:
+                both.set()
+        if n <= 2 and not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
+        yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
+                          "duration": 1.0, "elapsed": 4.0})
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    data = _json(capsys)
+    assert data["done"] == 3
+    assert data["containers"] == 3           # calls
+    assert data["distinct_containers"] == 2  # containers started (matches dry-run)
+    # two cold calls pay STARTUP_S; the third reuses a warm container and bills its wall
+    assert data["container_seconds"] == pytest.approx(
+        2 * (4.0 + cli.STARTUP_S) + 4.0, abs=0.5)
 
 
 def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, capsys):
@@ -968,8 +1012,17 @@ def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, ca
     b_bytes = (folder / "b.wav").read_bytes()
     lock = threading.Lock()
     attempts = {"a": 0}
+    started = {"n": 0}
+    both = threading.Event()
 
     def stream(a, kw):
+        with lock:
+            started["n"] += 1
+            first_two = started["n"] <= 2
+            if started["n"] >= 2:
+                both.set()
+        if first_two and not both.wait(timeout=5.0):
+            raise RuntimeError("tasks did not start together")
         if a[0] == a_bytes:
             with lock:
                 attempts["a"] += 1
@@ -995,8 +1048,10 @@ def test_parallel_retry_counts_audio_gpu_and_cost_once(tmp_path, monkeypatch, ca
     assert data["done"] == 2 and data["failed"] == 1 and data["retried"] == 1
     assert data["audio_seconds"] == pytest.approx(5.0, abs=0.2)  # a + b, c excluded
     assert data["gpu_seconds"] == pytest.approx(5.0, abs=0.2)    # b 2 s + a retry 3 s
-    # a failed parallel 16 s + b 18 s + c failed parallel 16 s + a retry 19 s + c retry 16 s
-    assert data["container_seconds"] == pytest.approx(85.0, abs=1.0)
+    # a failed parallel 16 s + b 18 s + c reuses a's warm container (~0 s)
+    # + a retry 19 s + c retry 16 s
+    assert data["containers"] == 5 and data["distinct_containers"] == 4
+    assert data["container_seconds"] == pytest.approx(69.0, abs=1.0)
     assert data["cost_usd"] == pytest.approx(
         cli.price_seconds(data["container_seconds"], "L40S"), abs=1e-3)
     assert data["rtf"] == pytest.approx(1.0, abs=0.05)
@@ -1502,3 +1557,147 @@ def test_missing_reusemac_still_emits_batch_json(tmp_path, monkeypatch, capsys):
     data = json.loads(captured.out)
     assert "reusemac" in data["error"]
     assert "reusemac" in captured.err
+
+
+# ---------------------------------------------------------------- calibration actuals
+def test_manifest_records_per_file_actuals(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"x")
+    writer = cli._ManifestWriter(out, {f: "a.enhanced.flac"}, "sh")
+    writer.done(f, out_size=5, gpu_s=3.4567, audio_s=10.0, rate=48000,
+                channels=2, amp="bf16", overlap=0.5, cpu_s=1.225)
+    writer.flush()
+    ent = cli._load_manifest(out)["files"][str(f.resolve())]
+    assert ent["gpu_s"] == 3.457 and ent["audio_s"] == 10.0
+    assert ent["rate"] == 48000 and ent["channels"] == 2 and ent["amp"] == "bf16"
+    assert ent["overlap"] == 0.5 and ent["cpu_s"] == 1.225
+    # an old manifest without actuals still reads
+    old = {"version": 1, "files": {str(f.resolve()): {"input": str(f), "status": "done"}}}
+    assert cli._manifest_entry(old, f)["status"] == "done"
+
+
+def test_batch_manifest_records_measured_gpu_and_audio(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    a, b = (str(folder / n) for n in ("a.wav", "b.wav"))
+
+    def batch(kw):
+        yield json.dumps({"stage": "enhancing", "file": a, "index": 0, "files": 2,
+                          "progress": 1.0, "processed": 1.0, "duration": 1.0,
+                          "elapsed": 5.0, "sample_rate": 48000, "channels": 1})
+        yield ("chunk", a, 0, 1, payload)
+        yield json.dumps({"stage": "enhancing", "file": b, "index": 1, "files": 2,
+                          "progress": 1.0, "processed": 1.0, "duration": 1.0,
+                          "elapsed": 12.0, "sample_rate": 48000, "channels": 1})
+        yield ("chunk", b, 0, 1, payload)
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    data = _json(capsys)
+    assert data["gpu_seconds"] == 12.0
+    man = cli._load_manifest(out)["files"]
+    ea = man[str((folder / "a.wav").resolve())]
+    eb = man[str((folder / "b.wav").resolve())]
+    assert ea["gpu_s"] == 5.0 and ea["audio_s"] == 1.0
+    assert eb["gpu_s"] == 7.0 and eb["audio_s"] == 1.0
+    assert ea["rate"] == 48000 and ea["channels"] == 1 and ea["amp"] == "bf16"
+    assert ea["overlap"] == 0.5 and ea["cpu_s"] > 0
+
+
+def test_parallel_manifest_records_actuals(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def stream(a, kw):
+        yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
+                          "duration": 1.0, "elapsed": 3.0, "sample_rate": 48000,
+                          "channels": 2})
+        yield ("chunk", 0, 1, payload)
+
+    backend.stream_with_audio = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    _json(capsys)
+    man = cli._load_manifest(out)["files"]
+    for name in ("a.wav", "b.wav"):
+        ent = man[str((folder / name).resolve())]
+        assert ent["gpu_s"] == 3.0 and ent["audio_s"] == 1.0
+        assert ent["rate"] == 48000 and ent["channels"] == 2 and ent["amp"] == "bf16"
+
+
+def test_retry_manifest_records_actuals(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", seconds=2.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def batch(kw):
+        raise RuntimeError("container died")
+
+    def retry(kw):
+        yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 2.0,
+                          "duration": 2.0, "elapsed": 3.0, "sample_rate": 32000,
+                          "channels": 1})
+        yield ("chunk", 0, 1, payload)
+
+    backend.batch, backend.stream = batch, retry
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    _json(capsys)
+    ent = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
+    assert ent["gpu_s"] == 3.0 and ent["audio_s"] == 2.0
+    assert ent["rate"] == 32000 and ent["channels"] == 1
+
+
+def test_batch_json_reports_estimated_gpu_seconds_and_ratio(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav", seconds=30.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    a, b = (str(folder / n) for n in ("a.wav", "b.wav"))
+
+    def batch(kw):
+        yield json.dumps({"stage": "enhancing", "file": a, "index": 0, "files": 2,
+                          "progress": 1.0, "processed": 30.0, "duration": 30.0,
+                          "elapsed": 2.0, "sample_rate": 48000, "channels": 1})
+        yield ("chunk", a, 0, 1, payload)
+        yield json.dumps({"stage": "enhancing", "file": b, "index": 1, "files": 2,
+                          "progress": 1.0, "processed": 30.0, "duration": 30.0,
+                          "elapsed": 4.0, "sample_rate": 48000, "channels": 1})
+        yield ("chunk", b, 0, 1, payload)
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    data = _json(capsys)
+    assert data["estimated_gpu_seconds"] > 0
+    assert data["estimate_ratio"] == pytest.approx(
+        data["gpu_seconds"] / data["estimated_gpu_seconds"], rel=0.03)
+    for key in ("out_dir", "done", "failed", "seconds", "gpu", "cost_usd",
+                "audio_seconds", "gpu_seconds", "container_seconds", "throughput",
+                "rtf", "failed_files", "skipped", "retried", "containers",
+                "cancelled", "cancelled_files"):
+        assert key in data
+
+
+def test_batch_json_estimate_ratio_is_zero_when_estimate_unknown(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def boom(*a, **k):
+        raise RuntimeError("no estimate")
+
+    monkeypatch.setattr(cli, "_estimate_plan", boom)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    data = _json(capsys)
+    assert data["estimated_gpu_seconds"] == 0.0 and data["estimate_ratio"] == 0.0

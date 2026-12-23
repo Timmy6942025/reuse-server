@@ -558,3 +558,183 @@ def test_single_file_hop_larger_than_the_auto_window_is_refused(tmp_path, capsys
     rc = cli.main(["enhance", str(src), str(tmp_path / "out.wav"), "--hop", "20", "--dry-run"])
     assert rc == 2
     assert "automatic window" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- calibrate
+def _manifest(folder: Path, entries: dict) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / cli.MANIFEST).write_text(json.dumps({"version": 1, "files": entries}))
+    return folder
+
+
+def _actual(name: str, gpu_s: float, audio_s: float, rate: int = 48000,
+            channels: int = 2, amp: str = "bf16") -> dict:
+    return {"input": name, "output": name + ".enhanced.flac", "status": "done",
+            "gpu_s": gpu_s, "audio_s": audio_s, "rate": rate,
+            "channels": channels, "amp": amp}
+
+
+def test_calibrate_aggregates_buckets_and_suggests_rtf(tmp_path, capsys):
+    root = tmp_path / "out"
+    _manifest(root, {
+        "a": _actual("a.wav", 0.33 * 3600, 3600),
+        "b": _actual("b.wav", 0.33 * 3600, 3600),
+        "old": {"input": "old.wav", "status": "done"},
+    })
+    _manifest(root / "nested", {"c": _actual("c.wav", 0.16 * 3600, 3600, channels=1)})
+
+    rc = cli.main(["calibrate", str(root), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["manifests"] == 2
+    assert data["entries"] == 4 and data["entries_used"] == 3
+    assert data["entries_skipped"] == 1 and data["skipped_no_actuals"] == 1
+    assert data["no_data"] is False
+    by = {(b["rate"], b["channels"], b["amp"]): b for b in data["buckets"]}
+    stereo = by[(48000, 2, "bf16")]
+    assert stereo["files"] == 2
+    assert stereo["audio_seconds"] == 7200.0 and stereo["audio_hours"] == 2.0
+    assert stereo["actual_rtf"] == pytest.approx(0.33, abs=1e-4)
+    assert stereo["model_rtf"] == pytest.approx(0.31, abs=1e-4)
+    assert stereo["ratio"] == pytest.approx(0.33 / 0.31, abs=1e-3)
+    assert stereo["suggested_rtf"] == pytest.approx(0.33, abs=1e-4)
+    mono = by[(48000, 1, "bf16")]
+    assert mono["files"] == 1
+    assert mono["actual_rtf"] == pytest.approx(0.16, abs=1e-4)
+    assert mono["model_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert mono["suggested_rtf"] == pytest.approx(0.32, abs=1e-4)
+    assert data["suggested_rtf_48k"] == {"48000": 0.328}
+    assert data["current_rtf_48k"] == {"48000": 0.31}
+
+    rc = cli.main(["calibrate", str(root)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "bucket" in out and "actual RTF" in out and "suggested RTF" in out
+    assert "suggested RTF_48K: {48000: 0.328}" in out
+    assert "never edits" in out
+
+
+def test_calibrate_json_shape_and_amp_bucket(tmp_path, capsys):
+    root = tmp_path / "out"
+    _manifest(root, {
+        "a": _actual("a.wav", 0.36 * 3600, 3600, amp="none"),
+        "b": _actual("b.wav", 0.22 * 3600, 3600, rate=32000),
+    })
+    rc = cli.main(["calibrate", str(root), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {
+        "dir", "manifests", "manifests_skipped", "entries", "entries_used",
+        "entries_skipped", "skipped_no_actuals", "skipped_no_bucket", "buckets",
+        "suggested_rtf_48k", "current_rtf_48k", "no_data"}
+    assert data["dir"] == str(root)
+    by = {(b["rate"], b["channels"], b["amp"]): b for b in data["buckets"]}
+    none = by[(48000, 2, "none")]
+    assert set(none) == {"rate", "channels", "amp", "files", "audio_seconds",
+                         "audio_hours", "gpu_seconds", "actual_rtf", "model_rtf",
+                         "ratio", "suggested_rtf", "rtf_key"}
+    assert none["actual_rtf"] == pytest.approx(0.36, abs=1e-4)
+    assert none["model_rtf"] == pytest.approx(0.31 * 1.12, abs=1e-4)
+    assert none["ratio"] == pytest.approx(0.36 / (0.31 * 1.12), abs=1e-3)
+    assert none["suggested_rtf"] == pytest.approx(0.36 / 1.12, abs=1e-4)
+    assert none["rtf_key"] == 48000
+    fast = by[(32000, 2, "bf16")]
+    assert fast["actual_rtf"] == pytest.approx(0.22, abs=1e-4)
+    assert fast["model_rtf"] == pytest.approx(0.22, abs=1e-4)
+    assert fast["ratio"] == pytest.approx(1.0, abs=1e-3)
+    assert fast["suggested_rtf"] == pytest.approx(0.22, abs=1e-4)
+    assert fast["rtf_key"] == 32000
+    assert data["suggested_rtf_48k"] == {"48000": 0.321, "32000": 0.22}
+    assert data["current_rtf_48k"] == {"48000": 0.31, "32000": 0.22}
+
+
+def test_calibrate_skips_old_manifests_without_actuals(tmp_path, capsys):
+    root = tmp_path / "out"
+    _manifest(root, {
+        "a": {"input": "a.wav", "output": "a.enhanced.flac", "status": "done"},
+        "b": {"input": "b.wav", "status": "done", "gpu_s": 0.0, "audio_s": 0.0},
+    })
+    rc = cli.main(["calibrate", str(root)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "no data" in out and "old manifests" in out
+
+    rc = cli.main(["calibrate", str(root), "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert data["no_data"] is True and data["buckets"] == []
+    assert data["suggested_rtf_48k"] == {}
+    assert data["entries"] == 2 and data["entries_used"] == 0
+    assert data["skipped_no_actuals"] == 2
+
+
+def test_calibrate_skips_corrupt_manifests_and_missing_bucket_metadata(tmp_path, capsys):
+    root = tmp_path / "out"
+    _manifest(root, {"a": {"input": "a.wav", "status": "done",
+                           "gpu_s": 10.0, "audio_s": 30.0}})
+    bad = root / "bad"
+    bad.mkdir()
+    (bad / cli.MANIFEST).write_text("not json")
+    rc = cli.main(["calibrate", str(root), "--json"])
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 0
+    assert data["manifests"] == 2 and data["manifests_skipped"] == 1
+    assert data["entries_used"] == 0 and data["skipped_no_bucket"] == 1
+    assert data["no_data"] is True
+    assert "skipping" in captured.err
+
+
+def test_calibrate_no_manifests_and_missing_dir(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    rc = cli.main(["calibrate", str(empty)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "no data" in out and cli.MANIFEST in out
+
+    rc = cli.main(["calibrate", str(empty), "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["no_data"] is True and data["manifests"] == 0
+
+    missing = tmp_path / "nope"
+    rc = cli.main(["calibrate", str(missing)])
+    captured = capsys.readouterr()
+    assert rc == 2 and "not a folder" in captured.err
+
+    rc = cli.main(["calibrate", str(missing), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "not a folder" in json.loads(captured.out)["error"]
+
+
+def test_calibrate_defaults_to_enhanced_then_cwd(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    _manifest(tmp_path / "enhanced", {"a": _actual("a.wav", 0.31 * 3600, 3600)})
+    rc = cli.main(["calibrate", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["entries_used"] == 1
+    assert data["dir"] == "enhanced"
+
+    (tmp_path / "enhanced" / cli.MANIFEST).unlink()
+    (tmp_path / "enhanced").rmdir()
+    _manifest(tmp_path, {"b": _actual("b.wav", 0.31 * 3600, 3600)})
+    rc = cli.main(["calibrate", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["entries_used"] == 1
+    assert data["dir"] == "."
+
+
+def test_calibrate_normalizes_short_file_overlap_and_cpu(tmp_path, capsys):
+    root = tmp_path / "out"
+    # 15 s stereo 48k: one exact pass (overlap 0.5), model GPU 15*0.31*0.5=2.325,
+    # model CPU 1.2 + 15*0.0025=1.2375, server gpu_s=3.5625 -> GPU-only 2.325
+    entry = {**_actual("a.wav", 3.5625, 15.0), "overlap": 0.5, "cpu_s": 1.2375}
+    _manifest(root, {"a": entry})
+    rc = cli.main(["calibrate", str(root), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    b = data["buckets"][0]
+    assert b["actual_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert b["model_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert b["ratio"] == pytest.approx(1.0, abs=1e-3)
+    assert b["suggested_rtf"] == pytest.approx(0.31, abs=1e-4)
+    assert data["suggested_rtf_48k"] == {"48000": 0.31}
