@@ -103,22 +103,95 @@ def _dual_mono_raw(raw: str, n: int, nch: int) -> bool:
     return diff <= peak * 10 ** (-50 / 20)
 
 
+OUTPUT_FORMATS = ("wav", "flac", "mp3", "m4a", "mp4")
+
+# Encoder ceilings per format: (max channels, max sample rate).
+# libmp3lame accepts 2 channels / 48 kHz; aac accepts 8 / 96 kHz; wav and flac
+# carry whatever they are given. Checked before the GPU pass so an impossible
+# request fails in milliseconds instead of after a full window pass.
+_FORMAT_LIMITS = {"mp3": (2, 48000), "m4a": (8, 96000), "mp4": (8, 96000)}
+
+
+def _out_rate(out_fmt: str, src_rate: int) -> int:
+    """Output sample rate for `out_fmt`: the source rate, capped at the encoder's."""
+    limits = _FORMAT_LIMITS.get(out_fmt)
+    return min(src_rate, limits[1]) if limits else src_rate
+
+
+_TAG_KEYS = ("title", "artist", "album", "albumartist", "album_artist", "date",
+             "genre", "track", "disc", "comment", "composer")
+
+
+def _source_tags(path: str) -> dict:
+    """The source's user-visible tags (title/artist/album/...), if any."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags",
+                        "-of", "json", path], capture_output=True, text=True, timeout=30)
+    try:
+        tags = json.loads(r.stdout or "{}").get("format", {}).get("tags") or {}
+    except ValueError:
+        return {}
+    return {k: v for k, v in tags.items() if k.lower() in _TAG_KEYS and v}
+
+
+def _copy_tags(src: str, dst: str) -> None:
+    """Carry the source's tags onto the encoded file (remux, no re-encode)."""
+    root, ext = os.path.splitext(dst)
+    tagged = root + ".tagged" + ext  # ffmpeg picks the muxer from the suffix
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", dst, "-i", src,
+                        "-map", "0", "-map_metadata", "1", "-c", "copy", tagged],
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode == 0 and os.path.getsize(tagged) > 0:
+        os.replace(tagged, dst)
+    else:  # tagging is a bonus: never fail an otherwise good encode over it
+        try:
+            os.unlink(tagged)
+        except OSError:
+            pass
+
+
 def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                   silence_skip: bool, report=None, out_fmt: str = "flac",
-                  mono: bool = False, start: float = 0.0, end: float = 0.0) -> bytes:
-    """Compressed audio in, enhanced FLAC/WAV out (shared by the CLI and web paths).
+                  mono: bool = False, start: float = 0.0, end: float = 0.0,
+                  out_path: str | None = None, cancel=None):
+    """Compressed audio in, enhanced audio out (shared by the CLI and web paths).
 
     sr <= 0 picks the rate from the content (reusemac.audio.recommend_sr). window/hop <= 0 select
     automatically. start/end (seconds, end=0 = to the end of the file) crop the
     input: only that range is enhanced and returned, like the upstream demo's
     trim. `report(stage, **info)` receives real progress events (used by the
     web job telemetry).
+
+    Returns the encoded bytes, or - when `out_path` is given - writes the file
+    there and returns that path, so a large result never has to sit in RAM.
+    `cancel` (a threading.Event) is checked every window so a disconnected
+    client stops burning GPU within one window.
     """
+    if out_fmt not in OUTPUT_FORMATS:
+        raise ValueError(f"unknown output format {out_fmt!r} "
+                         f"(choose from {', '.join(OUTPUT_FORMATS)})")
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("cancelled")
+
     d = tempfile.mkdtemp(prefix="reusemac_")
     try:
         src = os.path.join(d, "input" + suffix)
         Path(src).write_bytes(audio)
         info = probe(src)
+        nch_in = 1 if mono else info.channels
+        max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
+        if max_ch and nch_in > max_ch:
+            raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
+                             "use --mono, flac or m4a")
+        if out_fmt == "mp4":
+            # two cheap ffprobes, so an audio-only "mp4" never pays for a GPU pass
+            if not _has_video(src):
+                raise ValueError("MP4 output needs a video input - this file has no video stream")
+            off, vdur = _av_timing(src)
+            if vdur and start >= vdur:
+                raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
+                                 f"video ({vdur:.2f} s)")
         if sr <= 0:
             sr, why = recommend_sr(analyze(src))
             if report:
@@ -129,7 +202,6 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
         if hop > 0 and window > 0 and hop > window:
             raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
-        nch_in = 1 if mono else info.channels
         if report:
             report("decoding", sample_rate=sr, channels=nch_in)
         raw = os.path.join(d, "in.raw")
@@ -189,10 +261,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
             for c in range(nch):
                 col_in = inp[:, c]  # strided view: RAM stays independent of file length
-                col_tmp = os.path.join(d, f"out_c{c}.raw")
-                col_out = np.memmap(col_tmp, dtype=np.float32, mode="w+", shape=n_region)
 
                 def progress(frac, c=c):
+                    check_cancel()  # per window, not per telemetry gate
                     overall = int(round((c + frac) * len(windows)))
                     if report and (overall % step == 0 or overall == total_work):
                         report("enhancing", windows_total=len(windows) * nch,
@@ -202,9 +273,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                                progress=round((c + frac) / nch, 4),
                                processed=round((c + frac) / nch * n_region / sr, 1))
 
-                run_ola_engine(col_in, col_out, sr, windows, enh, progress=progress)
-                out[:, c] = col_out
-                del col_out
+                # write straight into the channel's strided view of out.raw:
+                # bit-identical to a per-channel temp file, without the copy
+                run_ola_engine(col_in, out[:, c], sr, windows, enh, progress=progress)
             out.flush()
             del out
         else:
@@ -213,6 +284,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
 
             def progress(frac):
+                check_cancel()  # per window, not per telemetry gate
                 done = int(round(frac * len(windows)))
                 if report and (done % step == 0 or done == len(windows)):
                     report("enhancing", windows_total=len(windows), windows_done=done,
@@ -234,35 +306,38 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             multi.flush()
             del multi, one
             raw_out = multi_path
+        check_cancel()
+        out_rate = _out_rate(out_fmt, info.sample_rate)  # mp3 tops out at 48 kHz
         if report:
-            report("encoding", channels=nch_in, sample_rate=info.sample_rate)
-        ext = out_fmt if out_fmt in ("wav", "flac", "mp3", "m4a") else "flac"
-        dst = os.path.join(d, f"out.{ext}")
+            report("encoding", channels=nch_in, sample_rate=out_rate)
+        if out_fmt == "mp4":
+            dst = os.path.join(d, "out.flac")  # intermediate: the picture comes from src
+            final = out_path or os.path.join(d, "out.mp4")
+        else:
+            dst = final = out_path or os.path.join(d, f"out.{out_fmt}")
         encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in, n_frames=n_region,
-                        out_sample_rate=info.sample_rate,
-                        expected_out_frames=int(round(n_region * info.sample_rate / sr))
-                        if info.sample_rate != sr else None)
+                        out_sample_rate=out_rate,
+                        expected_out_frames=int(round(n_region * out_rate / sr))
+                        if out_rate != sr else None)
+        tags = _source_tags(src)
         if out_fmt == "mp4":
             # put the enhanced audio back into the video: copy the picture, replace the sound
-            if not _has_video(src):
-                raise ValueError("MP4 output needs a video input - this file has no video stream")
-            mp4 = os.path.join(d, "out.mp4")
-            off, vdur = _av_timing(src)
-            if vdur and n0 / sr >= vdur:
-                raise ValueError(f"the crop starts at {n0 / sr:.2f} s, past the end of the "
-                                 f"video ({vdur:.2f} s)")
+            mp4 = out_path or os.path.join(d, "out.mp4")
             trim = []
             if n0 > 0 or n1 < n:
                 # audio time starts at the stream's start_time, not container 0
                 trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
-            r = subprocess.run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
-                                "-map", "0:V:0", "-map", "1:a:0",
-                                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
+                   "-map", "0:V:0", "-map", "1:a:0"]
+            if tags:
+                cmd += ["-map_metadata", "0"]  # keep the clip's own title/artist/...
+            r = subprocess.run([*cmd, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                                 "-shortest", mp4], capture_output=True, text=True, timeout=1800)
             if r.returncode != 0:
                 raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
-            return Path(mp4).read_bytes()
-        return Path(dst).read_bytes()
+        elif tags:
+            _copy_tags(src, dst)
+        return final if out_path else Path(final).read_bytes()
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)

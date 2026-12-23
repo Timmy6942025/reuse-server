@@ -4,7 +4,9 @@ The enhancer is a stub whose __call__(wav, sr) returns the wav unchanged, so
 anything the pipeline changes is its own doing: decode, crop, windowing,
 overlap-add, resample back to the source rate and trim.
 """
+import json
 import shutil
+import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -290,3 +292,193 @@ def test_true_stereo_is_processed_per_channel(tmp_path):
     _process(src, tmp_path / "out.wav", enh=enh)
     mono = _calls_for(tmp_path, "mono", 1)
     assert len(enh.calls) == 2 * len(mono.calls)  # different channels: both are real
+
+
+# ---------------------------------------------------------------- strided OLA write
+def test_true_stereo_channels_stay_distinct(tmp_path):
+    """The per-channel OLA writes straight into a strided view of out.raw; a
+    mistake there would put one channel's audio in both."""
+    t = np.arange(SR) / SR
+    stereo = np.stack([0.3 * np.sin(2 * np.pi * 440 * t),
+                       0.3 * np.sin(2 * np.pi * 660 * t)], axis=1)
+    pcm = np.clip(np.round(stereo * 32767), -32768, 32767).astype("<i2")
+    src = tmp_path / "pair.wav"
+    with wave.open(str(src), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+    out = tmp_path / "pair_out.wav"
+    _process(src, out)
+
+    sr, ch, frames = read_wav(out)
+    assert ch == 2
+    freqs = np.fft.rfftfreq(len(frames), 1 / sr)
+    for c, want in ((0, 440), (1, 660)):
+        got = freqs[np.argmax(np.abs(np.fft.rfft(frames[:, c])))]
+        assert got == pytest.approx(want, abs=25)
+
+
+# ---------------------------------------------------------------- out_path
+def test_out_path_writes_the_file_and_returns_its_path(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=1.0, channels=2)
+    dst = tmp_path / "big.flac"
+    got = process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                        out_fmt="flac", out_path=str(dst))
+
+    assert got == str(dst)
+    assert dst.stat().st_size > 0
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_name,sample_rate,channels,duration:format=duration",
+                        "-of", "json", str(dst)], capture_output=True, text=True, check=True)
+    st = json.loads(r.stdout)["streams"][0]
+    assert st["codec_name"] == "flac"
+    assert int(st["channels"]) == 2
+    assert float(json.loads(r.stdout)["format"]["duration"]) == pytest.approx(1.0, abs=0.05)
+
+
+def test_without_out_path_the_result_is_still_bytes(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=0.5, channels=1)
+    data = process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                         out_fmt="wav")
+    assert isinstance(data, bytes) and data[:4] == b"RIFF"
+
+
+# ---------------------------------------------------------------- cancel
+def test_cancel_before_start_raises(tmp_path):
+    import threading
+
+    src = make_wav(tmp_path / "in.wav", seconds=0.5, channels=1)
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                      cancel=ev)
+
+
+def test_cancel_mid_file_stops_at_the_next_window(tmp_path):
+    import threading
+
+    src = make_wav(tmp_path / "in.wav", seconds=2.0, channels=2)
+    ev = threading.Event()
+    enh = StubEnhancer()
+
+    def report(stage, **info):
+        if stage == "enhancing" and len(enh.calls) >= 1:
+            ev.set()  # the client vanished while the first window ran
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        process_audio(enh, src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                      report=report, cancel=ev)
+    assert len(enh.calls) < 8  # a 2 s file at 0.5/0.25 is far more windows than this
+
+
+# ---------------------------------------------------------------- formats
+def test_unknown_output_format_is_rejected(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=0.5, channels=1)
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="unknown output format"):
+        process_audio(enh, src.read_bytes(), ".wav", SR, 0.5, 0.25, True, out_fmt="ogg")
+    assert enh.calls == []  # caught before any GPU work
+
+
+def test_mp3_refuses_more_than_two_channels(tmp_path):
+    """libmp3lame would silently downmix 5.1 to stereo and drop the LFE."""
+    src = make_wav(tmp_path / "six.wav", seconds=0.5, channels=6)
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="at most 2 channels"):
+        process_audio(enh, src.read_bytes(), ".wav", SR, 0.5, 0.25, True, out_fmt="mp3")
+    assert enh.calls == []
+
+
+def test_mp3_downmix_is_allowed_with_mono(tmp_path):
+    src = make_wav(tmp_path / "six.wav", seconds=0.5, channels=6)
+    out = tmp_path / "six.mp3"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                  out_fmt="mp3", mono=True, out_path=str(out))
+    assert out.stat().st_size > 0
+
+
+def test_mp3_clamps_a_hi_res_source_to_48k(tmp_path):
+    """Every >48 kHz source used to fail the mp3 encoder outright."""
+    src = make_wav(tmp_path / "hires.wav", sr=96000, seconds=0.5, channels=1)
+    out = tmp_path / "hires.mp3"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", 48000, 0.5, 0.25, True,
+                  out_fmt="mp3", out_path=str(out))
+
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate",
+                        "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+    assert int(r.stdout.strip()) == 48000
+
+
+def test_wav_output_still_keeps_the_source_rate(tmp_path):
+    src = make_wav(tmp_path / "in.wav", sr=44100, seconds=0.5, channels=2)
+    out = tmp_path / "out.wav"
+    _process(src, out, sr=16000, out_fmt="wav")
+    _, sr, ch = probe_audio(out)
+    assert (sr, ch) == (44100, 2)
+
+
+# ---------------------------------------------------------------- mp4 checks
+def test_mp4_without_a_video_stream_fails_before_enhancing(tmp_path):
+    src = make_wav(tmp_path / "audio.wav", seconds=0.5, channels=1)
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="no video stream"):
+        process_audio(enh, src.read_bytes(), ".wav", SR, 0.5, 0.25, True, out_fmt="mp4")
+    assert enh.calls == []  # no GPU pass was paid for
+
+
+def _make_video(path: Path, seconds: float = 1.0) -> Path:
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", f"sine=duration={seconds}",
+                    "-f", "lavfi", "-i", f"color=c=blue:s=32x32:d={seconds}",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-shortest", str(path)], check=True, timeout=120)
+    return path
+
+
+def test_mp4_crop_past_the_video_end_fails_before_enhancing(tmp_path):
+    src = _make_video(tmp_path / "clip.mp4", seconds=1.0)
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="past the end of the video"):
+        process_audio(enh, src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                      out_fmt="mp4", start=5.0)
+    assert enh.calls == []
+
+
+def test_mp4_mux_replaces_the_sound_and_keeps_the_picture(tmp_path):
+    src = _make_video(tmp_path / "clip.mp4", seconds=1.0)
+    out = tmp_path / "out.mp4"
+    got = process_audio(StubEnhancer(), src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                        out_fmt="mp4", out_path=str(out))
+    assert got == str(out)
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                        "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+    kinds = r.stdout.split()
+    assert "video" in kinds and "audio" in kinds
+
+
+# ---------------------------------------------------------------- tags
+def test_source_tags_reach_the_output(tmp_path):
+    tagged = tmp_path / "tagged.mp3"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    "-metadata", "title=Evening Talk", "-metadata", "artist=Timmy",
+                    str(tagged)], check=True, timeout=120)
+    out = tmp_path / "tagged.flac"
+    process_audio(StubEnhancer(), tagged.read_bytes(), ".mp3", SR, 0.5, 0.25, True,
+                  out_fmt="flac", out_path=str(out))
+
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags",
+                        "-of", "json", str(out)], capture_output=True, text=True, check=True)
+    tags = {k.lower(): v for k, v in (json.loads(r.stdout)["format"].get("tags") or {}).items()}
+    assert tags.get("title") == "Evening Talk"
+    assert tags.get("artist") == "Timmy"
+
+
+def test_untagged_input_skips_the_tag_remux(tmp_path):
+    src = make_wav(tmp_path / "plain.wav", seconds=0.5, channels=1)
+    out = tmp_path / "plain.flac"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                  out_fmt="flac", out_path=str(out))
+    assert out.stat().st_size > 0
+    assert not list(tmp_path.glob("*.tagged*"))
