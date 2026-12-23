@@ -550,3 +550,10 @@ def test_cli_runs_as_a_script():
     r = subprocess.run([sys.executable, str(root / "cli.py"), "--version"],
                        capture_output=True, text=True, cwd=str(root))
     assert r.returncode == 0 and r.stdout.startswith("reuse ")  # `python -m cli` / `python cli.py`
+
+
+def test_single_file_hop_larger_than_the_auto_window_is_refused(tmp_path, capsys):
+    src = _wav(tmp_path / "in.wav", seconds=10.0)
+    rc = cli.main(["enhance", str(src), str(tmp_path / "out.wav"), "--hop", "20", "--dry-run"])
+    assert rc == 2
+    assert "automatic window" in capsys.readouterr().err

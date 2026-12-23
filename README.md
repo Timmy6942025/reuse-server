@@ -167,7 +167,9 @@ retried. `.part.<pid>` files are swept on success, failure and Ctrl-C.
 
 The output folder is single-writer: `out_dir/.reuse-batch.lock` (pid, host,
 started) refuses a second concurrent run with exit 2 and a clear message; a
-lock whose owner is gone (or is older than 12 h) is broken automatically.
+lock whose same-host owner is gone is broken automatically, a live same-host
+holder is never broken on age, a lock from another host is broken after 12 h,
+and an empty or corrupt lock after a 60 s grace.
 `.reuse-batch.json` records each finished file under its resolved absolute
 path (legacy relative keys still read), with the settings hash (including the
 pipeline version, so upgrading invalidates old outputs), the input size/mtime,
@@ -202,8 +204,9 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 `seconds`, `gpu`, `cost_usd`, `audio_seconds`, `gpu_seconds`,
 `container_seconds`, `throughput`, `rtf` (GPU seconds per audio second,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
-`failed_files`, `skipped`, `retried`, `containers`, `cancelled`, plus `error`
-on an early failure. Early exits in batch mode still emit the JSON object.
+`failed_files`, `skipped`, `retried`, `containers`, `cancelled`,
+`cancelled_files`, plus `error` on an early failure. Early exits in batch mode
+still emit the JSON object (including a missing `reusemac` or Modal client).
 
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
@@ -310,10 +313,11 @@ per-item checkboxes; the chosen ones join the queue as items with their own
 download progress, and a single video is added directly. Downloads run
 server-side through `web/youtube.py` and land in the same one-container batch
 as uploaded files: audio downloads are handed off as WAV (m4a from the Blood
-backend), video downloads as MP4, and video items batch together as MP4 when
-the CLI supports `--out-ext mp4` (this checkout does; older CLIs run them one
-at a time). A failed download can be retried from its row; one in progress can
-be cancelled.
+backend); yt-dlp video downloads are remuxed to MP4, while the Blood backend's
+video download can be mp4, webm or mkv depending on the selected codecs; video
+items batch together as MP4 when the CLI supports `--out-ext mp4` (this
+checkout does; older CLIs run them one at a time). A failed download can be
+retried from its row; one in progress can be cancelled.
 
 Resolution and downloading use [yt-dlp](https://github.com/yt-dlp/yt-dlp), an
 optional extra:
@@ -332,7 +336,7 @@ REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
 
 `REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
 missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
-stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~500-line
+stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~1,000-line
 Blood 0.0.20 downloader (build with `blood build -o blood-yt` there) that uses
 the VISIONOS InnerTube client and 10 MiB range requests, handles single videos,
 Shorts, playlists and channels (first page), and muxes video with `ffmpeg -c
