@@ -26,7 +26,11 @@ poll and cancel), and POST /batch/{id}/ingest hands that file to a batch slot,
 so a YouTube queue runs through the same one-container batch as uploads.
 
 With --stub both shapes work against a fake walker that echoes the input, so
-the console can be exercised end to end without spending GPU credits.
+the console can be exercised end to end without spending GPU credits. --stub
+also fakes YouTube resolve/download (no network, no yt-dlp) and makes any
+filename containing "fail" fail its first attempt, so the queue's retry and
+failure-breaker paths can be exercised too. --stub-tick scales the fake
+progress timing (default 0.06 s per tick).
 
 This is a single-user local tool: it binds to 127.0.0.1 only.
 """
@@ -40,6 +44,7 @@ import re
 import os
 import queue
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -64,6 +69,9 @@ DELETED: set[str] = set()  # jobs deleted while live: the runner must not re-add
 DELETED_BATCH_DIRS: dict[str, str] = {}  # live batches deleted: their runner removes the dir
 LOCK = threading.Lock()
 MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
+STUB_YOUTUBE = False  # --stub also fakes YouTube resolve/download (no network)
+STUB_TICK = 0.06  # seconds per fake progress tick in --stub mode
+STUB_FAIL_ONCE: set[str] = set()  # stub filenames containing "fail" that already failed once
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
 MAX_BODY = 512 * 1048576
 MAX_JOBS = 50
@@ -172,17 +180,17 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             return job_id in DELETED
 
     try:
-        time.sleep(1)
+        time.sleep(STUB_TICK * 16)
         if gone():
             return
         with LOCK:
             if job_id in DELETED:
                 return
             JOBS[job_id] = {"stage": "decoding", "elapsed": 0.4}
-        time.sleep(1)
+        time.sleep(STUB_TICK * 16)
         total = 24
         for i in range(total + 1):
-            time.sleep(0.06)
+            time.sleep(STUB_TICK)
             if cancelled() or gone():
                 return
             proc = duration * i / total
@@ -198,7 +206,7 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             if job_id in DELETED:
                 return
             JOBS[job_id] = {"stage": "encoding", "elapsed": round(OVERHEAD + RTF * duration, 1), "gpu": "stub"}
-        time.sleep(0.5)
+        time.sleep(STUB_TICK * 8)
         if cancelled() or gone():
             return
         with LOCK:
@@ -218,6 +226,28 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
 PROGRESS_RE = re.compile(r"\[\s*(\d+)\s*/\s*(\d+)\s*\].*?(\d+(?:\.\d+)?)\s*%")
 FAILED_RE = re.compile(r"^\s*(\S+)\s*:\s+(.+?)\s*$")
 STAGED_RE = re.compile(r"^\d{4}\.")
+DONE_RE = re.compile(r"(\d{4})\.enhanced\.[A-Za-z0-9]+$")
+WARN_RE = re.compile(r"^(?:.*?:\d+:\s*)?(?:UserWarning|DeprecationWarning|FutureWarning|"
+                     r"RuntimeWarning|ResourceWarning):|^warnings\.warn\(")
+
+
+def _is_warning_line(line: str) -> bool:
+    """Python warning noise (e.g. Modal's ~/.modal.toml permissions) is not batch log."""
+    return bool(WARN_RE.match((line or "").strip()))
+
+
+def _parse_done(line: str) -> tuple[int, str] | None:
+    """`(index, out_path)` from the CLI's `name -> /out/0001.enhanced.flac (… s audio · …)`."""
+    if " -> " not in line:
+        return None
+    _src, _, rhs = line.partition(" -> ")
+    dst = rhs.strip()
+    if dst.endswith(")") and "  (" in dst:
+        dst = dst.rsplit("  (", 1)[0].strip()
+    m = DONE_RE.search(dst)
+    if not m:
+        return None
+    return int(m.group(1)) - 1, dst
 
 
 def _parse_progress(line: str) -> tuple[int, float] | None:
@@ -306,11 +336,88 @@ def _mp4_batch() -> bool:
 
 def youtube_status() -> dict:
     """What the console can offer: is yt-dlp here, which downloader, can a batch write MP4."""
+    if STUB_YOUTUBE:
+        return {"available": True, "backend": "stub", "version": "stub", "hint": "",
+                "mp4": _mp4_batch(), "download_available": True}
     ok = yt.available()
     backend = yt.effective_backend()
     return {"available": ok, "backend": backend, "version": yt.version() if ok else "",
             "hint": "" if ok else yt.INSTALL_HINT, "mp4": _mp4_batch(),
             "download_available": ok or backend == "blood"}
+
+
+def _stub_resolve(link: str) -> dict:
+    """Deterministic YouTube listing for --stub: playlists get 3 entries, videos 1."""
+    from urllib.parse import parse_qs, urlsplit
+
+    parts = urlsplit(link)
+    q = parse_qs(parts.query)
+    is_list = bool(q.get("list")) or "/playlist" in parts.path or "/channel/" in parts.path \
+        or "/@" in parts.path
+    if is_list:
+        entries = [{"id": f"stub{i}", "url": f"https://www.youtube.com/watch?v=stub{i}",
+                    "title": f"Stub track {i}", "duration": float(60 * i),
+                    "channel": "Stub Channel", "thumbnail": ""} for i in (1, 2, 3)]
+        return {"kind": "playlist", "id": "stubPL", "url": link, "title": "Stub playlist",
+                "duration": 0.0, "channel": "Stub Channel", "entries": entries,
+                "count": len(entries), "truncated": False}
+    vid = (q.get("v") or [""])[0] or (parts.path.rsplit("/", 1)[-1] if parts.path else "") or "stubvid"
+    title = f"Stub video {vid}"
+    return {"kind": "video", "id": vid, "url": link, "title": title, "duration": 42.0,
+            "channel": "Stub Channel", "count": 1, "truncated": False,
+            "entries": [{"id": vid, "url": link, "title": title, "duration": 42.0,
+                         "channel": "Stub Channel", "thumbnail": ""}]}
+
+
+def _stub_wav(seconds: float = 0.5, sr: int = 8000) -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"\x00\x00" * int(sr * seconds))
+    return buf.getvalue()
+
+
+def _stub_youtube_download(ingest_id: str) -> None:
+    """Fake YouTube download for --stub: a tiny WAV or MP4, no network."""
+    with LOCK:
+        rec = INGESTS.get(ingest_id)
+        if rec is None:
+            return
+        quality, d = rec["quality"], Path(rec["dir"])
+        rec["stage"] = "resolving"
+    try:
+        time.sleep(STUB_TICK * 4)
+        _ingest_touch(ingest_id, stage="downloading", progress=0.5)
+        time.sleep(STUB_TICK * 4)
+        with LOCK:
+            rec = INGESTS.get(ingest_id)
+            if rec is None or rec["stage"] == "cancelled":
+                shutil.rmtree(d, ignore_errors=True)
+                return
+        d.mkdir(parents=True, exist_ok=True)
+        if quality == "video":
+            path = d / "stub.mp4"
+            path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+            duration = 0.0
+        else:
+            path = d / "stub.wav"
+            path.write_bytes(_stub_wav())
+            duration = 0.5
+        size = path.stat().st_size
+        with LOCK:
+            rec = INGESTS.get(ingest_id)
+            if rec is None or rec["stage"] == "cancelled":
+                shutil.rmtree(d, ignore_errors=True)
+                return
+            rec.update(stage="done", progress=1.0, path=str(path), size=size,
+                       duration=duration, finished=time.time(), backend="stub")
+    except Exception as e:
+        _ingest_fail(ingest_id, f"{type(e).__name__}: {e}")
 
 
 def _ingest_view(rec: dict) -> dict:
@@ -457,7 +564,7 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
     with LOCK:
         entry.pop("staging", None)
         entry.update(staged=str(dest), suffix=suffix, size=size,
-                     duration=rec.get("duration") or 0.0)
+                     duration=round(rec.get("duration") or 0.0, 2))
         _drop_ingest(ingest_id)
     return {"ok": True, "index": index, "size": size,
             "duration": entry["duration"]}, 200
@@ -537,6 +644,32 @@ def _batch_note(batch_id: str, line: str) -> None:
             f = b["files"][idx]
             if f["status"] != "done":
                 f["error"] = msg[:300]
+        return
+    done = _parse_done(line)
+    if done:
+        idx, dst = done
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            if b is None or not 0 <= idx < len(b["files"]):
+                return
+            f = b["files"][idx]
+            if f["status"] == "done":
+                return
+        try:
+            size = Path(dst).stat().st_size
+        except OSError:
+            return  # not on disk yet: _settle_outputs will catch it at the end
+        if size <= 0:
+            return
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            if b is None or not 0 <= idx < len(b["files"]):
+                return
+            f = b["files"][idx]
+            if f["status"] != "done":
+                f.update(status="done", progress=1.0, out_path=dst, out_size=size, error="")
+                b["index"] = idx
+                b["elapsed"] = round(time.time() - (b.get("started") or time.time()), 1)
 
 
 def _run_modal_batch(batch_id: str) -> None:
@@ -638,6 +771,8 @@ def _run_modal_batch(batch_id: str) -> None:
             if not text or text == last:
                 continue
             last = text
+            if _is_warning_line(text):
+                continue  # Python warning noise is not batch output
             log = (log + [text])[-300:]
             _batch_touch(batch_id, log=log, elapsed=round(time.time() - t0, 1))
             _batch_note(batch_id, text)
@@ -715,17 +850,30 @@ def _walk_batch(batch_id: str) -> None:
                 return
             suffix = (f.get("suffix") or ".wav").lstrip(".")
             echo_fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else fmt
+            name = f.get("name") or ""
+            fail_first = False
+            if "fail" in name.lower():
+                with LOCK:
+                    fail_first = name not in STUB_FAIL_ONCE
+                    if fail_first:
+                        STUB_FAIL_ONCE.add(name)
             with LOCK:
                 f["status"] = "running"
                 b["index"] = i
-            for k in range(TICKS + 1):
-                time.sleep(0.06)
+            ticks = 6 if fail_first else TICKS
+            for k in range(ticks + 1):
+                time.sleep(STUB_TICK)
                 if cancelled():
                     _batch_finish(batch_id, True)
                     return
                 with LOCK:
-                    f["progress"] = round(k / TICKS, 4)
+                    f["progress"] = round(k / ticks, 4)
                     b["elapsed"] = round(time.time() - t0, 1)
+            if fail_first:
+                with LOCK:
+                    f.update(status="error", error="stub: simulated failure", progress=1.0, data=None)
+                    b["elapsed"] = round(time.time() - t0, 1)
+                continue
             dst = out_dir / f"{i + 1:04d}.enhanced.{echo_fmt}"
             staged = f.get("staged")
             try:
@@ -1030,6 +1178,21 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         shutil.rmtree(d, ignore_errors=True)
 
 
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse-DNS lookup in server_bind.
+
+    http.server.HTTPServer.server_bind calls socket.getfqdn(host), which can
+    stall for many seconds on macOS (and on CI runners) before the first
+    request is served. Binding to 127.0.0.1 needs no FQDN.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 600  # a stalled connection must not pin a handler thread forever
 
@@ -1296,16 +1459,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"detail": "a YouTube url is required"}, 400)
             if path == "/youtube/resolve":
                 # blood-yt has no listing mode: links always resolve through yt-dlp
-                if not yt.available():
+                if not STUB_YOUTUBE and not yt.available():
                     return self._json({"detail": "yt-dlp is needed to list playlists and channels",
                                        "hint": yt.INSTALL_HINT}, 503)
-            elif yt.effective_backend() == "yt-dlp" and not yt.available():
+            elif not STUB_YOUTUBE and yt.effective_backend() == "yt-dlp" and not yt.available():
                 return self._json({"detail": "yt-dlp is not installed", "hint": yt.INSTALL_HINT}, 503)
             try:
                 link = yt.normalize(url)
             except yt.YouTubeError as e:
                 return self._json({"detail": str(e), "kind": e.kind}, 400)
             if path == "/youtube/resolve":
+                if STUB_YOUTUBE:
+                    return self._json(_stub_resolve(link))
                 try:
                     return self._json(yt.resolve(link))
                 except yt.YouTubeError as e:
@@ -1325,7 +1490,8 @@ class Handler(BaseHTTPRequestHandler):
                     "path": "", "error": "", "created": time.time(), "finished": None,
                     "dir": tempfile.mkdtemp(prefix="reuse_yt_"),
                 }
-            threading.Thread(target=_youtube_download, args=(ingest_id,), daemon=True).start()
+            threading.Thread(target=_stub_youtube_download if STUB_YOUTUBE else _youtube_download,
+                             args=(ingest_id,), daemon=True).start()
             return self._json({"ingest": ingest_id, "quality": quality})
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path.strip("/").split("/")[1]
@@ -1543,15 +1709,19 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--stub", action="store_true",
-                    help="fake backend for UI work: no GPU, echoes the input")
+                    help="fake backend for UI work: no GPU, echoes the input, fakes YouTube")
+    ap.add_argument("--stub-tick", type=float, default=0.06,
+                    help="seconds per fake progress tick in --stub mode (default 0.06)")
     ap.add_argument("--modal", action="store_true",
                     help="(default) run real GPU jobs through the linked Modal account")
     ap.add_argument("--passthrough", type=str, default=None,
                     help="file returned by /jobs/{id}/result instead of echoing the input")
     args = ap.parse_args()
     MODAL_MODE = not args.stub  # the real backend is the default
+    STUB_YOUTUBE = args.stub
+    STUB_TICK = max(0.001, args.stub_tick)
     if args.passthrough:
         PASSTHROUGH = Path(args.passthrough)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv = _Server(("127.0.0.1", args.port), Handler)
     print(f"serving http://127.0.0.1:{args.port}  ({'modal' if MODAL_MODE else 'stub'} job API)")
     srv.serve_forever()
