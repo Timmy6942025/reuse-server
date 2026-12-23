@@ -1,0 +1,66 @@
+"""Shared cost model for batch mode (CLI estimate, batch summary, audit).
+
+The dry-run estimate, the batch summary and the pre-flight audit script all
+price work from these constants, so the three can not drift apart. The batch
+runner imports `price_seconds` and `STARTUP_S` to price measured
+container-seconds instead of wall time.
+
+Every rate here is L40S, bf16, 50 % overlap, 2 channels unless the name says
+otherwise. The GPU rate and the per-channel linearity are measured on a warm
+container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
+including decode and FLAC encode, which is what the table below carries.
+"""
+from __future__ import annotations
+
+GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
+STARTUP_S = 16.0          # per container call (cold start on `modal run`)
+CPU_RAM_FACTOR = 1.05     # CPU/RAM while the container runs (~5%)
+RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
+
+MONO_FACTOR = 0.5         # channels run sequentially: one pass is half a stereo pass
+AMP_FACTOR_NONE = 1.12    # bf16 off costs ~12 %
+FIXED_FILE_S = 1.2        # per file: decode setup, encode, mux (30 s file ~1.5 s total)
+CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0025, "mp3": 0.010,
+                     "m4a": 0.013, "mp4": 0.010, "opus": 0.010, "ogg": 0.0025}
+# gigabytes per hour of audio as 2-channel 48 kHz output (the sizes measured in
+# the audit: wav 230 MB, flac 63 MB, mp3 9.6 MB, m4a 9.7 MB per 600 s stereo)
+GB_PER_HOUR = {"wav": 1.38, "flac": 0.38, "mp3": 0.06, "m4a": 0.06,
+               "mp4": 0.09, "opus": 0.06, "ogg": 0.06}
+OUTPUT_WARN_GB = 20.0     # a laptop folder this large is worth a warning
+
+
+def price_seconds(container_s: float, gpu: str = "L40S") -> float:
+    """Dollar cost of `container_s` of container time on `gpu` (GPU + CPU/RAM)."""
+    return container_s / 3600.0 * GPU_PRICE.get(gpu, 1.99) * CPU_RAM_FACTOR
+
+
+def rtf_at(rate: int) -> float:
+    """GPU seconds per 2-channel audio-second at `rate` (nearest tabulated)."""
+    return RTF_48K[min(RTF_48K, key=lambda r: abs(r - rate))]
+
+
+def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, float]:
+    """The window/hop the server will actually use (0 = auto up to 30 s)."""
+    if window <= 0:
+        w = min(max(6.0, float(duration_s)), 30.0)
+        return w, (hop if hop > 0 else w / 2)
+    return window, (hop if hop > 0 else window / 2)
+
+
+def overlap_factor(window: float, hop: float, duration_s: float) -> float:
+    """Pass count relative to the 50 % overlap the GPU rates were measured at."""
+    w, h = window_hop(window, hop, duration_s)
+    return max(0.1, (w / h) / 2.0)
+
+
+def cpu_seconds(audio_s: float, files: int, ext: str = "flac") -> float:
+    """Decode/encode CPU time for `files` files holding `audio_s` seconds."""
+    return files * FIXED_FILE_S + audio_s * CPU_S_PER_AUDIO_S.get(ext, 0.0025)
+
+
+def output_gb(audio_s: float, channels: int = 2, rate: int = 48000, ext: str = "flac") -> float:
+    """Rough output size: channel count and (for lossless) sample rate scale it."""
+    per_hour = GB_PER_HOUR.get(ext, GB_PER_HOUR["flac"]) * (max(1, channels) / 2)
+    if ext in ("wav", "flac", "ogg"):  # lossless sizes follow the sample rate
+        per_hour *= rate / 48000
+    return per_hour * audio_s / 3600.0
