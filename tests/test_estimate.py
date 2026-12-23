@@ -408,3 +408,26 @@ def test_dry_run_rejects_invalid_reuse_batch_mb(tmp_path, capsys, monkeypatch):
 
     one = _media(tmp_path / "one.wav", secs=1.0, ch=1)
     assert cli.main(["enhance", str(one), str(tmp_path / "o.wav"), "--dry-run"]) == 0
+
+
+# ---------------------------------------------------------------- shared model helpers
+def test_model_rtf_and_file_gpu_seconds_match_the_estimate_formula():
+    assert batch_cost.model_rtf(48000, 2, "bf16") == pytest.approx(RTF48)
+    assert batch_cost.model_rtf(48000, 1, "bf16") == pytest.approx(RTF48 * MONO)
+    assert batch_cost.model_rtf(48000, 6, "bf16") == pytest.approx(RTF48 * 3)
+    assert batch_cost.model_rtf(48000, 2, "none") == pytest.approx(
+        RTF48 * batch_cost.AMP_FACTOR_NONE)
+    assert batch_cost.file_gpu_seconds(10.0, 48000, 2, "bf16", 0.0, 0.0) == pytest.approx(
+        10.0 * RTF48)
+    assert batch_cost.file_gpu_seconds(10.0, 48000, 1, "bf16", 24.0, 12.0) == pytest.approx(
+        10.0 * RTF48 * MONO)
+
+
+def test_estimate_plan_is_the_shared_model(tmp_path, capsys):
+    f = _media(tmp_path / "m.wav", secs=4.0, sr=48000, ch=1)
+    d = _estimate(capsys, [f])
+    plan = cli._estimate_plan([f], {"sr": 0, "window": 0.0, "hop": 0.0}, _args())
+    assert plan["gpu_s"] == pytest.approx(d["gpu_seconds"], abs=0.051)
+    assert plan["per_file"][f]["channels"] == 1
+    assert plan["per_file"][f]["rate"] == 48000
+    assert plan["per_file"][f]["audio_s"] == pytest.approx(4.0, abs=0.05)

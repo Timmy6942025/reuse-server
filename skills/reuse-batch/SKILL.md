@@ -136,6 +136,18 @@ content, so wideband files run at their own rate (the estimate assumes 48 kHz)
 and band-limited ones at 32 kHz. H100 is not faster for this model and costs
 about twice as much, so stay on the L40S default.
 
+Every finished manifest entry also records the measured `gpu_s` and `audio_s`
+with its bucket (`rate`, effective `channels`, `amp`), and the batch `--json`
+summary adds `estimated_gpu_seconds` and `estimate_ratio` (measured
+`gpu_seconds` / `estimated_gpu_seconds`, 0 when unknown). After a real run,
+`reuse calibrate [DIR] [--json]` reads `.reuse-batch.json` manifests under DIR
+(default `./enhanced` if it exists, else cwd), aggregates actual RTF by bucket,
+compares it with `batch_cost.rtf_at`, and prints a table plus suggested
+`RTF_48K` constants. It is offline (no GPU, no network), skips old manifests
+without actuals, exits 0 with "no data" when there is nothing usable (exit 2
+only for a missing DIR), and never edits `batch_cost.py` automatically - apply
+suggested constants by hand after review.
+
 Wall-clock time is not the GPU time. Add the startup (16 s per container on
 `modal run`; measured 21.3 s including a 55 MB upload) plus per-file CPU work
 (1.2 s + 2.5 ms/audio-s for FLAC), and divide only the GPU work by
@@ -169,12 +181,14 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
 
 - `--skip-existing` is not optional for big batches. The `.reuse-batch.json`
   manifest records each file's resolved path, settings hash (including the
-  pipeline version), input size/mtime, output name and output size; an
-  interrupted run resumes, and a changed setting or upgraded pipeline re-runs
-  instead of silently keeping stale output. A corrupt manifest is copied to
-  `.reuse-batch.json.bad` and never trusted; with no manifest at all,
-  `--trust-existing` lets `--skip-existing` vouch for existing outputs and
-  anchors them into a fresh manifest.
+  pipeline version), input size/mtime, output name and output size; done
+  entries also record the measured per-file `gpu_s` and `audio_s` with the
+  bucket (`rate`, effective `channels`, `amp`), additive fields that old
+  manifests simply lack. An interrupted run resumes, and a changed setting or
+  upgraded pipeline re-runs instead of silently keeping stale output. A
+  corrupt manifest is copied to `.reuse-batch.json.bad` and never trusted; with
+  no manifest at all, `--trust-existing` lets `--skip-existing` vouch for
+  existing outputs and anchors them into a fresh manifest.
 - The output folder is single-writer: `out_dir/.reuse-batch.lock` refuses a
   second concurrent run (exit 2); a lock whose same-host owner is gone is
   broken automatically, a live same-host holder is never broken on age, a lock
@@ -220,9 +234,11 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `out_dir`, `done`, `failed` (excludes cancelled files), `seconds`, `gpu`,
   `cost_usd`, `audio_seconds`, `gpu_seconds`, `container_seconds`,
   `throughput`, `rtf` (GPU seconds per audio second; the human `x realtime` is
-  its reciprocal), `failed_files`, `skipped`, `retried`, `containers`,
-  `cancelled`, `cancelled_files`, plus `error` on an early failure. Early exits
-  still emit the JSON object.
+  its reciprocal), `estimated_gpu_seconds` (the model's GPU-seconds for the
+  files in this run), `estimate_ratio` (measured `gpu_seconds` /
+  `estimated_gpu_seconds`, 0 when the estimate is unknown), `failed_files`,
+  `skipped`, `retried`, `containers`, `cancelled`, `cancelled_files`, plus
+  `error` on an early failure. Early exits still emit the JSON object.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so

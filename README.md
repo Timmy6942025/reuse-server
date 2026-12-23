@@ -78,6 +78,7 @@ reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio ba
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~12 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
+reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse web                                         # local web console (from a checkout)
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
@@ -173,8 +174,11 @@ and an empty or corrupt lock after a 60 s grace.
 `.reuse-batch.json` records each finished file under its resolved absolute
 path (legacy relative keys still read), with the settings hash (including the
 pipeline version, so upgrading invalidates old outputs), the input size/mtime,
-the output name and the output size. Flushes merge with a fresh read under the
-lock (every 25 records, at group boundaries and at exit) and prune entries
+the output name and the output size. Done entries also record the measured
+per-file `gpu_s` and `audio_s` plus the bucket metadata (`rate`, effective
+`channels`, `amp`); these are additive, so old manifests still read and
+`reuse calibrate` can use them offline. Flushes merge with a fresh read under
+the lock (every 25 records, at group boundaries and at exit) and prune entries
 whose input is gone or whose output name no longer matches this run. A corrupt
 manifest is copied to `.reuse-batch.json.bad` with a warning and never
 trusted. `--skip-existing` skips a file only when the manifest says `done`,
@@ -205,8 +209,11 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 `container_seconds`, `throughput`, `rtf` (GPU seconds per audio second,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
 `failed_files`, `skipped`, `retried`, `containers`, `cancelled`,
-`cancelled_files`, plus `error` on an early failure. Early exits in batch mode
-still emit the JSON object (including a missing `reusemac` or Modal client).
+`cancelled_files`, `estimated_gpu_seconds` (the model's GPU-seconds for the
+files in this run) and `estimate_ratio` (measured `gpu_seconds` /
+`estimated_gpu_seconds`, 0 when the estimate is unknown), plus `error` on an
+early failure. Early exits in batch mode still emit the JSON object (including
+a missing `reusemac` or Modal client).
 
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
@@ -255,6 +262,11 @@ from one module, `batch_cost.py`:
   call's spawn-to-result wall (at least server `elapsed`/`gpu_s` +
   `STARTUP_S`), and retries add their own call. `audio_seconds` comes from the
   server's duration event or the local probe in every path.
+- Every finished manifest entry records the measured `gpu_s` and `audio_s`
+  with the bucket it ran in (`rate`, effective `channels`, `amp`). The batch
+  summary compares the run with the model: `--json` adds
+  `estimated_gpu_seconds` and `estimate_ratio` (measured `gpu_seconds` /
+  `estimated_gpu_seconds`, 0 when unknown) without changing existing fields.
 
 `skills/reuse-batch/scripts/audit.py` is the free local pre-flight for a
 folder: it probes audio-stream durations, detects identical channels at any
@@ -263,6 +275,19 @@ GPU minutes and cost, archive totals including startup, CPU, wall and output
 size, using the CLI's `REUSE_BATCH_MB` group count), reports unreadable files
 and skips previous outputs (`--include-enhanced` keeps them). `--json` gives
 the same data for scripting; flags: `--gpu`, `--mono`, `--sr`, `--out-ext`.
+
+`reuse calibrate [DIR] [--json]` is the offline feedback loop for the model:
+it scans `.reuse-batch.json` manifests under DIR (default `./enhanced` when it
+exists, else the current folder), aggregates the recorded `gpu_s` / `audio_s`
+by bucket (`rate`, `channels`, `amp`), compares each bucket's actual RTF with
+`batch_cost.rtf_at` (scaled by channels and amp), and prints a table (bucket,
+files, audio hours, actual RTF, model RTF, ratio, suggested RTF) plus suggested
+`RTF_48K` constants (audio-weighted, normalized to stereo bf16). `--json` emits
+the same data (`buckets`, `suggested_rtf_48k`, `current_rtf_48k`, counts).
+It needs no GPU or network. Old manifests without recorded actuals are skipped
+and counted; with no usable data it prints a clear "no data" message and exits
+0 (a DIR that does not exist exits 2). It only suggests constants - it never
+edits `batch_cost.py` automatically.
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.

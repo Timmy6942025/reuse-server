@@ -36,9 +36,10 @@ from pathlib import Path
 
 # the batch cost model lives in one module so the dry-run estimate, the batch
 # summary and the audit script cannot drift apart
-from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, STARTUP_S,  # noqa: E402
-                        GPU_PRICE, cpu_seconds, output_gb, overlap_factor,
-                        price_seconds, rtf_at, window_hop)
+from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, RTF_48K,  # noqa: E402
+                        STARTUP_S, GPU_PRICE, cpu_seconds, file_gpu_seconds,
+                        model_rtf, output_gb, overlap_factor, price_seconds,
+                        rtf_at, window_hop)
 
 
 def _version_string() -> str:
@@ -205,37 +206,24 @@ def _has_video(path: Path) -> bool:
     return bool(r.stdout.strip())
 
 
-def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
-              single: bool | None = None) -> int:
-    """Dry run: what a batch would cost, without launching anything.
+def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = None,
+                   single: bool | None = None) -> dict:
+    """Price a batch with the shared model: probe, pick buckets, sum GPU/CPU/output.
 
-    Prices each file in its own bucket - `(one pass?, predicted rate)` - using
-    what the run will actually do: mono files and identical-channel files cost
-    one pass, `--sr 0` picks 32 kHz for band-limited content, an automatic
-    window follows the file's length. Wall and cost include a container
-    startup per group/file, the per-file CPU work and the group cap on
-    `--parallel`, so the dry run and the summary price the same work. Above
-    `_ANALYZE_LIMIT` files the content checks run on an evenly spaced sample
-    and the unsampled files are priced at the sample's most common rate.
+    Shared by `_estimate` (the dry run) and `_run_batch` (the summary's
+    `estimated_gpu_seconds`), so the quote and the recorded actuals use the
+    same arithmetic. Raises ValueError when REUSE_BATCH_MB is invalid.
     """
     from reusemac.audio import analyze, probe, recommend_sr
 
-    as_json = getattr(args, "json", False)
     if single is None:
         single = durations is not None  # the single-file path always passes them
     ext = (getattr(args, "out_ext", None) or "flac").lower()
-    amp = AMP_FACTOR_NONE if getattr(args, "amp", "bf16") == "none" else 1.0
+    amp = getattr(args, "amp", "bf16")
     if single:
         max_bytes = 256 * 1048576  # one file is one group whatever the budget
     else:
-        try:
-            max_bytes = _max_group_bytes()
-        except ValueError as e:
-            msg = str(e)
-            print(f"error: {msg}", file=sys.stderr)
-            if as_json:
-                print(json.dumps({"dry_run": True, "files": len(files), "error": msg}))
-            return 2
+        max_bytes = _max_group_bytes()
 
     bad: list[Path] = []
     secs: dict[Path, float] = {}
@@ -257,6 +245,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     # predicted processing rate: explicit --sr, else the recommend_sr rule
     rates: dict[Path, int] = {}
     sampled = False
+    n_analyzed = 0
     if cfg["sr"]:
         rates = {f: int(cfg["sr"]) for f in secs}
     else:
@@ -290,17 +279,19 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     gpu_s = cpu_s = out_gb = 0.0
     work: dict[Path, float] = {}  # GPU + CPU seconds this file takes
     buckets: dict[tuple[bool, int], dict] = {}
+    per_file: dict[Path, dict] = {}
     for f, s in secs.items():
         rate = rates[f]
         out_ch = 1 if args.mono else chans[f]
-        passes = MONO_FACTOR if one_pass[f] else out_ch / 2  # the table is stereo
-        f_gpu = (s * rtf_at(rate) * passes * amp
-                 * overlap_factor(cfg["window"], cfg["hop"], s))
+        eff_ch = 1 if one_pass[f] else out_ch
+        f_gpu = file_gpu_seconds(s, rate, eff_ch, amp, cfg["window"], cfg["hop"])
         f_cpu = cpu_seconds(s, 1, ext)
         gpu_s += f_gpu
         cpu_s += f_cpu
         work[f] = f_gpu + f_cpu
         out_gb += output_gb(s, out_ch, rate, ext)
+        per_file[f] = {"audio_s": s, "rate": rate, "channels": eff_ch,
+                       "gpu_s": f_gpu, "cpu_s": f_cpu}
         b = buckets.setdefault((one_pass[f], rate),
                                {"files": 0, "audio_s": 0.0, "gpu_s": 0.0, "channels": 0})
         b["files"] += 1
@@ -308,6 +299,53 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
         b["gpu_s"] += f_gpu
         b["channels"] = max(b["channels"], 1 if args.mono else chans[f])
     audio_s = sum(secs.values())
+    return {
+        "bad": bad, "secs": secs, "chans": chans, "rates": rates,
+        "identical": identical, "one_pass": one_pass, "work": work,
+        "buckets": buckets, "per_file": per_file, "gpu_s": gpu_s,
+        "cpu_s": cpu_s, "out_gb": out_gb, "audio_s": audio_s,
+        "sampled": sampled, "n_analyzed": n_analyzed, "ext": ext,
+        "amp": amp, "max_bytes": max_bytes, "single": single,
+    }
+
+
+def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
+              single: bool | None = None) -> int:
+    """Dry run: what a batch would cost, without launching anything.
+
+    Prices each file in its own bucket - `(one pass?, predicted rate)` - using
+    what the run will actually do: mono files and identical-channel files cost
+    one pass, `--sr 0` picks 32 kHz for band-limited content, an automatic
+    window follows the file's length. Wall and cost include a container
+    startup per group/file, the per-file CPU work and the group cap on
+    `--parallel`, so the dry run and the summary price the same work. Above
+    `_ANALYZE_LIMIT` files the content checks run on an evenly spaced sample
+    and the unsampled files are priced at the sample's most common rate.
+    """
+    as_json = getattr(args, "json", False)
+    try:
+        plan = _estimate_plan(files, cfg, args, durations=durations, single=single)
+    except ValueError as e:
+        msg = str(e)
+        print(f"error: {msg}", file=sys.stderr)
+        if as_json:
+            print(json.dumps({"dry_run": True, "files": len(files), "error": msg}))
+        return 2
+    bad = plan["bad"]
+    secs = plan["secs"]
+    chans = plan["chans"]
+    identical = plan["identical"]
+    work = plan["work"]
+    buckets = plan["buckets"]
+    gpu_s = plan["gpu_s"]
+    cpu_s = plan["cpu_s"]
+    out_gb = plan["out_gb"]
+    audio_s = plan["audio_s"]
+    sampled = plan["sampled"]
+    n_analyzed = plan["n_analyzed"]
+    ext = plan["ext"]
+    max_bytes = plan["max_bytes"]
+    single = plan["single"]
 
     if files and audio_s <= 0:
         msg = (f"0 s of estimated audio from {len(files)} file(s) - check --start/--end "
@@ -500,6 +538,147 @@ def cmd_analyze(args) -> int:
 
 
 MANIFEST = ".reuse-batch.json"
+
+
+def _calibrate(root: Path) -> dict:
+    """Aggregate recorded gpu_s/audio_s from every manifest under `root`.
+
+    Reads only `.reuse-batch.json` files (recursively, including `root`), so it
+    works offline on existing output folders. Entries without recorded actuals
+    (old manifests) or without bucket metadata are counted and skipped.
+    """
+    manifests: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        if MANIFEST in filenames:
+            manifests.append(Path(dirpath) / MANIFEST)
+    manifests.sort()
+    manifests_bad = 0
+    entries = used = no_actuals = no_bucket = 0
+    buckets: dict[tuple[int, int, str], dict] = {}
+    for path in manifests:
+        try:
+            man = json.loads(path.read_text())
+            files = man.get("files") if isinstance(man, dict) else None
+            if not isinstance(files, dict):
+                raise ValueError("not a batch manifest")
+        except Exception as e:
+            manifests_bad += 1
+            print(f"warning: skipping {path}: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
+        for ent in files.values():
+            if not isinstance(ent, dict):
+                continue
+            entries += 1
+            try:
+                gpu = float(ent.get("gpu_s") or 0.0)
+                audio = float(ent.get("audio_s") or 0.0)
+            except (TypeError, ValueError):
+                gpu = audio = 0.0
+            if not (math.isfinite(gpu) and math.isfinite(audio) and gpu > 0 and audio > 0):
+                no_actuals += 1
+                continue
+            try:
+                rate = int(ent.get("rate") or 0)
+                channels = int(ent.get("channels") or 0)
+            except (TypeError, ValueError):
+                rate = channels = 0
+            if rate <= 0 or channels <= 0:
+                no_bucket += 1
+                continue
+            amp = str(ent.get("amp") or "bf16")
+            b = buckets.setdefault((rate, channels, amp),
+                                   {"files": 0, "audio_s": 0.0, "gpu_s": 0.0})
+            b["files"] += 1
+            b["audio_s"] += audio
+            b["gpu_s"] += gpu
+            used += 1
+    rows = []
+    by_key: dict[int, dict] = {}
+    for (rate, channels, amp), b in buckets.items():
+        passes = MONO_FACTOR if channels <= 1 else channels / 2.0
+        amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
+        actual = b["gpu_s"] / b["audio_s"]
+        model = model_rtf(rate, channels, amp)
+        suggested = actual / (passes * amp_factor)
+        key = min(RTF_48K, key=lambda r: abs(r - rate))
+        rows.append({
+            "rate": rate, "channels": channels, "amp": amp,
+            "files": b["files"],
+            "audio_seconds": round(b["audio_s"], 1),
+            "audio_hours": round(b["audio_s"] / 3600.0, 3),
+            "gpu_seconds": round(b["gpu_s"], 1),
+            "actual_rtf": round(actual, 4),
+            "model_rtf": round(model, 4),
+            "ratio": round(actual / model, 3) if model > 0 else 0.0,
+            "suggested_rtf": round(suggested, 4),
+            "rtf_key": key,
+        })
+        agg = by_key.setdefault(key, {"gpu_s": 0.0, "norm_audio_s": 0.0})
+        agg["gpu_s"] += b["gpu_s"]
+        agg["norm_audio_s"] += b["audio_s"] * passes * amp_factor
+    rows.sort(key=lambda r: (-r["audio_seconds"], r["rate"], r["channels"], r["amp"]))
+    suggested_48k = {}
+    for key in sorted(by_key, reverse=True):
+        agg = by_key[key]
+        if agg["norm_audio_s"] > 0:
+            suggested_48k[key] = round(agg["gpu_s"] / agg["norm_audio_s"], 3)
+    return {
+        "dir": str(root),
+        "manifests": len(manifests),
+        "manifests_skipped": manifests_bad,
+        "entries": entries,
+        "entries_used": used,
+        "entries_skipped": no_actuals + no_bucket,
+        "skipped_no_actuals": no_actuals,
+        "skipped_no_bucket": no_bucket,
+        "buckets": rows,
+        "suggested_rtf_48k": suggested_48k,
+        "current_rtf_48k": {key: RTF_48K[key] for key in suggested_48k},
+        "no_data": used == 0,
+    }
+
+
+def cmd_calibrate(args) -> int:
+    as_json = bool(getattr(args, "json", False))
+    raw = getattr(args, "dir", None)
+    if raw:
+        root = Path(raw)
+        if not root.is_dir():
+            msg = f"{root} is not a folder"
+            print(f"error: {msg}", file=sys.stderr)
+            if as_json:
+                print(json.dumps({"dir": str(root), "error": msg}))
+            return 2
+    else:
+        default = Path("enhanced")
+        root = default if default.is_dir() else Path(".")
+    data = _calibrate(root)
+    if as_json:
+        print(json.dumps(data))
+        return 0
+    if data["no_data"]:
+        if data["manifests"] == 0:
+            print(f"no data: no {MANIFEST} manifests under {root}")
+        elif data["skipped_no_actuals"]:
+            print(f"no data: {data['manifests']} manifest(s) under {root} have no recorded "
+                  "gpu_s/audio_s (old manifests); run a batch with this version to collect actuals")
+        else:
+            print(f"no data: {data['manifests']} manifest(s) under {root}, {data['entries']} "
+                  "file(s), none with usable gpu_s/audio_s/rate/channels")
+        return 0
+    print(f"calibrate: {data['manifests']} manifest(s), {data['entries_used']} file(s) with actuals"
+          + (f" ({data['entries_skipped']} skipped)" if data["entries_skipped"] else ""))
+    print(f"{'bucket':<26} {'files':>5} {'audio h':>8} {'actual RTF':>10} "
+          f"{'model RTF':>9} {'ratio':>6} {'suggested RTF':>13}")
+    for r in data["buckets"]:
+        label = f"{r['rate']} Hz · {r['channels']} ch · {r['amp']}"
+        print(f"{label:<26} {r['files']:>5} {r['audio_hours']:>8.2f} {r['actual_rtf']:>10.4f} "
+              f"{r['model_rtf']:>9.4f} {r['ratio']:>6.2f} {r['suggested_rtf']:>13.4f}")
+    print(f"suggested RTF_48K: {data['suggested_rtf_48k']}")
+    print(f"current RTF_48K:   {data['current_rtf_48k']}")
+    print("suggestions only: calibrate never edits batch_cost.py - update RTF_48K by hand after review")
+    return 0
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
@@ -771,13 +950,19 @@ class _ManifestWriter:
     def entry(self, f: Path) -> dict | None:
         return _manifest_entry(self.man, f)
 
-    def done(self, f: Path, out_size: int = 0) -> None:
-        self._write(f, "done", "", out_size)
+    def done(self, f: Path, out_size: int = 0, *, gpu_s: float | None = None,
+             audio_s: float | None = None, rate: int | None = None,
+             channels: int | None = None, amp: str | None = None) -> None:
+        self._write(f, "done", "", out_size, gpu_s=gpu_s, audio_s=audio_s,
+                    rate=rate, channels=channels, amp=amp)
 
     def failed(self, f: Path, error: str) -> None:
         self._write(f, "failed", error, 0)
 
-    def _write(self, f: Path, status: str, error: str, out_size: int) -> None:
+    def _write(self, f: Path, status: str, error: str, out_size: int, *,
+               gpu_s: float | None = None, audio_s: float | None = None,
+               rate: int | None = None, channels: int | None = None,
+               amp: str | None = None) -> None:
         try:
             st = f.stat()
         except OSError:
@@ -786,12 +971,23 @@ class _ManifestWriter:
         legacy = str(f)
         if legacy != key:
             self.man["files"].pop(legacy, None)  # the same file, recorded twice by an old run
-        self.man["files"][key] = {
+        entry = {
             "input": str(f), "output": self.names.get(f, ""), "settings": self.settings,
             "status": status, "size": st.st_size if st else 0,
             "mtime": int(st.st_mtime) if st else 0, "out_size": int(out_size),
             "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        if gpu_s is not None:
+            entry["gpu_s"] = round(float(gpu_s), 3)
+        if audio_s is not None:
+            entry["audio_s"] = round(float(audio_s), 3)
+        if rate is not None:
+            entry["rate"] = int(rate)
+        if channels is not None:
+            entry["channels"] = int(channels)
+        if amp is not None:
+            entry["amp"] = str(amp)
+        self.man["files"][key] = entry
         self._dirty += 1
         self.pending = True
         if self._dirty >= self.FLUSH_EVERY:
@@ -1032,6 +1228,7 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
     expected = 0
     indices: set[int] = set()
     audio = gpu = elapsed = 0.0
+    rate = channels = 0
     for item in stream:
         if cancel is not None and cancel.is_set():
             raise _StreamCancelled()
@@ -1056,12 +1253,17 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
                 gpu = float(ev["gpu_s"])
             if ev.get("elapsed"):
                 elapsed = max(elapsed, float(ev["elapsed"]))
+            if ev.get("sample_rate"):
+                rate = int(ev["sample_rate"])
+            if ev.get("channels"):
+                channels = int(ev["channels"])
         if on_event is not None:
             on_event(ev)
     complete = (expected > 0 and len(indices) == expected
                 and all(0 <= i < expected for i in indices))
     return {"seen": len(indices), "expected": expected, "complete": complete,
-            "audio": audio, "gpu": gpu, "elapsed": elapsed}
+            "audio": audio, "gpu": gpu, "elapsed": elapsed,
+            "rate": rate, "channels": channels}
 
 
 def _accepts_cancel(fn) -> bool:
@@ -1277,6 +1479,7 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
                "audio_seconds": 0.0, "gpu_seconds": 0.0, "container_seconds": 0.0,
                "throughput": 0.0, "rtf": 0.0,
+               "estimated_gpu_seconds": 0.0, "estimate_ratio": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
                "cancelled": False, "cancelled_files": 0}
     payload.update(fields)
@@ -1315,12 +1518,26 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     total = len(files)
     done = retried = containers = 0
     audio_s = gpu_s = container_s = 0.0
+    estimated_gpu_s = 0.0
+    plan_files: dict[Path, dict] = {}
     cancelled = False
     held: list[bool] = []  # only flush the manifest while (or after) holding the lock
     t0 = time.time()
 
     def out_of(f: Path) -> Path:
         return out_dir / names[f]
+
+    def record_done(f: Path, audio: float, gpu_file: float,
+                    rate: int | None = None, channels: int | None = None) -> None:
+        meta = plan_files.get(f) or {}
+        extra = dict(gpu_s=gpu_file, audio_s=audio,
+                     rate=rate or meta.get("rate"),
+                     channels=channels or meta.get("channels"),
+                     amp=getattr(args, "amp", "bf16"))
+        try:
+            man.done(f, out_size=out_of(f).stat().st_size, **extra)
+        except OSError:
+            man.done(f, **extra)
 
     def fail(f: Path, msg: str, retry: bool = False) -> None:
         with state_lock:
@@ -1394,6 +1611,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         by_name = {str(f): f for f in group}
         ev_audio: dict[Path, float] = {}
         ev_gpu: dict[Path, float] = {}
+        ev_rate: dict[Path, int] = {}
+        ev_channels: dict[Path, int] = {}
         cur_elapsed: dict[Path, float] = {}
         exact: set[Path] = set()  # files whose GPU seconds the server reported
         st: dict[Path, dict] = {f: {"seen": 0, "expected": 0, "part": None} for f in group}
@@ -1433,10 +1652,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             audio_s += audio
             gpu_s += gpu_file
             prior_elapsed = max(prior_elapsed, cur_elapsed.get(f, 0.0))
-            try:
-                man.done(f, out_size=out_of(f).stat().st_size)
-            except OSError:
-                man.done(f)
+            record_done(f, audio, gpu_file, ev_rate.get(f), ev_channels.get(f))
 
         try:
             stream = Enhance.with_options(gpu=gpu)().run_batch.remote_gen(
@@ -1481,6 +1697,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 if f is not None and stage in ("enhancing", "done"):
                     if ev.get("duration"):
                         ev_audio[f] = max(ev_audio.get(f, 0.0), float(ev["duration"]))
+                    if ev.get("sample_rate"):
+                        ev_rate[f] = int(ev["sample_rate"])
+                    if ev.get("channels"):
+                        ev_channels[f] = int(ev["channels"])
                     if ev.get("gpu_s"):
                         ev_gpu[f] = float(ev["gpu_s"])  # the server measured this file
                         exact.add(f)
@@ -1684,10 +1904,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     completed.add(f)
                     audio_s += audio
                     gpu_s += gpu_file
-                try:
-                    man.done(f, out_size=out_of(f).stat().st_size)
-                except OSError:
-                    man.done(f)
+                record_done(f, audio, gpu_file, res.get("rate"), res.get("channels"))
         except KeyboardInterrupt:
             cancel_event.set()
             for fut in futures:
@@ -1770,12 +1987,10 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             done += 1
             completed.add(f)
             failed_paths.pop(str(f), None)
-            audio_s += info["audio"] or durations.get(f, 0.0)
+            audio = info["audio"] or durations.get(f, 0.0)
+            audio_s += audio
             gpu_s += gpu_file
-            try:
-                man.done(f, out_size=out_of(f).stat().st_size)
-            except OSError:
-                man.done(f)
+            record_done(f, audio, gpu_file, info.get("rate"), info.get("channels"))
 
     def summary(rc: int, error: str = "") -> int:
         """The human summary and the --json object: always printed, whatever happened."""
@@ -1813,6 +2028,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 gpu_seconds=round(gpu_s, 1), container_seconds=round(container_s, 1),
                 throughput=round(audio_s / wall, 2) if wall > 0 else 0.0,
                 rtf=round(gpu_s / audio_s, 3) if audio_s > 0 else 0.0,
+                estimated_gpu_seconds=round(estimated_gpu_s, 1),
+                estimate_ratio=(round(gpu_s / estimated_gpu_s, 3)
+                                if estimated_gpu_s > 0 else 0.0),
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
                 containers=containers, cancelled=cancelled,
                 cancelled_files=cancelled_files,
@@ -1837,6 +2055,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             if not runnable:
                 raise _Abort(f"error: every one of the {total} input file(s) cannot be enhanced "
                              "(see the errors above) - nothing was launched", rc=2)
+            try:
+                plan = _estimate_plan(runnable, cfg, args, durations=durations, single=False)
+                plan_files.update(plan["per_file"])
+                estimated_gpu_s = plan["gpu_s"]
+            except Exception:
+                pass  # the run still proceeds; the summary reports 0 (unknown)
             groups = list(_groups(runnable, max_bytes))
             budget_mb = f"{max_bytes / 1048576:.3g}"
             if parallel == 1 and len(runnable) > 1 and all(len(g) == 1 for g in groups):
@@ -2245,6 +2469,14 @@ def main(argv=None) -> int:
     a.add_argument("input", nargs="+")
     a.add_argument("--json", action="store_true", help="machine-readable output")
     a.set_defaults(func=cmd_analyze)
+
+    c = sub.add_parser("calibrate",
+                       help="compare recorded batch GPU-seconds with the cost model (local, no GPU)")
+    c.add_argument("dir", nargs="?", default=None,
+                   help="folder to scan for .reuse-batch.json manifests "
+                        "(default: ./enhanced if it exists, else .)")
+    c.add_argument("--json", action="store_true", help="machine-readable output")
+    c.set_defaults(func=cmd_calibrate)
 
     u = sub.add_parser("update", help="update a git checkout to the latest main (fast-forward only)")
     u.add_argument("--check", action="store_true",

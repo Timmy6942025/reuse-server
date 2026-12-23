@@ -309,6 +309,26 @@ Check against the measurement: the 30 s + 240 s FLAC run predicts
 `270 * 0.31 + (2 * 1.2 + 270 * 0.0025) + 16 = 102.8 s` versus 108.89 s
 measured (+5.9 %, the residual is the 55 MB upload and 36 MB download).
 
+### Calibration from real runs
+
+Every finished `.reuse-batch.json` entry records the measured per-file `gpu_s`
+and `audio_s` alongside the bucket it ran in (`rate`, effective `channels`,
+`amp`; additive fields, old manifests still read). The batch `--json` summary
+adds `estimated_gpu_seconds` (the model's prediction for the files in the run)
+and `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
+unknown).
+
+`reuse calibrate [DIR] [--json]` is the offline feedback loop: it scans
+`.reuse-batch.json` manifests under DIR (default `./enhanced` if it exists,
+else cwd), aggregates actual `gpu_s` / `audio_s` by bucket, compares actual RTF
+with `batch_cost.rtf_at` (scaled by `channels / 2` or `MONO_FACTOR` and
+`AMP_FACTOR_NONE`), and prints a table (bucket, files, audio hours, actual RTF,
+model RTF, ratio, suggested RTF) plus suggested `RTF_48K` constants normalized
+to stereo bf16 and weighted by audio-seconds. It needs no GPU or network; old
+manifests without actuals are skipped and counted, and no usable data prints
+"no data" and exits 0 (a missing DIR exits 2). It never edits `batch_cost.py`
+automatically - update `RTF_48K` by hand after reviewing the suggestion.
+
 ### Cost of the default settings (from the measured RTF table)
 
 The 48 kHz stereo bf16 50 % overlap rate is measured (0.317 steady state /

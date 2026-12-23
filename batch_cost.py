@@ -39,6 +39,24 @@ def rtf_at(rate: int) -> float:
     return RTF_48K[min(RTF_48K, key=lambda r: abs(r - rate))]
 
 
+def model_rtf(rate: int, channels: int = 2, amp: str = "bf16") -> float:
+    """Model GPU seconds per audio-second for a bucket (rate, channels, amp).
+
+    `channels` is the effective processed channel count: 1 for a mono output,
+    a mono file or identical channels (one pass), else the source channels.
+    """
+    passes = MONO_FACTOR if channels <= 1 else channels / 2.0
+    amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
+    return rtf_at(rate) * passes * amp_factor
+
+
+def file_gpu_seconds(audio_s: float, rate: int, channels: int = 2, amp: str = "bf16",
+                     window: float = 0.0, hop: float = 0.0) -> float:
+    """Model GPU seconds for one file with `channels` effective processed channels."""
+    return (audio_s * model_rtf(rate, channels, amp)
+            * overlap_factor(window, hop, audio_s))
+
+
 def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, float]:
     """The window/hop the server will actually use (0 = auto up to 30 s)."""
     if window <= 0:
