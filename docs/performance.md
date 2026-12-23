@@ -256,6 +256,33 @@ container event; the ~7 s figure above was inferred from wall minus job time):
 calls were active ~19.4 s but billed L40S-equivalent 52.6 s (two ~10 s idle
 periods plus stop overhead).
 
+### Deployed snapshot path (`reuse deploy` + `--deployed`)
+
+`reuse deploy` runs `modal deploy modal_app.py` (prints the app id and URL;
+`reuse deploy --stop` stops it). With `--deployed` or `REUSE_DEPLOYED=1` the
+CLI calls `modal.Cls.from_name("reuse-server", "Enhance")` instead of the
+ephemeral `with app.run()` context, so the GPU memory snapshot applies to
+single-file runs, serial batches and `--parallel`. L40S single/serial runs use
+the base class (one shared snapshot); `--parallel` and `--gpu H100` use a
+`with_options` variant. If the app is not deployed or unreachable
+(NotFound/connection error), the run prints one note and falls back to the
+ephemeral path. The cost model uses the deployed snapshot startup constant
+(4 s) instead of `STARTUP_S` (16 s) for deployed dry runs and batch summaries,
+and both note that a deployed app also bills up to 10 s scaledown idle after
+its last call.
+
+Measured on a fresh deployment (Dec 2026, 2 s / 384 KB files, L40S): deploy
+3.53 s (cached image); a single-file call took 11.7 s wall (10.4 s call ->
+first event), a serial batch of two files 12.7 s wall (11.0 s to first event),
+a repeat batch 15.8 s wall (13.6 s to first event), and a base-class call
+18.5 s wall (17.2 s to first event). All four calls logged "Creating GPU
+memory snapshot" - Modal snapshots are per worker type, so the first few
+invocations of a fresh deployment can each create one; the 4 calls plus stop
+billed $0.064 (including scaledown idle). REUS-29's run on a deployment whose
+worker type already had a snapshot restored in 1.77 s / 3.92 s call -> first
+event, and its 3 calls plus stop billed $0.029 (including two ~10 s idle
+periods) versus $0.0049 for one ephemeral startup call.
+
 ## Quality notes for the server path
 
 - Whole-file single pass when it fits in VRAM → exactly the HF Space behaviour.
@@ -307,12 +334,14 @@ The dry run, the batch summary and the audit script share `batch_cost.py`:
   54.9 MB upload. A deployed app with GPU snapshots restores in 1.77-3.92 s
   call -> first event (first hit 10.50 s while creating the snapshot; deploy
   2.96 s cached); the deployed snapshot constant is 4 s. The model keeps 16 s
-  as the container constant and prices upload through the container count. A
-  container is reused for the files it holds in a group, so startup is billed
-  per container (`STARTUP_S * sum(min(parallel, group size))`), not per file.
-  `scaledown_window=10` idle billing is not in the model: a deployed app stays
-  billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
-  billed L40S-equivalent 52.6 s).
+  as the container constant and prices upload through the container count.
+  With `--deployed` / `REUSE_DEPLOYED=1` the dry run and the batch summary
+  use the 4 s deployed constant instead of 16 s (and note the 10 s scaledown
+  idle). A container is reused for the files it holds in a group, so startup
+  is billed per container (`STARTUP_S * sum(min(parallel, group size))`), not
+  per file. `scaledown_window=10` idle billing is not in the model: a
+  deployed app stays billed for up to 10 s after its last call (measured 3
+  calls active ~19.4 s, billed L40S-equivalent 52.6 s).
 - `price_seconds(container_s, gpu) = container_s / 3600 * GPU_PRICE[gpu] *
   CPU_RAM_FACTOR` with `GPU_PRICE = {"L40S": 1.99, "H100": 4.29}` and
   `CPU_RAM_FACTOR = 1.05` (CPU/RAM while the container is up).
@@ -369,7 +398,9 @@ sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. Wall and cost
 include 16 s startup and per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a
 single 10-min file. The 16 s startup is conservative: measured ephemeral
 startup is 8.8-11 s and a snapshot-restored deployed app is 1.8-3.9 s call ->
-first event (plus up to 10 s scaledown idle billing after the last call).
+first event (plus up to 10 s scaledown idle billing after the last call); with
+`--deployed` / `REUSE_DEPLOYED=1` the estimate uses the 4 s deployed snapshot
+constant instead.
 
 | config | RTF | 10-min file | cost |
 |---|---|---|---|
