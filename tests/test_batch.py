@@ -135,7 +135,7 @@ def test_corrupt_manifest_is_kept_aside(tmp_path, capsys):
     assert "unreadable" in capsys.readouterr().err
 
 
-def test_manifest_keys_are_resolved_and_dead_entries_pruned(tmp_path):
+def test_manifest_keys_are_resolved_and_unprovable_entries_kept(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     live = tmp_path / "live.wav"
@@ -153,7 +153,8 @@ def test_manifest_keys_are_resolved_and_dead_entries_pruned(tmp_path):
     writer.flush()
 
     man = cli._load_manifest(out)["files"]
-    assert set(man) == {str(live.resolve())}  # canonical key, dead+legacy entries replaced
+    assert str(dead) not in man  # the input is gone: pruned
+    assert "stale.wav" in man    # a relative legacy key cannot be judged, so it is kept
     assert man[str(live.resolve())]["out_size"] == 5
     assert man[str(live.resolve())]["output"] == "live.enhanced.flac"
 
@@ -601,6 +602,92 @@ def test_reuse_batch_mb_accepts_a_fraction_and_warns_about_startups(tmp_path, mo
     assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
     assert len(backend.batch_calls) == 2  # one container per group, as asked
     assert "starts one container per file" in capsys.readouterr().err
+
+
+def test_the_retry_pass_runs_inside_the_app_context(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    state = {"in_app": False, "retry_in_app": None}
+
+    class App:
+        def run(self):
+            class Ctx:
+                def __enter__(self):
+                    state["in_app"] = True
+
+                def __exit__(self, *exc):
+                    state["in_app"] = False
+            return Ctx()
+
+    sys.modules["modal_app"].app = App()
+
+    def batch(kw):
+        raise RuntimeError("container died")
+
+    def retry(kw):
+        state["retry_in_app"] = state["in_app"]  # a Modal call needs the app context
+        return [("chunk", 0, 1, payload)]
+
+    backend.batch, backend.stream = batch, retry
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    assert state["retry_in_app"] is True
+
+
+def test_gpu_seconds_are_per_file_not_cumulative(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def batch(kw):  # `elapsed` is cumulative for the call, as the server reports it
+        for i, (name, _s, _d) in enumerate(kw["items"]):
+            yield json.dumps({"stage": "enhancing", "file": name, "index": i, "files": 2,
+                              "progress": 1.0, "processed": 1.0, "duration": 1.0,
+                              "elapsed": 5.0 if i == 0 else 12.0})
+            yield ("chunk", name, 0, 1, payload)
+
+    backend.batch = batch
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"]) == 0
+    assert _json(capsys)["gpu_seconds"] == 12.0  # 5 s + 7 s, not 5 s + 12 s
+
+
+def test_done_event_gpu_seconds_win_over_elapsed(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    name = str(folder / "a.wav")
+
+    def batch(kw):
+        yield json.dumps({"stage": "enhancing", "file": name, "index": 0, "files": 1,
+                          "progress": 1.0, "processed": 1.0, "duration": 2.0, "elapsed": 20.0})
+        yield json.dumps({"stage": "done", "file": name, "index": 0, "files": 1,
+                          "duration": 2.0, "size": len(payload), "format": "flac", "gpu_s": 3.5})
+        yield ("chunk", name, 0, 1, payload)
+
+    backend.batch = batch
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"]) == 0
+    data = _json(capsys)
+    assert data["gpu_seconds"] == 3.5 and data["audio_seconds"] == 2.0
+
+
+def test_manifest_flush_keeps_a_relative_legacy_input_path(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"x")
+    cli._save_manifest(out, {"version": 1, "files": {str(f.resolve()): {
+        "input": "in/a.wav",  # recorded relative to whatever cwd produced it
+        "output": "a.enhanced.flac", "status": "done"}}})
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)  # a flush from another directory must not prune it
+
+    writer = cli._ManifestWriter(out, {}, "sh")
+    writer.flush()
+    assert str(f.resolve()) in cli._load_manifest(out)["files"]
 
 
 # ---------------------------------------------------------------- progress & json

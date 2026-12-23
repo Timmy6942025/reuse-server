@@ -689,6 +689,14 @@ def _manifest_entry(man: dict, f: Path) -> dict | None:
     return ent if isinstance(ent, dict) else None
 
 
+def _input_gone(key: str, entry: dict) -> bool:
+    """Prune only what can be proved gone: a relative legacy key cannot be judged."""
+    for raw in (key, str(entry.get("input") or "")):
+        if raw and Path(raw).is_absolute():
+            return not Path(raw).exists()
+    return False
+
+
 class _ManifestWriter:
     """The out_dir's record of finished work, written at boundaries, not per file.
 
@@ -705,6 +713,7 @@ class _ManifestWriter:
         self.settings = settings
         self.man = _load_manifest(out_dir)
         self._dirty = 0
+        self.pending = False  # records not on disk yet
 
     def entry(self, f: Path) -> dict | None:
         return _manifest_entry(self.man, f)
@@ -731,15 +740,17 @@ class _ManifestWriter:
             "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         self._dirty += 1
+        self.pending = True
         if self._dirty >= self.FLUSH_EVERY:
             self.flush()
 
     def flush(self) -> None:
         self._dirty = 0
+        self.pending = False
         files = dict(_load_manifest(self.out_dir).get("files") or {})
         files.update(self.man["files"])
         files = {k: v for k, v in files.items()
-                 if isinstance(v, dict) and Path(str(v.get("input") or k)).exists()}
+                 if isinstance(v, dict) and not _input_gone(k, v)}
         for f, name in self.names.items():  # a renamed output makes its entry stale
             for key in {str(f.resolve()), str(f)}:
                 ent = files.get(key)
@@ -947,15 +958,40 @@ _LOCK_STALE_S = 12 * 3600
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0 or os.name != "posix":
-        return True  # never guess with a signal that could kill a process
+    """Is the lock holder still running, without ever signalling it?
+
+    Windows has no signal 0 (`os.kill` there terminates the target), so it is
+    asked through OpenProcess instead.
+    """
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:
+    except OSError:  # EPERM: the process exists but belongs to someone else
         return True
     return True
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    """OpenProcess + GetExitCodeProcess: STILL_ACTIVE (259) means it is running."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: alive, not ours to query
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _break_stale_lock(path: Path) -> bool:
@@ -971,7 +1007,11 @@ def _break_stale_lock(path: Path) -> bool:
     except OSError:
         return False
     same_host = str(info.get("host") or "") in ("", socket.gethostname())
-    dead = same_host and not _pid_alive(int(info.get("pid") or 0))
+    try:
+        pid = int(info.get("pid") or 0)
+    except (TypeError, ValueError):  # a handwritten or truncated lock file
+        pid = 0
+    dead = same_host and not _pid_alive(pid)
     if not dead and age < _LOCK_STALE_S:
         return False
     _unlink(path)
@@ -1170,8 +1210,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         by_name = {str(f): f for f in group}
         ev_audio: dict[Path, float] = {}
         ev_gpu: dict[Path, float] = {}
+        cur_elapsed: dict[Path, float] = {}
+        exact: set[Path] = set()  # files whose GPU seconds the server reported
         st: dict[Path, dict] = {f: {"seen": 0, "expected": 0, "part": None} for f in group}
         saw_elapsed = 0.0
+        prior_elapsed = 0.0  # cumulative `elapsed` when the previous file finished
         t_call = time.monotonic()
         containers += 1
 
@@ -1179,7 +1222,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             _unlink(st[f]["part"])
 
         def finish(f: Path) -> None:
-            nonlocal done, audio_s, gpu_s
+            nonlocal done, audio_s, gpu_s, prior_elapsed
             s = st[f]
             if s["seen"] < s["expected"]:
                 fail(f, f"incomplete stream: {s['seen']}/{s['expected']} chunks", retry=True)
@@ -1205,6 +1248,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             completed.add(f)
             audio_s += audio
             gpu_s += gpu_file
+            prior_elapsed = max(prior_elapsed, cur_elapsed.get(f, 0.0))
             try:
                 man.done(f, out_size=out_of(f).stat().st_size)
             except OSError:
@@ -1253,9 +1297,15 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 if f is not None and stage in ("enhancing", "done"):
                     if ev.get("duration"):
                         ev_audio[f] = max(ev_audio.get(f, 0.0), float(ev["duration"]))
-                    el = float(ev.get("gpu_s") or ev.get("elapsed") or 0.0)
-                    ev_gpu[f] = max(ev_gpu.get(f, 0.0), el)
-                    saw_elapsed = max(saw_elapsed, ev_gpu[f])
+                    if ev.get("gpu_s"):
+                        ev_gpu[f] = float(ev["gpu_s"])  # the server measured this file
+                        exact.add(f)
+                    elif ev.get("elapsed") and f not in exact:
+                        # `elapsed` is cumulative for the call, so a file owns the
+                        # part after the previous file finished
+                        cur_elapsed[f] = max(cur_elapsed.get(f, 0.0), float(ev["elapsed"]))
+                        ev_gpu[f] = max(0.0, cur_elapsed[f] - prior_elapsed)
+                        saw_elapsed = max(saw_elapsed, cur_elapsed[f])
                 if stage != "enhancing" or not live:
                     continue
                 ofrac, eta = overall()
@@ -1428,8 +1478,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     def summary(rc: int, error: str = "") -> int:
         """The human summary and the --json object: always printed, whatever happened."""
         nonlocal container_s
-        if held:
-            man.flush()
+        if held and man.pending:  # the normal path already flushed inside the lock
+            try:
+                with _out_dir_lock(out_dir):
+                    man.flush()
+            except _OutDirBusy:
+                pass  # a newer run owns the folder; its merge keeps what it could read
         for part in list(parts):
             _unlink(part)
         for part in out_dir.rglob(f"*.part.{os.getpid()}"):
@@ -1502,7 +1556,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     else:
                         stream_group(group, items)
                     man.flush()  # a group boundary is a checkpoint
-            retry_pass()
+                retry_pass()  # still inside app.run(): the retry pool is called from here
+            man.flush()
     except _Abort as a:
         if a.rc == 1:  # auth/config: nothing else can work, so do not spend more
             for f in files:
@@ -1881,3 +1936,7 @@ def main(argv=None) -> int:
 
     args = ap.parse_args(argv)
     return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

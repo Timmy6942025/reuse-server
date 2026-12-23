@@ -477,3 +477,17 @@ def test_collect_warns_about_symlinked_folders(tmp_path, capsys):
     collected = cli._collect([str(root)])
     assert collected == [root / "a.wav"]  # not followed
     assert "symlinked folder" in capsys.readouterr().err
+
+
+def test_pid_alive_answers_without_signalling(tmp_path):
+    import os
+    assert cli._pid_alive(os.getpid()) is True
+    assert cli._pid_alive(999999) is False  # dead on every platform, no signal sent
+    assert cli._pid_alive(0) is True        # unknown: never break someone's lock on a guess
+
+
+def test_cli_runs_as_a_script():
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run([sys.executable, str(root / "cli.py"), "--version"],
+                       capture_output=True, text=True, cwd=str(root))
+    assert r.returncode == 0 and r.stdout.startswith("reuse ")  # `python -m cli` / `python cli.py`
