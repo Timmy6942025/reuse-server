@@ -1,0 +1,541 @@
+/// YouTube URL parsing, playlist/channel enumeration, and InnerTube player extraction.
+///
+/// Extraction uses the `VISIONOS` InnerTube client (client name 101), which returns direct
+/// googlevideo URLs (no signature cipher, no `n` throttling parameter) for regular videos and
+/// Shorts. It does not return formats for "made for kids" videos or live streams.
+namespace blood_yt
+
+pub const UA_WEB: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+pub const UA_VISION: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+pub enum Fault {
+    Http { detail: str }
+    Io { detail: str }
+    Json { detail: str }
+    Usage { detail: str }
+    Unsupported { detail: str }
+    Playability { status: str, reason: str }
+    NoFormats { detail: str }
+    Tool { detail: str }
+}
+
+pub fn Fault.describe(f: Fault) -> str {
+    match f {
+        Fault.Http { detail } => "http: $detail",
+        Fault.Io { detail } => "io: $detail",
+        Fault.Json { detail } => "json: $detail",
+        Fault.Usage { detail } => "usage: $detail",
+        Fault.Unsupported { detail } => "unsupported: $detail",
+        Fault.Playability { status, reason } => "playability $status: $reason",
+        Fault.NoFormats { detail } => "no formats: $detail",
+        Fault.Tool { detail } => "tool: $detail",
+    }
+}
+
+pub enum Target {
+    Video { id: str }
+    Playlist { id: str }
+    Channel { url: str }
+}
+
+pub struct Format {
+    pub itag: u64,
+    pub mime: str,
+    pub bitrate: u64,
+    pub width: u64,
+    pub height: u64,
+    pub quality: str,
+    pub content_length: u64,
+    pub url: str,
+}
+
+pub struct VideoInfo {
+    pub id: str,
+    pub title: str,
+    pub author: str,
+    pub duration_s: u64,
+    pub formats: Vec<Format>,
+}
+
+pub struct Entry {
+    pub id: str,
+    pub title: str,
+}
+
+pub fn is_video_id(s: str) -> bool {
+    if s.len != 11 { return false }
+    for i in 0..s.len {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn first_segment(s: str) -> str {
+    let slash = s.find("/") ?? s.len
+    s[0..slash]
+}
+
+priv fn query_param(query: str, key: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len
+        let name = part[0..eq]
+        if name == key {
+            if eq < part.len { return .Some(part[eq + 1..].clone()) }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+pub fn parse_target(raw: str) -> Target fails { Fault } {
+    let input = raw.trim()
+    if input.is_empty() { fail Fault.Usage { detail: "empty URL" } }
+    if is_video_id(input) { return Target.Video { id: input.clone() } }
+    let url = if input.starts_with("http://") || input.starts_with("https://") {
+        input.clone()
+    } else {
+        "https://$input"
+    }
+    let scheme_end = url.find("://") ?? 0
+    let host_start = scheme_end + 3
+    let rest = url[host_start..]
+    let slash = rest.find("/") ?? rest.len
+    let host = rest[0..slash]
+    let path_query = rest[slash..]
+    let qpos = path_query.find("?") ?? path_query.len
+    let path = path_query[0..qpos].clone()
+    let query = if qpos < path_query.len { path_query[qpos + 1..].clone() } else { "" }
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        if path.len > 1 {
+            let seg = first_segment(path[1..])
+            if is_video_id(seg) { return Target.Video { id: seg.clone() } }
+        }
+        fail Fault.Unsupported { detail: "unsupported youtu.be URL: $raw" }
+    }
+    let is_yt = host == "youtube.com" || host.ends_with(".youtube.com") || host.ends_with(".youtube-nocookie.com")
+    if !is_yt { fail Fault.Unsupported { detail: "not a YouTube URL: $raw" } }
+    if path == "/watch" {
+        if query_param(query, "v") is .Some(v) && is_video_id(v) {
+            return Target.Video { id: v.clone() }
+        }
+        fail Fault.Unsupported { detail: "watch URL without a valid v parameter" }
+    }
+    if path.starts_with("/shorts/") {
+        let seg = first_segment(path[8..])
+        if is_video_id(seg) { return Target.Video { id: seg.clone() } }
+    }
+    if path.starts_with("/embed/") {
+        let seg = first_segment(path[7..])
+        if is_video_id(seg) { return Target.Video { id: seg.clone() } }
+    }
+    if path.starts_with("/live/") {
+        let seg = first_segment(path[6..])
+        if is_video_id(seg) { return Target.Video { id: seg.clone() } }
+    }
+    if path == "/playlist" {
+        if query_param(query, "list") is .Some(id) && !id.is_empty() {
+            return Target.Playlist { id: id.clone() }
+        }
+        fail Fault.Unsupported { detail: "playlist URL without a list parameter" }
+    }
+    if path.starts_with("/@") || path.starts_with("/channel/") || path.starts_with("/c/") || path.starts_with("/user/") {
+        let mut_base = path.clone()
+        if mut_base.ends_with("/featured") { mut_base = mut_base[0..mut_base.len - 9].clone() }
+        let base = if mut_base.ends_with("/videos") {
+            mut_base.clone()
+        } else if mut_base.ends_with("/") {
+            "${mut_base}videos"
+        } else {
+            "${mut_base}/videos"
+        }
+        return Target.Channel { url: "https://www.youtube.com$base" }
+    }
+    fail Fault.Unsupported { detail: "unsupported YouTube URL: $raw" }
+}
+
+/// Finds the balanced JSON object that follows `marker` in `html` (used for `ytInitialData`).
+pub fn extract_initial_data(html: str) -> Option<str> {
+    let marker = "ytInitialData"
+    let idx = html.find(marker) ?? html.len
+    if idx >= html.len { return .None }
+    let rest = html[idx..]
+    let brace = rest.find("{") ?? rest.len
+    if brace >= rest.len { return .None }
+    let start = idx + brace
+    let bytes: [u8] = html
+    let depth: u64 = 0
+    let in_str: bool = false
+    let esc: bool = false
+    let i = start
+    while i < bytes.len {
+        let c = bytes[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(html[start..i + 1].clone()) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_match_at(bytes: [u8], at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len > bytes.len { return false }
+    for j in 0..nb.len {
+        if bytes[at + j] != nb[j] { return false }
+    }
+    true
+}
+
+/// Extracts unique 11-character video ids in document order from `ytInitialData`.
+pub fn extract_video_ids(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle = "\"videoId\":\""
+    let bytes: [u8] = json
+    let n = needle.len
+    let i: u64 = 0
+    while i + n + 11 <= bytes.len {
+        if bytes[i] == '"' && bytes_match_at(bytes, i, needle) {
+            let id = json[i + n .. i + n + 11]
+            if is_video_id(id) && !out.contains(id) {
+                out.push(id.clone())
+            }
+            i += n + 11
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn entries_from_ids(ids: Vec<str>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for id in ids {
+        out.push(Entry { id: id.clone(), title: "" })
+    }
+    out
+}
+
+pub fn select_entries(entries: Vec<Entry>, items: Option<Vec<u64>>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let chosen = match items {
+        .None => {
+            for e in entries { out.push(e.clone()) }
+            return out
+        }
+        .Some(v) => v,
+    }
+    let idx: u64 = 1
+    for e in entries {
+        if chosen.contains(idx) { out.push(e.clone()) }
+        idx += 1
+    }
+    out
+}
+
+pub fn parse_items(spec: str) -> Vec<u64> fails { Fault } {
+    let out: Vec<u64> = []
+    for raw in spec.split(",") {
+        let tok = raw.trim()
+        if tok.is_empty() { continue }
+        let dash = tok.find("-") ?? tok.len
+        if dash < tok.len {
+            let a = parse_index(tok[0..dash].trim())?
+            let b = parse_index(tok[dash + 1..].trim())?
+            if b < a { fail Fault.Usage { detail: "bad item range: $tok" } }
+            let k = a
+            while k <= b {
+                if !out.contains(k) { out.push(k) }
+                k += 1
+            }
+        } else {
+            let n = parse_index(tok)?
+            if !out.contains(n) { out.push(n) }
+        }
+    }
+    if out.is_empty() { fail Fault.Usage { detail: "empty --items selection" } }
+    out
+}
+
+priv fn parse_index(s: str) -> u64 fails { Fault } {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } | std.Overflow {} => fail Fault.Usage { detail: "bad item index: $s" },
+    }
+    if n == 0 { fail Fault.Usage { detail: "item indexes are 1-based" } }
+    n
+}
+
+pub fn parse_format(el: std.json.Cursor) -> Option<Format> fails { Fault } {
+    let url = match try { el.opt_str("url")? } {
+        .Ok(v) => v,
+        .Err(_) => fail Fault.Json { detail: "bad format entry" },
+    }
+    let u = match url {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if u.is_empty() { return .None }
+    let itag = match try { el.opt_u64("itag")? } { .Ok(v) => v ?? 0, .Err(_) => 0 }
+    let mime = match try { el.opt_str("mimeType")? } { .Ok(v) => v ?? "", .Err(_) => "" }
+    let bitrate = match try { el.opt_u64("bitrate")? } { .Ok(v) => v ?? 0, .Err(_) => 0 }
+    let width = match try { el.opt_u64("width")? } { .Ok(v) => v ?? 0, .Err(_) => 0 }
+    let height = match try { el.opt_u64("height")? } { .Ok(v) => v ?? 0, .Err(_) => 0 }
+    let quality = match try { el.opt_str("qualityLabel")? } { .Ok(v) => v ?? "", .Err(_) => "" }
+    let clen_s = match try { el.opt_str("contentLength")? } { .Ok(v) => v ?? "0", .Err(_) => "0" }
+    let content_length = std.num.parse_u64(clen_s.trim()) ?? 0
+    .Some(Format { itag, mime, bitrate, width, height, quality, content_length, url: u })
+}
+
+pub fn parse_player_response(id: str, body: str) -> VideoInfo fails { Fault } {
+    let root = std.json.Cursor.new(body)
+    let ps = match try { root.field("playabilityStatus")? } {
+        .Ok(c) => c,
+        .Err(_) => fail Fault.Json { detail: "player response has no playabilityStatus" },
+    }
+    let status = match try { ps.opt_str("status")? } { .Ok(v) => v ?? "", .Err(_) => "" }
+    if status != "OK" {
+        let reason = match try { ps.opt_str("reason")? } { .Ok(v) => v ?? "", .Err(_) => "" }
+        fail Fault.Playability { status, reason }
+    }
+    let vd = match try { root.field("videoDetails")? } {
+        .Ok(c) => c,
+        .Err(_) => fail Fault.Json { detail: "player response has no videoDetails" },
+    }
+    let title = match try { vd.opt_str("title")? } { .Ok(v) => v ?? id.clone(), .Err(_) => id.clone() }
+    let author = match try { vd.opt_str("author")? } { .Ok(v) => v ?? "", .Err(_) => "" }
+    let dur_s = match try { vd.opt_str("lengthSeconds")? } { .Ok(v) => v ?? "0", .Err(_) => "0" }
+    let duration_s = std.num.parse_u64(dur_s.trim()) ?? 0
+    let sd = match try { root.field("streamingData")? } {
+        .Ok(c) => c,
+        .Err(_) => fail Fault.NoFormats { detail: "player response has no streamingData" },
+    }
+    let formats: Vec<Format> = []
+    for key in ["formats", "adaptiveFormats"] {
+        let arr = match try { sd.get_field(key)? } {
+            .Ok(v) => v,
+            .Err(_) => fail Fault.Json { detail: "bad streamingData" },
+        }
+        if arr is .Some(c) {
+            let cur = c
+            while true {
+                let next = match try { cur.next_elem()? } {
+                    .Ok(v) => v,
+                    .Err(_) => fail Fault.Json { detail: "bad format list" },
+                }
+                let el = match next {
+                    .Some(e) => e,
+                    .None => break,
+                }
+                if parse_format(el)? is .Some(f) { formats.push(f) }
+            }
+        }
+    }
+    if formats.is_empty() { fail Fault.NoFormats { detail: "no downloadable formats for $id" } }
+    VideoInfo { id: id.clone(), title, author, duration_s, formats }
+}
+
+pub fn is_audio_format(f: Format) -> bool { f.mime.starts_with("audio/") }
+pub fn is_video_format(f: Format) -> bool { f.mime.starts_with("video/") }
+
+priv fn codec_rank(mime: str) -> u64 {
+    if mime.contains("avc1") { 3 }
+    else if mime.contains("av01") { 2 }
+    else if mime.contains("vp9") || mime.contains("vp09") { 1 }
+    else { 0 }
+}
+
+/// Best audio: prefer m4a (AAC) for compatibility, then highest bitrate.
+pub fn pick_audio(formats: Vec<Format>) -> Option<Format> {
+    let best: Option<Format> = .None
+    for f in formats {
+        if !is_audio_format(f) { continue }
+        let better = match best {
+            .None => true,
+            .Some(b) => {
+                let fm = f.mime.starts_with("audio/mp4")
+                let bm = b.mime.starts_with("audio/mp4")
+                if fm != bm { fm } else { f.bitrate > b.bitrate }
+            }
+        }
+        if better { best = .Some(f.clone()) }
+    }
+    best
+}
+
+/// Best video at or below `max_height`: highest resolution, then H.264 > AV1 > VP9, then bitrate.
+/// Falls back to the lowest available video when every format is above `max_height`.
+pub fn pick_video(formats: Vec<Format>, max_height: u64) -> Option<Format> {
+    let best: Option<Format> = .None
+    let fallback: Option<Format> = .None
+    for f in formats {
+        if !is_video_format(f) { continue }
+        let fb_better = match fallback {
+            .None => true,
+            .Some(b) => f.height < b.height,
+        }
+        if fb_better { fallback = .Some(f.clone()) }
+        if f.height > max_height { continue }
+        let better = match best {
+            .None => true,
+            .Some(b) => {
+                if f.height != b.height {
+                    f.height > b.height
+                } else {
+                    let fr = codec_rank(f.mime)
+                    let br = codec_rank(b.mime)
+                    if fr != br { fr > br } else { f.bitrate > b.bitrate }
+                }
+            }
+        }
+        if better { best = .Some(f.clone()) }
+    }
+    match best {
+        .Some(b) => .Some(b),
+        .None => fallback,
+    }
+}
+
+pub fn video_only_ext(mime: str) -> str {
+    if mime.starts_with("video/mp4") { "mp4" }
+    else if mime.starts_with("video/webm") { "webm" }
+    else { "bin" }
+}
+
+pub fn audio_ext(mime: str) -> str {
+    if mime.starts_with("audio/mp4") { "m4a" }
+    else if mime.starts_with("audio/webm") { "webm" }
+    else { "bin" }
+}
+
+pub fn video_ext(video_mime: str, audio_mime: str) -> str {
+    if video_mime.starts_with("video/mp4") && audio_mime.starts_with("audio/mp4") { "mp4" }
+    else if video_mime.starts_with("video/webm") && audio_mime.starts_with("audio/webm") { "webm" }
+    else { "mkv" }
+}
+
+/// ASCII-safe file stem: keeps letters, digits and `-_.()[]`, turns separators into spaces,
+/// drops other bytes, and falls back to the video id when nothing is left.
+pub fn safe_stem(title: str, id: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = title
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '(' || c == ')' || c == '[' || c == ']'
+        if keep {
+            out.push(title[i..i + 1])
+        } else if c == ' ' || c == '/' || c == ':' || c == '|' || c == '?' || c == '*' || c == '"' || c == '<' || c == '>' || c == '\\' {
+            if !out.ends_with(" ") && !out.is_empty() { out.push(" ") }
+        }
+    }
+    let stem = out.trim()
+    if stem.is_empty() { return id.clone() }
+    let limited = if stem.len > 80 { stem[0..stem.floor_char_boundary(80)].trim() } else { stem }
+    if limited.is_empty() { id.clone() } else { "${limited} [${id}]" }
+}
+
+pub fn http_get_text(url: str, max_bytes: u64) -> str needs { http.Client } fails { Fault } {
+    let req = match try {
+        http.ClientRequest.get(url)
+            .with_header("User-Agent", UA_WEB)?
+            .with_header("Accept-Language", "en-us,en;q=0.5")?
+            .with_header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")?
+            .with_max_response_bytes(max_bytes)
+    } {
+        .Ok(r) => r,
+        .Err(_) => fail Fault.Http { detail: "invalid request header" },
+    }
+    let resp = match try { http.Client.execute(req)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Fault.Http { detail: e.describe() },
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail Fault.Http { detail: "GET $url returned HTTP ${resp.status}" }
+    }
+    match try { resp.text()? } {
+        .Ok(t) => t,
+        .Err(e) => fail Fault.Http { detail: e.describe() },
+    }
+}
+
+pub fn fetch_visitor_data() -> str needs { http.Client } fails { Fault } {
+    let html = http_get_text("https://www.youtube.com/", 2 * 1024 * 1024)?
+    let marker = "\"visitorData\":\""
+    let idx = html.find(marker) ?? html.len
+    if idx >= html.len { return "" }
+    let start = idx + marker.len
+    let rest = html[start..]
+    let end = rest.find("\"") ?? rest.len
+    rest[0..end].clone()
+}
+
+pub fn player_request_body(video_id: str) -> str {
+    "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"userAgent\":\"$UA_VISION\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"hl\":\"en\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0}},\"videoId\":\"$video_id\",\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"}},\"contentCheckOk\":true,\"racyCheckOk\":true}"
+}
+
+pub fn fetch_player(video_id: str, visitor: str) -> VideoInfo needs { http.Client } fails { Fault } {
+    let body = player_request_body(video_id)
+    let req = match try {
+        http.ClientRequest.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .with_header("User-Agent", UA_VISION)?
+            .with_header("Accept-Language", "en-us,en;q=0.5")?
+            .with_header("X-Youtube-Client-Name", "101")?
+            .with_header("X-Youtube-Client-Version", "1.02")?
+            .with_header("Origin", "https://www.youtube.com")?
+            .with_header("X-Goog-Visitor-Id", visitor)?
+            .with_json_body(body)
+            .with_max_response_bytes(8 * 1024 * 1024)
+    } {
+        .Ok(r) => r,
+        .Err(_) => fail Fault.Http { detail: "invalid player request header" },
+    }
+    let resp = match try { http.Client.execute(req)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Fault.Http { detail: e.describe() },
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail Fault.Http { detail: "player API returned HTTP ${resp.status}" }
+    }
+    let text = match try { resp.text()? } {
+        .Ok(t) => t,
+        .Err(e) => fail Fault.Http { detail: e.describe() },
+    }
+    parse_player_response(video_id, text)?
+}
+
+pub fn enumerate_playlist(id: str) -> Vec<Entry> needs { http.Client } fails { Fault } {
+    let url = "https://www.youtube.com/playlist?list=$id&hl=en"
+    let html = http_get_text(url, 16 * 1024 * 1024)?
+    let data = match extract_initial_data(html) {
+        .Some(d) => d,
+        .None => fail Fault.Json { detail: "playlist page has no ytInitialData" },
+    }
+    let ids = extract_video_ids(data)
+    if ids.is_empty() { fail Fault.NoFormats { detail: "playlist $id has no entries" } }
+    entries_from_ids(ids)
+}
+
+pub fn enumerate_channel(url: str) -> Vec<Entry> needs { http.Client } fails { Fault } {
+    let html = http_get_text(url, 16 * 1024 * 1024)?
+    let data = match extract_initial_data(html) {
+        .Some(d) => d,
+        .None => fail Fault.Json { detail: "channel page has no ytInitialData" },
+    }
+    let ids = extract_video_ids(data)
+    if ids.is_empty() { fail Fault.NoFormats { detail: "channel $url has no videos" } }
+    entries_from_ids(ids)
+}
