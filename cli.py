@@ -36,10 +36,10 @@ from pathlib import Path
 
 # the batch cost model lives in one module so the dry-run estimate, the batch
 # summary and the audit script cannot drift apart
-from batch_cost import (AMP_FACTOR_NONE, MONO_FACTOR, OUTPUT_WARN_GB, RTF_48K,  # noqa: E402
-                        SCALEDOWN_S, STARTUP_S, GPU_PRICE, cpu_seconds,
-                        file_gpu_seconds, model_rtf, output_gb, overlap_factor,
-                        price_seconds, rtf_at, window_hop)
+from batch_cost import (AMP_FACTOR_NONE, DEPLOYED_STARTUP_S, MONO_FACTOR,  # noqa: E402
+                        OUTPUT_WARN_GB, RTF_48K, SCALEDOWN_S, STARTUP_S, GPU_PRICE,
+                        cpu_seconds, file_gpu_seconds, model_rtf, output_gb,
+                        overlap_factor, price_seconds, rtf_at, window_hop)
 
 
 def _version_string() -> str:
@@ -112,6 +112,15 @@ def _retry_policy() -> dict:
     return dict(retries=Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0))
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _deployed_mode(args) -> bool:
+    """Run against the deployed app (GPU memory snapshot): --deployed or REUSE_DEPLOYED=1."""
+    return bool(getattr(args, "deployed", False)) or _env_flag("REUSE_DEPLOYED")
+
+
 def _short_err(e: Exception) -> str:
     stderr = getattr(e, "stderr", None)
     if stderr:
@@ -133,6 +142,7 @@ def _fmt_s(x: float) -> str:
 
 
 _GPU_PRICE = GPU_PRICE  # legacy name: the single-file path prices with it
+APP_NAME = "reuse-server"  # modal_app.py's App name: `reuse deploy` and the snapshot path
 
 _ANALYZE_LIMIT = 50       # content checks per file: sample bigger batches instead
 _VIDEO_CONTAINERS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -322,6 +332,8 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     `--parallel`, so the dry run and the summary price the same work. Above
     `_ANALYZE_LIMIT` files the content checks run on an evenly spaced sample
     and the unsampled files are priced at the sample's most common rate.
+    With `--deployed` / `REUSE_DEPLOYED=1` the startup is the deployed
+    snapshot constant instead of the ephemeral `modal run` one.
     """
     as_json = getattr(args, "json", False)
     try:
@@ -399,11 +411,13 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     # per container, and the wall time of a group is its startup plus its
     # longest file or its even share of the work
     containers = sum(min(parallel, len(g)) for g in groups)
-    startup_s = STARTUP_S * containers
+    deployed = _deployed_mode(args)
+    startup_unit = DEPLOYED_STARTUP_S if deployed else STARTUP_S
+    startup_s = startup_unit * containers
     wall = 0.0
     for g in groups:
         w = [work[f] for f in g]
-        wall += STARTUP_S + max(max(w, default=0.0), sum(w) / min(parallel, len(g)))
+        wall += startup_unit + max(max(w, default=0.0), sum(w) / min(parallel, len(g)))
     cost = price_seconds(gpu_s + cpu_s + startup_s, getattr(args, "gpu", "L40S"))
     dual_n = sum(1 for v in identical.values() if v)
 
@@ -421,7 +435,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
             "wall_seconds": round(wall, 1), "parallel": parallel,
             "parallel_effective": parallel_eff, "containers": containers,
             "groups": n_groups, "output_gb": round(out_gb, 3),
-            "dual_mono_files": dual_n,
+            "dual_mono_files": dual_n, "deployed": deployed,
             "buckets": [{"rate": rate, "one_pass": one, "files": b["files"],
                          "audio_seconds": round(b["audio_s"], 1),
                          "gpu_seconds": round(b["gpu_s"], 1)}
@@ -451,9 +465,12 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
               f"{biggest_group} file(s), so only {parallel_eff} of {parallel} "
               f"containers can run at once")
     if startup_s:
-        print(f"startup: {STARTUP_S:.0f} s × {containers} container(s) = "
+        print(f"startup: {startup_unit:.0f} s × {containers} container(s) = "
               f"{_fmt_s(startup_s)} ({startup_s / max(gpu_s + cpu_s + startup_s, 1e-9) * 100:.0f}% "
               f"of the bill)")
+    if deployed:
+        print(f"note: deployed snapshot app - startup {DEPLOYED_STARTUP_S:.0f} s per container; "
+              f"Modal also bills up to {SCALEDOWN_S:.0f} s scaledown idle after the last call")
     print(f"output: ~{out_gb:.2f} GB as {ext}"
           + (f" · {out_gb / max(audio_s / 3600, 1e-9):.2f} GB per audio-hour" if audio_s else ""))
     if out_gb > OUTPUT_WARN_GB:
@@ -807,6 +824,78 @@ def _refresh_skills(root: Path, old: str, new: str) -> None:
           file=sys.stderr)
 
 
+def _modal_cli() -> list[str]:
+    """The Modal CLI: the `modal` binary if on PATH, else this interpreter."""
+    exe = shutil.which("modal")
+    return [exe] if exe else [sys.executable, "-m", "modal"]
+
+
+def _run_modal_cli(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
+    return subprocess.run([*_modal_cli(), *args], capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def _deployed_app_id() -> str:
+    """The running deployment's app id (`modal deploy` prints only the URL)."""
+    try:
+        r = _run_modal_cli("app", "list", "--json", timeout=30)
+        if r.returncode != 0:
+            return ""
+        apps = json.loads(r.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    live = [a for a in apps if isinstance(a, dict)
+            and a.get("description") == APP_NAME and a.get("state") == "deployed"]
+    live.sort(key=lambda a: str(a.get("created_at") or ""), reverse=True)
+    return str(live[0].get("app_id") or "") if live else ""
+
+
+def cmd_deploy(args) -> int:
+    """Deploy modal_app.py so jobs use the GPU memory snapshot, or stop it."""
+    if args.stop:
+        try:
+            r = _run_modal_cli("app", "stop", APP_NAME, "-y", timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"error: cannot run the Modal CLI: {e}", file=sys.stderr)
+            return 2
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        if r.returncode == 0:
+            print(out or f"stopped {APP_NAME}")
+            return 0
+        print(err or out or f"error: modal app stop failed (exit {r.returncode})", file=sys.stderr)
+        return r.returncode or 1
+    root = Path(__file__).resolve().parent
+    app_file = root / "modal_app.py"
+    if not app_file.is_file():
+        print("error: modal_app.py ships with the repo, not the installed package - "
+              "run this from a checkout", file=sys.stderr)
+        return 2
+    try:
+        r = _run_modal_cli("deploy", str(app_file))
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"error: cannot run the Modal CLI: {e}", file=sys.stderr)
+        return 2
+    out = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if r.returncode != 0:
+        print(err or out or f"error: modal deploy failed (exit {r.returncode})", file=sys.stderr)
+        return r.returncode or 1
+    text = out + "\n" + err
+    url = next((m.group(0) for m in re.finditer(r"https?://\S+", text)), "")
+    app_id = next((m.group(0) for m in re.finditer(r"\bap-[A-Za-z0-9]+", text)), "")
+    if not app_id:
+        app_id = _deployed_app_id()
+    print(f"deployed {APP_NAME}" + (f" ({app_id})" if app_id else ""))
+    if url:
+        print(f"  {url}")
+    if not app_id and not url and out:
+        print(out)
+    print("jobs now use the GPU memory snapshot: add --deployed (or REUSE_DEPLOYED=1) to reuse enhance")
+    print("stop it when done: reuse deploy --stop")
+    return 0
+
+
 def cmd_doctor(args) -> int:
     """Check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it."""
     import importlib.metadata
@@ -818,8 +907,7 @@ def cmd_doctor(args) -> int:
         path = shutil.which(tool)
         checks.append((tool, bool(path), path or "not on PATH -> install ffmpeg"))
 
-    exe = shutil.which("modal")
-    cmd = [exe] if exe else [sys.executable, "-m", "modal"]
+    cmd = _modal_cli()
     try:
         r = subprocess.run([*cmd, "token", "info"], capture_output=True,
                            text=True, timeout=30)
@@ -1328,6 +1416,10 @@ class _Abort(Exception):
         self.rc = rc
 
 
+class _DeployedMissing(RuntimeError):
+    """The deployed app is not reachable: fall back to the ephemeral path."""
+
+
 LOCK = ".reuse-batch.lock"
 _LOCK_STALE_S = 12 * 3600
 _LOCK_CORRUPT_GRACE_S = 60
@@ -1445,6 +1537,46 @@ def _is_auth_error(e: Exception) -> bool:
     return any(h in msg for h in _AUTH_HINTS)
 
 
+def _is_deployed_missing(e: Exception) -> bool:
+    """NotFound or a connection failure: the deployed app cannot be reached."""
+    name = type(e).__name__.lower()
+    if "notfound" in name:
+        return True
+    if "auth" in name or "permission" in name:
+        return False
+    if "connection" in name or "timeout" in name:
+        return True
+    if _is_auth_error(e):
+        return False
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    msg = str(e).lower()
+    return any(h in msg for h in (
+        "not found", "no such app", "does not exist", "lookup failed for cls",
+        "connection refused", "connection reset", "connection aborted",
+        "timed out", "timeout", "unavailable", "unreachable",
+    ))
+
+
+def _deployed_cls():
+    """The deployed Enhance class: GPU memory snapshots apply only to deployed apps."""
+    import modal
+    return modal.Cls.from_name(APP_NAME, "Enhance")
+
+
+def _deployed_handle(gpu: str = "L40S"):
+    """The deployed Enhance handle: the base class when options match its defaults.
+
+    `with_options` creates a function variant with its own snapshot; the base
+    class (gpu L40S, max_containers=1) is the variant REUS-29 measured restored
+    hits on, so the common path uses it directly.
+    """
+    cls = _deployed_cls()
+    if gpu == "L40S":
+        return cls()
+    return cls.with_options(gpu=gpu)()
+
+
 _TRANSIENT = ("connection reset", "connection aborted", "connection refused", "timed out",
               "timeout", "temporarily unavailable", "service unavailable", "broken pipe",
               "container died", "preempted", "lost connection", "stream terminated",
@@ -1505,7 +1637,7 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "throughput": 0.0, "rtf": 0.0,
                "estimated_gpu_seconds": 0.0, "estimate_ratio": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
-               "distinct_containers": 0,
+               "distinct_containers": 0, "deployed": False,
                "cancelled": False, "cancelled_files": 0}
     payload.update(fields)
     return payload
@@ -1522,6 +1654,26 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     The out_dir lock makes this run the folder's only writer.
     """
     from modal_app import Enhance, app
+
+    deployed = _deployed_mode(args)
+    startup_s = DEPLOYED_STARTUP_S if deployed else STARTUP_S
+    if deployed:
+        print(f"note: deployed app '{APP_NAME}' - GPU memory snapshot, startup "
+              f"~{DEPLOYED_STARTUP_S:.0f} s (bills up to {SCALEDOWN_S:.0f} s scaledown idle "
+              "after the last call)", file=sys.stderr)
+
+    def make_pool(**opts):
+        if deployed:
+            try:
+                cls = _deployed_cls()
+                if not opts or opts == {"gpu": "L40S"}:
+                    return cls()
+                return cls.with_options(**opts)()
+            except Exception as e:
+                if _is_deployed_missing(e):
+                    raise _DeployedMissing(str(e)) from e
+                raise
+        return Enhance.with_options(**opts)()
 
     ext = getattr(args, "out_ext", None) or "flac"
     names = names or _batch_names(files, ext)
@@ -1682,7 +1834,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             record_done(f, audio, gpu_file, ev_rate.get(f), ev_channels.get(f))
 
         try:
-            stream = Enhance.with_options(gpu=gpu)().run_batch.remote_gen(
+            stream = make_pool(gpu=gpu).run_batch.remote_gen(
                 items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
                 end=args.end, out_fmt=ext)
@@ -1746,7 +1898,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                          + (f" · {eta}" if eta else "")
                          + (f" · {f.name}" if f is not None else ""))
         except Exception as e:
-            container_s += max(time.monotonic() - t_call, STARTUP_S)
+            if deployed and _is_deployed_missing(e) and not completed and not failed_paths:
+                raise _DeployedMissing(str(e)) from e
+            container_s += max(time.monotonic() - t_call, startup_s)
             msg = f"{type(e).__name__}: {str(e)[:160]}"
             print(f"\n  group failed: {msg}", file=sys.stderr)
             if _is_auth_error(e):
@@ -1758,7 +1912,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 fail(f, msg, retry=transient)
                 drop(f)
             return
-        container_s += max(time.monotonic() - t_call, saw_elapsed + STARTUP_S)
+        container_s += max(time.monotonic() - t_call, saw_elapsed + startup_s)
         for f in group:  # the stream ended early: whatever is not finished is incomplete
             if f in completed or str(f) in failed_paths:
                 continue
@@ -1774,7 +1928,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         to its own .part file chunk by chunk.
         """
         nonlocal done, audio_s, gpu_s, container_s, containers, distinct_containers
-        pool = Enhance.with_options(gpu=gpu, max_containers=parallel)()
+        pool = make_pool(gpu=gpu, max_containers=parallel)
         cancel_event = _CancelFlag()
         accepts_cancel = _accepts_cancel(pool.run_stream)
         slots: list[dict] = []  # one per container started in this group
@@ -1805,6 +1959,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             nonlocal containers, container_s, distinct_containers
             res = {"file": f, "status": "error", "error": "", "retry": False,
                    "auth": False, "interrupt": False, "container": False,
+                   "deployed_missing": False,
                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
                    "part": None}
             try:
@@ -1887,6 +2042,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 res["error"] = f"{type(e).__name__}: {str(e)[:160]}"
                 res["retry"] = _is_retryable(e)
                 res["auth"] = _is_auth_error(e)
+                res["deployed_missing"] = deployed and _is_deployed_missing(e)
                 res["wall"] = max(0.0, time.monotonic() - t_call)
                 return res
             finally:
@@ -1902,8 +2058,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 release_slot(slot)
                 with state_lock:
                     if cold:
-                        container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
-                                        else max(wall, STARTUP_S))
+                        container_s += (max(wall, server_s + startup_s) if server_s > 0
+                                        else max(wall, startup_s))
                     else:
                         container_s += max(wall, server_s)
 
@@ -1922,10 +2078,16 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     res = {"file": f, "status": "error",
                            "error": f"{type(e).__name__}: {str(e)[:160]}",
                            "retry": _is_retryable(e), "auth": _is_auth_error(e),
+                           "deployed_missing": deployed and _is_deployed_missing(e),
                            "interrupt": False, "container": False, "audio": 0.0,
                            "gpu": 0.0, "elapsed": 0.0, "wall": 0.0, "part": None}
                 wall = res.get("wall", 0.0)
                 server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
+                if res.get("deployed_missing") and done == 0 and not failed_paths:
+                    cancel_event.set()
+                    for other in futures:
+                        other.cancel()
+                    raise _DeployedMissing(res.get("error") or "deployed app not found")
                 if res.get("interrupt"):
                     cancel_event.set()
                     raise KeyboardInterrupt
@@ -1942,7 +2104,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     _unlink(res.get("part"))
                     continue
                 gpu_file = ((res.get("gpu") or res.get("elapsed") or 0.0) if server_s > 0
-                            else max(0.0, wall - STARTUP_S))
+                            else max(0.0, wall - startup_s))
                 audio = res.get("audio") or durations.get(f, 0.0)
                 suffix = f"  ({audio:.1f} s audio · {gpu_file:.1f} s gpu)" if gpu_file else ""
                 try:
@@ -1977,7 +2139,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             return
         print(f"\nretrying {len(retryable)} failed file(s)…", file=sys.stderr)
         try:
-            pool1 = Enhance.with_options(gpu=gpu, **_retry_policy())()
+            pool1 = make_pool(gpu=gpu) if deployed else make_pool(gpu=gpu, **_retry_policy())
+        except _DeployedMissing:
+            raise
         except Exception as e:
             print(f"  {_explain(e)}", file=sys.stderr)
             return
@@ -2008,7 +2172,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     end=args.end, out_fmt=ext)
                 info = _consume_stream(stream, part)
             except Exception as e:  # one failure must never abandon the rest of the queue
-                container_s += max(time.monotonic() - t_call, STARTUP_S)
+                if deployed and _is_deployed_missing(e) and done == 0 and not failed_paths:
+                    raise _DeployedMissing(str(e)) from e
+                container_s += max(time.monotonic() - t_call, startup_s)
                 _unlink(part)
                 print(f"  {f.name}: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
                 continue  # stays failed, already recorded
@@ -2021,8 +2187,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         pass
             wall = max(0.0, time.monotonic() - t_call)
             server_s = max(info["elapsed"], info["gpu"])
-            container_s += (max(wall, server_s + STARTUP_S) if server_s > 0
-                            else max(wall, STARTUP_S))
+            container_s += (max(wall, server_s + startup_s) if server_s > 0
+                            else max(wall, startup_s))
             if info["expected"] == 0:
                 _unlink(part)
                 fail(f, "the job returned no audio")
@@ -2040,7 +2206,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 fail(f, "the job returned no audio")
                 continue
             gpu_file = ((info["gpu"] or info["elapsed"] or 0.0) if server_s > 0
-                        else max(0.0, wall - STARTUP_S))
+                        else max(0.0, wall - startup_s))
             retried += 1
             done += 1
             completed.add(f)
@@ -2071,7 +2237,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         cancelled_files = sum(1 for msg in failed_paths.values() if msg == "cancelled")
         failed = len(failed_paths) - cancelled_files
         if container_s <= 0.0 and containers:
-            container_s = STARTUP_S * containers  # died before a call returned
+            container_s = startup_s * containers  # died before a call returned
         cost = price_seconds(container_s, gpu)
         if cancelled:
             print(f"\ncancelled after {_fmt_s(wall)}: {done} enhanced, "
@@ -2091,6 +2257,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                                 if estimated_gpu_s > 0 else 0.0),
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
                 containers=containers, distinct_containers=distinct_containers,
+                deployed=deployed,
                 cancelled=cancelled,
                 cancelled_files=cancelled_files,
                 **({"error": error} if error else {}))))
@@ -2133,7 +2300,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 if max_bytes and size > max_bytes:
                     print(f"note: {f.name} is {size / 1048576:.1f} MB - larger than the {budget_mb} MB "
                           "group budget, so it is sent whole and memory will spike", file=sys.stderr)
-            with app.run():
+            def run_all() -> None:
                 for group in groups:
                     if parallel > 1:
                         parallel_group(group)  # each task reads its own file
@@ -2149,6 +2316,27 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         stream_group(group, items)
                     man.flush()  # a group boundary is a checkpoint
                 retry_pass()  # still inside app.run(): the retry pool is called from here
+
+            if deployed:
+                try:
+                    run_all()
+                except _DeployedMissing:
+                    print(f"note: deployed app '{APP_NAME}' not found or unreachable - "
+                          "falling back to ephemeral modal run (deploy it with: reuse deploy)",
+                          file=sys.stderr)
+                    deployed = False
+                    startup_s = STARTUP_S
+                    containers = distinct_containers = 0
+                    container_s = 0.0
+                    retryable.clear()
+                    for part in list(parts):
+                        _unlink(part)
+                    parts.clear()
+                    with app.run():
+                        run_all()
+            else:
+                with app.run():
+                    run_all()
             man.flush()
     except _Abort as a:
         if a.rc == 1:  # auth/config: nothing else can work, so do not spend more
@@ -2201,6 +2389,7 @@ def cmd_enhance(args) -> int:
             print("note: --parallel only applies to a batch - running one file", file=sys.stderr)
     args.out_ext = out_ext or "flac"
     args.parallel = parallel_given or 1
+    args.deployed = _deployed_mode(args)
     ext = args.out_ext
 
     if not _require_reusemac():
@@ -2390,6 +2579,11 @@ def cmd_enhance(args) -> int:
     retry = _retry_policy()
     t0 = time.time()
     live = sys.stderr.isatty() or args.progress
+    deployed = _deployed_mode(args)
+    if deployed:
+        print(f"note: deployed app '{APP_NAME}' - GPU memory snapshot "
+              f"(bills up to {SCALEDOWN_S:.0f} s scaledown idle after the last call)",
+              file=sys.stderr)
 
     def status(msg: str) -> None:
         """Stage line: redrawn in place on a terminal, plain lines otherwise."""
@@ -2403,49 +2597,87 @@ def cmd_enhance(args) -> int:
     tmp = Path(tmp_dir.name) / f"enhanced.{want}"
     part = tmp.with_suffix(tmp.suffix + ".part")
     err, dur = None, 0.0
-    try:
+
+    def consume(stream) -> None:
+        nonlocal err, dur
+        for item in stream:
+            if isinstance(item, tuple) and item and item[0] == "chunk":
+                _, ci, _ct, data = item
+                with open(part, "wb" if ci == 0 else "ab") as fh:  # bounded memory
+                    fh.write(data)
+                continue
+            ev = json.loads(item)
+            stage = ev.get("stage")
+            if stage == "enhancing":
+                done, dur = ev.get("processed") or 0.0, ev.get("duration") or 0.0
+                if not live:
+                    continue  # the stream stays machine-readable without a bar
+                frac = ev.get("progress")
+                if frac is None:
+                    frac = done / dur if dur else 0.0
+                frac = max(0.0, min(1.0, frac))
+                el = time.time() - t0
+                eta = f"eta {_fmt_s(el / frac - el)}" if frac > 0.03 else ""
+                rate = f"{ev.get('sample_rate', 0) / 1000:g} kHz"
+                sys.stderr.write(
+                    f"\r  {_bar(frac)} {frac * 100:5.1f}%  {done:6.1f}/{dur:.1f} s  "
+                    f"{rate}  {_fmt_s(el)} {eta}   ")
+                sys.stderr.flush()
+            elif stage == "error":
+                err = ev.get("message")
+            elif stage == "analyzing":
+                # make the automatic choice visible instead of a black box
+                if ev.get("sample_rate"):
+                    status(f"auto rate {ev['sample_rate']} Hz - {ev.get('reason') or 'from content'}")
+                elif ev.get("dual_mono"):
+                    status("dual mono - one pass, layout kept")
+            elif stage == "decoding":
+                ch = ev.get("channels")
+                status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")
+            elif stage == "encoding":
+                status("encoding")
+
+    def call_ephemeral() -> None:
         with app.run():
             stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
                 audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
                 sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=not args.no_silence_skip, mono=args.mono,
                 amp=args.amp, start=args.start, end=args.end, out_fmt=want)
-            for item in stream:
-                if isinstance(item, tuple) and item and item[0] == "chunk":
-                    _, ci, _ct, data = item
-                    with open(part, "wb" if ci == 0 else "ab") as fh:  # bounded memory
-                        fh.write(data)
-                    continue
-                ev = json.loads(item)
-                stage = ev.get("stage")
-                if stage == "enhancing":
-                    done, dur = ev.get("processed") or 0.0, ev.get("duration") or 0.0
-                    if not live:
-                        continue  # the stream stays machine-readable without a bar
-                    frac = ev.get("progress")
-                    if frac is None:
-                        frac = done / dur if dur else 0.0
-                    frac = max(0.0, min(1.0, frac))
-                    el = time.time() - t0
-                    eta = f"eta {_fmt_s(el / frac - el)}" if frac > 0.03 else ""
-                    rate = f"{ev.get('sample_rate', 0) / 1000:g} kHz"
-                    sys.stderr.write(
-                        f"\r  {_bar(frac)} {frac * 100:5.1f}%  {done:6.1f}/{dur:.1f} s  "
-                        f"{rate}  {_fmt_s(el)} {eta}   ")
-                    sys.stderr.flush()
-                elif stage == "error":
-                    err = ev.get("message")
-                elif stage == "analyzing":
-                    # make the automatic choice visible instead of a black box
-                    if ev.get("sample_rate"):
-                        status(f"auto rate {ev['sample_rate']} Hz - {ev.get('reason') or 'from content'}")
-                    elif ev.get("dual_mono"):
-                        status("dual mono - one pass, layout kept")
-                elif stage == "decoding":
-                    ch = ev.get("channels")
-                    status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")
-                elif stage == "encoding":
-                    status("encoding")
+            consume(stream)
+
+    def call_deployed() -> None:
+        handle = _deployed_handle(args.gpu)
+        attempts = 3  # the ephemeral path gets Retries(max_retries=2); match it here
+        for attempt in range(attempts):
+            try:
+                stream = handle.run_stream.remote_gen(
+                    audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
+                    sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                    silence_skip=not args.no_silence_skip, mono=args.mono,
+                    amp=args.amp, start=args.start, end=args.end, out_fmt=want)
+                consume(stream)
+                return
+            except Exception as e:
+                if (_is_deployed_missing(e) or not _is_retryable(e)
+                        or attempt + 1 >= attempts):
+                    raise
+                time.sleep(2.0 * (2 ** attempt))
+
+    try:
+        if deployed:
+            try:
+                call_deployed()
+            except Exception as e:
+                if not _is_deployed_missing(e):
+                    raise
+                print(f"note: deployed app '{APP_NAME}' not found or unreachable - "
+                      "falling back to ephemeral modal run (deploy it with: reuse deploy)",
+                      file=sys.stderr)
+                deployed = False
+                call_ephemeral()
+        else:
+            call_ephemeral()
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
         return 130
@@ -2474,6 +2706,7 @@ def cmd_enhance(args) -> int:
     if args.json:
         print(json.dumps({"output": str(dst), "seconds": round(wall, 1),
                           "audio_seconds": round(dur, 1), "gpu": args.gpu,
+                          "deployed": deployed,
                           "cost_usd": round(price_seconds(wall, args.gpu), 4)}))
     else:
         print(f"done in {_fmt_s(wall)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
@@ -2522,6 +2755,10 @@ def main(argv=None) -> int:
     e.add_argument("--progress", action="store_true",
                    help="keep the live progress bar even when stderr is not a terminal "
                         "(for UIs that parse it)")
+    e.add_argument("--deployed", action="store_true",
+                   help="run on the deployed app (reuse deploy) so GPU memory snapshots apply; "
+                        "falls back to ephemeral modal run when it is not deployed "
+                        "(also: REUSE_DEPLOYED=1)")
     e.set_defaults(func=cmd_enhance, _parser=e)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
@@ -2545,6 +2782,11 @@ def main(argv=None) -> int:
 
     d = sub.add_parser("doctor", help="check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it")
     d.set_defaults(func=cmd_doctor)
+
+    dp = sub.add_parser("deploy",
+                        help="deploy modal_app.py so jobs use the GPU memory snapshot (or --stop it)")
+    dp.add_argument("--stop", action="store_true", help="stop the deployed reuse-server app")
+    dp.set_defaults(func=cmd_deploy)
 
     w = sub.add_parser("web", help="serve the local web console (needs a checkout)")
     w.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765)")

@@ -118,7 +118,20 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    `audio_seconds`, `gpu_seconds`, `container_seconds`, `throughput`, `rtf`
    (GPU seconds per audio second), `estimated_gpu_seconds`, `estimate_ratio`,
    `failed_files`, `skipped`, `retried`, `containers`, `distinct_containers`,
-   `cancelled`, `cancelled_files`, plus `error` on an early failure.
+   `deployed`, `cancelled`, `cancelled_files`, plus `error` on an early
+   failure.
+
+   **Faster startup (optional):** `reuse deploy` deploys `modal_app.py` once
+   (prints the app id/URL; `reuse deploy --stop` stops it). Then
+   `reuse enhance ... --deployed` (or `REUSE_DEPLOYED=1`) runs on the deployed
+   app so Modal's GPU memory snapshot applies: measured restored startup is
+   1.8-3.9 s call -> first event (first hit 10.5 s while creating the snapshot)
+   versus 8.8 s call -> first event / 12.4 s process -> first event ephemeral.
+   If the app is not deployed or unreachable, the run prints one note and falls
+   back to the ephemeral `modal run` path. Modal snapshots are per worker type,
+   so the first few calls of a fresh deployment may each create one (10-17 s);
+   later calls on a warm worker type restore in 1.8-3.9 s. A deployed app also
+   bills up to 10 s scaledown idle after its last call.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -137,8 +150,10 @@ These come from the shared `batch_cost.py` model: RTF 0.31 at 48 kHz, 0.22 at
 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative upper
 bound: measured 8.8 s call -> first event ephemeral with a small upload, 21.3 s
 in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
-snapshot-restored deployed app) dominates very short clips. If a run would be
-large or repeated, say what it will roughly cost before starting it.
+snapshot-restored deployed app) dominates very short clips. With `--deployed` /
+`REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
+constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
+would be large or repeated, say what it will roughly cost before starting it.
 
 ## Web console
 
@@ -225,7 +240,8 @@ Local console batch/YouTube API (`web/dev_server.py`, on `127.0.0.1`):
 
 - **A Modal web endpoint is public by default.** Never leave `modal serve` or
   `modal deploy` running without telling the user; stop it when done
-  (`modal app stop reuse-server`). CLI runs are ephemeral and private.
+  (`reuse deploy --stop` or `modal app stop reuse-server`). CLI runs are
+  ephemeral and private unless `--deployed` / `REUSE_DEPLOYED=1` is used.
 - Window is capped at 30 s - bigger windows can OOM the GPU. With an explicit
   `--window`, a larger `--hop` is clamped to window/2; with an automatic window,
   `--hop` over 30 s or over a file's automatic window is rejected (exit 2).

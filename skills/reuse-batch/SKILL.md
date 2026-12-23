@@ -116,8 +116,12 @@ audit script:
   a 55 MB upload; 1.8-3.9 s call -> first event on a snapshot-restored
   deployed app, first hit 10.5 s while creating the snapshot). A container is
   reused for the files it holds in a group, so startup is billed per
-  container, not per file. `scaledown_window=10` idle billing is not in the
-  model: a deployed app stays billed for up to 10 s after its last call.
+  container, not per file. `--deployed` / `REUSE_DEPLOYED=1` runs on the
+  deployed app (`reuse deploy`) and prices startup at the 4 s snapshot
+  constant instead of 16 s; `--dry-run` and the summary agree, and both note
+  the 10 s scaledown idle a deployed app bills after its last call.
+  `scaledown_window=10` idle billing is not in the model: a deployed app stays
+  billed for up to 10 s after its last call.
 - Output size: 2-channel 48 kHz GB/hour - wav 1.38, flac 0.38, mp3 0.06,
   m4a 0.06, mp4 0.09, opus 0.06, ogg 0.06 - scaled by `channels / 2` and (for
   wav/flac/ogg) `rate / 48000`; a warning fires above 20 GB.
@@ -164,7 +168,10 @@ ms/audio-s for FLAC), and divide only the GPU work by `--parallel N` - and do
 not promise N-fold: measured wall-time gains are about 1.0x-1.5x on skewed
 durations, better on uniform batches. Every parallel container pays its own
 startup; a call that reuses an idle container within `SCALEDOWN_S = 10` s is
-billed its measured wall instead of a second startup.
+billed its measured wall instead of a second startup. For repeated batches,
+`reuse deploy` once and pass `--deployed` (or `REUSE_DEPLOYED=1`) to use the
+GPU memory snapshot: startup is priced at 4 s instead of 16 s, and the run
+falls back to ephemeral with one note if the app is not deployed.
 
 The GPU line is most of the bill, but not all of it: Modal also bills CPU and
 RAM while the container runs (the model folds this in as ×1.05), and egress
@@ -234,6 +241,13 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `-1`, `-2` on the filesystem's own case/Unicode-folded name. Previous outputs
   (`*.enhanced.*`, or inside a folder holding `.reuse-batch.json`) are skipped
   with one note.
+- For a big archive or repeated runs, `reuse deploy` once and add `--deployed`
+  (or `REUSE_DEPLOYED=1`): the deployed app restores from a GPU memory snapshot
+  (measured 1.8-3.9 s call -> first event vs 8.8 s ephemeral; Modal snapshots
+  are per worker type, so the first few calls of a fresh deployment may each
+  create one, 10-17 s), and the cost model prices startup at 4 s instead of
+  16 s. Stop it with `reuse deploy --stop` when done (a deployed app bills up
+  to 10 s scaledown idle after its last call).
 - Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`,
   `--trust-existing`) are a usage error in single-file mode; `--parallel` there
   is a note. `--force` is the single-file overwrite guard (an existing OUTPUT is
@@ -251,9 +265,9 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   files in this run), `estimate_ratio` (measured `gpu_seconds` /
   `estimated_gpu_seconds`, 0 when the estimate is unknown), `failed_files`,
   `skipped`, `retried`, `containers` (container calls), `distinct_containers`
-  (containers started, matching the dry-run's `containers`), `cancelled`,
-  `cancelled_files`, plus `error` on an early failure. Early exits still emit
-  the JSON object.
+  (containers started, matching the dry-run's `containers`), `deployed`,
+  `cancelled`, `cancelled_files`, plus `error` on an early failure. Early exits
+  still emit the JSON object.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so

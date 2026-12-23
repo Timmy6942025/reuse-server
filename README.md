@@ -79,9 +79,12 @@ reuse enhance in.wav out.wav --amp none            # exact fp32 (~12 % slower)
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
+reuse deploy                                      # deploy modal_app.py so jobs use the GPU memory snapshot
+reuse deploy --stop                               # stop the deployed app when done
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse web                                         # local web console (from a checkout)
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
+reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
 ```
 
 | option | default | |
@@ -96,6 +99,7 @@ reuse enhance recordings/ --dry-run                # plan + cost estimate, launc
 | `--force` | off | single file: overwrite an existing OUTPUT (without it an existing output is refused) |
 | `--json` | off | machine-readable result on stdout (progress stays on stderr) |
 | `--progress` | off | keep the live progress bar even when stderr is not a terminal (for UIs that parse it) |
+| `--deployed` | off | run on the deployed app (`reuse deploy`) so GPU memory snapshots apply; `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
 
 The output format follows the output extension: `flac` (lossless default),
 `wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video
@@ -200,6 +204,25 @@ every extra container pays its own startup, so parallel is faster but not
 cheaper per file. GPU choice does not change with batching: L40S stays
 cheapest per audio-hour.
 
+**Deployed snapshot path.** `reuse deploy` runs `modal deploy modal_app.py`
+(prints the app id and URL) and `reuse deploy --stop` stops the deployed app.
+With `--deployed` (or `REUSE_DEPLOYED=1`, which the web console inherits) the
+CLI calls the deployed `Enhance` class via `modal.Cls.from_name("reuse-server",
+"Enhance")` instead of the ephemeral `with app.run()` context, so Modal's GPU
+memory snapshot applies. Single-file runs, serial batches and `--parallel` all
+use the deployed class (the base class for L40S single/serial runs, so they
+share one snapshot; `--parallel` and `--gpu H100` use a `with_options`
+variant); if the app is not deployed or unreachable (NotFound or connection
+error) the run prints one note and falls back to the ephemeral path. Modal
+snapshots are per worker type, so the first few invocations of a fresh
+deployment may each create a snapshot (10.4-17.2 s to first event in a 4-call
+check); once a worker type's snapshot exists, restored hits measured 1.8-3.9 s
+call -> first event (first hit 10.5 s while creating the snapshot) versus
+8.8 s call -> first event / 12.4 s process -> first event ephemeral. The cost
+model prices deployed runs with the 4 s snapshot startup instead of 16 s
+(`--dry-run` and the summary agree), and a deployed app also bills up to 10 s
+scaledown idle after its last call.
+
 Ctrl-C stops the run cleanly: open streams close (the server stops at its next
 window), `.part` files are unlinked, the summary prints, `--json` emits
 `"cancelled": true`, and the exit code is 130.
@@ -212,7 +235,8 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
 `failed_files`, `skipped`, `retried`, `containers` (container calls),
 `distinct_containers` (containers started, i.e. cold starts, matching the
-dry-run's `containers`), `cancelled`, `cancelled_files`, `estimated_gpu_seconds`
+dry-run's `containers`), `deployed` (true when the run used the deployed
+snapshot app), `cancelled`, `cancelled_files`, `estimated_gpu_seconds`
 (the model's GPU-seconds for the files in this run) and `estimate_ratio`
 (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
 unknown), plus `error` on an early failure. Early exits in batch mode still
@@ -224,7 +248,9 @@ wall and cost including startup per container and CPU work, output size (with
 a warning above 20 GB), and notes when `REUSE_BATCH_MB` limits parallel
 fan-out or `--parallel` was given for a single file. `--json` adds `buckets`,
 `groups`, `parallel_effective`, `containers`, `output_gb`, `startup_seconds`,
-`cpu_seconds`, `dual_mono_files` and `settings.out_ext` to the older keys.
+`cpu_seconds`, `dual_mono_files`, `deployed` and `settings.out_ext` to the
+older keys. With `--deployed` / `REUSE_DEPLOYED=1` the estimate uses the 4 s
+deployed snapshot startup instead of 16 s and notes the 10 s scaledown idle.
 Dry-run buckets come from probing each file, sampling content analysis above
 50 files, pricing identical channels (any channel count) and mono files as one
 pass, and pricing video inputs by their audio stream.
@@ -243,6 +269,9 @@ from one module, `batch_cost.py`:
   including a 55 MB upload. A deployed app with GPU memory snapshots restores
   in 1.8-3.9 s call -> first event (first hit 10.5 s while creating the
   snapshot; deploy 3.0 s cached); the deployed snapshot constant is 4 s.
+  `--deployed` / `REUSE_DEPLOYED=1` switches the dry run and the batch
+  summary to that 4 s constant (the ephemeral path keeps 16 s); the summary
+  reports `deployed: true` and both note the scaledown idle.
   `scaledown_window=10` idle billing is not in the model: a deployed app stays
   billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
   billed L40S-equivalent 52.6 s).
@@ -308,6 +337,8 @@ does not exist exits 2). It only suggests constants - it never edits
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
+Deploy once with `reuse deploy` to use the GPU memory snapshot (`--deployed` /
+`REUSE_DEPLOYED=1`); stop it with `reuse deploy --stop`.
 
 ## Web console
 
@@ -515,7 +546,8 @@ sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
 (measured 8.8 s call -> first container event ephemeral with a 384 KB upload,
 ~10-11 s for 3 MB batches; 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s
 call -> first event on a snapshot-restored deployed app, first hit 10.5 s while
-creating the snapshot).
+creating the snapshot). `reuse deploy` + `--deployed` (or `REUSE_DEPLOYED=1`)
+runs on the deployed snapshot app and prices startup at 4 s instead of 16 s.
 
 ## Pricing (Modal, Dec 2026)
 
