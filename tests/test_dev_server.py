@@ -1454,3 +1454,24 @@ def test_youtube_status_and_ingest_report_the_blood_backend(http_server, fake_bl
     assert st["stage"] == "done" and st["backend"] == "blood" and st["ext"] == "m4a"
     code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
     assert code == 200 and src == b"BLOODm4a" and headers["Content-Type"] == "audio/mp4"
+
+
+def test_youtube_download_runs_on_blood_without_ytdlp(http_server, fake_blood, monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)  # no yt-dlp installed, blood-yt is here
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST",
+                            json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    assert code == 200, raw
+    ingest = json.loads(raw)["ingest"]
+    st = _ingest_done(http_server, ingest)
+    assert st["stage"] == "done" and st["backend"] == "blood" and st["ext"] == "m4a"
+
+
+def test_youtube_resolve_needs_ytdlp_even_with_blood(http_server, fake_blood, monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
+                            json.dumps({"url": "https://www.youtube.com/playlist?list=PL1"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    body = json.loads(raw)
+    assert code == 503 and "list playlists and channels" in body["detail"]
+    assert "pip install" in body["hint"]

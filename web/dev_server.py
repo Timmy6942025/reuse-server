@@ -1208,7 +1208,12 @@ class Handler(BaseHTTPRequestHandler):
             url = body.get("url") if isinstance(body, dict) else None
             if not isinstance(url, str) or not url.strip():
                 return self._json({"detail": "a YouTube url is required"}, 400)
-            if not yt.available():
+            if path == "/youtube/resolve":
+                # blood-yt has no listing mode: links always resolve through yt-dlp
+                if not yt.available():
+                    return self._json({"detail": "yt-dlp is needed to list playlists and channels",
+                                       "hint": yt.INSTALL_HINT}, 503)
+            elif yt.effective_backend() == "yt-dlp" and not yt.available():
                 return self._json({"detail": "yt-dlp is not installed", "hint": yt.INSTALL_HINT}, 503)
             try:
                 link = yt.normalize(url)
