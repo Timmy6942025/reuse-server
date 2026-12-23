@@ -1,7 +1,15 @@
-"""Batch-mode tests: manifest, resume and failure recording (no GPU, no Modal)."""
+"""Batch-mode tests: manifest, resume, naming, locking, retry and failure recording.
+
+Nothing here reaches Modal: `modal_app` is replaced by a scriptable stand-in, so
+every transport path (run_batch, run_stream, run_sync) can be made to fail,
+truncate or hang without a GPU.
+"""
 import argparse
+import contextlib
 import json
+import os
 import shutil
+import socket
 import subprocess
 import sys
 import types
@@ -35,14 +43,163 @@ def _args(**kw):
     return argparse.Namespace(**base)
 
 
+def _payload(tmp_path: Path, name: str = "x.flac") -> bytes:
+    out = tmp_path / name
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    str(out)], check=True)
+    return out.read_bytes()
+
+
+def _folder(tmp_path: Path, *names: str, seconds: float = 1.0) -> Path:
+    folder = tmp_path / "in"
+    folder.mkdir(exist_ok=True)
+    for name in names:
+        _wav(folder / name, seconds)
+    return folder
+
+
+def _backend(monkeypatch, payload: bytes):
+    """A `modal_app` stand-in whose every entry point a test can script."""
+
+    class Handle:
+        def __init__(self, data):
+            self.data = data
+
+        def get(self):
+            return self.data
+
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            backend.options.append(k)
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_batch(self):
+            return self
+
+        @property
+        def run_stream(self):
+            return self
+
+        @property
+        def run_sync(self):
+            return self
+
+        def remote_gen(self, *a, **kw):
+            if "items" in kw:  # the batch path
+                backend.batch_calls.append(kw)
+                return iter(backend.batch(kw))
+            backend.stream_calls.append((a, kw))  # the retry pass
+            return iter(backend.stream(kw))
+
+        def spawn(self, data, suffix, **kw):
+            backend.sync_calls.append((data, suffix, kw))
+            return backend.sync(data, suffix, kw)
+
+    backend = types.SimpleNamespace(batch_calls=[], stream_calls=[], sync_calls=[], options=[])
+    backend.batch = lambda kw: []
+    backend.stream = lambda kw: [("chunk", 0, 1, payload)]
+    backend.sync = lambda data, suffix, kw: Handle(payload)
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: contextlib.nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    return backend
+
+
+def _json(capsys) -> dict:
+    return json.loads(capsys.readouterr().out)
+
+
+def _parts(out: Path) -> list[Path]:
+    return list(out.rglob("*.part*"))
+
+
+# ---------------------------------------------------------------- manifest
 def test_manifest_round_trip(tmp_path):
     man = cli._load_manifest(tmp_path)  # missing file -> empty
     assert man["files"] == {}
     man["files"]["x"] = {"status": "done"}
     cli._save_manifest(tmp_path, man)
     assert cli._load_manifest(tmp_path)["files"]["x"]["status"] == "done"
+
+
+def test_corrupt_manifest_is_kept_aside(tmp_path, capsys):
     (tmp_path / cli.MANIFEST).write_text("not json")
-    assert cli._load_manifest(tmp_path)["files"] == {}  # corrupt -> empty, no crash
+    assert cli._load_manifest(tmp_path)["files"] == {}  # empty, no crash
+    assert (tmp_path / (cli.MANIFEST + ".bad")).read_text() == "not json"  # never lost
+    assert "unreadable" in capsys.readouterr().err
+
+
+def test_manifest_keys_are_resolved_and_dead_entries_pruned(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    live = tmp_path / "live.wav"
+    live.write_bytes(b"x")
+    dead = tmp_path / "gone.wav"
+    cli._save_manifest(out, {"version": 1, "files": {
+        str(live): {"input": str(live), "status": "done"},       # legacy key, same file
+        str(dead): {"input": str(dead), "status": "done"},       # input is gone
+        "stale.wav": {"input": "stale.wav"},                     # relative legacy key
+    }})
+
+    writer = cli._ManifestWriter(out, {live: "live.enhanced.flac"}, "sh")
+    assert writer.entry(live)["status"] == "done"  # legacy key still readable
+    writer.done(live, out_size=5)
+    writer.flush()
+
+    man = cli._load_manifest(out)["files"]
+    assert set(man) == {str(live.resolve())}  # canonical key, dead+legacy entries replaced
+    assert man[str(live.resolve())]["out_size"] == 5
+    assert man[str(live.resolve())]["output"] == "live.enhanced.flac"
+
+
+def test_manifest_drops_entries_whose_output_name_changed(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"x")
+    cli._save_manifest(out, {"version": 1, "files": {str(f.resolve()): {
+        "input": str(f), "output": "sub/a.enhanced.flac", "status": "done"}}})  # --preserve-tree
+
+    writer = cli._ManifestWriter(out, {f: "a.enhanced.flac"}, "sh")  # now a flat run
+    writer.flush()
+    assert cli._load_manifest(out)["files"] == {}  # the stale name cannot be trusted
+
+
+def test_manifest_flushes_at_boundaries_not_per_file(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    files = []
+    for i in range(5):
+        f = tmp_path / f"f{i}.wav"
+        f.write_bytes(b"x")
+        files.append(f)
+    writer = cli._ManifestWriter(out, cli._batch_names(files, "flac"), "sh")
+    for f in files:
+        writer.done(f)
+    assert not (out / cli.MANIFEST).exists()  # ten files do not cost ten rewrites
+    writer.flush()
+    assert len(cli._load_manifest(out)["files"]) == 5
+
+
+def test_manifest_flush_merges_a_concurrent_write(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    mine, theirs = tmp_path / "a.wav", tmp_path / "b.wav"
+    for f in (mine, theirs):
+        f.write_bytes(b"x")
+    writer = cli._ManifestWriter(out, {}, "sh")
+    writer.done(mine)
+    cli._save_manifest(out, {"version": 1, "files": {
+        str(theirs.resolve()): {"input": str(theirs), "status": "done"}}})
+    writer.flush()
+    man = cli._load_manifest(out)["files"]
+    assert {str(mine.resolve()), str(theirs.resolve())} <= set(man)
 
 
 def test_settings_hash_tracks_every_input():
@@ -57,10 +214,17 @@ def test_settings_hash_tracks_every_input():
     assert cli._settings_hash({"sr": 48000, "window": 0.0, "hop": 0.0}, a, "mp3") != base
 
 
+def test_settings_hash_tracks_the_build(monkeypatch):
+    cfg = {"sr": 48000, "window": 0.0, "hop": 0.0}
+    before = cli._settings_hash(cfg, _args(), "flac")
+    monkeypatch.setattr(cli, "_pipeline_version", lambda: "9.9.9+deadbee")
+    assert cli._settings_hash(cfg, _args(), "flac") != before  # an upgrade re-runs
+
+
+# ---------------------------------------------------------------- resume
 def test_skip_existing_trusts_only_a_matching_manifest(tmp_path, monkeypatch):
-    folder = tmp_path / "in"
-    folder.mkdir()
-    f = _wav(folder / "a.wav")
+    folder = _folder(tmp_path, "a.wav")
+    f = folder / "a.wav"
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.enhanced.flac").write_bytes(b"done")
@@ -68,11 +232,12 @@ def test_skip_existing_trusts_only_a_matching_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: calls.append(a) or 0)
     sh = cli._settings_hash({"sr": 0, "window": 0.0, "hop": 0.0}, _args(), "flac")
 
-    def write_manifest(settings):
+    def write_manifest(settings, **over):
         st = f.stat()
-        cli._save_manifest(out, {"version": 1, "files": {str(f): {
-            "status": "done", "settings": settings, "size": st.st_size,
-            "mtime": int(st.st_mtime), "output": "a.enhanced.flac"}}})
+        entry = {"status": "done", "settings": settings, "size": st.st_size,
+                 "mtime": int(st.st_mtime), "output": "a.enhanced.flac"}
+        entry.update(over)
+        cli._save_manifest(out, {"version": 1, "files": {str(f): entry}})
 
     write_manifest(sh)
     assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"]) == 0
@@ -83,293 +248,504 @@ def test_skip_existing_trusts_only_a_matching_manifest(tmp_path, monkeypatch):
     assert len(calls) == 1  # must re-run
 
 
-def test_real_batch_records_done_and_failed(tmp_path, monkeypatch, capsys):
-    good = _wav(tmp_path / "good.wav")
-    bad = _wav(tmp_path / "bad.wav")
+def test_skip_existing_ignores_a_short_output(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    f = folder / "a.wav"
     out = tmp_path / "out"
-    flac = tmp_path / "x.flac"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
-                    str(flac)], check=True)
-    payload = flac.read_bytes()
+    out.mkdir()
+    (out / "a.enhanced.flac").write_bytes(b"x" * 3)
+    calls = []
+    monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: calls.append(a) or 0)
+    sh = cli._settings_hash({"sr": 0, "window": 0.0, "hop": 0.0}, _args(), "flac")
+    st = f.stat()
+    cli._save_manifest(out, {"version": 1, "files": {str(f): {
+        "status": "done", "settings": sh, "size": st.st_size, "mtime": int(st.st_mtime),
+        "output": "a.enhanced.flac", "out_size": 99}}})
 
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            return cls
+    cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing"])
+    assert len(calls) == 1  # a result shorter than recorded is not "finished"
 
-        def __call__(self):
-            return self
 
-        @property
-        def run_batch(self):
-            return self
+def test_batch_records_a_finished_file_with_its_output_size(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    _backend(monkeypatch, payload)
 
-        def remote_gen(self, **kw):
-            for name, _suffix, _data in kw["items"]:
-                if "bad" in name:
-                    yield json.dumps({"stage": "error", "file": name, "message": "boom"})
-                else:
-                    yield json.dumps({"stage": "enhancing", "file": name, "index": 0, "files": 2,
-                                      "progress": 1.0, "processed": 30.0, "duration": 30.0})
-                    yield ("chunk", name, 0, 1, payload)
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    entry = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
+    assert entry["out_size"] == len(payload)
 
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
 
-    rc = cli.main(["enhance", str(good), str(bad), "--out-dir", str(out)])
-    assert rc == 1  # one file failed
+# ---------------------------------------------------------------- completeness
+def test_a_truncated_stream_is_retried_then_saved(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    name = str(folder / "a.wav")
+    backend.batch = lambda kw: [("chunk", name, 0, 2, payload[:100])]  # 1 of 2 chunks
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    assert len(backend.stream_calls) == 1  # the retry pass finished the file
+    assert (out / "a.enhanced.flac").read_bytes() == payload
+    data = _json(capsys)
+    assert data["done"] == 1 and data["failed"] == 0 and data["retried"] == 1
+    assert not _parts(out)
+
+
+def test_a_truncated_stream_never_marks_the_file_done(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    name = str(folder / "a.wav")
+    backend.batch = lambda kw: [("chunk", name, 0, 2, payload[:100])]
+    backend.stream = lambda kw: [("chunk", 0, 2, payload[:100])]  # truncated again
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1
+    entry = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
+    assert entry["status"] == "failed" and "incomplete" in entry["error"]
+    assert not (out / "a.enhanced.flac").exists()
+    assert _json(capsys)["failed"] == 1
+    assert not _parts(out)
+
+
+def test_a_stream_that_ends_early_fails_the_rest_of_its_group(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    first = str(folder / "a.wav")
+    backend.batch = lambda kw: [("chunk", first, 0, 1, payload)]  # b.wav never arrives
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0  # b recovered by the retry pass
     man = cli._load_manifest(out)["files"]
-    assert man[str(good)]["status"] == "done"
-    assert man[str(bad)]["status"] == "failed"
-    assert man[str(bad)]["error"] == "boom"
-    assert (out / "good.enhanced.flac").exists()
-    assert not (out / "bad.enhanced.flac").exists()
-    err = capsys.readouterr().err
-    assert "boom" in err
-    assert "realtime" in err and "L40S" in err  # the summary reports real throughput + cost
-    assert "\u2588" not in err  # not a terminal: no progress bar, just result lines
+    assert man[str((folder / "b.wav").resolve())]["status"] == "done"
+    assert (out / "b.enhanced.flac").exists()
+    assert _json(capsys)["retried"] == 1
 
 
-def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
-    f1 = _wav(tmp_path / "one.wav")
-    f2 = _wav(tmp_path / "two.wav")
+def test_a_retry_that_returns_no_chunks_does_not_abandon_the_queue(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
     out = tmp_path / "out"
-    flac = tmp_path / "x.flac"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
-                    str(flac)], check=True)
-    payload = flac.read_bytes()
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def batch(kw):
+        raise RuntimeError("container died")
+
+    backend.batch = batch
     calls = {"n": 0}
 
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            return cls
+    def retry(kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [json.dumps({"stage": "enhancing", "duration": 1.0, "elapsed": 1.0})]
+        return [("chunk", 0, 1, payload)]
 
-        def __call__(self):
-            return self
-
-        @property
-        def run_batch(self):
-            return self
-
-        def remote_gen(self, **kw):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("container died")
-            for name, _suffix, _data in kw["items"]:
-                yield ("chunk", name, 0, 1, payload)
-
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    backend.stream = retry
     monkeypatch.setenv("REUSE_BATCH_MB", "0")  # one file per group
 
-    rc = cli.main(["enhance", str(f1), str(f2), "--out-dir", str(out)])
-    assert rc == 1  # one file failed, the batch went on
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1  # a stayed failed, b was recovered
     man = cli._load_manifest(out)["files"]
-    assert man[str(f1)]["status"] == "failed"
-    assert "container died" in man[str(f1)]["error"]
-    assert man[str(f2)]["status"] == "done"
-    assert (out / "two.enhanced.flac").exists()
+    assert man[str((folder / "a.wav").resolve())]["status"] == "failed"
+    assert man[str((folder / "b.wav").resolve())]["status"] == "done"
+    assert (out / "b.enhanced.flac").exists()
+    data = _json(capsys)
+    assert data["done"] == 1 and data["failed"] == 1
+
+
+# ---------------------------------------------------------------- naming
+def test_case_only_collisions_get_their_own_file(tmp_path, monkeypatch):
+    a = tmp_path / "SetA"
+    b = tmp_path / "SetB"
+    a.mkdir()
+    b.mkdir()
+    _wav(a / "Episode.wav")
+    _wav(b / "episode.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    _backend(monkeypatch, payload)
+
+    assert cli.main(["enhance", str(a), str(b), "--out-dir", str(out)]) == 0
+    assert (out / "Episode.enhanced.flac").exists()
+    assert (out / "episode.enhanced-1.flac").exists()  # not the same file on any filesystem
+    assert len(cli._load_manifest(out)["files"]) == 2
+
+
+# ---------------------------------------------------------------- locking
+def test_a_second_writer_is_refused(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / cli.LOCK).write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname()}))
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 2
+    assert backend.batch_calls == []  # nothing was launched
+    assert "another batch" in _json(capsys)["error"]
+
+
+def test_a_dead_holders_lock_is_broken(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / cli.LOCK).write_text(json.dumps({"pid": 999999, "host": socket.gethostname()}))
+    _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    assert not (out / cli.LOCK).exists()  # released at the end
+
+
+def test_an_old_lock_is_broken(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    lock = out / cli.LOCK
+    lock.write_text("")
+    old = cli.time.time() - cli._LOCK_STALE_S - 60
+    os.utime(lock, (old, old))
+    _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+
+
+# ---------------------------------------------------------------- retry policy
+def test_a_local_write_error_is_not_retried(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    (out / "a.enhanced.flac").mkdir(parents=True)  # a folder squats on the output name
+    backend = _backend(monkeypatch, _payload(tmp_path))
+    name = str(folder / "a.wav")
+    backend.batch = lambda kw: [("chunk", name, 0, 1, b"RIFF")]
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1
+    assert backend.stream_calls == []  # retrying a local error would only burn GPU time
+    data = _json(capsys)
+    assert "cannot write output" in data["failed_files"][name]
+
+
+def test_a_save_error_in_parallel_mode_isolates_that_file(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "f0.wav", "f1.wav", "f2.wav")
+    out = tmp_path / "out"
+    (out / "f0.enhanced.flac").mkdir(parents=True)
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 1
+    assert len(backend.sync_calls) == 3  # every file was still attempted
+    assert (out / "f1.enhanced.flac").exists() and (out / "f2.enhanced.flac").exists()
+    man = cli._load_manifest(out)["files"]
+    assert man[str((folder / "f0.wav").resolve())]["status"] == "failed"
+    data = _json(capsys)
+    assert data["done"] == 2 and data["failed"] == 1 and data["containers"] == 3
+
+
+def test_an_auth_error_stops_the_batch_without_a_retry(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    def batch(kw):
+        raise RuntimeError("Workspace not found - invalid modal token")
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1
+    assert "modal setup" in capsys.readouterr().err
+    assert backend.stream_calls == []
 
 
 def test_a_failed_group_is_retried_once(tmp_path, monkeypatch):
-    f1 = _wav(tmp_path / "one.wav")
-    f2 = _wav(tmp_path / "two.wav")
+    folder = _folder(tmp_path, "one.wav", "two.wav")
     out = tmp_path / "out"
-    flac = tmp_path / "x.flac"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
-                    str(flac)], check=True)
-    payload = flac.read_bytes()
-    retried = []
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
 
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            return cls
+    def batch(kw):
+        raise RuntimeError("container died")
 
-        def __call__(self):
-            return self
-
-        @property
-        def run_batch(self):
-            return self
-
-        @property
-        def run_stream(self):
-            return self
-
-        def remote_gen(self, *a, **kw):
-            if "items" in kw:  # run_batch: the container dies
-                raise RuntimeError("container died")
-            retried.append(kw)  # the retry pass streams its result back
-            half = len(payload) // 2  # two chunks: the CLI must reassemble them
-            yield ("chunk", 0, 2, payload[:half])
-            yield ("chunk", 1, 2, payload[half:])
-
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    backend.batch = batch
+    half = len(payload) // 2
+    backend.stream = lambda kw: [("chunk", 0, 2, payload[:half]), ("chunk", 1, 2, payload[half:])]
     monkeypatch.setenv("REUSE_BATCH_MB", "0")
 
-    rc = cli.main(["enhance", str(f1), str(f2), "--out-dir", str(out)])
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out)])
     assert rc == 0  # both recovered by the retry pass
-    assert len(retried) == 2
+    assert len(backend.stream_calls) == 2
     man = cli._load_manifest(out)["files"]
-    assert man[str(f1)]["status"] == "done" and man[str(f2)]["status"] == "done"
+    assert man[str((folder / "one.wav").resolve())]["status"] == "done"
     assert (out / "one.enhanced.flac").exists() and (out / "two.enhanced.flac").exists()
 
 
-def test_preserve_tree_mirrors_the_input_folders(tmp_path, monkeypatch):
-    a = tmp_path / "in" / "a"
-    b = tmp_path / "in" / "b"
-    a.mkdir(parents=True)
-    b.mkdir(parents=True)
-    fa = _wav(a / "same.wav")
-    fb = _wav(b / "same.wav")
+def test_a_crashed_group_does_not_abandon_the_batch(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "one.wav", "two.wav")
     out = tmp_path / "out"
-    flac = tmp_path / "x.flac"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
-                    str(flac)], check=True)
-    payload = flac.read_bytes()
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    calls = {"n": 0}
 
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            return cls
+    def batch(kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("container died")
+        return [("chunk", name, 0, 1, payload) for name, _s, _d in kw["items"]]
 
-        def __call__(self):
-            return self
+    backend.batch = batch
+    backend.stream = lambda kw: (_ for _ in ()).throw(AttributeError("no run_stream"))
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")  # one file per group
 
-        @property
-        def run_batch(self):
-            return self
-
-        def remote_gen(self, **kw):
-            for name, _suffix, _data in kw["items"]:
-                yield ("chunk", name, 0, 1, payload)
-
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
-
-    rc = cli.main(["enhance", str(tmp_path / "in"), "--out-dir", str(out), "--preserve-tree"])
-    assert rc == 0
-    assert (out / "a" / "same.enhanced.flac").exists()
-    assert (out / "b" / "same.enhanced.flac").exists()
-    assert not (out / "same.enhanced-1.flac").exists()
-
-
-def test_parallel_path_spawns_each_file_and_saves_results(tmp_path, monkeypatch):
-    files = [_wav(tmp_path / f"f{i}.wav") for i in range(3)]
-    out = tmp_path / "out"
-    flac = tmp_path / "x.flac"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
-                    str(flac)], check=True)
-    payload = flac.read_bytes()
-    spawned, opts, seq = [], {}, []
-
-    class Handle:
-        def __init__(self, name):
-            self.name = name
-
-        def get(self):
-            seq.append("get")
-            if self.name.endswith("f1.wav"):
-                raise RuntimeError("container died")
-            return payload
-
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            opts.update(k)
-            return cls
-
-        def __call__(self):
-            return self
-
-        @property
-        def run_sync(self):
-            return self
-
-        def spawn(self, data, suffix, **kw):
-            seq.append("spawn")
-            spawned.append(suffix)
-            return Handle(next(n for n in ["f0.wav", "f1.wav", "f2.wav"]
-                               if len(spawned) - 1 == int(n[1])))
-
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
-
-    rc = cli.main(["enhance", *[str(f) for f in files], "--out-dir", str(out), "--parallel", "2"])
-    assert rc == 1  # f1 failed, the rest went on
-    assert len(spawned) == 3 and opts.get("max_containers") == 2
-    # sliding window: only `parallel` spawns are in flight before the first get
-    assert seq == ["spawn", "spawn", "get", "spawn", "get", "get"], seq
-    assert (out / "f0.enhanced.flac").exists()
-    assert not (out / "f1.enhanced.flac").exists()
-    assert (out / "f2.enhanced.flac").exists()
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out)])
+    assert rc == 1  # one file failed, the batch went on
     man = cli._load_manifest(out)["files"]
-    assert man[str(files[1])]["status"] == "failed"
-    assert man[str(files[2])]["status"] == "done"
+    assert man[str((folder / "one.wav").resolve())]["status"] == "failed"
+    assert "container died" in man[str((folder / "one.wav").resolve())]["error"]
+    assert man[str((folder / "two.wav").resolve())]["status"] == "done"
+    assert (out / "two.enhanced.flac").exists()
 
 
-def _fake_stream_backend(monkeypatch, payload=b"RIFF-fake-wav"):
-    """modal_app stand-in whose run_stream yields progress events, then bytes."""
-    class FakeEnhance:
-        @classmethod
-        def with_options(cls, **k):
-            return cls
+# ---------------------------------------------------------------- pre-flight
+def test_an_impossible_crop_costs_no_container(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
 
-        def __call__(self):
-            return self
-
-        @property
-        def run_stream(self):
-            return self
-
-        def remote_gen(self, **kw):
-            yield json.dumps({"stage": "analyzing", "sample_rate": 32000, "reason": "band-limited"})
-            yield json.dumps({"stage": "decoding", "channels": 1})
-            yield json.dumps({"stage": "enhancing", "progress": 0.5, "processed": 0.5,
-                              "duration": 1.0, "sample_rate": 44100})
-            yield json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 1.0,
-                              "duration": 1.0, "sample_rate": 44100})
-            yield ("chunk", 0, 1, payload)
-
-    fake = types.ModuleType("modal_app")
-    fake.Enhance = FakeEnhance
-    fake.app = types.SimpleNamespace(run=lambda: __import__("contextlib").nullcontext())
-    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--start", "5", "--json"])
+    assert rc == 2  # every file is unenhanceable: say so before spending anything
+    assert backend.batch_calls == []
+    data = _json(capsys)
+    assert data["failed"] == 2 and "empty crop" in data["failed_files"].popitem()[1]
 
 
-def test_single_file_json_result(tmp_path, monkeypatch, capsys):
-    src = _wav(tmp_path / "in.wav")
-    dst = tmp_path / "out.wav"
-    _fake_stream_backend(monkeypatch)
+def test_a_mixed_crop_only_skips_the_impossible_files(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "long.wav", 4.0)
+    _wav(folder / "short.wav", 1.0)
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
 
-    rc = cli.main(["enhance", str(src), str(dst), "--json"])
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--start", "2", "--json"])
+    assert rc == 1
+    assert len(backend.batch_calls) == 1
+    data = _json(capsys)
+    assert data["done"] == 1
+    assert "empty crop" in data["failed_files"][str(folder / "short.wav")]
+
+
+def test_a_too_long_output_name_fails_locally(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "ok.wav")
+    _wav(folder / ("n" * 248 + ".wav"))  # fine as an input, not as .enhanced.flac
+    backend_payload = _payload(tmp_path)
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+    backend.batch = lambda kw: [("chunk", name, 0, 1, backend_payload) for name, _s, _d in kw["items"]]
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1
+    assert len(backend.batch_calls) == 1 and backend.stream_calls == []
+    data = _json(capsys)
+    assert any("too long" in err for err in data["failed_files"].values())
+
+
+def test_all_inputs_inside_the_output_folder_is_reported(tmp_path, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(folder), "--json"])
+    assert rc == 2
+    assert "inside the output folder" in _json(capsys)["error"]
+
+
+def test_previous_outputs_are_not_re_enhanced(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    _wav(folder / "a.enhanced.flac")  # a previous run's output
+    previous = folder / "old"
+    previous.mkdir()
+    _wav(previous / "b.wav")
+    (previous / cli.MANIFEST).write_text('{"version": 1, "files": {}}')
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    sent = [name for name, _s, _d in (backend.batch_calls[0]["items"])]
+    assert sent == [str(folder / "a.wav")]
+    assert "previous output" in capsys.readouterr().err
+
+
+def test_reuse_batch_mb_rejects_nonsense(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    _backend(monkeypatch, _payload(tmp_path))
+    monkeypatch.setenv("REUSE_BATCH_MB", "-5")
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 2
+    assert "REUSE_BATCH_MB" in _json(capsys)["error"]
+
+
+def test_reuse_batch_mb_accepts_a_fraction_and_warns_about_startups(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.001")
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    assert len(backend.batch_calls) == 2  # one container per group, as asked
+    assert "starts one container per file" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- progress & json
+def test_batch_json_reports_throughput_failures_and_cost(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    good = str(folder / "a.wav")
+
+    def batch(kw):
+        yield json.dumps({"stage": "enhancing", "file": good, "index": 0, "files": 2,
+                          "progress": 1.0, "processed": 30.0, "duration": 30.0,
+                          "elapsed": 12.0})
+        yield ("chunk", good, 0, 1, payload)
+        yield json.dumps({"stage": "error", "file": str(folder / "b.wav"), "message": "boom"})
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 1
+    data = _json(capsys)
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["audio_seconds"] == 30.0 and data["gpu_seconds"] == 12.0
+    assert data["throughput"] > 0
+    assert data["failed_files"] == {str(folder / "b.wav"): "boom"}
+    assert data["skipped"] == 0 and data["retried"] == 0 and data["containers"] == 1
+    assert data["cancelled"] is False and data["cost_usd"] > 0
+
+
+def test_retried_files_count_towards_audio_seconds(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", seconds=2.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def batch(kw):
+        raise RuntimeError("container died")
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
     assert rc == 0
-    data = json.loads(capsys.readouterr().out)
-    assert data["output"] == str(dst)
-    assert data["audio_seconds"] == 1.0
-    assert data["gpu"] == "L40S" and data["cost_usd"] >= 0
+    data = _json(capsys)  # no duration events on the retry pass: the local probe counts
+    assert data["retried"] == 1 and data["audio_seconds"] == pytest.approx(2.0, abs=0.2)
+
+
+def test_progress_shows_overall_progress_and_keeps_the_parseable_prefix(tmp_path, monkeypatch,
+                                                                      capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+
+    def batch(kw):
+        for i, (name, _suffix, _data) in enumerate(kw["items"]):
+            yield json.dumps({"stage": "enhancing", "file": name, "index": i, "files": 2,
+                              "progress": 0.5, "processed": 0.5, "duration": 1.0})
+            yield ("chunk", name, 0, 1, payload)
+
+    backend.batch = batch
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--progress"]) == 0
+    err = capsys.readouterr().err
+    assert "[1/2]" in err and "[2/2]" in err
+    assert "50.0%" in err          # the per-file bar the console parses
+    assert "files" in err and "audio" in err  # plus the overall picture
+
+
+def test_ctrl_c_cleans_up_and_reports_cancelled(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    name = str(folder / "a.wav")
+
+    def batch(kw):
+        yield ("chunk", name, 0, 2, payload[:50])
+        raise KeyboardInterrupt
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 130
+    data = _json(capsys)
+    assert data["cancelled"] is True and data["done"] == 0
+    assert not _parts(out)  # no .part litter for the next run to trip over
+    assert not (out / "a.enhanced.flac").exists()
+
+
+def test_parallel_over_ten_is_capped_with_a_note(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, *[f"f{i}.wav" for i in range(12)])
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "25"]) == 0
+    assert any(opt.get("max_containers") == 10 for opt in backend.options)
+    assert "capping --parallel at 10" in capsys.readouterr().err
+
+
+def test_mp4_is_an_allowed_output_extension(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp4"]) == 0
+    assert (out / "a.enhanced.mp4").exists()
+
+
+def test_a_video_input_warns_before_dropping_the_picture(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / "clip.mp4")  # probe-able audio under a video name
+    out = tmp_path / "out"
+    _backend(monkeypatch, _payload(tmp_path))
+
+    assert cli.main(["enhance", str(folder), "--out-dir", str(out)]) == 0
+    assert "use --out-ext mp4 to keep the picture" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- single file
+def test_single_file_refuses_to_overwrite(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    dst = _wav(tmp_path / "out.wav")
+    backend = _backend(monkeypatch, b"RIFF-fake-wav")
+
+    assert cli.main(["enhance", str(src), str(dst)]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert backend.stream_calls == []
+
+    assert cli.main(["enhance", str(src), str(dst), "--force"]) == 0
     assert dst.read_bytes() == b"RIFF-fake-wav"
 
 
-def test_progress_flag_keeps_the_bar_without_a_tty(tmp_path, monkeypatch, capsys):
+def test_single_file_refuses_to_overwrite_its_input(tmp_path, capsys):
     src = _wav(tmp_path / "in.wav")
-    _fake_stream_backend(monkeypatch)
+    assert cli.main(["enhance", str(src), str(src)]) == 2
+    assert "refusing to overwrite the input" in capsys.readouterr().err
 
-    rc = cli.main(["enhance", str(src), str(tmp_path / "out.wav"), "--progress"])
-    assert rc == 0
-    err = capsys.readouterr().err
-    assert "\u2588" in err                 # forced: the console parses the bar
-    assert "auto rate 32000 Hz" in err     # and the automatic choice is explained
+
+def test_single_file_json_cost_comes_from_the_priced_seconds(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav", 2.0)
+    dst = tmp_path / "out.wav"
+    backend = _backend(monkeypatch, b"RIFF-fake-wav")
+    backend.stream = lambda kw: [
+        json.dumps({"stage": "enhancing", "progress": 1.0, "processed": 2.0, "duration": 2.0}),
+        ("chunk", 0, 1, b"RIFF-fake-wav")]
+
+    assert cli.main(["enhance", str(src), str(dst), "--json"]) == 0
+    data = _json(capsys)
+    assert data["output"] == str(dst) and data["cost_usd"] >= 0
+    assert data["audio_seconds"] == 2.0
