@@ -259,7 +259,15 @@ console shows the install hint. `REUSE_YT_BACKEND=blood` opts into the native
 yt-dlp, and any blood-yt failure falls back to yt-dlp, which stays the default.
 The prototype is fragile (one undocumented InnerTube client, no kids/live/
 members-only/age-restricted videos, first playlist/channel page only, no
-Windows target) - keep yt-dlp as the default.
+Windows target) - keep yt-dlp as the default. `REUSE_YT_COOKIES=/path/to/cookies.txt`
+or `REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` gives yt-dlp a
+signed-in session for age-restricted or bot-checked videos (the file wins if
+both are set; a missing or unreadable file errors clearly; cookie contents are
+never logged). Transient bot-check/429/5xx/network failures retry once after
+1.5 s (resolve within its 120 s budget; downloads only before progress starts);
+private/unavailable/age-restricted/members-only/region-locked/not-found errors
+do not retry. Playlists skip unavailable entries and report a clear error when
+none are playable.
 
 ## Cost that is free, and cost that is not
 

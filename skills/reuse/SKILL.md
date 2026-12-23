@@ -179,7 +179,15 @@ PATH; build from `blood/yt/` with `blood build -o blood-yt`); links still
 resolve through yt-dlp and any blood-yt failure falls back to yt-dlp, which
 stays the default (the prototype is fragile: one undocumented InnerTube
 client, no kids/live/members-only/age-restricted, first page only, no Windows
-target).
+target). `REUSE_YT_COOKIES=/path/to/cookies.txt` or
+`REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` hands yt-dlp a
+signed-in session for age-restricted or bot-checked videos (the file wins if
+both are set; a missing or unreadable file is a clear error; cookie contents
+are never logged). Transient bot-check/429/5xx/network failures retry once
+after 1.5 s (resolve within its 120 s budget; downloads only before progress
+starts); private/unavailable/age-restricted/members-only/region-locked/
+not-found errors do not retry. Playlists skip unavailable entries and report a
+clear error when none are playable.
 
 `modal serve modal_app.py` serves the same console through Modal instead (it
 has a public URL while it runs - stop it when done); the Modal web function
