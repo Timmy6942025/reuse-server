@@ -201,6 +201,33 @@ def test_parallel_trades_startup_for_wall_time(tmp_path, capsys):
     assert wide["parallel_effective"] == 4
 
 
+def _per_file_work(secs: float = 60.0) -> float:
+    return (secs * RTF48 + batch_cost.FIXED_FILE_S
+            + secs * batch_cost.CPU_S_PER_AUDIO_S["flac"])
+
+
+def test_every_group_pays_its_own_startup_and_longest_file(tmp_path, capsys, monkeypatch):
+    files = [_media(tmp_path / f"{i}.wav", secs=1.0, ch=2) for i in range(3)]
+    dur = {f: 60.0 for f in files}
+    monkeypatch.setenv("REUSE_BATCH_MB", "0.001")  # one file per group: no fan-out inside
+    d = _estimate(capsys, files, durations=dur, single=False, parallel=3)
+    assert d["groups"] == 3 and d["containers"] == 3
+    # three groups in a row, each paying a startup and its own file
+    assert d["wall_seconds"] == pytest.approx(3 * (STARTUP + _per_file_work()), rel=0.02)
+    assert d["startup_seconds"] == pytest.approx(3 * STARTUP)
+
+
+def test_one_group_spreads_its_files_across_containers(tmp_path, capsys):
+    files = [_media(tmp_path / f"{i}.wav", secs=1.0, ch=2) for i in range(3)]
+    dur = {f: 60.0 for f in files}
+    three = _estimate(capsys, files, durations=dur, single=False, parallel=3)
+    one = _estimate(capsys, files, durations=dur, single=False, parallel=1)
+    assert three["groups"] == 1 and three["containers"] == 3
+    assert three["wall_seconds"] == pytest.approx(STARTUP + _per_file_work(), rel=0.02)
+    assert one["wall_seconds"] == pytest.approx(STARTUP + 3 * _per_file_work(), rel=0.02)
+    assert three["cost_usd"] > one["cost_usd"]
+
+
 def test_group_cap_limits_the_fan_out(tmp_path, capsys, monkeypatch):
     files = [_media(tmp_path / f"{i}.wav", secs=1.0, ch=2) for i in range(3)]
     monkeypatch.setenv("REUSE_BATCH_MB", "0.001")  # 1 KiB: one file per group
@@ -302,6 +329,8 @@ def test_json_keeps_its_old_keys_and_adds_plan_detail(tmp_path, capsys):
     for key in ("buckets", "groups", "parallel_effective", "output_gb",
                 "startup_seconds", "cpu_seconds", "dual_mono_files", "containers"):
         assert key in d
+    assert d["settings"]["sr"] == 48000  # the effective rate, as it always printed
+    assert d["settings"]["sr_requested"] == 0
     assert d["dry_run"] is True and d["files"] == 2
     assert sum(b["files"] for b in d["buckets"]) == 2
 

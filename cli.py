@@ -255,7 +255,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     one_pass = {f: bool(args.mono) or chans[f] == 1 or bool(identical.get(f)) for f in secs}
 
     gpu_s = cpu_s = out_gb = 0.0
-    works: list[float] = []
+    work: dict[Path, float] = {}  # GPU + CPU seconds this file takes
     buckets: dict[tuple[bool, int], dict] = {}
     for f, s in secs.items():
         rate = rates[f]
@@ -266,7 +266,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
         f_cpu = cpu_seconds(s, 1, ext)
         gpu_s += f_gpu
         cpu_s += f_cpu
-        works.append(f_gpu + f_cpu)
+        work[f] = f_gpu + f_cpu
         out_gb += output_gb(s, out_ch, rate, ext)
         b = buckets.setdefault((one_pass[f], rate),
                                {"files": 0, "audio_s": 0.0, "gpu_s": 0.0, "channels": 0})
@@ -297,11 +297,16 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     n_groups = len(groups)
     biggest_group = max((len(g) for g in groups), default=1)
     parallel_eff = min(parallel, biggest_group)
-    # serial: one container per group, reused across the group; parallel: one per file
-    containers = n_groups if parallel == 1 else len(files)
+    # a group runs in one container, or in min(parallel, group size) of them, and
+    # each container is reused for the files it holds: startup is paid per group
+    # per container, and the wall time of a group is its startup plus its
+    # longest file or its even share of the work
+    containers = sum(min(parallel, len(g)) for g in groups)
     startup_s = STARTUP_S * containers
-    wall = STARTUP_S * n_groups + max(max(works, default=0.0),
-                                      (gpu_s + cpu_s) / parallel_eff)
+    wall = 0.0
+    for g in groups:
+        w = [work[f] for f in g if f in work]
+        wall += STARTUP_S + max(max(w, default=0.0), sum(w) / min(parallel, len(g)))
     cost = price_seconds(gpu_s + cpu_s + startup_s, getattr(args, "gpu", "L40S"))
     dual_n = sum(1 for v in identical.values() if v)
 
@@ -310,7 +315,8 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
         print(json.dumps({
             "dry_run": True, "files": len(files), "unreadable": [str(f) for f in bad],
             "audio_seconds": round(audio_s, 1),
-            "settings": {"sr": cfg["sr"], "mono": bool(args.mono), "amp": args.amp,
+            "settings": {"sr": cfg["sr"] or 48000, "sr_requested": cfg["sr"],
+                         "mono": bool(args.mono), "amp": args.amp,
                          "window": cfg["window"], "hop": cfg["hop"], "gpu": args.gpu,
                          "out_ext": ext},
             "gpu_seconds": round(gpu_s, 1), "cpu_seconds": round(cpu_s, 1),

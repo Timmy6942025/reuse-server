@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     groups = _group_count(sizes, int(max_mb * 1048576)) if sizes else 1
     startup_s = C.STARTUP_S * groups
     cost = price_seconds(gpu_s + cpu_s + startup_s, args.gpu)
-    wall = startup_s + max((b["gpu_seconds"] for b in buckets.values()), default=0.0) + cpu_s
+    wall = startup_s + gpu_s + cpu_s  # serial: every container waits its turn
 
     rows = sorted(({"sr": k[0], "ch": k[1], "codec": k[2], "dual_mono": k[3], **v}
                    for k, v in buckets.items()), key=lambda r: -r["seconds"])
