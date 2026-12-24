@@ -1,10 +1,11 @@
-"""web/youtube.py: cookies, bounded retries, clearer errors and playlist edges.
+"""youtube.py (and the web/youtube.py shim): cookies, retries, errors, playlist edges.
 
 A fake yt-dlp script stands in for the real binary, so nothing here touches the
 network. Each fake invocation appends its argv to a log and pops the next
 canned resolve/download step from a small state file.
 """
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -396,3 +397,13 @@ def test_playlist_with_no_entries_raises_clear_error():
     with pytest.raises(yt.YouTubeError) as e:
         yt.summarize({"_type": "playlist", "id": "PL1", "title": "Empty", "entries": []})
     assert e.value.kind == "error" and "no playable" in str(e.value).lower()
+
+
+def test_adapter_lives_at_repo_root_and_web_shim_shares_it():
+    root = Path(__file__).resolve().parent.parent
+    assert Path(yt.__file__).resolve() == root / "youtube.py"
+    code = ("import sys; sys.path.insert(0, 'web'); import youtube; "
+            "print(youtube.__file__)")
+    r = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert Path(r.stdout.strip()).resolve() == root / "youtube.py"

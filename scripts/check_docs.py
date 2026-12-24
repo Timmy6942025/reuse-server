@@ -97,6 +97,7 @@ EXPECTED_JSON_FIELDS = [
     "deployed",
     "cancelled",
     "cancelled_files",
+    "youtube",
     "error",
 ]
 REQUIRED_CONSTANTS = [

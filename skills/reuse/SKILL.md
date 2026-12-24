@@ -86,6 +86,27 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      are a usage error in single-file mode; `--parallel` there is a note. For a
      big or mixed folder, read the `reuse-batch` skill first: it has the free
      audit script, bucketing, a cost table and launch hygiene.
+   - **YouTube links**: `reuse enhance <url>` takes a single video, playlist or
+     channel link (or a bare 11-character video id) and runs it through the
+     same batch pipeline (one container, `[i/N]` progress, manifest,
+     `--out-dir`, `--skip-existing`, `--parallel`, `--deployed`, `--json`).
+     Outputs are named from the sanitized video title
+     (`<title>.enhanced.<ext>`, falling back to the video id), de-duplicated
+     with `-1`/`-2` when titles collide. Audio only by default; `--out-ext mp4`
+     downloads the video and keeps the picture. Playlists and channels resolve
+     first (up to 200 entries, with a note when truncated); local files and
+     links can mix in one batch. Downloads go to a temp folder that is cleaned
+     up on exit, failure or Ctrl-C. `--skip-existing` checks the manifest by
+     the video's canonical URL before downloading, so finished videos are not
+     downloaded again. `--dry-run` resolves metadata only (no download) and
+     estimates from the reported durations. yt-dlp is an optional extra
+     (`pip install "reuse-server[youtube]"` or `pip install yt-dlp`); without
+     it the command exits 2 with that install hint. `REUSE_YT_COOKIES` /
+     `REUSE_YT_COOKIES_FROM_BROWSER` and `REUSE_YT_BACKEND=blood` work the same
+     as in the web console. A failed download in a playlist is reported and
+     counted in `failed`/`failed_files` (keyed by the video URL) while the rest
+     continues; if every download fails the command exits 2 without launching a
+     container.
    - **Crop**: `--start 12 --end 42` enhances only that range and returns only
      that range.
    - `--dry-run` prints the plan, settings and cost estimate for any enhance
@@ -118,8 +139,14 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    `audio_seconds`, `gpu_seconds`, `container_seconds`, `throughput`, `rtf`
    (GPU seconds per audio second), `estimated_gpu_seconds`, `estimate_ratio`,
    `failed_files`, `skipped`, `retried`, `containers`, `distinct_containers`,
-   `deployed`, `cancelled`, `cancelled_files`, plus `error` on an early
-   failure.
+   `deployed`, `cancelled`, `cancelled_files`, `youtube`, plus `error` on an
+   early failure.
+
+   The `youtube` field lists each link passed to `reuse enhance` with `url`,
+   `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
+   `failed` (objects with `url`, `title`, `error`); it is `[]` for local
+   batches. Download failures also appear in `failed_files` keyed by the video
+   URL and count in `failed`.
 
    **Faster startup (optional):** `reuse deploy` deploys `modal_app.py` once
    (prints the app id/URL; `reuse deploy --stop` stops it). Then
@@ -212,9 +239,11 @@ single paste box for a video, playlist/series or channel link; press Enter and
 the box splits into **Video · MP4** (MP4 hand-off, keeps the picture) and
 **Audio only** (WAV hand-off from yt-dlp, m4a from Blood) buttons. Playlists
 and channels resolve first with select-all/per-item checkboxes; downloads run
-server-side and join the same batch. Resolution and downloading use yt-dlp, an
-optional extra: `pip install "reuse-server[youtube]"` (or `pip install
-yt-dlp`); without it the console shows the install hint. `REUSE_YT_BACKEND=blood`
+server-side and join the same batch. The CLI takes the same links with
+`reuse enhance <url>`. Resolution and downloading use the shared `youtube.py`
+adapter and yt-dlp, an optional extra: `pip install "reuse-server[youtube]"`
+(or `pip install yt-dlp`); without it the console and CLI show the install
+hint. `REUSE_YT_BACKEND=blood`
 opts into the native `blood-yt` prototype (`REUSE_BLOOD_YT` or `blood-yt` on
 PATH; build from `blood/yt/` with `blood build -o blood-yt`); links still
 resolve through yt-dlp and any blood-yt failure falls back to yt-dlp, which
