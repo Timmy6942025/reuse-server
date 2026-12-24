@@ -4121,7 +4121,7 @@ def test_dev_server_timeout_env_vars(http_server, monkeypatch):
                   b"Content-Length: 10\r\n\r\nabc")
         s.settimeout(5)
         resp = b""
-        while b"\r\n\r\n" not in resp:
+        while True:
             chunk = s.recv(4096)
             if not chunk:
                 break
