@@ -823,6 +823,38 @@ def check_endpoints(root: Path, docs: dict[str, str], results: list[Result]) -> 
               f"all {len(ENDPOINTS)} routes in web/dev_server.py documented in README.md")
 
 
+WEB_DOCS = [
+    "README.md",
+    "docs/web-console.md",
+    "skills/reuse/SKILL.md",
+]
+
+
+def check_deployed_web(root: Path, results: list[Result]) -> None:
+    failures: list[Result] = []
+    src = read(root, "modal_app.py")
+    for token in ("REUSE_WEB_TOKEN", "compare_digest", "run_web_batch", "yt_fetch", "RESULTS_ROOT"):
+        if token not in src:
+            failures.append(Result(False, "deployed web", f"modal_app.py missing {token}",
+                                   "modal_app.py"))
+    cli_src = read(root, "cli.py")
+    for flag in ("--web", "--token"):
+        if flag not in cli_src:
+            failures.append(Result(False, "deployed web", f"cli.py missing {flag}", "cli.py"))
+    for doc in WEB_DOCS:
+        path = root / doc
+        if not path.is_file():
+            failures.append(Result(False, "deployed web", "missing doc", doc))
+            continue
+        text = path.read_text(encoding="utf-8")
+        for needle in ("reuse deploy --web", "--token", "REUSE_WEB_TOKEN", "reuse deploy --stop"):
+            if needle not in text:
+                failures.append(Result(False, "deployed web", f"missing {needle}", doc))
+    add_group(results, "deployed web", failures,
+              f"token auth, batch/YouTube functions and deploy flags documented in "
+              f"{', '.join(WEB_DOCS)}")
+
+
 def check_stale(docs: dict[str, str], results: list[Result]) -> None:
     failures: list[Result] = []
     for doc in DOCS:
@@ -836,7 +868,8 @@ def check_stale(docs: dict[str, str], results: list[Result]) -> None:
 
 def run_checks(root: Path) -> list[Result]:
     results: list[Result] = []
-    missing = [rel for rel in ["cli.py", "batch_cost.py", "web/dev_server.py", *DOCS] if not (root / rel).is_file()]
+    missing = [rel for rel in ["cli.py", "batch_cost.py", "modal_app.py", "web/dev_server.py",
+                               "docs/web-console.md", *DOCS] if not (root / rel).is_file()]
     if missing:
         return [Result(False, "files", f"missing {rel}", rel) for rel in missing]
     docs = {rel: read(root, rel) for rel in DOCS}
@@ -858,6 +891,7 @@ def run_checks(root: Path) -> list[Result]:
     check_warn(root, docs, consts, results)
     check_json_fields(root, docs, results)
     check_endpoints(root, docs, results)
+    check_deployed_web(root, results)
     check_stale(docs, results)
     return results
 

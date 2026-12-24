@@ -14,12 +14,14 @@ SCRIPT = ROOT / "scripts" / "check_docs.py"
 FILES = [
     "cli.py",
     "batch_cost.py",
+    "modal_app.py",
     "web/dev_server.py",
     "README.md",
     "skills/reuse/SKILL.md",
     "skills/reuse-batch/SKILL.md",
     "docs/engineering-log.md",
     "docs/performance.md",
+    "docs/web-console.md",
 ]
 
 
@@ -183,6 +185,14 @@ def test_missing_endpoint_fails(repo_copy: Path, endpoint: str) -> None:
     assert "FAIL" in proc.stdout
     assert endpoint in proc.stdout
     assert "README.md" in proc.stdout
+
+
+def test_missing_deployed_web_doc_fails(repo_copy: Path) -> None:
+    replace_all(repo_copy / "docs/web-console.md", "reuse deploy --web", "reuse deploy")
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "deployed web" in proc.stdout
+    assert "docs/web-console.md" in proc.stdout
 
 
 def test_stale_claim_fails(repo_copy: Path) -> None:

@@ -331,7 +331,19 @@ The console's queue runs more than one file as one batch job through the local
 batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
 `POST /batch/{id}/start`, `GET /batch/{id}`, `GET /batch/{id}/file/{i}/result`,
 `POST /batch/{id}/cancel`, `DELETE /batch/{id}`), one CLI batch invocation on
-one warm container. Per-row progress is parsed from the CLI bar (`[i/N] ... %`),
+one warm container. The same queue works from any device on the deployed
+console: `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse
+deploy --web`) deploys the page and the full batch/YouTube API behind token
+auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the `reuse_token`
+cookie; the server refuses to serve without a token and returns `401` on a
+missing/wrong one). Deployed batches run as one `Enhance.run_web_batch` call
+on one GPU container, with inputs/outputs persisted on the `reuse-results`
+Volume at `/results/batches/{batch_id}/` so results survive container
+restarts; YouTube downloads stage under `/results/yt/{ingest_id}/` and join a
+batch slot with `POST /batch/{id}/ingest`. The endpoint is public - keep the
+token secret and stop the app when done with `reuse deploy --stop`; see
+[`docs/web-console.md`](../../docs/web-console.md). Per-row progress is parsed
+from the CLI bar (`[i/N] ... %`),
 results are served from disk with range support, "Download all (this batch)"
 zips with CLI-style `-1`/`-2` naming, three consecutive failed files stop the
 batch, and a reload reattaches to a live batch. The store holds at most 1 GiB

@@ -855,9 +855,10 @@ def _modal_cli() -> list[str]:
     return [exe] if exe else [sys.executable, "-m", "modal"]
 
 
-def _run_modal_cli(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
+def _run_modal_cli(*args: str, timeout: int = 1800,
+                   env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([*_modal_cli(), *args], capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=env)
 
 
 def _deployed_app_id() -> str:
@@ -896,8 +897,15 @@ def cmd_deploy(args) -> int:
         print("error: modal_app.py ships with the repo, not the installed package - "
               "run this from a checkout", file=sys.stderr)
         return 2
+    token = (getattr(args, "token", None) or os.environ.get("REUSE_WEB_TOKEN") or "").strip()
+    web = bool(getattr(args, "web", False)) or bool(getattr(args, "token", None))
+    if web and not token:
+        print("error: --web needs a console token: pass --token TOKEN or set REUSE_WEB_TOKEN",
+              file=sys.stderr)
+        return 2
+    env = {**os.environ, "REUSE_WEB_TOKEN": token} if token else None
     try:
-        r = _run_modal_cli("deploy", str(app_file))
+        r = _run_modal_cli("deploy", str(app_file), env=env)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"error: cannot run the Modal CLI: {e}", file=sys.stderr)
         return 2
@@ -907,13 +915,33 @@ def cmd_deploy(args) -> int:
         print(err or out or f"error: modal deploy failed (exit {r.returncode})", file=sys.stderr)
         return r.returncode or 1
     text = out + "\n" + err
-    url = next((m.group(0) for m in re.finditer(r"https?://\S+", text)), "")
+    urls = re.findall(r"https?://\S+", text)
+    dashboard_url = next((u for u in urls if "modal.com/apps" in u), "")
+    web_url = next((u for u in urls if "modal.run" in u), "")
+    url = web_url or dashboard_url or (urls[0] if urls else "")
     app_id = next((m.group(0) for m in re.finditer(r"\bap-[A-Za-z0-9]+", text)), "")
     if not app_id:
         app_id = _deployed_app_id()
     print(f"deployed {APP_NAME}" + (f" ({app_id})" if app_id else ""))
-    if url:
-        print(f"  {url}")
+    if dashboard_url:
+        print(f"  {dashboard_url}")
+    if web:
+        if web_url:
+            print(f"  console: {web_url}")
+        print(f"web console token: {token}")
+        print("open the console once with ?token=TOKEN (or send X-Reuse-Token / "
+              "Authorization: Bearer) - it sets a cookie for the browser UI")
+        print("the console is public: keep the token secret, and stop it when done: "
+              "reuse deploy --stop")
+    elif token:
+        if url and url != dashboard_url:
+            print(f"  {url}")
+        print("web console enabled (REUSE_WEB_TOKEN is set); open the web endpoint with ?token=TOKEN")
+    else:
+        if url and url != dashboard_url:
+            print(f"  {url}")
+        print("web console disabled: redeploy with reuse deploy --web --token TOKEN "
+              "(or REUSE_WEB_TOKEN) to enable it")
     if not app_id and not url and out:
         print(out)
     print("jobs now use the GPU memory snapshot: add --deployed (or REUSE_DEPLOYED=1) to reuse enhance")
@@ -3473,8 +3501,13 @@ def main(argv=None) -> int:
     d.set_defaults(func=cmd_doctor)
 
     dp = sub.add_parser("deploy",
-                        help="deploy modal_app.py so jobs use the GPU memory snapshot (or --stop it)")
+                        help="deploy modal_app.py so jobs use the GPU memory snapshot and the "
+                             "web console (or --stop it)")
     dp.add_argument("--stop", action="store_true", help="stop the deployed reuse-server app")
+    dp.add_argument("--web", action="store_true",
+                    help="deploy the public web console (requires --token or REUSE_WEB_TOKEN)")
+    dp.add_argument("--token", default=None,
+                    help="console access token for --web (or set REUSE_WEB_TOKEN)")
     dp.set_defaults(func=cmd_deploy)
 
     w = sub.add_parser("web", help="serve the local web console (needs a checkout)")

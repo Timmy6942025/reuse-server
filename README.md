@@ -80,6 +80,7 @@ reuse analyze in.wav                              # inspect a file, suggest sett
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
 reuse deploy                                      # deploy modal_app.py so jobs use the GPU memory snapshot
+reuse deploy --web --token TOKEN                  # deploy the GPU snapshot + public web console
 reuse deploy --stop                               # stop the deployed app when done
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse web                                         # local web console (from a checkout)
@@ -211,6 +212,11 @@ cheapest per audio-hour.
 
 **Deployed snapshot path.** `reuse deploy` runs `modal deploy modal_app.py`
 (prints the app id and URL) and `reuse deploy --stop` stops the deployed app.
+`reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
+also enables the deployed web console; plain `reuse deploy` without a token
+leaves the web endpoint disabled (`503`) so it cannot be used by strangers.
+See [`docs/web-console.md`](docs/web-console.md) for the console, token auth,
+persistence on `/results` and the security notes.
 With `--deployed` (or `REUSE_DEPLOYED=1`, which the web console inherits) the
 CLI calls the deployed `Enhance` class via `modal.Cls.from_name("reuse-server",
 "Enhance")` instead of the ephemeral `with app.run()` context, so Modal's GPU
@@ -471,9 +477,18 @@ starts the queue then.
 reuse web                         # local console, real GPU jobs through your account
 reuse web --stub                  # UI preview, fake backend (free, instant)
 reuse web --port 9000 --passthrough out.flac  # other knobs
-modal serve modal_app.py          # the console served by Modal (while it runs)
-modal deploy modal_app.py         # same, persistent (enables memory snapshots)
+reuse deploy --web --token TOKEN  # deployed console (GPU snapshot + public web endpoint)
+REUSE_WEB_TOKEN=... reuse deploy --web  # token from the environment
+reuse deploy --stop               # stop the deployed app (GPU + console)
 ```
+
+The deployed console serves the same page and the full console API (single
+jobs, batch queue, server-side YouTube, `/store`) from Modal, with token auth
+and results persisted on the `reuse-results` Volume at `/results`. Open the
+printed console URL once with `?token=TOKEN` (it sets a cookie for the browser
+UI), or send `X-Reuse-Token` / `Authorization: Bearer`. Without a token the
+server refuses every request (`503`); wrong or missing tokens get `401`. See
+[`docs/web-console.md`](docs/web-console.md).
 
 The console offers **Sign in with Modal** - one browser authorization, no token
 copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
@@ -562,24 +577,36 @@ copy`. It does not work on "made for kids", live, members-only or
 age-restricted videos, has no Windows target, and depends on one undocumented
 YouTube client, so it stays opt-in; see [`blood/yt/README.md`](blood/yt/README.md).
 
-> **A Modal web endpoint is public by default.** Anyone with the URL can submit
-> jobs on your account. The GPU class is capped at one container
-> (`max_containers=1`), but use the local console / `modal run` for private use, and
-> stop any deployment you don't need: `modal app stop reuse-server`.
+> **A Modal web endpoint is public.** Anyone with the URL reaches the server;
+> the console token is the only gate. `reuse deploy --web` requires a token
+> (`--token` or `REUSE_WEB_TOKEN`), the server compares it in constant time and
+> refuses to serve without one (`503`), and `/health` is the only public route.
+> Keep the token secret, use the HTTPS console URL, and stop the app when done:
+> `reuse deploy --stop` (or `modal app stop reuse-server`). The GPU class is
+> capped at one container (`max_containers=1`). The local console (`reuse web`)
+> stays on `127.0.0.1` and needs no token.
 
 ## HTTP API
 
-The web function (`modal_app.py::web`) exposes the single-file API:
+The deployed web function (`modal_app.py::web`) exposes the full console API
+with token auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the
+`reuse_token` cookie; `GET /health` is public):
 
 | | |
 |---|---|
+| `GET /health` | `{ok, service, auth_required}` (public; `503` when no token is configured) |
+| `GET /` | the console page (`?token=` sets the cookie and redirects to `/`) |
 | `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=` | body = audio bytes, returns `{job, gpu}` |
 | `GET /jobs/{id}` | live stage, progress and final metadata |
 | `GET /jobs/{id}/result` | the enhanced file (409 until done) |
 | `POST /jobs/{id}/cancel` | ask a running job to stop |
+| `DELETE /jobs/{id}` | drop a job and its result |
+| `GET /modal/status` | `mode: "deployed"` (hides the local Modal sign-in flow) |
 
-The local console (`reuse web` / `web/dev_server.py`) adds the batch and
-YouTube API on `127.0.0.1`:
+The deployed console also serves the batch, YouTube and store API below
+(results on `/results`, batch state in Modal Dicts). The local console
+(`reuse web` / `web/dev_server.py`) serves the same batch and YouTube API on
+`127.0.0.1` without a token:
 
 | | |
 |---|---|
