@@ -48,7 +48,7 @@ class StubProcess:
     def __call__(self, enh, audio, suffix, sr, window, hop, silence_skip, report=None,
                  out_fmt="flac", mono=False, start=0.0, end=0.0, out_path=None, cancel=None):
         self.calls.append({"audio": audio, "suffix": suffix, "out_path": out_path,
-                           "out_fmt": out_fmt, "enh": enh, "mono": mono})
+                           "out_fmt": out_fmt, "enh": enh, "mono": mono, "sr": sr})
         if report:
             report("enhancing", progress=0.5, duration=1.5, channels=1)
         if self.fail_if and self.fail_if(audio):
@@ -266,6 +266,29 @@ def test_single_job_result_persists_on_volume_across_restarts(ma, monkeypatch):
     assert restarted.get(f"/jobs/{job_id}", headers=AUTH).json() == {"stage": "unknown"}
 
 
+def test_delete_job_unknown_and_traversal_are_safe(ma):
+    root = ma._test_root
+    (root / "keep.flac").write_bytes(b"keep")
+    (root / "keep.txt").write_bytes(b"keep")
+    client = _client(ma)
+    for path in ("/jobs/%2E%2E", "/jobs/%2E", "/jobs/..%2Fkeep", "/jobs/%2E%2E%2Fkeep",
+                 "/jobs/%2E%2E%2F..%2Fkeep", "/jobs/not-a-job-id"):
+        r = client.delete(path, headers=AUTH)
+        assert r.status_code in (200, 404)
+        if r.status_code == 200:
+            assert r.json() == {"deleted": False}
+    assert (root / "keep.flac").read_bytes() == b"keep"
+    assert (root / "keep.txt").read_bytes() == b"keep"
+    # an empty record returns early without touching the volume
+    ma.jobs["deadbeefdeadbeef"] = {}
+    assert client.delete("/jobs/deadbeefdeadbeef", headers=AUTH).json() == {"deleted": False}
+    # an injected unsafe key is dropped without unlinking anything
+    ma.jobs[".."] = {"stage": "done", "fmt": "flac"}
+    assert client.delete("/jobs/%2E%2E", headers=AUTH).json() == {"deleted": True}
+    assert ".." not in ma.jobs
+    assert (root / "keep.flac").read_bytes() == b"keep"
+
+
 # ---------------------------------------------------------------- batch
 def test_batch_upload_start_run_and_result_persist(ma, monkeypatch):
     calls = _fake_enhance(monkeypatch, ma)
@@ -422,6 +445,89 @@ def test_batch_missing_input_is_per_file_error(ma, monkeypatch):
     assert view["stage"] == "error" and "missing" in view["files"][0]["error"]
 
 
+def test_delete_batch_traversal_and_unknown_ids_are_safe(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    root = ma._test_root
+    (root / "keep.txt").write_text("keep")
+    (root / "batches").mkdir(exist_ok=True)
+    (root / "batches" / "keepbatch").mkdir(exist_ok=True)
+    (root / "batches" / "keepbatch" / "x.txt").write_text("x")
+    client = _client(ma)
+    for path in ("/batch/..", "/batch/%2E%2E", "/batch/.", "/batch/%2E",
+                 "/batch/..%2F..", "/batch/%2E%2E%2Fyt", "/batch/not-a-batch-id",
+                 "/batch/deadbeef0000"):
+        r = client.delete(path, headers=AUTH)
+        assert r.status_code in (200, 404, 405)
+        if r.status_code == 200:
+            assert r.json() == {"deleted": False}
+    assert (root / "keep.txt").read_text() == "keep"
+    assert (root / "batches" / "keepbatch" / "x.txt").read_text() == "x"
+    # an injected unsafe key is dropped without removing anything on disk
+    ma.batches[".."] = {"stage": "done", "files": []}
+    assert client.delete("/batch/%2E%2E", headers=AUTH).json() == {"deleted": True}
+    assert ".." not in ma.batches
+    assert (root / "keep.txt").read_text() == "keep"
+    assert (root / "batches" / "keepbatch" / "x.txt").read_text() == "x"
+    # a real batch still deletes its directory
+    b = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    assert (root / "batches" / b / "in" / "0001.wav").is_file()
+    assert client.delete(f"/batch/{b}", headers=AUTH).json() == {"deleted": True}
+    assert not (root / "batches" / b).exists()
+    assert (root / "keep.txt").read_text() == "keep"
+
+
+def test_batch_auto_rate_reaches_the_pipeline(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    assert ma._sr_param({"sr": 0}) == 0
+    assert ma._sr_param({"sr": "0"}) == 0
+    assert ma._sr_param({"sr": ""}) == 48000
+    assert ma._sr_param({}) == 48000
+    b = client.post("/batch?filename=a.wav&sr=0", headers=AUTH).json()["batch"]
+    assert ma.batches[b]["params"]["sr"] == 0
+    client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    client.post(f"/batch/{b}/start", headers=AUTH)
+    stub = StubProcess()
+    ma._run_web_batch(lambda amp: amp, b, process=stub, root=str(ma._test_root))
+    assert stub.calls[0]["sr"] == 0
+    b2 = client.post("/batch?filename=b.wav", headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b2}/upload?index=0", content=b"audio", headers=AUTH)
+    client.post(f"/batch/{b2}/start", headers=AUTH)
+    stub2 = StubProcess()
+    ma._run_web_batch(lambda amp: amp, b2, process=stub2, root=str(ma._test_root))
+    assert stub2.calls[0]["sr"] == 48000
+
+
+def test_batch_empty_upload_is_rejected(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    r = client.post(f"/batch/{b}/upload?index=0", content=b"", headers=AUTH)
+    assert r.status_code == 400 and r.json()["detail"] == "empty upload"
+    assert ma.batches[b]["files"][0]["uploaded"] is False
+    assert not (ma._test_root / "batches" / b / "in" / "0001.wav").exists()
+    r = client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    assert r.status_code == 200 and r.json()["received"] == 5
+
+
+def test_batch_volume_mkdir_error_settles_as_error(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    client.post(f"/batch/{b}/start", headers=AUTH)
+    (ma._test_root / "batches" / b / "out").write_bytes(b"not a directory")
+    stub = StubProcess()
+    ma._run_web_batch(lambda amp: amp, b, process=stub, root=str(ma._test_root))
+    assert stub.calls == []
+    view = client.get(f"/batch/{b}", headers=AUTH).json()
+    assert view["stage"] == "error"
+    assert view["files"][0]["status"] == "error"
+    assert "FileExistsError" in view["files"][0]["error"]
+    assert "FileExistsError" in view["message"]
+
+
 # ---------------------------------------------------------------- YouTube
 def test_youtube_status_resolve_and_download_lifecycle(ma, monkeypatch):
     calls = _fake_enhance(monkeypatch, ma)
@@ -510,6 +616,26 @@ def test_youtube_download_error_and_cancel(ma, monkeypatch):
     assert client.delete(f"/youtube/download/{live_id}", headers=AUTH).json() == {
         "cancelled": True}
     assert client.get(f"/youtube/download/{live_id}", headers=AUTH).status_code == 404
+
+
+def test_youtube_volume_mkdir_error_settles_as_error(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+
+    class FakeYtFetch:
+        def spawn(self, **kw):
+            pass
+
+    monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
+    client = _client(ma)
+    ingest_id = client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                            headers=AUTH).json()["ingest"]
+    yt_dir = ma._test_root / "yt"
+    yt_dir.mkdir(parents=True, exist_ok=True)
+    (yt_dir / ingest_id).write_bytes(b"not a directory")
+    ma._run_yt_fetch(ingest_id, "https://youtu.be/abc", root=str(ma._test_root))
+    view = client.get(f"/youtube/download/{ingest_id}", headers=AUTH).json()
+    assert view["stage"] == "error" and "FileExistsError" in view["error"]
+    assert ma.ingests[ingest_id]["finished"]
 
 
 def test_youtube_adapter_prefers_the_top_level_module(ma):

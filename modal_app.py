@@ -21,6 +21,7 @@ The first run builds the image (~10 min, cached afterwards).
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -46,6 +47,23 @@ MAX_BODY = 512 * 1048576  # one upload (raw audio bytes) cap
 MAX_STORE = 1024 * 1048576  # advertised result-volume budget used by /store preflight
 MAX_BATCH_FILES = 500
 TERMINAL = ("done", "error", "cancelled", "unknown")
+BATCH_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _batch_dir(batch_id: str, root: str | None = None) -> Path | None:
+    """The batch's directory under /results/batches, or None for an unsafe id."""
+    if not isinstance(batch_id, str) or not BATCH_ID_RE.fullmatch(batch_id):
+        return None
+    base = (Path(root or RESULTS_ROOT) / "batches").resolve()
+    target = (base / batch_id).resolve()
+    return target if target.parent == base else None
+
+
+def _sr_param(params: dict) -> int:
+    """The requested processing rate: 0 means auto (content rate), unset means 48 kHz."""
+    sr = params.get("sr")
+    return 48000 if sr is None or sr == "" else int(sr)
 
 
 def _web_token() -> str:
@@ -433,7 +451,6 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
 
     in_dir = root / "batches" / batch_id / "in"
     out_dir = root / "batches" / batch_id / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     cancel_event = threading.Event()
     stop_watch = threading.Event()
@@ -449,6 +466,20 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
     watcher.start()
     cancelled = False
     try:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"[:300]
+            rec = batches.get(batch_id)
+            if rec:
+                for f in rec.get("files") or []:
+                    if f.get("status") in ("pending", "running"):
+                        f["status"] = "error"
+                        f["error"] = msg
+                rec["message"] = msg
+                rec["log"] = (list(rec.get("log") or []) + [f"error: {msg}"])[-300:]
+                batches[batch_id] = rec
+            files = []
         for i, f in enumerate(files):
             if cancel_event.is_set() or _batch_cancelled(batch_id):
                 cancelled = True
@@ -499,7 +530,7 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
                     raise FileNotFoundError(f"input missing: {src.name}")
                 audio = src.read_bytes()
                 process(enh_factory(params.get("amp") or "bf16"), audio, suffix,
-                        int(params.get("sr") or 48000),
+                        _sr_param(params),
                         float(params.get("window") or 0.0), float(params.get("hop") or 0.0),
                         str(params.get("silence_skip", "true")).lower() != "false",
                         report, ext,
@@ -562,7 +593,6 @@ def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
     if not rec:
         return
     dest = root / "yt" / ingest_id
-    dest.mkdir(parents=True, exist_ok=True)
     rec.update(stage="resolving", progress=0.0)
     ingests[ingest_id] = rec
     stop_watch = threading.Event()
@@ -589,6 +619,7 @@ def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
 
     info: dict = {}
     try:
+        dest.mkdir(parents=True, exist_ok=True)
         yt = _youtube_adapter()
         path = yt.download(url, dest, quality, on_progress=progress,
                            register=register, info=info)
@@ -1032,22 +1063,24 @@ def _web_api(token: str | None = None, index_path: str | None = None):
 
     @api.delete("/jobs/{job_id}")
     def delete_job(job_id: str):
-        st = jobs.get(job_id) or {}
-        live = bool(st) and st.get("stage") not in TERMINAL
-        had = bool(st)
+        st = jobs.get(job_id)
+        if not st:
+            return {"deleted": False}
+        live = st.get("stage") not in TERMINAL
         if live:
             jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
         jobs.pop(job_id, None)
         ext = st.get("fmt", "flac")
         try:
             _volume_reload()
-            p = _root() / f"{job_id}.{ext}"
-            if p.is_file():
-                p.unlink()
-                _volume_commit()
+            if JOB_ID_RE.fullmatch(job_id):
+                p = _root() / f"{job_id}.{ext}"
+                if p.is_file():
+                    p.unlink()
+                    _volume_commit()
         except Exception:
             pass
-        return {"deleted": had}
+        return {"deleted": True}
 
     # ------------------------------------------------------------ batch API
     @api.post("/batch")
@@ -1105,6 +1138,8 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         entry = files[index]
         if entry.get("uploaded"):
             raise HTTPException(409, "file already uploaded")
+        if not data:
+            raise HTTPException(400, "empty upload")
         if _store_bytes() + len(data) > MAX_STORE:
             raise HTTPException(507, "server storage is full - clear results and retry")
         suffix = entry.get("suffix") or ".wav"
@@ -1279,17 +1314,20 @@ def _web_api(token: str | None = None, index_path: str | None = None):
     @api.delete("/batch/{batch_id}")
     def delete_batch(batch_id: str):
         rec = batches.get(batch_id)
-        had = rec is not None
-        if rec is not None and rec.get("stage") not in TERMINAL:
+        if rec is None:
+            return {"deleted": False}
+        if rec.get("stage") not in TERMINAL:
             batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
         batches.pop(batch_id, None)
         try:
             _volume_reload()
-            shutil.rmtree(_root() / "batches" / batch_id, ignore_errors=True)
-            _volume_commit()
+            target = _batch_dir(batch_id)
+            if target is not None:
+                shutil.rmtree(target, ignore_errors=True)
+                _volume_commit()
         except Exception:
             pass
-        return {"deleted": had}
+        return {"deleted": True}
 
     @api.get("/store")
     def store():
@@ -1323,7 +1361,9 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                              for f in (v.get("files") or []))
                 batches.pop(k, None)
                 try:
-                    shutil.rmtree(_root() / "batches" / k, ignore_errors=True)
+                    target = _batch_dir(k)
+                    if target is not None:
+                        shutil.rmtree(target, ignore_errors=True)
                 except OSError:
                     pass
         try:

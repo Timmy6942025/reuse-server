@@ -257,19 +257,44 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   instead of retiring the queue; closing the running tab keeps the multi-tab
   guard until the server batch finishes; a single job resumed from a paused
   batch joins the batch results and zip.
-- **Web console follow-ups.** A detached multi-tab record is retired once the
-  server run finishes (no notice flicker or repeated status GETs), and a
-  single job resumed after a paused reload still joins the batch download and
-  zip.
-- **Web console UX and accessibility audit.** WCAG AA contrast in both themes
-  (muted/faint/amber/control-line/amber-border, broken pulse keyframe fixed),
-  skip link, screen-reader statuses on queue rows, job progressbar, aria-live
-  on copy/zoom/YouTube counts, labelled confirm dialog, keyboard-shortcuts
-  dialog (`⌘ ↵` button) with `aria-keyshortcuts`, Escape closes the YouTube
-  panel from anywhere, focus preserved across queue/history re-renders and
+- **Web console follow-ups (PR #23).** A detached multi-tab record is retired
+  once the server run finishes (no notice flicker or repeated status GETs),
+  and a single job resumed after a paused reload still joins the batch
+  download and zip.
+- **Web console UX and accessibility audit (PR #27).** WCAG AA contrast in
+  both themes (muted/faint/amber/control-line/amber-border, broken pulse
+  keyframe fixed), skip link, screen-reader statuses on queue rows, job
+  progressbar, aria-live on copy/zoom/YouTube counts, labelled confirm
+  dialog, keyboard-shortcuts dialog (`⌘ ↵` button) with `aria-keyshortcuts`,
+  Escape closes the YouTube panel when focus is in the panel, on its toggle,
+  or on the page body, focus preserved across queue/history re-renders and
   restored after clear/queue-clear/retry/pause/modal actions, single-file
   queue rows now mark running/done, clearer network-error state, 24 px touch
   targets, long-filename titles and 390 px layout polish.
+
+## Next gains (PRs #23-#31)
+
+- **Watch and Finder Quick Action (PR #24).** `reuse watch <folder>` polls a
+  folder with the stdlib (stable-size settle, `--once`, outputs to
+  `enhanced/`, forwards enhance flags, Ctrl-C exits 130); `reuse
+  quick-action install` / `uninstall` writes macOS Finder Service plists with
+  quoted paths.
+- **YouTube URLs in the CLI (PR #25).** `reuse enhance <url>` handles videos,
+  playlists and channels through the shared `youtube.py` adapter, names
+  outputs after the title, supports `--skip-existing` keyed by URL, and adds
+  a `youtube` field to `--json`.
+- **Deployed web console (PR #26).** `reuse deploy --web --token TOKEN` (or
+  `REUSE_WEB_TOKEN`) serves the console on Modal with token auth, server-side
+  YouTube downloads, persistent results on the `/results` volume and Modal
+  Dicts, and the full batch API.
+- **Robustness sweep (PR #28).** Channel-limit preflight, atomic single-file
+  output writes, stale part/lock cleanup, hostile-filename handling in the
+  Quick Action, and stricter dev-server upload/JSON/disconnect handling.
+- **Start-edge, peak guard and start context (PRs #29-#31).** Skipped quiet
+  head windows are dropped so quiet intros are enhanced from the start;
+  outputs that overshoot full scale are scaled to 0.999 instead of clipped;
+  quiet first chunks are padded with 0.5 s of their own start to remove the
+  start transient.
 
 ## Account linking
 

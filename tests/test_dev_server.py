@@ -696,6 +696,61 @@ def test_modal_batch_runs_one_process_for_the_queue(monkeypatch):
     assert Path(b["files"][0]["out_path"]).read_bytes() == b"FLAC\x01"
 
 
+def test_sr_arg_keeps_auto_rate_zero():
+    assert ds._sr_arg({"sr": 0}) == "0"
+    assert ds._sr_arg({"sr": "0"}) == "0"
+    assert ds._sr_arg({"sr": "44100"}) == "44100"
+    assert ds._sr_arg({"sr": None}) == "48000"
+    assert ds._sr_arg({"sr": ""}) == "48000"
+    assert ds._sr_arg({}) == "48000"
+
+
+def test_modal_batch_auto_rate_is_passed_through(monkeypatch):
+    def writes(cmd, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "0001.enhanced.flac").write_bytes(b"OK")
+
+    seen = _fake_batch(monkeypatch, writes)
+    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "48000")):
+        _make_batch(["a.wav"], [b"A"], gpu="L40S", **params)
+        ds._run_modal_batch("b1")
+        cmd = seen["cmd"]
+        assert cmd[cmd.index("--sr") + 1] == want
+
+
+def test_modal_job_auto_rate_is_passed_through(monkeypatch):
+    seen = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            seen["cmd"] = cmd
+            i = cmd.index("enhance")
+            Path(cmd[i + 2]).write_bytes(b"FLACDATA")
+            self.stdout = io.StringIO("[1/1] 100%\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(ds, "_probe", lambda p: (0.0, 0, 0))
+    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "48000")):
+        ds.JOBS["j1"] = {"stage": "submitted"}
+        ds._run_modal_job("j1", b"audio", ".wav", params)
+        cmd = seen["cmd"]
+        assert cmd[cmd.index("--sr") + 1] == want
+
+
 def test_modal_batch_progress_lines_update_per_file_state(monkeypatch):
     def writes(cmd, out_dir):
         out_dir.mkdir(parents=True, exist_ok=True)
