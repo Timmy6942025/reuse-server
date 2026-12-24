@@ -271,6 +271,39 @@ ephemeral path. The cost model uses the deployed snapshot startup constant
 and both note that a deployed app also bills up to 10 s scaledown idle after
 its last call.
 
+### Deployed web console (`reuse deploy --web`)
+
+`reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
+deploys the same `web/index.html` console as a Modal web endpoint alongside the
+GPU snapshot app. The `web` function is CPU-only (FastAPI ASGI) and requires
+the token on every route except `/health`: the token is compared in constant
+time (`SHA-256` + `hmac.compare_digest`), accepted via `X-Reuse-Token`,
+`Authorization: Bearer`, `?token=` or the `reuse_token` cookie, and the server
+refuses to serve (`503`) when `REUSE_WEB_TOKEN` is not configured. Plain
+`reuse deploy` without a token leaves the console disabled. The endpoint is
+public - keep the token secret and stop the app with `reuse deploy --stop`.
+
+Single jobs write `/results/{job_id}.{ext}`; deployed batches upload inputs to
+`/results/batches/{batch_id}/in/`, run one `Enhance.run_web_batch` call on one
+GPU container, and write outputs to `/results/batches/{batch_id}/out/`,
+committing the `reuse-results` Volume after each file. YouTube downloads run
+in a CPU `yt_fetch` function into `/results/yt/{ingest_id}/` via
+`web/youtube.py` (yt-dlp is installed in the image). Job/batch/download
+records live in Modal Dicts (`reuse-jobs`, `reuse-batches`, `reuse-ingests`),
+so results and status survive web or GPU container restarts. See
+[`docs/web-console.md`](web-console.md) for the API, security notes and
+verification.
+
+Measured deploy check (Dec 2026, L40S, 1 s mono 16 kHz WAV): deploy 37.7 s
+first (new yt-dlp image layer) and 4.6 s redeploy; unauthenticated requests
+`401`, `/health` `200`, authenticated page/status `200`; single job 1.5 s
+container elapsed (12.5 s wall, cold start) and one-file batch 1.4 s container
+elapsed (7.0 s wall, warm container), both 8,456-byte FLAC results; old job and
+batch results still served after redeploy; app stopped with `reuse deploy
+--stop`. Actual Modal billing report: $0.01889847 for the deploy-check app
+plus $0.00005151 for the CPU-only redeploy verification (total $0.01894998,
+within the $0.03 budget).
+
 Measured on a fresh deployment (Dec 2026, 2 s / 384 KB files, L40S): deploy
 3.53 s (cached image); a single-file call took 11.7 s wall (10.4 s call ->
 first event), a serial batch of two files 12.7 s wall (11.0 s to first event),

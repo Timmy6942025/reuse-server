@@ -149,7 +149,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    URL and count in `failed`.
 
    **Faster startup (optional):** `reuse deploy` deploys `modal_app.py` once
-   (prints the app id/URL; `reuse deploy --stop` stops it). Then
+   (prints the app id/URL; `reuse deploy --stop` stops it). Add
+   `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy
+   --web`) to also enable the deployed web console; plain `reuse deploy`
+   without a token leaves the web endpoint disabled (`503`). Then
    `reuse enhance ... --deployed` (or `REUSE_DEPLOYED=1`) runs on the deployed
    app so Modal's GPU memory snapshot applies: measured restored startup is
    1.8-3.9 s call -> first event (first hit 10.5 s while creating the snapshot)
@@ -259,20 +262,38 @@ starts); private/unavailable/age-restricted/members-only/region-locked/
 not-found errors do not retry. Playlists skip unavailable entries and report a
 clear error when none are playable.
 
-`modal serve modal_app.py` serves the same console through Modal instead (it
-has a public URL while it runs - stop it when done); the Modal web function
-exposes only the single-file API below, while the local console server adds
-the batch and YouTube endpoints.
+**Deployed console:** `reuse deploy --web --token TOKEN` (or
+`REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same page and the full
+console API (single jobs, batch queue, server-side YouTube, `/store`) as a
+Modal web endpoint. The token is required: the server refuses to serve without
+one (`503`), compares it in constant time and returns `401` when it is missing
+or wrong. Open the printed console URL once with `?token=TOKEN` (it sets a
+cookie for the browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`.
+Results persist on the `reuse-results` Volume at `/results` (single jobs
+`/results/{job_id}.{ext}`, batches under `/results/batches/{batch_id}/`,
+YouTube staging under `/results/yt/{ingest_id}/`), so they survive container
+restarts. The endpoint is public - keep the token secret, use the HTTPS URL,
+and stop the app when done with `reuse deploy --stop`. See
+[`docs/web-console.md`](../../docs/web-console.md). The local `reuse web`
+console stays on `127.0.0.1` and needs no token.
 
 ## HTTP API (when a web endpoint is served)
+
+The deployed console requires the token on every route except `GET /health`
+(public; returns `{ok, service, auth_required}`, or `503` when no token is
+configured):
 
 - `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=`
   with the audio bytes as the body -> `{job, gpu}`
 - `GET /jobs/{id}` -> live stage/progress, then final metadata
 - `GET /jobs/{id}/result` -> the enhanced file (409 until done, 404 if unknown)
 - `POST /jobs/{id}/cancel` -> ask a running job to stop (`{"cancelled": bool}`)
+- `DELETE /jobs/{id}`, `GET /store`, `POST /store/clear`, `GET /modal/status`
 
-Local console batch/YouTube API (`web/dev_server.py`, on `127.0.0.1`):
+The deployed console also serves the batch and YouTube API below (results on
+`/results`, batch state in Modal Dicts). The local console
+(`web/dev_server.py`, on `127.0.0.1`) serves the same batch and YouTube API
+without a token:
 
 - `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=` ->
   `{batch, total, gpu}` (up to 500 files; `fmt=mp4` needs a CLI with
@@ -303,10 +324,13 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
 
 ## Pitfalls
 
-- **A Modal web endpoint is public by default.** Never leave `modal serve` or
-  `modal deploy` running without telling the user; stop it when done
-  (`reuse deploy --stop` or `modal app stop reuse-server`). CLI runs are
-  ephemeral and private unless `--deployed` / `REUSE_DEPLOYED=1` is used.
+- **A Modal web endpoint is public.** `reuse deploy --web` requires a token
+  (`--token` or `REUSE_WEB_TOKEN`), the server refuses to serve without one,
+  and the token is the only gate on the public URL - keep it secret and stop
+  the app when done (`reuse deploy --stop` or `modal app stop reuse-server`).
+  Plain `reuse deploy` without a token leaves the web endpoint disabled
+  (`503`). CLI runs are ephemeral and private unless `--deployed` /
+  `REUSE_DEPLOYED=1` is used.
 - Window is capped at 30 s - bigger windows can OOM the GPU. With an explicit
   `--window`, a larger `--hop` is clamped to window/2; with an automatic window,
   `--hop` over 30 s or over a file's automatic window is rejected (exit 2).

@@ -36,7 +36,27 @@ AMP_CHOICES = ("none", "bf16", "fp16")
 
 # live job telemetry (Dict) + result audio (Volume), shared by web and GPU functions
 jobs = modal.Dict.from_name("reuse-jobs", create_if_missing=True)
+batches = modal.Dict.from_name("reuse-batches", create_if_missing=True)
+ingests = modal.Dict.from_name("reuse-ingests", create_if_missing=True)
 results = modal.Volume.from_name("reuse-results", create_if_missing=True)
+
+WEB_TOKEN_ENV = "REUSE_WEB_TOKEN"  # required by the deployed console
+RESULTS_ROOT = "/results"  # the mounted reuse-results volume
+MAX_BODY = 512 * 1048576  # one upload (raw audio bytes) cap
+MAX_STORE = 1024 * 1048576  # advertised result-volume budget used by /store preflight
+MAX_BATCH_FILES = 500
+TERMINAL = ("done", "error", "cancelled", "unknown")
+
+
+def _web_token() -> str:
+    """The console token from the environment; empty means the console is disabled."""
+    return (os.environ.get(WEB_TOKEN_ENV) or "").strip()
+
+
+def _web_secrets() -> list:
+    """Attach the deploy-time token as an inline Modal secret (no-op when unset)."""
+    token = _web_token()
+    return [modal.Secret.from_dict({WEB_TOKEN_ENV: token})] if token else []
 
 
 def _local_weights() -> Path:
@@ -73,6 +93,7 @@ _base_image = (
     )
     .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
+    .pip_install("yt-dlp")  # server-side YouTube downloads in the deployed console
 )
 
 # local files go last (Modal's build-cache rule); optional ones only if present,
@@ -89,6 +110,8 @@ if (ROOT / "experiments/triton_scan/triton_scan.py").is_file():
     image = image.add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
 if (ROOT / "web/index.html").is_file():
     image = image.add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
+if (ROOT / "web/youtube.py").is_file():
+    image = image.add_local_file(ROOT / "web/youtube.py", remote_path="/root/web/youtube.py")
 
 
 
@@ -256,7 +279,7 @@ def _gc(max_age_h: float = 24 * 7) -> None:
         pass
     try:
         results.reload()
-        for f in Path("/results").iterdir():
+        for f in Path(RESULTS_ROOT).iterdir():
             try:
                 if f.is_file() and f.stat().st_mtime < cutoff:
                     f.unlink()
@@ -269,6 +292,323 @@ def _gc(max_age_h: float = 24 * 7) -> None:
         pass
     if n_jobs or n_files:
         print(f"[gc] removed {n_jobs} jobs, {n_files} result files", flush=True)
+
+
+def _volume_commit(attempts: int = 3) -> None:
+    """Commit the results volume, retrying after a reload on a concurrent commit."""
+    import time
+
+    vol = results
+    for attempt in range(attempts):
+        try:
+            vol.commit()
+            return
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(1)
+            try:
+                vol.reload()  # another container committed first
+            except Exception:
+                pass
+
+
+def _volume_reload() -> None:
+    try:
+        results.reload()
+    except Exception:
+        pass
+
+
+def _batch_cancelled(batch_id: str) -> bool:
+    try:
+        return bool(batches.get("cancel:" + batch_id))
+    except Exception:
+        return False
+
+
+def _probe_duration_file(path) -> float:
+    """Real duration in seconds from ffprobe, or 0.0 when it cannot be read."""
+    import subprocess
+
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            return max(float((r.stdout or "").strip()), 0.1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _media_type(ext: str) -> str:
+    return {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+            "mp4": "video/mp4", "flac": "audio/flac"}.get(
+                (ext or "").lower().lstrip("."), "application/octet-stream")
+
+
+def _youtube_adapter():
+    """Import web/youtube.py from the checkout (or /root/web in the container)."""
+    import sys
+
+    web_dir = str(ROOT / "web")
+    if web_dir not in sys.path:
+        sys.path.insert(0, web_dir)
+    import youtube  # noqa: PLC0415 - optional in an installed wheel
+
+    return youtube
+
+
+def _settle_web_batch(batch_id: str, cancelled: bool) -> dict | None:
+    """Settle stage and unfinished files for a deployed-console batch."""
+    import time
+
+    rec = batches.get(batch_id)
+    if not rec:
+        return None
+    started = rec.get("started") or rec.get("created") or time.time()
+    rec["elapsed"] = round(time.time() - started, 1)
+    rec["finished"] = time.time()
+    files = rec.get("files") or []
+    for f in files:
+        if f.get("status") in ("pending", "running"):
+            if cancelled:
+                f["status"] = "cancelled"
+                f["error"] = ""
+            else:
+                f["status"] = "error"
+                f["error"] = f.get("error") or "not enhanced"
+    if cancelled:
+        rec["stage"] = "cancelled"
+    else:
+        rec["stage"] = "done" if any(f.get("status") == "done" for f in files) else "error"
+    if files:
+        rec["index"] = max(0, len(files) - 1)
+    batches[batch_id] = rec
+    return rec
+
+
+def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = None) -> None:
+    """Execute a deployed-console batch in the GPU container.
+
+    Inputs live at /results/batches/{id}/in/, outputs are written to
+    /results/batches/{id}/out/ and committed to the volume after every file,
+    and the shared `batches` Dict carries live progress back to the web
+    container, so results survive either container restarting.
+    """
+    import threading
+    import time
+
+    process = process or process_audio
+    root = Path(root or RESULTS_ROOT)
+    rec = batches.get(batch_id)
+    if not rec:
+        return
+    if rec.get("stage") == "cancelled" or _batch_cancelled(batch_id):
+        if _settle_web_batch(batch_id, cancelled=True) is not None:
+            try:
+                _volume_commit()
+            except Exception:
+                pass
+        return
+    _volume_reload()
+    params = rec.get("params") or {}
+    fmt = rec.get("fmt") or "flac"
+    ext = fmt if fmt in OUTPUT_FORMATS else "flac"
+    files = rec.get("files") or []
+    t0 = time.time()
+    rec.update(stage="running", started=t0, elapsed=0.0, index=0)
+    batches[batch_id] = rec
+
+    in_dir = root / "batches" / batch_id / "in"
+    out_dir = root / "batches" / batch_id / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cancel_event = threading.Event()
+    stop_watch = threading.Event()
+
+    def watch() -> None:
+        while not stop_watch.is_set():
+            if _batch_cancelled(batch_id):
+                cancel_event.set()
+                return
+            stop_watch.wait(0.5)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    cancelled = False
+    try:
+        for i, f in enumerate(files):
+            if cancel_event.is_set() or _batch_cancelled(batch_id):
+                cancelled = True
+                break
+            rec = batches.get(batch_id)
+            if not rec:
+                return  # the batch was deleted while running
+            if i >= len(rec.get("files") or []):
+                break
+            f = rec["files"][i]
+            if f.get("status") == "done":
+                continue
+            suffix = f.get("suffix") or ".wav"
+            src = in_dir / f"{i + 1:04d}{suffix}"
+            dst = out_dir / f"{i + 1:04d}.{ext}"
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            f.update(status="running", progress=0.0, error="")
+            rec["index"] = i
+            rec["elapsed"] = round(time.time() - t0, 1)
+            batches[batch_id] = rec
+
+            def report(stage: str, _i: int = i, **info) -> None:
+                if cancel_event.is_set() or _batch_cancelled(batch_id):
+                    cancel_event.set()
+                    raise RuntimeError("cancelled")
+                cur = batches.get(batch_id)
+                if not cur:
+                    cancel_event.set()
+                    raise RuntimeError("cancelled")
+                cfiles = cur.get("files") or []
+                if _i < len(cfiles):
+                    cf = cfiles[_i]
+                    if isinstance(info.get("progress"), (int, float)):
+                        cf["progress"] = round(float(info["progress"]), 4)
+                    if isinstance(info.get("duration"), (int, float)):
+                        cf["duration"] = round(float(info["duration"]), 2)
+                    if cf.get("status") != "done":
+                        cf["status"] = "running"
+                cur["index"] = _i
+                cur["elapsed"] = round(time.time() - t0, 1)
+                batches[batch_id] = cur
+
+            try:
+                if not src.is_file():
+                    raise FileNotFoundError(f"input missing: {src.name}")
+                audio = src.read_bytes()
+                process(enh_factory(params.get("amp") or "bf16"), audio, suffix,
+                        int(params.get("sr") or 48000),
+                        float(params.get("window") or 0.0), float(params.get("hop") or 0.0),
+                        str(params.get("silence_skip", "true")).lower() != "false",
+                        report, ext,
+                        mono=str(params.get("mono")).lower() == "true",
+                        start=float(params.get("start") or 0.0),
+                        end=float(params.get("end") or 0.0),
+                        out_path=str(dst), cancel=cancel_event)
+                size = dst.stat().st_size if dst.is_file() else 0
+                if not size:
+                    raise RuntimeError("encoder returned no output")
+                rec = batches.get(batch_id)
+                if not rec:
+                    return
+                f = rec["files"][i]
+                f.update(status="done", progress=1.0, out_size=size, error="")
+                rec["index"] = i
+                rec["elapsed"] = round(time.time() - t0, 1)
+                rec["log"] = (list(rec.get("log") or [])
+                              + [f"done: {f.get('name') or i + 1}"])[-300:]
+                batches[batch_id] = rec
+                try:
+                    _volume_commit()
+                except Exception:
+                    pass  # the final commit retries; the file itself is on disk
+            except Exception as e:
+                cancelled = cancel_event.is_set() or _batch_cancelled(batch_id)
+                rec = batches.get(batch_id)
+                if not rec:
+                    break
+                f = rec["files"][i]
+                if cancelled:
+                    f.update(status="cancelled", error="")
+                else:
+                    f.update(status="error", error=f"{type(e).__name__}: {e}"[:300])
+                    rec["log"] = (list(rec.get("log") or [])
+                                  + [f"error: {f.get('name') or i + 1}: {f['error']}"])[-300:]
+                rec["elapsed"] = round(time.time() - t0, 1)
+                batches[batch_id] = rec
+                if cancelled:
+                    break
+    finally:
+        stop_watch.set()
+        watcher.join(timeout=1)
+    cancelled = cancelled or cancel_event.is_set() or _batch_cancelled(batch_id)
+    if _settle_web_batch(batch_id, cancelled) is not None:
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+
+
+def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
+                  title: str = "", root: str | None = None) -> None:
+    """Download one YouTube item into /results/yt/{ingest_id} in a CPU container."""
+    import threading
+    import time
+
+    root = Path(root or RESULTS_ROOT)
+    rec = ingests.get(ingest_id)
+    if not rec:
+        return
+    dest = root / "yt" / ingest_id
+    dest.mkdir(parents=True, exist_ok=True)
+    rec.update(stage="resolving", progress=0.0)
+    ingests[ingest_id] = rec
+    stop_watch = threading.Event()
+
+    def watch(proc) -> None:
+        while proc.poll() is None and not stop_watch.is_set():
+            cur = ingests.get(ingest_id)
+            if not cur or cur.get("stage") == "cancelled":
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+            stop_watch.wait(0.5)
+
+    def register(proc) -> None:
+        threading.Thread(target=watch, args=(proc,), daemon=True).start()
+
+    def progress(frac: float) -> None:
+        cur = ingests.get(ingest_id)
+        if cur is not None and cur.get("stage") != "cancelled":
+            cur.update(stage="downloading", progress=round(float(frac), 4))
+            ingests[ingest_id] = cur
+
+    info: dict = {}
+    try:
+        yt = _youtube_adapter()
+        path = yt.download(url, dest, quality, on_progress=progress,
+                           register=register, info=info)
+        size = path.stat().st_size
+        duration = _probe_duration_file(path)
+        cur = ingests.get(ingest_id)
+        if cur is None or cur.get("stage") == "cancelled":
+            shutil.rmtree(dest, ignore_errors=True)
+            return
+        cur.update(stage="done", progress=1.0, path=str(path), size=size,
+                   duration=round(duration, 2), finished=time.time(),
+                   backend=info.get("backend", ""))
+        ingests[ingest_id] = cur
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+    except Exception as e:
+        cur = ingests.get(ingest_id)
+        if cur is not None and cur.get("stage") != "cancelled":
+            cur.update(stage="error", error=f"{type(e).__name__}: {e}"[:300],
+                       finished=time.time())
+            ingests[ingest_id] = cur
+        shutil.rmtree(dest, ignore_errors=True)
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+    finally:
+        stop_watch.set()
 
 
 @app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900, volumes={"/results": results},
@@ -449,30 +789,83 @@ class Enhance:
                             "updated_at": round(time.time())}
             raise
 
+    @modal.method()
+    def run_web_batch(self, batch_id: str) -> None:
+        """Run a deployed-console batch from the /results volume (one container)."""
+        _run_web_batch(self._enh, batch_id)
 
-def _web_api():
-    """The console's HTTP API, kept separate so it can be tested without Modal."""
+
+def _web_api(token: str | None = None, index_path: str | None = None):
+    """The deployed console's HTTP API, kept separate so it can be tested without Modal.
+
+    Every route except /health requires the console token (REUSE_WEB_TOKEN at
+    deploy time, or the `token` argument in tests). The token may arrive as
+    `Authorization: Bearer`, `X-Reuse-Token`, `?token=` or the `reuse_token`
+    cookie; a valid `?token=` on the page sets the cookie and redirects to `/`
+    so the browser UI works without putting the token in every request.
+    """
+    import hashlib
+    import hmac
+    import shutil
     import time
     import uuid
 
     from fastapi import FastAPI, HTTPException, Request
-    from fastapi.responses import FileResponse
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
+    expected = (token if token is not None else _web_token()).strip()
+    index_file = Path(index_path) if index_path else Path("/root/web/index.html")
     api = FastAPI(title="RE-USE")
 
-    @api.get("/")
-    def index():
-        if not Path("/root/web/index.html").is_file():
-            raise HTTPException(404, "web console not shipped in this install - use the CLI")
-        return FileResponse("/root/web/index.html")
+    def _root() -> Path:
+        return Path(RESULTS_ROOT)
 
-    @api.post("/enhance")
-    async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
-                      hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac",
-                      gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
-                      start: float = 0.0, end: float = 0.0):
-        """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
-        limit = 512 * 1048576
+    def _token_ok(provided: str) -> bool:
+        if not expected or not provided:
+            return False
+        # hash both sides so compare_digest runs in constant time regardless of length
+        return hmac.compare_digest(hashlib.sha256(provided.encode()).digest(),
+                                   hashlib.sha256(expected.encode()).digest())
+
+    def _provided(request: Request) -> tuple[str, str]:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip(), "header"
+        header = request.headers.get("x-reuse-token")
+        if header:
+            return header.strip(), "header"
+        query = request.query_params.get("token")
+        if query:
+            return query.strip(), "query"
+        cookie = request.cookies.get("reuse_token")
+        if cookie:
+            return cookie.strip(), "cookie"
+        return "", ""
+
+    @api.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        if not expected:
+            return JSONResponse({"detail": "web console disabled: REUSE_WEB_TOKEN is not set"},
+                                status_code=503)
+        if request.url.path == "/health":
+            return await call_next(request)
+        provided, source = _provided(request)
+        if not _token_ok(provided):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
+        if request.method == "GET" and request.url.path in ("/", "/index.html") and source == "query":
+            response = RedirectResponse("/", status_code=303)
+        else:
+            response = await call_next(request)
+        if source in ("query", "header"):
+            secure = (request.url.scheme == "https"
+                      or (request.headers.get("x-forwarded-proto") or "").lower() == "https")
+            response.set_cookie("reuse_token", expected, max_age=30 * 24 * 3600, path="/",
+                                httponly=True, samesite="lax", secure=secure)
+        return response
+
+    async def _read_body(request: Request, limit: int = MAX_BODY) -> bytes:
         cl = request.headers.get("content-length")
         try:
             declared = int(cl) if cl else None
@@ -481,15 +874,86 @@ def _web_api():
         if declared is not None and declared > limit:
             raise HTTPException(413, "audio too large (512 MB max)")
         chunks, total = [], 0
-        async for chunk in request.stream():  # chunked uploads are capped too
+        async for chunk in request.stream():
             total += len(chunk)
             if total > limit:
                 raise HTTPException(413, "audio too large (512 MB max)")
             chunks.append(chunk)
-        data = b"".join(chunks)
-        suffix = Path(filename).suffix.lower() or ".wav"
-        gpu = gpu if gpu in ("L40S", "H100") else "L40S"
-        amp = amp if amp in AMP_CHOICES else "none"
+        return b"".join(chunks)
+
+    def _store_bytes() -> int:
+        total = 0
+        for k, v in jobs.items():
+            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                total += int(v.get("size") or 0)
+        for k, v in batches.items():
+            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                total += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
+                             for f in (v.get("files") or []))
+        for k, v in ingests.items():
+            if isinstance(v, dict):
+                total += int(v.get("size") or 0)
+        return total
+
+    def _store_view() -> dict:
+        n_jobs = sum(1 for k, v in jobs.items()
+                     if isinstance(v, dict) and not str(k).startswith("cancel:"))
+        n_batches = sum(1 for k, v in batches.items()
+                        if isinstance(v, dict) and not str(k).startswith("cancel:"))
+        return {"bytes": _store_bytes(), "max": MAX_STORE, "jobs": n_jobs, "batches": n_batches}
+
+    def _batch_view(rec: dict) -> dict:
+        files = [{"name": f.get("name", ""), "size": f.get("size", 0),
+                  "status": f.get("status", "pending"),
+                  "progress": round(float(f.get("progress", 0.0)), 4),
+                  "error": f.get("error", ""), "duration": f.get("duration", 0.0),
+                  "out_size": f.get("out_size", 0), "fmt": f.get("fmt", "")}
+                 for f in (rec.get("files") or [])]
+        return {
+            "stage": rec.get("stage", "unknown"), "index": rec.get("index", 0),
+            "total": len(files), "files": files,
+            "done": sum(1 for f in files if f["status"] == "done"),
+            "failed": sum(1 for f in files if f["status"] == "error"),
+            "audio": round(sum(float(f.get("duration") or 0.0) for f in files), 2),
+            "elapsed": rec.get("elapsed", 0.0), "gpu": rec.get("gpu", "L40S"),
+            "fmt": rec.get("fmt", "flac"), "message": rec.get("message", ""),
+            "log": (rec.get("log") or [])[-12:],
+        }
+
+    def _ingest_view(rec: dict) -> dict:
+        path = rec.get("path") or ""
+        return {"stage": rec.get("stage", "unknown"),
+                "progress": round(float(rec.get("progress", 0.0)), 4),
+                "title": rec.get("title", ""),
+                "duration": round(float(rec.get("duration", 0.0)), 2),
+                "size": rec.get("size", 0), "error": rec.get("error", ""),
+                "quality": rec.get("quality", "audio"),
+                "backend": rec.get("backend", ""),
+                "ext": Path(path).suffix.lower().lstrip(".") if path else ""}
+
+    def _youtube_or_none():
+        try:
+            return _youtube_adapter()
+        except Exception:
+            return None
+
+    @api.get("/health")
+    def health():
+        return {"ok": True, "service": "reuse-web", "auth_required": True}
+
+    @api.get("/")
+    def index():
+        if not index_file.is_file():
+            raise HTTPException(404, "web console not shipped in this install - use the CLI")
+        return FileResponse(str(index_file))
+
+    @api.get("/modal/status")
+    def modal_status():
+        return {"mode": "deployed", "connected": True, "state": "connected",
+                "workspace": "deployed", "link": {"state": "idle", "url": "", "error": ""}}
+
+    def _queue_job(data: bytes, suffix: str, sr: int, window: float, hop: float,
+                   fmt: str, gpu: str, mono: bool, amp: str, start: float, end: float):
         job_id = uuid.uuid4().hex[:16]
         # the deadline lets /jobs/{id} mark a job dead if its container vanishes
         jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu,
@@ -498,19 +962,32 @@ def _web_api():
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
-                silence_skip=True, out_fmt=fmt if fmt in OUTPUT_FORMATS else "flac",
-                mono=mono, amp=amp, start=start, end=end)
+                silence_skip=True, out_fmt=fmt, mono=mono, amp=amp, start=start, end=end)
         except Exception as e:
             jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
                             "gpu": gpu, "updated_at": round(time.time())}
             raise
         return {"job": job_id, "gpu": gpu}
 
+    @api.post("/enhance")
+    async def enhance(request: Request, sr: int = 48000, window: float = 0.0,
+                      hop: float = 0.0, filename: str = "input.wav", fmt: str = "flac",
+                      gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
+                      start: float = 0.0, end: float = 0.0):
+        """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
+        data = await _read_body(request)
+        suffix = Path(filename).suffix.lower() or ".wav"
+        gpu = gpu if gpu in ("L40S", "H100") else "L40S"
+        amp = amp if amp in AMP_CHOICES else "none"
+        return await run_in_threadpool(_queue_job, data, suffix, sr, window, hop,
+                                       fmt if fmt in OUTPUT_FORMATS else "flac",
+                                       gpu, mono, amp, start, end)
+
     @api.post("/jobs/{job_id}/cancel")
     def cancel(job_id: str):
         """Ask a running job to stop: run() checks this flag between stages."""
         st = jobs.get(job_id)
-        if not st or st.get("stage") in ("done", "error"):
+        if not st or st.get("stage") in ("done", "error", "cancelled"):
             return {"cancelled": False}
         jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
         return {"cancelled": True}
@@ -520,7 +997,7 @@ def _web_api():
         st = jobs.get(job_id)
         if not st:
             return {"stage": "unknown"}
-        if st.get("stage") not in ("done", "error") and \
+        if st.get("stage") not in ("done", "error", "cancelled") and \
                 time.time() > float(st.get("deadline") or "inf"):
             # the container died without reporting: say so instead of "running" forever
             st = {**st, "stage": "error",
@@ -535,22 +1012,443 @@ def _web_api():
             raise HTTPException(404, "unknown job")
         if st.get("stage") != "done":
             raise HTTPException(409, "job not finished")
-        results.reload()
+        _volume_reload()
         ext = st.get("fmt", "flac")
-        path = f"/results/{job_id}.{ext}"
-        if not Path(path).exists():
+        path = _root() / f"{job_id}.{ext}"
+        if not path.exists():
             raise HTTPException(404, "result missing")
-        media = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
-                 "mp4": "video/mp4"}.get(ext, "audio/flac")
-        return FileResponse(path, media_type=media, filename=f"enhanced-{job_id}.{ext}")
+        return FileResponse(str(path), media_type=_media_type(ext),
+                            filename=f"enhanced-{job_id}.{ext}")
+
+    @api.delete("/jobs/{job_id}")
+    def delete_job(job_id: str):
+        st = jobs.get(job_id) or {}
+        live = bool(st) and st.get("stage") not in TERMINAL
+        had = bool(st)
+        if live:
+            jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
+        jobs.pop(job_id, None)
+        ext = st.get("fmt", "flac")
+        try:
+            _volume_reload()
+            p = _root() / f"{job_id}.{ext}"
+            if p.is_file():
+                p.unlink()
+                _volume_commit()
+        except Exception:
+            pass
+        return {"deleted": had}
+
+    # ------------------------------------------------------------ batch API
+    @api.post("/batch")
+    def create_batch(request: Request):
+        names = [n for n in request.query_params.getlist("filename") if n.strip()]
+        if not names:
+            raise HTTPException(400, "a batch needs at least one filename")
+        if len(names) > MAX_BATCH_FILES:
+            raise HTTPException(400, f"at most {MAX_BATCH_FILES} files per batch")
+        q = request.query_params
+
+        def _num(key, default, cast):
+            try:
+                return cast(q.get(key)) if q.get(key) not in (None, "") else default
+            except (TypeError, ValueError):
+                return default
+
+        fmt = q.get("fmt") if q.get("fmt") in OUTPUT_FORMATS else "flac"
+        gpu = q.get("gpu") if q.get("gpu") in ("L40S", "H100") else "L40S"
+        amp = q.get("amp") if q.get("amp") in AMP_CHOICES else "bf16"
+        params = {
+            "sr": _num("sr", 48000, int),
+            "window": _num("window", 0.0, float),
+            "hop": _num("hop", 0.0, float),
+            "amp": amp,
+            "mono": str(q.get("mono") or "").lower() in ("1", "true", "yes", "on"),
+            "start": _num("start", 0.0, float),
+            "end": _num("end", 0.0, float),
+            "gpu": gpu,
+            "fmt": fmt,
+        }
+        batch_id = uuid.uuid4().hex[:12]
+        rec = {
+            "stage": "collecting", "params": params, "fmt": fmt, "gpu": gpu,
+            "created": time.time(), "started": None, "elapsed": 0.0, "index": 0,
+            "message": "", "log": [], "deadline": None,
+            "files": [{"name": Path(n).name or f"file{i + 1}",
+                       "suffix": Path(n).suffix.lower() or ".wav",
+                       "size": 0, "status": "pending", "progress": 0.0, "error": "",
+                       "duration": 0.0, "out_size": 0, "fmt": fmt, "uploaded": False}
+                      for i, n in enumerate(names)],
+        }
+        batches[batch_id] = rec
+        return {"batch": batch_id, "total": len(names), "gpu": gpu}
+
+    def _finish_upload(batch_id: str, index: int, data: bytes):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        if rec.get("stage") != "collecting":
+            raise HTTPException(409, "batch already started")
+        files = rec.get("files") or []
+        if not 0 <= index < len(files):
+            raise HTTPException(400, "index out of range")
+        entry = files[index]
+        if entry.get("uploaded"):
+            raise HTTPException(409, "file already uploaded")
+        if _store_bytes() + len(data) > MAX_STORE:
+            raise HTTPException(507, "server storage is full - clear results and retry")
+        suffix = entry.get("suffix") or ".wav"
+        dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        duration = _probe_duration_file(dest)
+        if duration <= 0:
+            duration = max(len(data) / 12000.0, 2.0)
+        rec = batches.get(batch_id) or rec
+        entry = rec["files"][index]
+        entry.update(size=len(data), uploaded=True, duration=round(duration, 2))
+        batches[batch_id] = rec
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+        return {"ok": True, "index": index, "received": len(data),
+                "duration": round(duration, 2)}
+
+    @api.post("/batch/{batch_id}/upload")
+    async def upload_batch_file(batch_id: str, request: Request, index: int):
+        data = await _read_body(request)
+        return await run_in_threadpool(_finish_upload, batch_id, index, data)
+
+    def _finish_ingest(batch_id: str, index: int, ingest_id: str):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        if rec.get("stage") != "collecting":
+            raise HTTPException(409, "batch already started")
+        files = rec.get("files") or []
+        if not 0 <= index < len(files):
+            raise HTTPException(400, "index out of range")
+        if files[index].get("uploaded"):
+            raise HTTPException(409, "file already uploaded")
+        ing = ingests.get(ingest_id)
+        if not ing:
+            raise HTTPException(404, "that download is gone - fetch it again")
+        if ing.get("stage") != "done" or not ing.get("path"):
+            raise HTTPException(409, "that download is not finished yet")
+        src = Path(ing["path"])
+        _volume_reload()
+        if not src.is_file():
+            raise HTTPException(404, "that download is gone - fetch it again")
+        suffix = src.suffix.lower() or ".wav"
+        dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(src), str(dest))
+            size = dest.stat().st_size
+        except OSError as e:
+            raise HTTPException(409, f"could not stage that download: {e}"[:300]) from None
+        duration = float(ing.get("duration") or 0.0)
+        rec = batches.get(batch_id) or rec
+        entry = rec["files"][index]
+        entry.update(size=size, suffix=suffix, uploaded=True, duration=round(duration, 2))
+        batches[batch_id] = rec
+        ingests.pop(ingest_id, None)
+        shutil.rmtree(_root() / "yt" / ingest_id, ignore_errors=True)
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+        return {"ok": True, "index": index, "size": size, "duration": round(duration, 2)}
+
+    @api.post("/batch/{batch_id}/ingest")
+    async def ingest_batch_file(batch_id: str, request: Request, index: int):
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "invalid JSON") from None
+        ingest_id = str((body or {}).get("ingest") or "") if isinstance(body, dict) else ""
+        return await run_in_threadpool(_finish_ingest, batch_id, index, ingest_id)
+
+    @api.post("/batch/{batch_id}/start")
+    def start_batch(batch_id: str):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        if rec.get("stage") != "collecting":
+            raise HTTPException(409, "batch already started")
+        files = rec.get("files") or []
+        missing = [i for i, f in enumerate(files) if not f.get("uploaded")]
+        if missing:
+            raise HTTPException(409, f"{len(missing)} file(s) still uploading")
+        gpu = rec.get("gpu") if rec.get("gpu") in ("L40S", "H100") else "L40S"
+        durations = [float(f.get("duration") or 0.0) for f in files]
+        est = sum(max(0.0, d) for d in durations) * 0.6 + 60.0
+        deadline = time.time() + min(4 * 3600, max(1800, 3 * est + 900))
+        rec.update(stage="queued", started=time.time(), elapsed=0.0, deadline=deadline)
+        batches[batch_id] = rec
+        try:
+            Enhance.with_options(gpu=gpu)().run_web_batch.spawn(batch_id=batch_id)
+        except Exception as e:
+            rec = batches.get(batch_id) or rec
+            rec.update(stage="error", message=f"{type(e).__name__}: {e}"[:300],
+                       finished=time.time())
+            batches[batch_id] = rec
+            raise HTTPException(500, f"could not start the batch: {e}"[:300]) from None
+        return {"batch": batch_id, "stage": "queued", "gpu": gpu}
+
+    @api.get("/batch/{batch_id}")
+    def get_batch(batch_id: str):
+        rec = batches.get(batch_id)
+        if not rec:
+            return JSONResponse({"stage": "unknown", "detail": "no such batch"}, status_code=404)
+        if rec.get("stage") not in TERMINAL and rec.get("deadline") and \
+                time.time() > float(rec["deadline"]):
+            msg = "batch expired - its container stopped without reporting"
+            rec = {**rec, "stage": "error", "message": msg, "finished": time.time()}
+            for f in rec.get("files") or []:
+                if f.get("status") in ("pending", "running"):
+                    f["status"] = "error"
+                    f["error"] = f.get("error") or msg
+            batches[batch_id] = rec
+        return _batch_view(rec)
+
+    @api.get("/batch/{batch_id}/file/{index}/result")
+    def batch_result(batch_id: str, index: int):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        files = rec.get("files") or []
+        if not 0 <= index < len(files):
+            raise HTTPException(404, "no such file")
+        entry = files[index]
+        if entry.get("status") != "done":
+            raise HTTPException(409, "file not finished")
+        fmt = entry.get("fmt") or rec.get("fmt") or "flac"
+        _volume_reload()
+        path = _root() / "batches" / batch_id / "out" / f"{index + 1:04d}.{fmt}"
+        if not path.is_file():
+            raise HTTPException(404, "result missing")
+        return FileResponse(str(path), media_type=_media_type(fmt),
+                            filename=f"enhanced-{index + 1:04d}.{fmt}")
+
+    @api.get("/batch/{batch_id}/file/{index}/source")
+    def batch_source(batch_id: str, index: int):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        files = rec.get("files") or []
+        if not 0 <= index < len(files):
+            raise HTTPException(404, "no such file")
+        suffix = files[index].get("suffix") or ".wav"
+        _volume_reload()
+        path = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
+        if not path.is_file():
+            raise HTTPException(404, "source is gone")
+        return FileResponse(str(path), media_type=_media_type(suffix))
+
+    @api.post("/batch/{batch_id}/cancel")
+    def cancel_batch(batch_id: str):
+        rec = batches.get(batch_id)
+        if not rec:
+            raise HTTPException(404, "no such batch")
+        if rec.get("stage") in TERMINAL:
+            return {"cancelled": False}
+        if rec.get("stage") in ("collecting", "queued"):
+            rec = {**rec, "stage": "cancelled", "finished": time.time()}
+            for f in rec.get("files") or []:
+                if f.get("status") in ("pending", "running"):
+                    f["status"] = "cancelled"
+                    f["error"] = ""
+            batches[batch_id] = rec
+            batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+            return {"cancelled": True}
+        batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+        return {"cancelled": True}
+
+    @api.delete("/batch/{batch_id}")
+    def delete_batch(batch_id: str):
+        rec = batches.get(batch_id)
+        had = rec is not None
+        if rec is not None and rec.get("stage") not in TERMINAL:
+            batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+        batches.pop(batch_id, None)
+        try:
+            _volume_reload()
+            shutil.rmtree(_root() / "batches" / batch_id, ignore_errors=True)
+            _volume_commit()
+        except Exception:
+            pass
+        return {"deleted": had}
+
+    @api.get("/store")
+    def store():
+        return _store_view()
+
+    @api.post("/store/clear")
+    def store_clear():
+        freed = 0
+        try:
+            _volume_reload()
+        except Exception:
+            pass
+        for k, v in list(jobs.items()):
+            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+                continue
+            if v.get("stage") in TERMINAL:
+                freed += int(v.get("size") or 0)
+                jobs.pop(k, None)
+                ext = v.get("fmt", "flac")
+                try:
+                    p = _root() / f"{k}.{ext}"
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+        for k, v in list(batches.items()):
+            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+                continue
+            if v.get("stage") in TERMINAL:
+                freed += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
+                             for f in (v.get("files") or []))
+                batches.pop(k, None)
+                try:
+                    shutil.rmtree(_root() / "batches" / k, ignore_errors=True)
+                except OSError:
+                    pass
+        try:
+            _volume_commit()
+        except Exception:
+            pass
+        return {"freed": freed, **_store_view()}
+
+    # ---------------------------------------------------------- YouTube API
+    @api.get("/youtube/status")
+    def youtube_status():
+        yt = _youtube_or_none()
+        if yt is None:
+            return {"available": False, "backend": "yt-dlp", "version": "",
+                    "hint": "yt-dlp is not installed on the server", "mp4": True,
+                    "download_available": False}
+        ok = yt.available()
+        backend = yt.effective_backend()
+        return {"available": ok, "backend": backend,
+                "version": yt.version() if ok else "",
+                "hint": "" if ok else yt.INSTALL_HINT, "mp4": True,
+                "download_available": ok or backend == "blood"}
+
+    @api.post("/youtube/resolve")
+    async def youtube_resolve(request: Request):
+        yt = _youtube_or_none()
+        if yt is None:
+            raise HTTPException(503, "yt-dlp is not installed on the server")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "invalid JSON") from None
+        url = body.get("url") if isinstance(body, dict) else None
+        if not isinstance(url, str) or not url.strip():
+            raise HTTPException(400, "a YouTube url is required")
+        if not yt.available():
+            raise HTTPException(503, "yt-dlp is needed to list playlists and channels")
+        try:
+            link = yt.normalize(url)
+            return await run_in_threadpool(yt.resolve, link)
+        except yt.YouTubeError as e:
+            return JSONResponse({"detail": str(e), "kind": e.kind}, status_code=400)
+        except Exception as e:
+            return JSONResponse({"detail": f"{type(e).__name__}: {e}"[:300]}, status_code=500)
+
+    def _start_yt_download(link: str, quality: str, title: str):
+        ingest_id = uuid.uuid4().hex[:12]
+        ingests[ingest_id] = {
+            "stage": "queued", "progress": 0.0, "url": link, "quality": quality,
+            "title": title, "duration": 0.0, "size": 0, "path": "", "error": "",
+            "created": time.time(), "finished": None,
+        }
+        try:
+            yt_fetch.spawn(ingest_id=ingest_id, url=link, quality=quality, title=title)
+        except Exception as e:
+            ingests[ingest_id] = {**ingests.get(ingest_id, {}), "stage": "error",
+                                  "error": f"{type(e).__name__}: {e}"[:300],
+                                  "finished": time.time()}
+            raise HTTPException(500, f"could not start the download: {e}"[:300]) from None
+        return {"ingest": ingest_id, "quality": quality}
+
+    @api.post("/youtube/download")
+    async def youtube_download(request: Request):
+        yt = _youtube_or_none()
+        if yt is None:
+            raise HTTPException(503, "yt-dlp is not installed on the server")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "invalid JSON") from None
+        url = body.get("url") if isinstance(body, dict) else None
+        if not isinstance(url, str) or not url.strip():
+            raise HTTPException(400, "a YouTube url is required")
+        if not yt.available() and yt.effective_backend() == "yt-dlp":
+            raise HTTPException(503, "yt-dlp is not installed on the server")
+        try:
+            link = yt.normalize(url)
+        except yt.YouTubeError as e:
+            return JSONResponse({"detail": str(e), "kind": e.kind}, status_code=400)
+        quality = body.get("quality") if body.get("quality") in ("audio", "video") else "audio"
+        title = str(body.get("title") or "")[:200]
+        return await run_in_threadpool(_start_yt_download, link, quality, title)
+
+    @api.get("/youtube/download/{ingest_id}")
+    def youtube_download_status(ingest_id: str):
+        rec = ingests.get(ingest_id)
+        if not rec:
+            return JSONResponse({"stage": "unknown", "detail": "no such download"},
+                                status_code=404)
+        return _ingest_view(rec)
+
+    @api.get("/youtube/download/{ingest_id}/source")
+    def youtube_download_source(ingest_id: str):
+        rec = ingests.get(ingest_id)
+        if not rec:
+            raise HTTPException(404, "no such download")
+        if rec.get("stage") != "done" or not rec.get("path"):
+            raise HTTPException(409, "download not finished")
+        _volume_reload()
+        path = Path(rec["path"])
+        if not path.is_file():
+            raise HTTPException(404, "download file missing")
+        return FileResponse(str(path), media_type=_media_type(path.suffix))
+
+    @api.delete("/youtube/download/{ingest_id}")
+    def youtube_download_cancel(ingest_id: str):
+        rec = ingests.get(ingest_id)
+        if not rec:
+            return {"cancelled": False}
+        live = rec.get("stage") not in TERMINAL
+        if live:
+            rec = {**rec, "stage": "cancelled", "finished": time.time()}
+            ingests[ingest_id] = rec
+        ingests.pop(ingest_id, None)
+        try:
+            _volume_reload()
+            shutil.rmtree(_root() / "yt" / ingest_id, ignore_errors=True)
+            _volume_commit()
+        except Exception:
+            pass
+        return {"cancelled": live}
 
     return api
 
 
-@app.function(image=image, timeout=600, volumes={"/results": results})
+@app.function(image=image, timeout=600, volumes={"/results": results}, secrets=_web_secrets())
 @modal.asgi_app()
 def web():
     return _web_api()
+
+
+@app.function(image=image, timeout=3600, volumes={"/results": results})
+def yt_fetch(ingest_id: str, url: str, quality: str = "audio", title: str = "") -> None:
+    """Server-side YouTube download for the deployed console (CPU only)."""
+    _run_yt_fetch(ingest_id, url, quality, title)
 
 
 @app.function(image=image, gpu="L40S", timeout=900)

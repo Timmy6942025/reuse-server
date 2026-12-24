@@ -84,19 +84,21 @@ def test_web_api_job_lifecycle(ma, monkeypatch):
             return FakeCall()
 
     monkeypatch.setattr(ma, "Enhance", FakeEnhance)
-    client = TestClient(ma._web_api())
+    client = TestClient(ma._web_api(token="test-token"))
+    auth = {"X-Reuse-Token": "test-token"}
 
-    r = client.post("/enhance", content=b"fake audio", params={"filename": "a.wav"})
+    r = client.post("/enhance", content=b"fake audio", params={"filename": "a.wav"},
+                    headers=auth)
     assert r.status_code == 200
     job_id = r.json()["job"]
     assert store[job_id]["stage"] == "submitted"
 
-    assert client.get(f"/jobs/{job_id}").json()["stage"] == "submitted"
-    assert client.get("/jobs/nope").json() == {"stage": "unknown"}
-    assert client.get(f"/jobs/{job_id}/result").status_code == 409   # not finished
-    assert client.get("/jobs/nope/result").status_code == 404        # not just "not finished"
+    assert client.get(f"/jobs/{job_id}", headers=auth).json()["stage"] == "submitted"
+    assert client.get("/jobs/nope", headers=auth).json() == {"stage": "unknown"}
+    assert client.get(f"/jobs/{job_id}/result", headers=auth).status_code == 409   # not finished
+    assert client.get("/jobs/nope/result", headers=auth).status_code == 404        # not just "not finished"
 
-    assert client.post(f"/jobs/{job_id}/cancel").json() == {"cancelled": True}
+    assert client.post(f"/jobs/{job_id}/cancel", headers=auth).json() == {"cancelled": True}
     assert "cancel:" + job_id in store
 
 
@@ -105,7 +107,8 @@ def test_web_api_marks_an_expired_job_dead(ma, monkeypatch):
 
     store = {"j1": {"stage": "enhancing", "deadline": 1, "updated_at": 0}}
     monkeypatch.setattr(ma, "jobs", store)
-    st = TestClient(ma._web_api()).get("/jobs/j1").json()
+    st = TestClient(ma._web_api(token="test-token")).get(
+        "/jobs/j1", headers={"X-Reuse-Token": "test-token"}).json()
     assert st["stage"] == "error"
     assert "expired" in st["message"]  # never "running" forever
 
