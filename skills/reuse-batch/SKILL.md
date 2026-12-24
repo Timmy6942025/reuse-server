@@ -41,14 +41,16 @@ Optionally run `reuse analyze` on one or two representative files per bucket
 scripting) to preview what auto will decide - bandwidth, noise floor, suggested
 rate - before spending anything. The audit gives the shape; analyze gives the
 content. `reuse analyze` also prints a `content:` line (speech % and seconds vs
-non-speech) and a `warning:` line for files with no detectable speech, mostly
+non-speech) and a `warning:` line for files with no detectable speech (clips
+of at least 1 s; shorter clips are not flagged as "no speech"), mostly
 non-speech content (under 25 % speech-like - music, rain, noise) or an audible
-non-speech intro/outro of 1 s or more, with a suggested `--start`/`--end` crop
-when one is available. `--json` adds `speech_ratio`, `speech_seconds`,
-`non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
-`analyzed_seconds`, `content_warning` and `suggested_crop`. The heuristic is
-advisory: RE-USE is a speech enhancer and may silence music or noise, so check
-flagged files before spending GPU time.
+non-speech intro/outro of 1 s or more that is not speech-like, with a suggested
+`--start`/`--end` crop when one is available; a suggested crop covers every
+detected speech segment and never cuts detected speech. `--json` adds
+`speech_ratio`, `speech_seconds`, `non_speech_seconds`, `speech_start_s`,
+`speech_end_s`, `speech_segments`, `analyzed_seconds`, `content_warning` and
+`suggested_crop`. The heuristic is advisory: RE-USE is a speech enhancer and
+may silence music or noise, so check flagged files before spending GPU time.
 
 ### What the audit decides
 
@@ -168,7 +170,8 @@ measured `gpu_seconds`), `estimated_model_gpu_seconds`, `estimated_cpu_seconds`,
 `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
 unknown), `gpu_only_seconds`, `cpu_seconds`, `rtf_gpu` (GPU-only seconds per
 audio second), `loudness_target`, `true_peak_target`, `input_lufs`,
-`output_lufs`, `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files` and
+`output_lufs`, `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files`,
+`loudness_ok`, `loudness_warnings` and
 `distinct_containers` (containers started; `containers` counts calls). The
 GPU-only/CPU split keeps short clips honest: startup and per-file CPU work
 dominate a few-second clip, so `rtf` (which includes them) is much higher than
@@ -312,13 +315,17 @@ Non-macOS systems get a clear "macOS-only" error (exit 2).
   the estimate is unknown), `estimated_model_gpu_seconds` (the model's GPU-only
   part), `estimated_cpu_seconds` (the model's CPU/encode part),
   `loudness_target`, `true_peak_target`, `input_lufs`, `output_lufs`,
-  `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files` (null/0 when `--loudness`
-  was not used), `failed_files`, `skipped`, `retried`, `containers` (container
+  `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files`, `loudness_ok` (true
+  when every non-skipped file met the target under the ceiling, false when any
+  did not, null when `--loudness` was off or all files were skipped),
+  `loudness_warnings` (count of files with `loudness_ok: false`; null/0 when
+  `--loudness` was not used), `failed_files`, `skipped`, `retried`, `containers` (container
   calls), `distinct_containers` (containers started, matching the dry-run's
   `containers`), `deployed`, `cancelled`, `cancelled_files`, `youtube`, plus
   `error` on an early failure. Early exits still emit the JSON object. When
   `--loudness` is on, the summary also prints one `loudness:` line (files,
-  energy-weighted input -> output LUFS, max true peak vs target).
+  energy-weighted input -> output LUFS, max true peak vs target) and a warning
+  line when any file did not reach the target under the ceiling.
 
 The `youtube` field lists each link passed to `reuse enhance` with `url`,
 `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and

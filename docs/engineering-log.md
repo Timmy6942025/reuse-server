@@ -302,22 +302,34 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   (single file, batch, watch and YouTube batches) normalizes the enhanced
   output locally with ffmpeg `ebur128` + linear gain + a 4x-oversampled
   `alimiter` at `--true-peak` (default -1.0 dBTP, range -9..0; target range
-  -70..-5 LUFS). It re-measures and retries up to 3 times to land within
-  0.3 LU and under the ceiling, keeps lossless outputs lossless (flac/wav f32),
-  re-encodes lossy outputs in the same format at the probed bitrate (mp4 copies
-  the video stream), and skips silent or sub-400 ms outputs. `--true-peak`
-  without `--loudness` exits 2. The settings hash includes both values; the
+  -70..-5 LUFS). It re-measures and retries up to 8 times, adjusting gain and
+  limiter headroom, to land within 0.3 LU and under the ceiling. The ceiling is
+  enforced on the written output (a file that cannot be brought under it fails
+  with an error); when the target is not reachable under the ceiling for the
+  content (e.g. -5 LUFS with -9 dBTP on high-crest audio), the loudest
+  ceiling-compliant result is kept and reported with `loudness_ok: false`,
+  `loudness_warning` and the achieved values instead of silently missing the
+  target. It keeps lossless outputs lossless (flac/wav f32), re-encodes lossy
+  outputs in the same format at the probed audio-stream bitrate (for mp4, the
+  audio stream's bitrate, not the container's video+audio bitrate; mp4 copies
+  the video stream), and skips silent or sub-400 ms outputs
+  (`loudness_skipped: "silent"`, `loudness_ok: null`). `--true-peak` without
+  `--loudness` exits 2. The settings hash includes both values; the
   single-file `--json`, batch manifest entries and batch summary carry the
-  loudness report fields.
+  loudness report fields, including `loudness_ok` and `loudness_warning` per
+  file and `loudness_ok` / `loudness_warnings` in the batch summary.
 - **Content-aware speech/non-speech warnings.** `reuse_core.audio.speech_metrics`
   is a local heuristic (25 ms frames, speech-band ratio, spectral flatness,
-  harmonicity, 2-8 Hz modulation) that `reuse analyze` and
-  `reuse enhance --dry-run` use to warn on no detectable speech, mostly
-  non-speech content (under 25 % speech-like) and audible non-speech
-  intro/outro of 1 s or more (median edge above -55 dBFS; silent edges are not
-  flagged), with a suggested `--start`/`--end` crop when available. `analyze`
-  prints `content:`/`warning:` lines and adds the speech fields to `--json`;
-  `--dry-run` prints `warning: <name>: <message>` to stderr, a
+  harmonicity, and either 2-8 Hz modulation or speech-like spectral flux, which
+  catches short words and continuous speech) that `reuse analyze` and
+  `reuse enhance --dry-run` use to warn on no detectable speech (clips of at
+  least 1 s; shorter clips are not flagged), mostly non-speech content (under
+  25 % speech-like) and audible non-speech intro/outro of 1 s or more (median
+  edge above -55 dBFS and the edge is not speech-like; silent edges are not
+  flagged), with a suggested `--start`/`--end` crop when available. A suggested
+  crop covers every detected speech segment and never cuts detected speech.
+  `analyze` prints `content:`/`warning:` lines and adds the speech fields to
+  `--json`; `--dry-run` prints `warning: <name>: <message>` to stderr, a
   `content: N file(s) checked, M flagged` line, and adds `content_checked`,
   `content_sampled` and `content_warnings` to `--json`.
 - **Short-clip cost-model accuracy and progress completion.** The batch summary

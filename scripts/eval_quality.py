@@ -12,9 +12,10 @@ print REX, and exit non-zero when the worst clip is below the 40 dB gate.
 (default: 48 kHz bf16, flags --sr 48000). Each output is scored against the
 reference with SI-SDR (higher is better) and log-spectral distance, LSD (lower
 is better); the worst clip's SI-SDR is the gate value. REX comes from
-experiments/hillclimb/rex.py using the candidate run's measured GPU seconds and
-audio seconds. This script wraps experiments/eval/evaluate.py and
-experiments/hillclimb/rex.py without modifying either.
+experiments/hillclimb/rex.py using the candidate run's measured `gpu_seconds`
+from the CLI summary (not wall `seconds`) and audio seconds. This script wraps
+experiments/eval/evaluate.py and experiments/hillclimb/rex.py without modifying
+either.
 
 The built-in reference set is generated deterministically (a mono speech-like
 clip and a stereo wideband clip), so the gate works in a fresh checkout without
@@ -200,8 +201,12 @@ def run_eval(config: str = DEFAULT_CONFIG, clips: list[Path] | None = None,
 
     out_dir = work / EVALUATE._slug(config)
     cand_summary = _enhance(flags, out_dir, clips)
+    cand_wall = float(cand_summary.get("seconds") or 0.0)
+    gpu_raw = cand_summary.get("gpu_seconds")
+    gpu_s = float(gpu_raw) if gpu_raw is not None else cand_wall
     print(f"candidate {config} ({' '.join(flags) or 'no flags'}): "
-          f"{cand_summary['seconds']} s, ~${cand_summary['cost_usd']}", flush=True)
+          f"{cand_summary['seconds']} s wall, {gpu_s:.1f} s GPU, "
+          f"~${cand_summary['cost_usd']}", flush=True)
 
     raw: list[tuple[str, float, float]] = []
     for c in clips:
@@ -217,7 +222,6 @@ def run_eval(config: str = DEFAULT_CONFIG, clips: list[Path] | None = None,
 
     worst_si = min(s for _, s, _ in raw)
     worst_lsd = max(d for _, _, d in raw)
-    gpu_s = float(cand_summary.get("seconds") or 0.0)
     gpu = str(cand_summary.get("gpu") or "L40S")
     if gpu not in REX.PRICE:
         gpu = "L40S"
@@ -242,7 +246,7 @@ def run_eval(config: str = DEFAULT_CONFIG, clips: list[Path] | None = None,
         "gpu": gpu,
         "gpu_s": round(gpu_s, 1),
         "audio_s": audio_s,
-        "seconds": round(float(ref_summary.get("seconds") or 0.0) + gpu_s, 1),
+        "seconds": round(float(ref_summary.get("seconds") or 0.0) + cand_wall, 1),
         "cost_usd": round(cost, 4),
         "row": row,
         "table": REX.table([row]),

@@ -44,7 +44,8 @@ def _write_wav(path: Path, x: np.ndarray, sr: int = 48000) -> None:
 
 
 def _fake_enhance(m, noise_amp: float, seconds: float = 60.0, gpu: str = "L40S",
-                  cost: float = 0.03, write_candidate: bool = True):
+                  cost: float = 0.03, write_candidate: bool = True,
+                  gpu_seconds: float | None = None):
     calls = []
 
     def fake(flags, out_dir, clips):
@@ -60,7 +61,9 @@ def _fake_enhance(m, noise_amp: float, seconds: float = 60.0, gpu: str = "L40S",
                 x = x + noise_amp * np.random.default_rng(1).standard_normal(x.shape)
             _write_wav(out_dir / f"{Path(c).stem}.enhanced.wav", x, sr)
         return {"out_dir": str(out_dir), "done": len(clips), "failed": 0,
-                "seconds": seconds, "gpu": gpu, "cost_usd": cost}
+                "seconds": seconds,
+                "gpu_seconds": seconds * 0.75 if gpu_seconds is None else gpu_seconds,
+                "gpu": gpu, "cost_usd": cost}
 
     return fake, calls
 
@@ -124,15 +127,56 @@ def test_run_passes_gate_and_prints_rex(tmp_path, monkeypatch, capsys):
     assert res["si_sdr"] >= 40.0
     assert res["lsd"] > 0
     assert len(res["per_clip"]) == len(m.REFERENCE_SET)
-    assert res["gpu_s"] == 60.0 and res["audio_s"] == 5.5
+    assert res["gpu_s"] == 45.0 and res["audio_s"] == 5.5
+    assert res["seconds"] == 120.0
     assert res["gpu"] == "L40S"
     assert res["cost_usd"] == 0.06
-    expected_rex = m.REX.rex(res["audio_s"], 60.0, m.REX.quality(res["si_sdr"]), m.REX.PRICE["L40S"])
+    expected_rex = m.REX.rex(res["audio_s"], 45.0, m.REX.quality(res["si_sdr"]), m.REX.PRICE["L40S"])
     assert abs(res["rex"] - round(expected_rex, 2)) < 0.02
     assert len(calls) == 2
     assert calls[0][0] == list(m.EVALUATE.REFERENCE)
     assert calls[1][0] == list(m.EVALUATE.CONFIGS["48 kHz bf16"])
     assert [c.name for c in calls[0][2]] == [f"{s}.wav" for s, *_ in m.REFERENCE_SET]
+
+
+def test_rex_uses_gpu_seconds_not_wall_seconds(tmp_path, monkeypatch, capsys):
+    m = _load()
+    fake, _ = _fake_enhance(m, noise_amp=0.0005, seconds=60.0, gpu_seconds=20.0)
+    monkeypatch.setattr(m, "_enhance", fake)
+    rc = m.main(["--run", "--workdir", str(tmp_path), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    res = _json_line(out)
+    assert res["gpu_s"] == 20.0
+    assert res["seconds"] == 120.0
+    expected = m.REX.rex(res["audio_s"], 20.0, m.REX.quality(res["si_sdr"]),
+                         m.REX.PRICE["L40S"])
+    assert abs(res["rex"] - round(expected, 2)) < 0.02
+    assert "20.0 s GPU" in out
+
+
+def test_rex_falls_back_to_wall_seconds_without_gpu_seconds(tmp_path, monkeypatch, capsys):
+    m = _load()
+
+    def fake(flags, out_dir, clips):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        is_ref = list(flags) == list(m.EVALUATE.REFERENCE)
+        for c in clips:
+            x, sr = _read_wav(c)
+            if not is_ref:
+                x = x + 0.0005 * np.random.default_rng(1).standard_normal(x.shape)
+            _write_wav(out_dir / f"{Path(c).stem}.enhanced.wav", x, sr)
+        return {"out_dir": str(out_dir), "done": len(clips), "failed": 0,
+                "seconds": 60.0, "gpu": "L40S", "cost_usd": 0.03}
+
+    monkeypatch.setattr(m, "_enhance", fake)
+    rc = m.main(["--run", "--workdir", str(tmp_path), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    res = _json_line(out)
+    assert res["gpu_s"] == 60.0
+    assert res["seconds"] == 120.0
 
 
 def test_run_fails_gate(tmp_path, monkeypatch, capsys):

@@ -42,13 +42,16 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    It prints duration, rate, channels, bandwidth, noise floor, a suggested
    processing rate and a `content:` line (speech % and seconds vs non-speech)
    per file. Cheap and local - no GPU. A `warning:` line flags files with no
-   detectable speech, mostly non-speech content (under 25 % speech-like - music,
-   rain, noise) or an audible non-speech intro/outro of 1 s or more, and
-   suggests a `--start`/`--end` crop when one is available. `--json` adds
-   `speech_ratio`, `speech_seconds`, `non_speech_seconds`, `speech_start_s`,
-   `speech_end_s`, `speech_segments`, `analyzed_seconds`, `content_warning` and
-   `suggested_crop`. The heuristic is advisory: RE-USE is a speech enhancer and
-   may silence music or noise, so check flagged files before spending GPU time.
+   detectable speech (clips of at least 1 s; shorter clips are not flagged as
+   "no speech"), mostly non-speech content (under 25 % speech-like - music,
+   rain, noise) or an audible non-speech intro/outro of 1 s or more that is not
+   speech-like, and suggests a `--start`/`--end` crop when one is available; a
+   suggested crop covers every detected speech segment and never cuts detected
+   speech. `--json` adds `speech_ratio`, `speech_seconds`,
+   `non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
+   `analyzed_seconds`, `content_warning` and `suggested_crop`. The heuristic is
+   advisory: RE-USE is a speech enhancer and may silence music or noise, so
+   check flagged files before spending GPU time.
    `reuse enhance ... --dry-run` runs the same check (up to 30 s per file,
    sampled above 50 files); without `--json` it prints `warning: <name>:
    <message>` lines plus a `content: N file(s) checked, M flagged` summary,
@@ -143,14 +146,22 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      podcasts, -14 for streaming) and `--true-peak -1.0` sets the ceiling (-9 to
      0 dBTP, default -1.0 when `--loudness` is on; `--true-peak` without
      `--loudness` is a usage error). It runs locally after the GPU pass with
-     ffmpeg `ebur128` + gain + a 4x-oversampled limiter, retries up to 3 times
-     to land within 0.3 LU and under the ceiling, keeps lossless outputs
+     ffmpeg `ebur128` + gain + a 4x-oversampled limiter, retries up to 8 times
+     (adjusting gain and limiter headroom) to land within 0.3 LU and under the
+     ceiling. The ceiling is enforced on the written output: if the limiter
+     cannot meet it the file fails with an error; if the target is not
+     reachable under the ceiling for the content (e.g. `-5` LUFS with `-9`
+     dBTP on high-crest audio), the loudest ceiling-compliant result is kept
+     and reported with `loudness_ok: false`, `loudness_warning` and the
+     achieved values (a warning is printed). It keeps lossless outputs
      lossless (flac/wav f32), re-encodes lossy outputs in the same format at the
-     probed bitrate (mp4 copies the video stream), and skips silent or sub-400 ms
-     outputs (`loudness_skipped: "silent"`). Works in single-file, batch, watch
-     and YouTube runs; the settings hash includes both values, so changing them
-     re-runs `--skip-existing` files. The model is not gain-invariant, so
-     normalize *after* enhancement (this flag), never before.
+     probed audio-stream bitrate (for mp4, the audio stream's bitrate, not the
+     container's video+audio bitrate; mp4 copies the video stream), and skips
+     silent or sub-400 ms outputs (`loudness_skipped: "silent"`,
+     `loudness_ok: null`). Works in single-file, batch, watch and YouTube runs;
+     the settings hash includes both values, so changing them re-runs
+     `--skip-existing` files. The model is not gain-invariant, so normalize
+     *after* enhancement (this flag), never before.
    - **Config file**: defaults can live in `~/.config/reuse/config.toml` (or
      `REUSE_CONFIG=/path/to/config.toml`). Keys are the long option names in
      snake_case: `preset`, `sr`, `window`, `hop`, `amp`, `gpu`, `mono`,
@@ -181,6 +192,7 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    `estimated_gpu_seconds`, `estimate_ratio`, `estimated_model_gpu_seconds`,
    `estimated_cpu_seconds`, `loudness_target`, `true_peak_target`, `input_lufs`,
    `output_lufs`, `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files`,
+   `loudness_ok`, `loudness_warnings`,
    `failed_files`, `skipped`, `retried`, `containers`, `distinct_containers`,
    `deployed`, `cancelled`, `cancelled_files`, `youtube`, plus `error` on an
    early failure. `gpu_seconds` is the measured server GPU time (including
@@ -189,12 +201,16 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    is the model's GPU + CPU/encode seconds (matching measured `gpu_seconds`),
    with `estimated_model_gpu_seconds` and `estimated_cpu_seconds` as its parts;
    `estimate_ratio` is measured `gpu_seconds` / `estimated_gpu_seconds`. The
-   loudness fields are null/0 when `--loudness` was not used.
+   loudness fields are null/0 when `--loudness` was not used. `loudness_ok` is
+   true when every non-skipped file met the target under the ceiling, false
+   when any did not, and null when `--loudness` was off or all files were
+   skipped; `loudness_warnings` counts files with `loudness_ok: false`.
 
    Single-file `--json` adds the loudness report fields (`input_lufs`,
    `input_tp_dbtp`, `output_lufs`, `output_tp_dbtp`, `loudness_target`,
    `true_peak_target`, `loudness_gain_db`, `loudness_limited`,
-   `loudness_attempts`, `loudness_skipped`) when `--loudness` is on.
+   `loudness_attempts`, `loudness_skipped`, `loudness_ok`, `loudness_warning`)
+   when `--loudness` is on.
 
    The `youtube` field lists each link passed to `reuse enhance` with `url`,
    `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
@@ -392,8 +408,8 @@ without a token:
 ## Repo checks
 
 If you change this repo, run the two stdlib guardrails before opening a PR
-(the CI `guardrails` job runs both, alongside `pytest tests/ -q` on macOS,
-Ubuntu and Windows):
+(the CI `guardrails` job runs both, alongside `pytest tests/ -q` on Ubuntu and
+Windows; macOS is not in the CI matrix, so run the suite locally on macOS):
 
 ```bash
 python scripts/check_docs.py        # docs/skills match cli.py, batch_cost.py and web/dev_server.py
