@@ -481,7 +481,9 @@ difference between the 20*log10 magnitude spectra of the mono mixes, each frame
 floored 60 dB below its own peak). The worst clip's SI-SDR is the gate value:
 the script prints the REX table and exits non-zero when it is below the 40 dB
 gate (`--gate` overrides it). `--json` prints one machine-readable object with
-the per-clip scores, worst SI-SDR/LSD, REX, GPU seconds and spend.
+the per-clip scores, worst SI-SDR/LSD, REX, the candidate run's measured
+`gpu_seconds` (used for REX, not wall `seconds`), total wall `seconds` and
+spend.
 
 The built-in reference set is generated deterministically (two short clips: a
 mono speech-like harmonic/formant signal and a stereo wideband speech-like

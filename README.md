@@ -126,43 +126,58 @@ batch, watch and YouTube batches): it measures the enhanced output with
 ffmpeg's `ebur128` (integrated loudness + true peak), applies a linear gain
 (`volume={gain}dB`) and, when the true peak would exceed the ceiling, a
 4x-oversampled `alimiter` at `--true-peak` (default `-1.0` dBTP; range -9 to 0
-dBTP). It re-measures and retries up to 3 times until the output is within
-0.3 LU of the target and at or under the true-peak ceiling. Lossless outputs
-stay lossless (`flac` / `wav` f32); lossy outputs (`mp3`, `m4a`, `mp4` audio,
-`ogg`, `opus`) are re-encoded in the same format at the probed bitrate, and
-`mp4` copies the video stream untouched. Silent or sub-400 ms outputs are
-skipped (`loudness_skipped: "silent"`). `--true-peak` without `--loudness` is
-a usage error (exit 2). The single-file `--json` adds the loudness report
-fields (`input_lufs`, `input_tp_dbtp`, `output_lufs`, `output_tp_dbtp`,
-`loudness_target`, `true_peak_target`, `loudness_gain_db`, `loudness_limited`,
-`loudness_attempts`, `loudness_skipped`), and the batch manifest records the
-same per-file fields. The batch summary prints one `loudness:` line and
-`--json` adds `loudness_target`, `true_peak_target`, `input_lufs`,
-`output_lufs`, `input_tp_dbtp`, `output_tp_dbtp` and `loudness_files`
-(energy-weighted mean loudness, max true peak). The settings hash includes
-`loudness` and `true_peak`, so changing the target re-runs `--skip-existing`
-files.
+dBTP). It re-measures and retries up to 8 times, adjusting gain and limiter
+headroom, until the output is within 0.3 LU of the target and at or under the
+true-peak ceiling. The ceiling is enforced on the written output: if the
+limiter cannot bring the measured true peak under `--true-peak`, the file
+fails with an error instead of writing an out-of-spec result. When the target
+is not reachable under the ceiling for the content (for example `-5` LUFS with
+a `-9` dBTP ceiling on high-crest audio), the loudest ceiling-compliant result
+is kept and reported with `loudness_ok: false`, `loudness_warning` and the
+achieved values (a warning is printed), rather than silently missing the
+target. Lossless outputs stay lossless (`flac` / `wav` f32); lossy outputs
+(`mp3`, `m4a`, `mp4` audio, `ogg`, `opus`) are re-encoded in the same format at
+the probed audio-stream bitrate (for `mp4`, the audio stream's bitrate, not
+the container's video+audio bitrate), and `mp4` copies the video stream
+untouched. Silent or sub-400 ms outputs are skipped
+(`loudness_skipped: "silent"`, `loudness_ok: null`). `--true-peak` without
+`--loudness` is a usage error (exit 2). The single-file `--json` adds the
+loudness report fields (`input_lufs`, `input_tp_dbtp`, `output_lufs`,
+`output_tp_dbtp`, `loudness_target`, `true_peak_target`, `loudness_gain_db`,
+`loudness_limited`, `loudness_attempts`, `loudness_skipped`, `loudness_ok`,
+`loudness_warning`), and the batch manifest records the same per-file fields.
+The batch summary prints one `loudness:` line and `--json` adds
+`loudness_target`, `true_peak_target`, `input_lufs`, `output_lufs`,
+`input_tp_dbtp`, `output_tp_dbtp`, `loudness_files`, `loudness_ok` and
+`loudness_warnings` (energy-weighted mean loudness, max true peak, whether
+every non-skipped file met the target under the ceiling, and the count that
+did not). The settings hash includes `loudness` and `true_peak`, so changing
+the target re-runs `--skip-existing` files.
 
 ### Content checks
 
 `reuse analyze` and `reuse enhance --dry-run` run a local, free speech vs
 non-speech heuristic on the analyzed audio (25 ms frames, speech-band energy,
-spectral flatness, harmonicity and 2-8 Hz modulation; `analyze` covers up to
-120 s, dry-run up to 30 s per file and samples above 50 files). `analyze`
-prints a `content:` line (speech %, speech seconds, non-speech seconds,
-analyzed seconds) and a `warning:` line when the file is mostly non-speech
-(under 25 % speech-like), has no detectable speech, or has an audible
-non-speech intro/outro at least 1 s long (median edge level above -55 dBFS;
-silent edges are not flagged). Warnings suggest a `--start`/`--end` crop when
-one is available. `analyze --json` adds `speech_ratio`, `speech_seconds`,
-`non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
-`analyzed_seconds`, `content_warning` and `suggested_crop` to each row.
-Without `--json`, `--dry-run` prints `warning: <name>: <message>` lines to
-stderr and a `content: N file(s) checked, M flagged` summary to stdout;
-`--json` adds `content_checked`, `content_sampled` and `content_warnings`
-(objects with `file`, the speech metrics, `suggested_crop` and `message`). The
-heuristic is advisory: RE-USE is a speech enhancer and may silence music, rain
-or noise.
+spectral flatness, harmonicity and either 2-8 Hz envelope modulation or
+speech-like spectral dynamics - frame-to-frame spectral flux, which catches
+short words and continuous speech; `analyze` covers up to 120 s, dry-run up to
+30 s per file and samples above 50 files). `analyze` prints a `content:` line
+(speech %, speech seconds, non-speech seconds, analyzed seconds) and a
+`warning:` line when the file is mostly non-speech (under 25 % speech-like),
+has no detectable speech (clips of at least 1 s; shorter clips are not flagged
+as "no speech"), or has an audible non-speech intro/outro at least 1 s long
+(median edge level above -55 dBFS and the edge is not speech-like; silent
+edges are not flagged). Warnings suggest a `--start`/`--end` crop when one is
+available; a suggested crop always covers every detected speech segment and
+never cuts detected speech (spread-out speech is warned about without a crop).
+`analyze --json` adds `speech_ratio`, `speech_seconds`, `non_speech_seconds`,
+`speech_start_s`, `speech_end_s`, `speech_segments`, `analyzed_seconds`,
+`content_warning` and `suggested_crop` to each row. Without `--json`,
+`--dry-run` prints `warning: <name>: <message>` lines to stderr and a
+`content: N file(s) checked, M flagged` summary to stdout; `--json` adds
+`content_checked`, `content_sampled` and `content_warnings` (objects with
+`file`, the speech metrics, `suggested_crop` and `message`). The heuristic is
+advisory: RE-USE is a speech enhancer and may silence music, rain or noise.
 
 ### Batches
 
@@ -310,8 +325,11 @@ work so it matches measured `gpu_seconds`), `estimate_ratio` (measured
 `estimated_model_gpu_seconds` (the model's GPU-only part),
 `estimated_cpu_seconds` (the model's CPU/encode part), `loudness_target`,
 `true_peak_target`, `input_lufs`, `output_lufs`, `input_tp_dbtp`,
-`output_tp_dbtp`, `loudness_files` (all null/0 when `--loudness` was not
-used), plus `error` on an early failure. Early exits in batch mode still emit
+`output_tp_dbtp`, `loudness_files`, `loudness_ok` (true when every non-skipped
+file met the target under the ceiling, false when any did not, null when
+`--loudness` was off or every file was skipped), `loudness_warnings` (count of
+files with `loudness_ok: false`; all null/0 when `--loudness` was not used),
+plus `error` on an early failure. Early exits in batch mode still emit
 the JSON object (including a missing bundled engine or Modal client).
 
 The `youtube` field lists each link passed to `reuse enhance` with `url`,

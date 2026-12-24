@@ -760,6 +760,8 @@ def _require_engine() -> bool:
 MOSTLY_NON_SPEECH_RATIO = 0.25   # below this, warn: RE-USE may silence most of the file
 CONTENT_EDGE_MIN_S = 1.0         # non-speech intro/outro shorter than this is not worth a warning
 CONTENT_EDGE_NOISY_DBFS = -55.0  # silent edges are croppable but not "noisy"; above this is audible
+CONTENT_MIN_ANALYZE_S = 1.0      # shorter clips are too short to call "no speech"
+CONTENT_EDGE_SPEECH_MAX = 0.25   # an edge with this much speech-like audio is not a noisy intro/outro
 
 
 def _content_report(a: dict, duration_s: float) -> dict:
@@ -767,8 +769,11 @@ def _content_report(a: dict, duration_s: float) -> dict:
 
     `duration_s` is the length of the analyzed range (the crop when --start/--end
     is used). A warning fires when the file is mostly non-speech, when no speech
-    is detected, or when an audible non-speech intro/outro is at least
-    CONTENT_EDGE_MIN_S long. Silent edges are not flagged as noisy.
+    is detected (clips of at least CONTENT_MIN_ANALYZE_S; shorter clips are not
+    flagged), or when an audible non-speech intro/outro is at least
+    CONTENT_EDGE_MIN_S long and not speech-like. Silent edges are not flagged as
+    noisy, and a suggested crop always covers every detected speech segment so
+    it never cuts detected speech.
     """
     analyzed = float(a.get("analyzed_seconds") or 0.0)
     ratio = float(a.get("speech_ratio") or 0.0)
@@ -778,23 +783,27 @@ def _content_report(a: dict, duration_s: float) -> dict:
     end = a.get("speech_end_s")
     intro_db = a.get("intro_dbfs")
     outro_db = a.get("outro_dbfs")
-    best = a.get("best_speech_segment")
+    intro_speech = a.get("intro_speech_ratio")
+    outro_speech = a.get("outro_speech_ratio")
+    segments = a.get("speech_segments") or []
     whole = duration_s <= analyzed + 0.5
     span_txt = f"{analyzed:.1f} s" if analyzed < 10 else f"{analyzed:.0f} s"
     window = f"the analyzed {span_txt}" if analyzed else "the analyzed window"
     crop = None
     warning = None
     if speech_s < 0.1 or ratio <= 0.0:
-        warning = (f"no speech detected in {window} - RE-USE is a speech enhancer and may "
-                   "silence this file; check it before spending GPU time")
+        if analyzed >= CONTENT_MIN_ANALYZE_S:
+            warning = (f"no speech detected in {window} - RE-USE is a speech enhancer and may "
+                       "silence this file; check it before spending GPU time")
     elif ratio < MOSTLY_NON_SPEECH_RATIO:
-        span = (float(end) - float(start)) if (start is not None and end is not None) else 0.0
-        if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
-            crop = {"start": round(float(start), 1), "end": round(float(end), 1)}
-        elif best and best[1] - best[0] >= 0.5:
-            crop = {"start": round(float(best[0]), 1), "end": round(float(best[1]), 1)}
-        elif span >= 0.5:
-            crop = {"start": round(float(start), 1), "end": round(float(end), 1)}
+        # crop to the full detected speech span, never to a subset that would
+        # cut other detected speech; skip the crop when speech is spread out
+        if segments:
+            first_start = float(segments[0][0])
+            last_end = float(segments[-1][1])
+            span = last_end - first_start
+            if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
+                crop = {"start": round(first_start, 1), "end": round(last_end, 1)}
         if crop:
             warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
                        "RE-USE is a speech enhancer and may silence music, rain or noise; "
@@ -806,14 +815,18 @@ def _content_report(a: dict, duration_s: float) -> dict:
     else:
         intro = float(start) if start is not None else 0.0
         outro = (duration_s - float(end)) if (whole and end is not None) else 0.0
+        speech_span = (float(end) - float(start)) if (start is not None and end is not None) else 0.0
         noisy_intro = (intro >= CONTENT_EDGE_MIN_S and intro_db is not None
-                       and float(intro_db) > CONTENT_EDGE_NOISY_DBFS)
+                       and float(intro_db) > CONTENT_EDGE_NOISY_DBFS
+                       and (intro_speech is None or float(intro_speech) < CONTENT_EDGE_SPEECH_MAX))
         noisy_outro = (whole and outro >= CONTENT_EDGE_MIN_S and outro_db is not None
-                       and float(outro_db) > CONTENT_EDGE_NOISY_DBFS)
+                       and float(outro_db) > CONTENT_EDGE_NOISY_DBFS
+                       and (outro_speech is None or float(outro_speech) < CONTENT_EDGE_SPEECH_MAX))
         if noisy_intro or noisy_outro:
             crop_start = round(float(start), 1) if start is not None else None
             crop_end = round(float(end), 1) if (whole and end is not None) else None
-            if crop_start is not None and (crop_end is None or crop_end > crop_start + 0.5):
+            if (speech_span >= CONTENT_EDGE_MIN_S and crop_start is not None
+                    and (crop_end is None or crop_end > crop_start + 0.5)):
                 crop = {"start": crop_start, "end": crop_end}
             parts = []
             if noisy_intro:
@@ -831,7 +844,7 @@ def _content_report(a: dict, duration_s: float) -> dict:
         "non_speech_seconds": round(non_speech_s, 2),
         "speech_start_s": round(float(start), 2) if start is not None else None,
         "speech_end_s": round(float(end), 2) if end is not None else None,
-        "speech_segments": a.get("speech_segments") or [],
+        "speech_segments": segments,
         "analyzed_seconds": round(analyzed, 2),
         "content_warning": warning,
         "suggested_crop": crop,
@@ -842,7 +855,11 @@ LOUDNESS_RANGE = (-70.0, -5.0)   # ffmpeg loudnorm/ebur128 usable integrated ran
 TRUE_PEAK_RANGE = (-9.0, 0.0)    # dBTP; alimiter supports down to -24 dB
 DEFAULT_TRUE_PEAK = -1.0
 LOUDNESS_SILENT_LUFS = -69.0     # ebur128 reports -70 for silence / clips under 400 ms
-LOUDNESS_MAX_ATTEMPTS = 3
+LOUDNESS_MAX_ATTEMPTS = 8        # gain/limit iterations before reporting non-convergence
+LOUDNESS_TOLERANCE_LU = 0.3      # target tolerance; ebur128 reports 0.1 LU resolution
+LOUDNESS_LIMIT_HEADROOM_DB = 0.3  # limiter headroom so measured true peak lands under the ceiling
+LOUDNESS_MIN_SLOPE = 0.04        # LU per dB of gain; below this the target is unreachable
+LOUDNESS_MAX_GAIN_STEP_DB = 12.0  # cap one gain correction when the limiter compresses
 _LOUDNESS_CODECS = {
     "wav": ["-c:a", "pcm_f32le"],
     "flac": ["-c:a", "flac"],
@@ -854,7 +871,8 @@ _LOUDNESS_CODECS = {
 }
 _LOUDNESS_ENTRY_KEYS = ("input_lufs", "input_tp_dbtp", "output_lufs", "output_tp_dbtp",
                         "loudness_target", "true_peak_target", "loudness_gain_db",
-                        "loudness_limited", "loudness_attempts", "loudness_skipped")
+                        "loudness_limited", "loudness_attempts", "loudness_skipped",
+                        "loudness_ok", "loudness_warning")
 
 
 def _parse_ebur128(text: str) -> tuple[float | None, float | None]:
@@ -887,15 +905,36 @@ def _measure_loudness(path: Path, *, start: float = 0.0,
 
 
 def _audio_bitrate(path: Path) -> int | None:
-    """Encoded bitrate of `path` in bits/s, or None when ffprobe cannot tell."""
+    """Encoded audio-stream bitrate of `path` in bits/s, or None when ffprobe cannot tell.
+
+    Reads the first audio stream's `bit_rate` (for mp4 this excludes the video
+    stream, unlike the container's `format=bit_rate`). Falls back to the
+    container bitrate only when the file has no video stream.
+    """
     try:
         r = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=bit_rate",
-             "-of", "default=nw=1:nk=1", str(path)],
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,bit_rate:format=bit_rate",
+             "-of", "json", str(path)],
             capture_output=True, text=True, timeout=60)
-        value = int((r.stdout or "").strip())
-        return value if value > 0 else None
+        data = json.loads(r.stdout or "{}")
     except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    streams = data.get("streams") or []
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio:
+        try:
+            value = int(audio.get("bit_rate") or 0)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    if any(s.get("codec_type") == "video" for s in streams):
+        return None
+    try:
+        value = int((data.get("format") or {}).get("bit_rate") or 0)
+        return value if value > 0 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -940,7 +979,8 @@ def _encode_loudness(src: Path, dst: Path, ext: str, filter_str: str, *,
 
 def _loudness_report(inp: dict, out: dict, target: float, true_peak: float, *,
                      gain: float, limited: bool, attempts: int,
-                     skipped: str | None = None) -> dict:
+                     skipped: str | None = None, ok: bool | None = None,
+                     warning: str | None = None) -> dict:
     def r2(v):
         return round(float(v), 2) if v is not None else None
     return {
@@ -954,6 +994,8 @@ def _loudness_report(inp: dict, out: dict, target: float, true_peak: float, *,
         "loudness_limited": bool(limited),
         "loudness_attempts": int(attempts),
         "loudness_skipped": skipped,
+        "loudness_ok": ok,
+        "loudness_warning": warning,
     }
 
 
@@ -966,8 +1008,18 @@ def _normalize_loudness(path: Path, ext: str, target: float, true_peak: float, *
     gain to hit the target, and engages a 4x-oversampled true-peak limiter when
     the gain would push peaks over `true_peak`. Lossless formats stay lossless
     (flac/wav re-encode with the lossless codec); lossy formats are re-encoded
-    at the enhanced file's own bitrate. Silent or sub-400 ms outputs are left
-    unchanged. Returns the additive loudness fields for --json and the manifest.
+    at the enhanced file's own audio-stream bitrate. Silent or sub-400 ms
+    outputs are left unchanged (`loudness_skipped: "silent"`, `loudness_ok: null`).
+
+    Contract: the written output's measured true peak is at or under `true_peak`
+    (the limiter gets headroom and is lowered until the measurement complies; if
+    it still cannot comply, RuntimeError is raised and the file is left
+    untouched). Loudness converges to within 0.3 LU of `target` when the target
+    is reachable under the ceiling. When the limiter is active and extra gain no
+    longer raises loudness, the target is not achievable for this content: the
+    best ceiling-compliant attempt is kept and the report carries
+    `loudness_ok: False`, `loudness_warning` and the achieved values. Returns
+    the additive loudness fields for --json and the manifest.
     """
     from reuse_core.audio import probe
 
@@ -976,7 +1028,7 @@ def _normalize_loudness(path: Path, ext: str, target: float, true_peak: float, *
     pre_lufs = pre.get("lufs")
     if pre_lufs is None or pre_lufs <= LOUDNESS_SILENT_LUFS:
         return _loudness_report(inp, pre, target, true_peak, gain=0.0,
-                                limited=False, attempts=0, skipped="silent")
+                                limited=False, attempts=0, skipped="silent", ok=None)
     info = probe(path)
     sample_rate = int(info.sample_rate)
     bitrate = _audio_bitrate(path) if ext.lower().lstrip(".") in (
@@ -984,32 +1036,101 @@ def _normalize_loudness(path: Path, ext: str, target: float, true_peak: float, *
     gain = float(target) - float(pre_lufs)
     pre_tp = pre.get("true_peak")
     need_limit = pre_tp is not None and (float(pre_tp) + gain) > float(true_peak) + 1e-6
-    limit_db = float(true_peak)
-    tmp = path.with_name(f"{path.name}.loud.{os.getpid()}.{threading.get_ident()}.{ext}")
-    out = pre
+    limit_db = float(true_peak) - LOUDNESS_LIMIT_HEADROOM_DB
+    tag = f"{os.getpid()}.{threading.get_ident()}"
+    tmp = path.with_name(f"{path.name}.loud.{tag}.{ext}")
+    best_tmp = path.with_name(f"{path.name}.loud.best.{tag}.{ext}")
+    best: tuple[float, float, bool, dict] | None = None
+    best_dist = float("inf")
+    history: list[tuple[float, float | None]] = []
     attempts = 0
+    last_tp = pre_tp
     try:
-        while True:
+        while attempts < LOUDNESS_MAX_ATTEMPTS:
             attempts += 1
             filter_str = _loudness_filter(gain, limit_db, sample_rate, limit=need_limit)
             _encode_loudness(path, tmp, ext, filter_str, bitrate=bitrate)
             out = _measure_loudness(tmp)
             out_lufs = out.get("lufs")
             out_tp = out.get("true_peak")
-            tp_over = out_tp is not None and float(out_tp) > float(true_peak) + 0.05
-            loud_off = out_lufs is not None and abs(float(out_lufs) - float(target)) > 0.3
-            if attempts >= LOUDNESS_MAX_ATTEMPTS or (not tp_over and not loud_off):
-                break
+            last_tp = out_tp
+            tp_over = out_tp is not None and float(out_tp) > float(true_peak) + 1e-9
+            loud_off = (out_lufs is not None
+                        and abs(float(out_lufs) - float(target)) > LOUDNESS_TOLERANCE_LU + 1e-6)
+            if not tp_over:
+                dist = abs(float(out_lufs) - float(target)) if out_lufs is not None else float("inf")
+                prev_best = best
+                prev_best_lufs = (float(prev_best[3]["lufs"])
+                                  if prev_best and prev_best[3].get("lufs") is not None else None)
+                prev_best_gain = prev_best[0] if prev_best else None
+                if best is None or dist < best_dist - 1e-9:
+                    os.replace(tmp, best_tmp)
+                    best = (gain, limit_db, need_limit, out)
+                    best_dist = dist
+                history.append((gain, out_lufs))
+                if not loud_off:
+                    break
+                if (prev_best is not None and out_lufs is not None
+                        and prev_best_lufs is not None and prev_best_gain is not None
+                        and gain > prev_best_gain + 1.0
+                        and float(out_lufs) <= prev_best_lufs + 0.05
+                        and float(out_lufs) < float(target) - LOUDNESS_TOLERANCE_LU):
+                    break  # more gain than the best attempt yet no louder: ceiling-limited
             if tp_over:
-                limit_db = max(-24.0, limit_db - (float(out_tp) - float(true_peak)) - 0.1)
+                limit_db = max(-24.0, limit_db - max(
+                    0.1, (float(out_tp) - float(true_peak)) + 0.05))
                 need_limit = True
-            elif loud_off:
-                gain += float(target) - float(out_lufs)
-        os.replace(tmp, path)
+                history = []
+                continue
+            if out_lufs is None:
+                break
+            if float(out_lufs) > float(target) + LOUDNESS_TOLERANCE_LU:
+                gain -= float(out_lufs) - float(target)
+                continue
+            slope = None
+            if len(history) >= 2:
+                g0, l0 = history[-2]
+                g1, l1 = history[-1]
+                if abs(g1 - g0) > 0.5 and l0 is not None and l1 is not None:
+                    slope = (float(l1) - float(l0)) / (g1 - g0)
+            if slope is not None and slope < LOUDNESS_MIN_SLOPE:
+                break
+            step = (float(target) - float(out_lufs)) / (slope if slope and slope > 0 else 1.0)
+            step = min(step, LOUDNESS_MAX_GAIN_STEP_DB)
+            gain += max(step, 0.1)
+        if best is None:
+            raise RuntimeError(
+                f"could not bring true peak under {float(true_peak):g} dBTP "
+                f"(last measured {last_tp if last_tp is not None else 'n/a'} dBTP "
+                f"after {attempts} attempt(s))")
+        os.replace(best_tmp, path)
+        best_gain, _best_limit, best_limited, out = best
     finally:
         _unlink(tmp)
-    return _loudness_report(inp, out, target, true_peak, gain=gain,
-                            limited=need_limit, attempts=attempts)
+        _unlink(best_tmp)
+    out_lufs = out.get("lufs")
+    out_tp = out.get("true_peak")
+    ok = (out_lufs is not None and out_tp is not None
+          and abs(float(out_lufs) - float(target)) <= LOUDNESS_TOLERANCE_LU + 1e-6
+          and float(out_tp) <= float(true_peak) + 1e-9)
+    warning = None
+    if not ok:
+        if out_lufs is not None and out_tp is not None:
+            if float(out_lufs) < float(target) - LOUDNESS_TOLERANCE_LU:
+                warning = (f"could not reach {float(target):g} LUFS under the "
+                           f"{float(true_peak):g} dBTP ceiling: achieved "
+                           f"{float(out_lufs):.1f} LUFS at {float(out_tp):.1f} dBTP "
+                           "(the target is not achievable for this content without "
+                           "exceeding the ceiling)")
+            else:
+                warning = (f"loudness ended at {float(out_lufs):.1f} LUFS "
+                           f"(target {float(target):g} LUFS) at {float(out_tp):.1f} dBTP")
+        else:
+            warning = (f"could not measure loudness after {attempts} attempt(s) "
+                       f"(target {float(target):g} LUFS / {float(true_peak):g} dBTP)")
+    return _loudness_report(inp, out, target, true_peak, gain=best_gain,
+                            limited=best_limited, attempts=attempts, ok=ok,
+                            warning=warning)
 
 
 def _resolve_loudness(args) -> tuple[float | None, float | None]:
@@ -1045,6 +1166,9 @@ def _loudness_summary(reports: list[dict], target: float | None,
         vals = [float(r[key]) for r in reports if r.get(key) is not None]
         return round(max(vals), 2) if vals else None
 
+    non_skipped = [r for r in reports if not r.get("loudness_skipped")]
+    loudness_ok = (all(r.get("loudness_ok") is not False for r in non_skipped)
+                   if non_skipped else None)
     return {
         "loudness_target": round(float(target), 2) if target is not None else None,
         "true_peak_target": round(float(true_peak), 2) if true_peak is not None else None,
@@ -1053,6 +1177,8 @@ def _loudness_summary(reports: list[dict], target: float | None,
         "input_tp_dbtp": max_val("input_tp_dbtp"),
         "output_tp_dbtp": max_val("output_tp_dbtp"),
         "loudness_files": len(reports),
+        "loudness_ok": loudness_ok,
+        "loudness_warnings": sum(1 for r in reports if r.get("loudness_ok") is False),
     }
 
 
@@ -2425,6 +2551,7 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "loudness_target": None, "true_peak_target": None,
                "input_lufs": None, "output_lufs": None,
                "input_tp_dbtp": None, "output_tp_dbtp": None, "loudness_files": 0,
+               "loudness_ok": None, "loudness_warnings": 0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
                "distinct_containers": 0, "deployed": False,
                "cancelled": False, "cancelled_files": 0, "youtube": []}
@@ -2530,6 +2657,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 cpu_s_total += float(cpu_file)
             if loudness_report:
                 loudness_done.append(loudness_report)
+                if loudness_report.get("loudness_ok") is False:
+                    print(f"\n  warning: {f.name}: {loudness_report.get('loudness_warning')}",
+                          file=sys.stderr)
         try:
             man.done(f, out_size=out_of(f).stat().st_size, **extra)
         except OSError:
@@ -3164,6 +3294,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                   f"{_fmt_l(loud_fields['output_lufs'])} LUFS (target {loudness:g}) · "
                   f"max true peak {_fmt_l(loud_fields['output_tp_dbtp'])} dBTP "
                   f"(target {true_peak:g})", file=sys.stderr)
+            if loud_fields["loudness_warnings"]:
+                print(f"warning: {loud_fields['loudness_warnings']} file(s) did not reach "
+                      f"the loudness target under the true-peak ceiling", file=sys.stderr)
         if as_json:
             print(json.dumps(_summary_json(
                 out_dir, args, done=done, failed=failed, seconds=round(wall, 1),
@@ -3924,6 +4057,8 @@ def cmd_enhance(args) -> int:
                       f"· true peak {_lv('output_tp_dbtp')} dBTP "
                       f"(target {loud_report['loudness_target']:g} LUFS / "
                       f"{loud_report['true_peak_target']:g} dBTP)")
+    if loud_report and loud_report.get("loudness_ok") is False:
+        print(f"warning: loudness: {loud_report.get('loudness_warning')}", file=sys.stderr)
     return 0
 
 

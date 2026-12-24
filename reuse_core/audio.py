@@ -120,6 +120,8 @@ SPEECH_BAND_RATIO_MIN = 0.45
 SPEECH_FLATNESS_MAX = 0.6
 SPEECH_HARMONICITY_MIN = 0.2
 SPEECH_MOD_SYL_MIN = 0.45
+SPEECH_FLUX_WINDOW_S = 0.25
+SPEECH_FLUX_MIN = 0.12
 SPEECH_MIN_SEGMENT_S = 0.5
 SPEECH_MIN_SEGMENT_DENSITY = 0.2
 SPEECH_MIN_RAW_SEGMENT_S = 0.3
@@ -132,6 +134,7 @@ def _empty_speech_metrics(analyzed_seconds: float = 0.0) -> dict:
         "speech_start_s": None, "speech_end_s": None,
         "speech_segments": [], "best_speech_segment": None,
         "intro_dbfs": None, "outro_dbfs": None,
+        "intro_speech_ratio": None, "outro_speech_ratio": None,
         "analyzed_seconds": round(analyzed_seconds, 3),
     }
 
@@ -143,13 +146,18 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
     intros/outros. This cheap frame-level estimate flags files where most of
     the content is not speech-like, and locates the speech span so the CLI can
     suggest a crop. It is a heuristic, not a speech detector: voiced frames
-    need speech-band energy, low spectral flatness, periodicity and a local
-    2-8 Hz syllable-rate envelope modulation; steady noise, rain and sustained
-    music fail those tests. Returns a dict with speech_ratio (0..1 of the
-    analyzed duration), speech_seconds, non_speech_seconds, speech_start_s,
-    speech_end_s, speech_segments (merged [start, end] pairs),
-    best_speech_segment ([start, end] or None), intro_dbfs/outro_dbfs (mean
-    level of the non-speech edges) and analyzed_seconds.
+    need speech-band energy, low spectral flatness, periodicity and either a
+    local 2-8 Hz syllable-rate envelope modulation or speech-like spectral
+    dynamics (frame-to-frame spectral flux, which catches short words and
+    continuous speech where the 1 s modulation window is dominated by the
+    word-level envelope); steady noise, rain and sustained music fail those
+    tests. Returns a dict with speech_ratio (0..1 of the analyzed duration),
+    speech_seconds, non_speech_seconds, speech_start_s, speech_end_s,
+    speech_segments (merged [start, end] pairs), best_speech_segment
+    ([start, end] or None), intro_dbfs/outro_dbfs (median level of the
+    non-speech edges), intro_speech_ratio/outro_speech_ratio (fraction of
+    edge frames that pass the spectral speech tests, used to avoid flagging
+    speech as a noisy intro/outro) and analyzed_seconds.
     """
     x = np.asarray(x, dtype=np.float32).reshape(-1)
     if x.size == 0 or sr <= 0:
@@ -198,10 +206,27 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
         mod_ok = (mod_syl >= SPEECH_MOD_SYL_MIN) & (mod_syl > mod_low)
     else:
         mod_ok = np.ones(n_frames, dtype=bool)
+    # speech-like spectral dynamics: normalized magnitude spectra change from
+    # frame to frame (formants, consonants); a sustained tone or chord barely
+    # moves. Smoothed over a short window so frames near transitions qualify.
+    mag = np.sqrt(spec)
+    mag /= mag.sum(axis=1, keepdims=True) + 1e-20
+    flux = np.zeros(n_frames, dtype=np.float64)
+    if n_frames > 1:
+        flux[1:] = np.abs(mag[1:] - mag[:-1]).sum(axis=1)
+    fw = max(1, int(round(SPEECH_FLUX_WINDOW_S / SPEECH_HOP_S)))
+    if n_frames > 1 and fw > 1:
+        fpad = fw // 2
+        fp = np.pad(flux, (fpad, fpad), mode="edge")
+        flux_s = np.convolve(fp, np.ones(fw) / fw, mode="valid")[:n_frames]
+    else:
+        flux_s = flux
+    flux_ok = flux_s >= SPEECH_FLUX_MIN
     noise_floor = float(np.percentile(rms_db, 10))
     active = rms_db > max(noise_floor + SPEECH_ACTIVE_MARGIN_DB, SPEECH_ACTIVE_FLOOR_DB)
-    fs = (active & (band_ratio > SPEECH_BAND_RATIO_MIN)
-          & (flat < SPEECH_FLATNESS_MAX) & (harm > SPEECH_HARMONICITY_MIN) & mod_ok)
+    base = (active & (band_ratio > SPEECH_BAND_RATIO_MIN)
+            & (flat < SPEECH_FLATNESS_MAX) & (harm > SPEECH_HARMONICITY_MIN))
+    fs = base & (mod_ok | flux_ok)
     hop_s = hop / float(sr)
     frame_s = frame / float(sr)
     raw: list[tuple[float, float, float]] = []
@@ -239,13 +264,16 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
     first = kept[0][0] if kept else None
     last = kept[-1][1] if kept else None
     intro_db = outro_db = None
+    intro_speech = outro_speech = None
     if kept:
         first_i = max(0, int(round(first / hop_s)))
         last_i = min(n_frames, int(round(last / hop_s)) + 1)
         if first_i > 0:
             intro_db = float(np.median(rms_db[:first_i]))
+            intro_speech = float(base[:first_i].mean())
         if last_i < n_frames:
             outro_db = float(np.median(rms_db[last_i:]))
+            outro_speech = float(base[last_i:].mean())
     return {
         "speech_ratio": round(speech_s / analyzed, 4) if analyzed > 0 else 0.0,
         "speech_seconds": round(speech_s, 3),
@@ -256,6 +284,8 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
         "best_speech_segment": [round(best[0], 3), round(best[1], 3)] if best else None,
         "intro_dbfs": round(intro_db, 2) if intro_db is not None else None,
         "outro_dbfs": round(outro_db, 2) if outro_db is not None else None,
+        "intro_speech_ratio": round(intro_speech, 3) if intro_speech is not None else None,
+        "outro_speech_ratio": round(outro_speech, 3) if outro_speech is not None else None,
         "analyzed_seconds": round(analyzed, 3),
     }
 

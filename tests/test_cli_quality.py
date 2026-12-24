@@ -64,6 +64,63 @@ def _quiet_crest(seconds: float = 1.0, sr: int = SR) -> np.ndarray:
     return x.astype(np.float32)
 
 
+def _formant_filter(x: np.ndarray, sr: int, peaks) -> np.ndarray:
+    spec = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(len(x), 1 / sr)
+    gain = np.full_like(freqs, 0.05)
+    for f, bw, g in peaks:
+        gain += g * np.exp(-0.5 * ((freqs - f) / bw) ** 2)
+    return np.fft.irfft(spec * gain, n=len(x))
+
+
+def _syllable(seconds: float, sr: int = SR, f0_start: float = 120.0,
+              f0_end: float = 145.0, formants_a=None, formants_b=None,
+              seed: int = 0, spectral_hz: float = 5.0) -> np.ndarray:
+    """Speech-like syllable: gliding harmonics, moving formants, consonant burst.
+
+    The envelope is a single hump (so the 2-8 Hz modulation test fails); the
+    spectral flux from the moving formants and consonant is what marks it as
+    speech, like a short spoken word.
+    """
+    formants_a = formants_a or ((500, 120, 1.0), (1800, 200, 0.7), (2600, 300, 0.4))
+    formants_b = formants_b or ((400, 100, 1.0), (900, 160, 0.7), (2500, 300, 0.4))
+    n = int(round(seconds * sr))
+    t = np.arange(n) / sr
+    f0 = np.linspace(f0_start, f0_end, n)
+    phase = 2 * np.pi * np.cumsum(f0) / sr
+    x = sum(np.sin(k * phase + 0.3 * k) / k ** 1.1 for k in range(1, 16))
+    a = _formant_filter(x, sr, formants_a)
+    b = _formant_filter(x, sr, formants_b)
+    mix = 0.5 + 0.5 * np.sin(2 * np.pi * spectral_hz * t)
+    y = a * (1 - mix) + b * mix
+    rng = np.random.default_rng(seed)
+    burst = int(0.04 * sr)
+    y[:burst] += 0.4 * rng.standard_normal(burst) * np.hanning(burst)
+    env = np.clip(np.minimum(t / 0.03, (seconds - t) / 0.08), 0, 1) ** 0.7
+    y = y * env
+    return y / (np.max(np.abs(y)) + 1e-9) * 0.3
+
+
+def _synth_word(sr: int = SR) -> np.ndarray:
+    return np.concatenate([_silence(0.05, sr), _syllable(0.55, sr),
+                           _silence(0.1, sr)]).astype(np.float32)
+
+
+def _synth_sentence(sr: int = SR) -> np.ndarray:
+    parts = [_silence(0.05, sr), _syllable(0.5, sr, seed=1), _silence(0.2, sr)]
+    for i in range(8):
+        parts.append(_syllable(
+            0.22, sr, f0_start=115 + 4 * i, f0_end=135 + 3 * i,
+            formants_a=((450 + 30 * (i % 3), 110, 1.0),
+                        (1500 + 100 * (i % 4), 180, 0.7), (2600, 300, 0.4)),
+            formants_b=((380, 100, 1.0), (900 + 80 * (i % 3), 160, 0.7),
+                        (2500, 300, 0.4)),
+            seed=10 + i))
+        parts.append(_silence(0.02, sr))
+    parts.append(_silence(0.2, sr))
+    return np.concatenate(parts).astype(np.float32)
+
+
 def _payload(tmp_path: Path, ext: str = "wav", x=None, sr: int = SR) -> bytes:
     if x is None:
         x = _speech_like(1.0, sr)
@@ -153,9 +210,9 @@ def test_resolve_loudness_validates_and_defaults():
 def test_loudness_summary_energy_mean_and_max_peak():
     reports = [
         {"input_lufs": -20.0, "output_lufs": -16.0, "input_tp_dbtp": -3.0,
-         "output_tp_dbtp": -1.2},
+         "output_tp_dbtp": -1.2, "loudness_ok": True, "loudness_warning": None},
         {"input_lufs": -10.0, "output_lufs": -16.0, "input_tp_dbtp": -1.0,
-         "output_tp_dbtp": -1.0},
+         "output_tp_dbtp": -1.0, "loudness_ok": True, "loudness_warning": None},
     ]
     s = cli._loudness_summary(reports, -16.0, -1.0)
     assert s["loudness_target"] == -16.0 and s["true_peak_target"] == -1.0
@@ -163,8 +220,17 @@ def test_loudness_summary_energy_mean_and_max_peak():
     assert s["input_lufs"] == pytest.approx(-12.6, abs=0.1)
     assert s["output_lufs"] == pytest.approx(-16.0, abs=0.01)
     assert s["input_tp_dbtp"] == -1.0 and s["output_tp_dbtp"] == -1.0
+    assert s["loudness_ok"] is True and s["loudness_warnings"] == 0
+    bad = cli._loudness_summary(
+        [{**reports[0], "loudness_ok": False, "loudness_warning": "could not reach"}],
+        -16.0, -1.0)
+    assert bad["loudness_ok"] is False and bad["loudness_warnings"] == 1
+    skipped = cli._loudness_summary(
+        [{"loudness_skipped": "silent", "loudness_ok": None}], -16.0, -1.0)
+    assert skipped["loudness_ok"] is None and skipped["loudness_warnings"] == 0
     empty = cli._loudness_summary([], None, None)
     assert empty["loudness_files"] == 0 and empty["output_lufs"] is None
+    assert empty["loudness_ok"] is None and empty["loudness_warnings"] == 0
 
 
 def test_single_file_loudness_normalizes_limits_and_stays_lossless(tmp_path, monkeypatch, capsys):
@@ -184,6 +250,7 @@ def test_single_file_loudness_normalizes_limits_and_stays_lossless(tmp_path, mon
     assert data["loudness_attempts"] >= 1
     assert data["input_lufs"] is not None and data["input_tp_dbtp"] is not None
     assert data["loudness_skipped"] is None
+    assert data["loudness_ok"] is True and data["loudness_warning"] is None
     assert _ffprobe_codec(dst) == "pcm_f32le"
 
     # human output prints a loudness line
@@ -205,6 +272,7 @@ def test_single_file_loudness_keeps_flac_lossless(tmp_path, monkeypatch, capsys)
     data = json.loads(capsys.readouterr().out)
     assert data["output_lufs"] == pytest.approx(-16.0, abs=0.5)
     assert data["output_tp_dbtp"] <= -0.95
+    assert data["loudness_ok"] is True and data["loudness_warning"] is None
     assert _ffprobe_codec(dst) == "flac"
 
 
@@ -219,6 +287,7 @@ def test_single_file_loudness_skips_silence(tmp_path, monkeypatch, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["loudness_skipped"] == "silent"
     assert data["loudness_attempts"] == 0
+    assert data["loudness_ok"] is None and data["loudness_warning"] is None
     assert dst.exists()
 
     dst2 = tmp_path / "out2.wav"
@@ -265,6 +334,7 @@ def test_batch_loudness_records_manifest_summary_and_lossy_reencode(tmp_path, mo
     data = json.loads(captured.out)
     assert data["loudness_target"] == -16.0 and data["true_peak_target"] == -1.0
     assert data["loudness_files"] == 2
+    assert data["loudness_ok"] is True and data["loudness_warnings"] == 0
     assert data["output_lufs"] == pytest.approx(-16.0, abs=0.6)
     assert data["output_tp_dbtp"] <= -0.95
     assert data["input_lufs"] is not None and data["input_tp_dbtp"] is not None
@@ -278,6 +348,7 @@ def test_batch_loudness_records_manifest_summary_and_lossy_reencode(tmp_path, mo
         assert ent["true_peak_target"] == -1.0
         assert ent["output_lufs"] == pytest.approx(-16.0, abs=0.6)
         assert ent["loudness_attempts"] >= 1
+        assert ent["loudness_ok"] is True and ent["loudness_warning"] is None
         assert "input_lufs" in ent and "loudness_gain_db" in ent
 
 
@@ -292,11 +363,156 @@ def test_loudness_mp4_keeps_video_and_reencodes_audio(tmp_path):
                                   start=0.0, duration=1.0)
     assert rep["output_lufs"] == pytest.approx(-16.0, abs=0.5)
     assert rep["output_tp_dbtp"] <= -0.95
+    assert rep["loudness_ok"] is True and rep["loudness_warning"] is None
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                         "stream=codec_type,codec_name", "-of", "default=nw=1", str(clip)],
                        capture_output=True, text=True, check=True)
     assert "codec_name=h264" in r.stdout and "codec_type=video" in r.stdout
     assert "codec_name=aac" in r.stdout and "codec_type=audio" in r.stdout
+
+
+def _normalize_wav(tmp_path: Path, x, target: float, true_peak: float,
+                   name: str = "in.wav") -> tuple[Path, dict]:
+    p = _write_wav(tmp_path / name, x)
+    return p, cli._normalize_loudness(p, "wav", target, true_peak, input_path=p)
+
+
+def test_loudness_converges_within_tolerance_under_ceiling(tmp_path):
+    for target, tp in ((-16.0, -1.0), (-23.0, -1.0), (-16.0, -3.0), (-14.0, -1.0)):
+        p, rep = _normalize_wav(tmp_path, _quiet_crest(), target, tp,
+                                f"qc_{target:g}_{tp:g}.wav")
+        assert rep["loudness_ok"] is True, (target, tp, rep)
+        assert rep["loudness_warning"] is None
+        assert abs(rep["output_lufs"] - target) <= 0.3 + 1e-6
+        assert rep["output_tp_dbtp"] <= tp
+        assert rep["loudness_attempts"] <= cli.LOUDNESS_MAX_ATTEMPTS
+        assert p.exists() and p.stat().st_size > 0
+
+
+def test_loudness_high_crest_borderline_ceiling_is_enforced(tmp_path):
+    p, rep = _normalize_wav(tmp_path, _quiet_crest(), -5.0, -1.0)
+    assert rep["output_tp_dbtp"] <= -1.0
+    if rep["loudness_ok"]:
+        assert abs(rep["output_lufs"] - (-5.0)) <= 0.3 + 1e-6
+        assert rep["loudness_warning"] is None
+    else:
+        assert rep["loudness_warning"] and "could not reach" in rep["loudness_warning"]
+        assert rep["output_lufs"] >= -6.0
+    assert p.exists() and p.stat().st_size > 0
+
+
+def test_loudness_infeasible_target_reports_not_ok_and_keeps_ceiling(tmp_path):
+    for x, target, tp, lo, name in (
+            (_quiet_crest(), -5.0, -9.0, -14.0, "quiet.wav"),
+            (_speech_like(2.0), -5.0, -9.0, -18.0, "speech.wav")):
+        p, rep = _normalize_wav(tmp_path, x, target, tp, name)
+        assert rep["loudness_ok"] is False
+        assert rep["loudness_warning"] and "could not reach" in rep["loudness_warning"]
+        assert f"{target:g} LUFS" in rep["loudness_warning"]
+        assert f"{tp:g} dBTP" in rep["loudness_warning"]
+        assert rep["output_tp_dbtp"] <= tp
+        assert rep["output_lufs"] >= lo
+        assert rep["loudness_attempts"] <= cli.LOUDNESS_MAX_ATTEMPTS
+        assert p.exists() and p.stat().st_size > 0
+
+
+def test_loudness_never_replaces_with_out_of_spec_output(tmp_path, monkeypatch):
+    p = _write_wav(tmp_path / "in.wav", _quiet_crest())
+    original = p.read_bytes()
+    monkeypatch.setattr(cli, "_measure_loudness",
+                        lambda *a, **k: {"lufs": -16.0, "true_peak": 0.0})
+
+    def fake_encode(src, dst, ext, filter_str, *, bitrate=None):
+        Path(dst).write_bytes(b"out-of-spec")
+
+    monkeypatch.setattr(cli, "_encode_loudness", fake_encode)
+    with pytest.raises(RuntimeError, match="true peak"):
+        cli._normalize_loudness(p, "wav", -16.0, -1.0, input_path=p)
+    assert p.read_bytes() == original
+
+
+def test_single_file_loudness_infeasible_warns_and_reports(tmp_path, monkeypatch, capsys):
+    src = _write_wav(tmp_path / "in.wav", _quiet_crest())
+    dst = tmp_path / "out.wav"
+    payload = _payload(tmp_path, "wav", _quiet_crest())
+    _fake_backend(monkeypatch, payload)
+
+    rc = cli.main(["enhance", str(src), str(dst), "--loudness", "-5", "--true-peak", "-9",
+                   "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(captured.out)
+    assert data["loudness_ok"] is False
+    assert data["loudness_warning"] and "could not reach" in data["loudness_warning"]
+    assert data["output_tp_dbtp"] <= -9.0
+    assert "warning: loudness:" in captured.err
+
+    dst2 = tmp_path / "out2.wav"
+    rc = cli.main(["enhance", str(src), str(dst2), "--loudness", "-5", "--true-peak", "-9"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "warning: loudness:" in captured.err
+    assert "loudness:" in captured.out
+
+
+def test_batch_loudness_infeasible_reports_summary_and_manifest(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _write_wav(folder / "a.wav", _quiet_crest())
+    out = tmp_path / "out"
+    payload = _payload(tmp_path, "wav", _quiet_crest())
+    backend = _fake_backend(monkeypatch, payload)
+    a = str(folder / "a.wav")
+
+    def batch(kw):
+        yield json.dumps({"stage": "enhancing", "file": a, "index": 0, "files": 1,
+                          "progress": 1.0, "processed": 1.0, "duration": 1.0,
+                          "elapsed": 1.0, "sample_rate": SR, "channels": 1})
+        yield ("chunk", a, 0, 1, payload)
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "wav",
+                   "--loudness", "-5", "--true-peak", "-9", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(captured.out)
+    assert data["loudness_ok"] is False
+    assert data["loudness_warnings"] == 1
+    assert data["output_tp_dbtp"] <= -9.0
+    assert "warning:" in captured.err and "did not reach" in captured.err
+    ent = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
+    assert ent["loudness_ok"] is False
+    assert ent["loudness_warning"] and "could not reach" in ent["loudness_warning"]
+
+
+def test_audio_bitrate_reads_audio_stream_not_container(tmp_path):
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=15",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx264", "-b:v", "300k", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", str(clip)], check=True)
+
+    def stream_bitrates(path: Path) -> tuple[int, int]:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                            "stream=codec_type,bit_rate:format=bit_rate",
+                            "-of", "json", str(path)],
+                           capture_output=True, text=True, check=True)
+        d = json.loads(r.stdout)
+        audio = next(s for s in d["streams"] if s["codec_type"] == "audio")
+        return int(audio["bit_rate"]), int(d["format"]["bit_rate"])
+
+    before_audio, before_format = stream_bitrates(clip)
+    probed = cli._audio_bitrate(clip)
+    assert probed is not None
+    assert abs(probed - before_audio) <= 2000
+    assert probed < before_format * 0.8  # not the video+audio container bitrate
+    rep = cli._normalize_loudness(clip, "mp4", -16.0, -1.0, input_path=clip)
+    assert rep["loudness_ok"] is True
+    assert rep["output_tp_dbtp"] <= -1.0
+    after_audio, after_format = stream_bitrates(clip)
+    assert abs(after_audio - before_audio) <= 4000  # re-encoded at the audio-stream bitrate
+    assert after_audio < after_format * 0.8
 
 
 def test_settings_hash_includes_loudness():
@@ -384,6 +600,111 @@ def test_analyze_noisy_intro_outro_warns_with_crop(tmp_path, capsys):
     assert "non-speech intro/outro" in row["content_warning"]
     assert row["suggested_crop"]["start"] == pytest.approx(2.0, abs=0.3)
     assert row["suggested_crop"]["end"] == pytest.approx(5.0, abs=0.3)
+
+
+def test_speech_metrics_short_word_and_sentence_use_spectral_dynamics():
+    word = speech_metrics(_synth_word(), SR)
+    assert word["speech_ratio"] > 0.25
+    assert word["speech_start_s"] is not None and word["speech_start_s"] <= 0.1
+    sentence = speech_metrics(_synth_sentence(), SR)
+    assert sentence["speech_ratio"] > 0.25
+    assert sentence["speech_start_s"] is not None and sentence["speech_start_s"] <= 0.2
+    assert sentence["speech_end_s"] is not None and sentence["speech_end_s"] >= 2.4
+
+
+def test_analyze_short_word_and_sentence_no_false_warnings(tmp_path, capsys):
+    word = _write_wav(tmp_path / "word.wav", _synth_word())
+    sentence = _write_wav(tmp_path / "sentence.wav", _synth_sentence())
+    for path in (word, sentence):
+        rc = cli.main(["analyze", str(path), "--json"])
+        row = json.loads(capsys.readouterr().out)[0]
+        assert rc == 0
+        assert row["speech_ratio"] > 0.25
+        assert row["content_warning"] is None
+        assert row["suggested_crop"] is None
+    rc = cli.main(["analyze", str(sentence)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "warning:" not in out and "no speech detected" not in out
+
+
+def test_analyze_real_say_samples_on_macos(tmp_path, capsys):
+    if sys.platform != "darwin" or shutil.which("say") is None:
+        pytest.skip("macOS say not available")
+
+    def say_wav(text: str, name: str) -> Path:
+        aiff = tmp_path / f"{name}.aiff"
+        wav = tmp_path / f"{name}.wav"
+        r = subprocess.run(["say", "-v", "Samantha", "-o", str(aiff), text],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            pytest.skip(f"say failed: {r.stderr.strip()[:120]}")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(aiff), "-ar", str(SR),
+                        "-ac", "1", str(wav)], check=True)
+        return wav
+
+    hello = say_wav("Hello.", "hello")
+    sentence = say_wav("Hello, this is a test of the speech detector.", "sentence")
+    for path in (hello, sentence):
+        rc = cli.main(["analyze", str(path), "--json"])
+        row = json.loads(capsys.readouterr().out)[0]
+        assert rc == 0
+        assert row["speech_ratio"] > 0.25
+        assert row["content_warning"] is None
+        assert row["suggested_crop"] is None
+    rc = cli.main(["analyze", str(sentence), "--json"])
+    row = json.loads(capsys.readouterr().out)[0]
+    assert rc == 0
+    assert row["speech_start_s"] is not None and row["speech_start_s"] <= 0.2
+
+
+def test_analyze_short_noise_not_flagged_as_no_speech(tmp_path, capsys):
+    short = _write_wav(tmp_path / "short_noise.wav", _noise(0.7))
+    rc = cli.main(["analyze", str(short), "--json"])
+    row = json.loads(capsys.readouterr().out)[0]
+    assert rc == 0
+    assert row["speech_ratio"] == 0.0
+    assert row["content_warning"] is None
+    assert row["suggested_crop"] is None
+    longer = _write_wav(tmp_path / "noise.wav", _noise(1.2))
+    rc = cli.main(["analyze", str(longer), "--json"])
+    row = json.loads(capsys.readouterr().out)[0]
+    assert rc == 0 and "no speech detected" in row["content_warning"]
+
+
+def test_content_report_never_suggests_crop_that_cuts_detected_speech():
+    spread = {"speech_ratio": 0.14, "speech_seconds": 2.0, "non_speech_seconds": 12.0,
+              "speech_start_s": 4.0, "speech_end_s": 11.0,
+              "speech_segments": [[4.0, 5.0], [10.0, 11.0]],
+              "analyzed_seconds": 14.0, "intro_dbfs": -20.0, "outro_dbfs": -20.0,
+              "intro_speech_ratio": 0.0, "outro_speech_ratio": 0.0}
+    rep = cli._content_report(spread, 14.0)
+    assert rep["suggested_crop"] is None
+    assert "--start" not in rep["content_warning"]
+    concentrated = {**spread, "speech_ratio": 0.2, "speech_seconds": 2.0,
+                    "speech_start_s": 4.0, "speech_end_s": 6.0,
+                    "speech_segments": [[4.0, 6.0]], "analyzed_seconds": 10.0}
+    rep = cli._content_report(concentrated, 10.0)
+    assert rep["suggested_crop"] == {"start": 4.0, "end": 6.0}
+
+
+def test_content_report_noisy_edge_requires_non_speech_evidence():
+    base = {"speech_ratio": 0.6, "speech_seconds": 3.0, "non_speech_seconds": 2.0,
+            "speech_start_s": 1.1, "speech_end_s": 4.1,
+            "speech_segments": [[1.1, 4.1]], "analyzed_seconds": 5.1,
+            "intro_dbfs": -20.0, "outro_dbfs": -80.0,
+            "intro_speech_ratio": 0.6, "outro_speech_ratio": 0.0}
+    rep = cli._content_report(base, 5.1)
+    assert rep["content_warning"] is None and rep["suggested_crop"] is None
+    noisy = {**base, "intro_speech_ratio": 0.0}
+    rep = cli._content_report(noisy, 5.1)
+    assert "non-speech intro/outro" in rep["content_warning"]
+    assert rep["suggested_crop"] == {"start": 1.1, "end": 4.1}
+    short = {**noisy, "speech_ratio": 0.5, "speech_seconds": 0.5,
+             "speech_start_s": 1.5, "speech_end_s": 2.0,
+             "speech_segments": [[1.5, 2.0]], "analyzed_seconds": 2.0}
+    rep = cli._content_report(short, 2.0)
+    assert "non-speech intro/outro" in rep["content_warning"]
+    assert rep["suggested_crop"] is None
 
 
 def test_analyze_speech_false_skips_content_fields(tmp_path):
