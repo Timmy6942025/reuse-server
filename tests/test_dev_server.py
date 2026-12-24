@@ -3272,6 +3272,53 @@ def test_console_markup_accessibility_and_shortcuts():
     assert '@keyframes pulse { 50%' in html
 
 
+def test_console_motion_system_tokens_and_reduced_motion():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    root = _theme_block(html, ":root")
+    for token in ("--dur-1:", "--dur-2:", "--dur-3:", "--ease-out:", "--ease-in:", "--ease-spring:", "--ease-io:", "--focus-halo:"):
+        assert token in root, token
+    assert "transition: all" not in html
+    for keyframe in ("rise-in", "fade-in", "pop-in", "q-in", "tick-pop", "bump", "spin", "shimmer",
+                     "indeterminate", "dot-pulse", "dot-pop", "dot-shake", "check-pop", "stop-pulse",
+                     "led-pulse", "scope-in", "scope-swap", "trace-draw", "shake", "log-in", "badge-in",
+                     "panel-in", "wait-pulse"):
+        assert f"@keyframes {keyframe} " in html, keyframe
+    # entrances/exits and micro-interactions
+    assert "@starting-style { .confirm[open]" in html
+    assert "::details-content" in html and "interpolate-size: allow-keywords" in html
+    assert ".seg::before" in html and ".seg:has(button:nth-child(2).on)::before" in html
+    assert ".q-item.q-enter" in html and ".q-item.q-leave" in html
+    assert ".drawer.open .run-list > *" in html
+    assert ".receipt-grid > *" in html
+    assert ".yt-list-wrap:not([hidden])" in html
+    assert ".tab-notice:not([hidden])" in html
+    assert ".batch-strip:not([hidden])" in html
+    assert ".drop.drag .drop-icon" in html
+    assert ".scope.swap #wave" in html
+    assert "html.theme-anim body" in html
+    assert ".btn.busy::before" in html
+    assert ".fileslot.loading .specs::before" in html
+    assert ".yt-panel[aria-busy=\"true\"] .yt-status::before" in html
+    assert ".console.busy .meter[aria-valuenow=\"0\"]::after" in html
+    assert ".q-item.running .q-bar i::after" in html
+    # reduced motion: global kill switch plus explicit stops for the new motion
+    rm = html[html.index("@media (prefers-reduced-motion: reduce) {"):]
+    assert "animation-duration: .001ms !important" in rm
+    assert "transition-duration: .001ms !important" in rm
+    assert ".q-item.q-enter" in rm and ".confirm, .confirm::backdrop { transition: none !important; }" in rm
+    assert ".meter::after, .meter i::after, .q-bar i::after, .batch-bar i::after { content: none !important; }" in rm
+    assert ".theme-toggle svg { transition: none !important; }" in rm
+    # JS side: motion preference is checked before scripted animation
+    assert "function reduceMotion()" in html
+    assert "root.classList.add('theme-anim')" in html
+    assert "function reconcileQueueRows(" in html
+    assert "li.animate([{ transform:" in html
+    assert "function setText(" in html and "function bump(" in html
+    assert "scope.classList.add('swap')" in html
+    assert "slot.classList.add('loading')" in html
+    assert "copyReceipt.classList.add('copied')" in html
+
+
 # ---------------------------------------------------------------- robustness sweep
 def test_empty_uploads_are_rejected(http_server):
     code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"")

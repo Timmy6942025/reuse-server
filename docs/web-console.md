@@ -129,6 +129,17 @@ YouTube API above, `GET /store`, `POST /store/clear`, `GET /modal/status`
 (reports `mode: "deployed"` so the page hides the local Modal sign-in flow),
 `GET /health` and `GET /` (the console page).
 
+## Console UI
+
+The console is one self-contained page (`web/index.html`, no build step or
+external JS libraries) served unchanged by `reuse web` and the deployed
+endpoint. It keeps light/dark themes, keyboard shortcuts and ARIA live
+regions, and uses a shared motion system (`--dur-*` / `--ease-*` tokens) for
+micro-interactions, panel/dialog/drawer entrances, queue row
+enter/exit/reorder, progress shimmer and the A/B scope crossfade.
+`prefers-reduced-motion: reduce` turns off all motion while preserving the
+static state cues (color, text, icons).
+
 ## Cost and verification
 
 The `web` and `yt_fetch` functions are CPU-only; GPU spend happens only when a

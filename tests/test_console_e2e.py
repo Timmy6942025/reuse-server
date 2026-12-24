@@ -1171,3 +1171,142 @@ def test_server_down_error_state(console):
     assert console.eval("document.querySelector('#run').disabled") is False
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=8)
     assert console.eval("document.querySelector('#apiState').classList.contains('err')") is False
+
+
+# ---------------------------------------------------------------- motion system
+def test_motion_reduced_motion_disables_animations(console):
+    console.cdp.call("Emulation.setEmulatedMedia", {
+        "features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    assert console.eval("window.matchMedia('(prefers-reduced-motion: reduce)').matches") is True
+    assert console.eval("getComputedStyle(document.querySelector('.panel')).animationName") == "none"
+    assert console.eval("getComputedStyle(document.querySelector('.empty-glyph .trace')).animationName") == "none"
+    assert console.eval("getComputedStyle(document.querySelector('.empty-glyph .sweep')).animationName") == "none"
+    files = [console.wav("rm-a.wav"), console.wav("rm-b.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    res = console.eval("""(() => {
+      document.querySelector('#queueList .q-x[data-q="1"]').click();
+      return {
+        count: document.querySelectorAll('#queueList .q-item').length,
+        leave: document.querySelector('#queueList .q-leave') !== null,
+        anims: document.querySelectorAll('#queueList .q-item')[0].getAnimations().length,
+      };
+    })()""")
+    assert res["count"] == 1 and res["leave"] is False and res["anims"] == 0
+    console.eval("document.querySelector('#theme').click()")
+    assert console.eval("document.documentElement.classList.contains('theme-anim')") is False
+    console.cdp.call("Emulation.setEmulatedMedia", {"features": []})
+
+
+def test_motion_queue_rows_enter_exit_and_reorder(console):
+    files = [console.wav("mv-a.wav"), console.wav("mv-b.wav"), console.wav("mv-c.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    assert console.eval("document.querySelector('#queueList .q-item').dataset.qid") is not None
+    leave = console.eval("""(() => {
+      document.querySelector('#queueList .q-x[data-q="2"]').click();
+      const el = document.querySelector('#queueList .q-leave');
+      return { leave: !!el, cls: el ? el.className : '', anims: el ? el.getAnimations().length : 0 };
+    })()""")
+    assert leave["leave"] is True
+    assert "q-leave" in leave["cls"] and "queued" not in leave["cls"]
+    assert leave["anims"] >= 1
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2", timeout=5)
+    moved = console.eval("""(() => {
+      const first = document.querySelector('#queueList .q-item');
+      const name = first.querySelector('.q-name').textContent;
+      document.querySelector('.q-move[data-move="0"][data-dir="1"]').click();
+      const rows = [...document.querySelectorAll('#queueList .q-item')];
+      const el = rows.find((li) => li.querySelector('.q-name').textContent === name);
+      return { idx: rows.indexOf(el), anims: el ? el.getAnimations().length : 0,
+               names: rows.map((li) => li.querySelector('.q-name').textContent) };
+    })()""")
+    assert moved["idx"] == 1
+    assert moved["anims"] >= 1
+    assert moved["names"] == ["mv-b.wav", "mv-a.wav"]
+
+
+def test_motion_theme_crossfade_copy_and_scope_swap(console):
+    t = console.eval("""(() => {
+      const root = document.documentElement;
+      const before = root.dataset.theme === 'dark';
+      document.querySelector('#theme').click();
+      return { before, after: root.dataset.theme === 'dark',
+               anim: root.classList.contains('theme-anim'),
+               prop: getComputedStyle(document.body).transitionProperty };
+    })()""")
+    assert t["after"] is (not t["before"]) and t["anim"] is True
+    assert "background-color" in t["prop"]
+    console.wait("document.documentElement.classList.contains('theme-anim') === false", timeout=3)
+    console.eval("document.querySelector('#theme').click()")
+    console.wait("document.documentElement.classList.contains('theme-anim') === false", timeout=3)
+
+    console.upload(console.wav("motion-one.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#copyReceipt').getAttribute('aria-disabled') === 'false'", timeout=20)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=10)
+    console.eval("Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true })")
+    console.eval("document.querySelector('#copyReceipt').click()")
+    console.wait("document.querySelector('#copyLabel').textContent === 'Copied'", timeout=3)
+    assert console.eval("document.querySelector('#copyReceipt').classList.contains('copied')") is True
+    console.wait("document.querySelector('#copyLabel').textContent === 'Copy'", timeout=4)
+    assert console.eval("document.querySelector('#copyReceipt').classList.contains('copied')") is False
+
+    swap = console.eval("""(() => {
+      const seg = document.querySelector('.ab .seg');
+      const thumb = getComputedStyle(seg, '::before');
+      document.querySelector('#tabIn').click();
+      const scope = document.querySelector('#scope');
+      return { display: getComputedStyle(seg).display, thumb: thumb.content,
+               swap: scope.classList.contains('swap'),
+               anims: document.querySelector('#wave').getAnimations().length,
+               on: document.querySelector('#tabIn').classList.contains('on') };
+    })()""")
+    assert swap["display"] in ("grid", "inline-grid")
+    assert swap["thumb"] not in ("none", "normal", "")
+    assert swap["swap"] is True and swap["anims"] >= 1 and swap["on"] is True
+    console.wait("document.querySelector('#scope').classList.contains('swap') === false", timeout=3)
+
+
+def test_motion_busy_shimmer_and_youtube_checkbox(console):
+    files = [console.wav("busy-a.wav"), console.wav("busy-b.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.running').length >= 1", timeout=10)
+    busy = console.eval("""(() => {
+      const fill = document.querySelector('#queueList .q-item.running .q-bar i');
+      return {
+        body: document.body.classList.contains('is-busy'),
+        console: document.querySelector('#progress').classList.contains('busy'),
+        shimmer: getComputedStyle(fill, '::after').content,
+        stopAnim: getComputedStyle(document.querySelector('.stop-mark')).animationName,
+      };
+    })()""")
+    assert busy["body"] is True and busy["console"] is True
+    assert busy["shimmer"] not in ("none", "normal", "")
+    assert busy["stopAnim"] == "stop-pulse"
+    console.click("#run")  # Stop
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    assert console.eval("document.body.classList.contains('is-busy')") is False
+
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'", timeout=5)
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=5)
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'", timeout=5)
+    console.wait("document.querySelectorAll('#ytList input[type=checkbox]').length === 3", timeout=5)
+    box = console.eval("""(() => {
+      const cb = document.querySelector('#ytList input[type=checkbox]');
+      const cs = getComputedStyle(cb);
+      return { appearance: cs.appearance, bg: cs.backgroundImage,
+               wrapAnim: getComputedStyle(document.querySelector('#ytListWrap')).animationName };
+    })()""")
+    assert box["appearance"] == "none"
+    assert "data:image/svg+xml" in box["bg"]
+    assert box["wrapAnim"] == "rise-in"
