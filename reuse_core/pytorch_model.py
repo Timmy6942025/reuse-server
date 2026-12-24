@@ -270,6 +270,38 @@ class MambaBlock(nn.Module):
         out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
         return self.norm(out)
 
+    def _mamba_fused(self, fw, x: torch.Tensor, fused) -> torch.Tensor:
+        """One mamba_ssm.Mamba branch with the fused pre-scan kernel.
+
+        Same math as mamba_ssm.Mamba.forward's fast path: in_proj matmul,
+        causal_conv1d+silu, x_proj, dt_proj, B/C copies, selective_scan and
+        out_proj, with in_proj/conv/x_proj fused into one kernel and dt_proj +
+        B/C fused into the patched scan's fwd_dt entry. Falls back to the stock
+        module when the kernel, the fwd_dt entry or the shape is unsupported.
+        """
+        B, L, _ = x.shape
+        if not (fw.d_inner == 256 and fw.d_state == 16 and fw.dt_rank == 4):
+            return fw(x)
+        if not (getattr(fused, "has_mamba_pre", False) and getattr(fused, "use_mamba_pre", True)
+                and x.is_contiguous() and x.dtype == torch.bfloat16):
+            return fw(x)
+        import torch.nn.functional as F
+        from einops import rearrange
+        from mamba_ssm.ops import selective_scan_interface as ssi
+
+        scan = ssi.selective_scan_cuda
+        if not hasattr(scan, "fwd_dt"):
+            return fw(x)
+        conv_out, z, x_dbl = fused.mamba_pre(
+            x, fw.in_proj.weight, fw.conv1d.weight.view(fw.d_inner, fw.d_conv),
+            fw.conv1d.bias, fw.x_proj.weight, B, L)
+        A, Dv, dt_bias, dt_w = fused.scan_params(fw)
+        out_z = scan.fwd_dt(
+            conv_out, x_dbl[:, :4], dt_w, A,
+            x_dbl[:, 4:20].unsqueeze(1), x_dbl[:, 20:36].unsqueeze(1),
+            Dv, z, dt_bias, True)[0]
+        return F.linear(rearrange(out_z, "b d l -> b l d"), fw.out_proj.weight, fw.out_proj.bias)
+
     def forward_fused(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor,
                       x_fp32: torch.Tensor, fused) -> torch.Tensor:
         """Fused CUDA path: branch residual adds + concat in one kernel.
@@ -281,8 +313,12 @@ class MambaBlock(nn.Module):
         """
         B, Lp, D = x_bf16.shape
         L = x_fp32.shape[1]
-        out_fw = self.forward_blocks(x_bf16)
-        out_bw = self.backward_blocks(xb_bf16)
+        if getattr(fused, "has_mamba_pre", False) and getattr(fused, "use_mamba_pre", True):
+            out_fw = self._mamba_fused(self.forward_blocks, x_bf16, fused)
+            out_bw = self._mamba_fused(self.backward_blocks, xb_bf16, fused)
+        else:
+            out_fw = self.forward_blocks(x_bf16)
+            out_bw = self.backward_blocks(xb_bf16)
         cat = fused.branch_add_cat(out_fw, out_bw, x_fp32, B, L, Lp)
         return self.output_proj(cat)
 

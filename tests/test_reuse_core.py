@@ -488,3 +488,104 @@ def test_semamba_conv_stack_matches_old_path():
     for x, y in zip(a, b):
         assert x.shape == y.shape
         assert torch.allclose(x, y, atol=1e-4, rtol=1e-4), (x - y).abs().max()
+
+
+def test_fused_mamba_pre_matches_stock_ops():
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(5)
+    B, L = 2, 70
+    x = torch.randn(B, L, 64).to(torch.bfloat16)
+    in_w = (torch.randn(512, 64) * 0.1).to(torch.bfloat16)
+    conv_w = (torch.randn(256, 4) * 0.2).to(torch.bfloat16)
+    conv_b = (torch.randn(256) * 0.1).to(torch.bfloat16)
+    xp_w = (torch.randn(36, 256) * 0.1).to(torch.bfloat16)
+    conv_out, z, x_dbl = TorchFusedLN().mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L)
+
+    # stock ops: in_proj -> split -> causal conv1d+silu -> x_proj
+    xz = (x.float() @ in_w.float().t()).to(torch.bfloat16)
+    x_part = xz[..., :256].transpose(1, 2).contiguous()
+    z_ref = xz[..., 256:].transpose(1, 2).contiguous()
+    conv_ref = F.silu(F.conv1d(F.pad(x_part.float(), (3, 0)), conv_w.float()[:, None, :],
+                               conv_b.float(), groups=256)).to(torch.bfloat16)
+    x_dbl_ref = (conv_ref.transpose(1, 2).float() @ xp_w.float().t()).to(torch.bfloat16)
+    assert torch.equal(conv_out, conv_ref)
+    assert torch.equal(z, z_ref)
+    assert torch.equal(x_dbl, x_dbl_ref.transpose(1, 2).contiguous())
+    assert conv_out.shape == (B, 256, L) and x_dbl.shape == (B, 36, L) and x_dbl.is_contiguous()
+    # x_dbl layout: [B, dt_rank 4 + B 16 + C 16, L]
+    assert torch.equal(x_dbl[:, :4], x_dbl_ref[..., :4].transpose(1, 2))
+    assert torch.equal(x_dbl[:, 4:20], x_dbl_ref[..., 4:20].transpose(1, 2))
+    assert torch.equal(x_dbl[:, 20:36], x_dbl_ref[..., 20:36].transpose(1, 2))
+
+
+def test_fused_mamba_pre_fallback_without_kernel():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+    from reuse_core.fused_ln import TorchFusedLN
+
+    class FakeMamba:
+        d_inner, d_state, dt_rank = 256, 16, 4
+
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, x):
+            self.calls += 1
+            return x + 1
+
+    cfg = {"model_cfg": {"hid_feature": 64, "d_state": 16, "d_conv": 4, "expand": 4}}
+    blk = pm.MambaBlock(64, cfg)
+    fw = FakeMamba()
+    x = torch.zeros(2, 8, 64, dtype=torch.bfloat16)
+    # TorchFusedLN has no mamba_pre kernel -> stock module is used
+    y = blk._mamba_fused(fw, x, TorchFusedLN())
+    assert fw.calls == 1 and torch.equal(y, x + 1)
+    # unsupported inner size -> stock module is used
+    fw2 = FakeMamba()
+    fw2.d_inner = 128
+    blk._mamba_fused(fw2, x, TorchFusedLN())
+    assert fw2.calls == 1
+    # fp32 input -> stock module is used
+    fw3 = FakeMamba()
+    blk._mamba_fused(fw3, x.float(), TorchFusedLN())
+    assert fw3.calls == 1
+
+
+def test_cuda_fused_ln_mamba_pre_flags_and_cache(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import types
+    from reuse_core.fused_ln import CudaFusedLN
+
+    mod = types.SimpleNamespace()
+    w = CudaFusedLN(mod)
+    assert w.has_mamba_pre is False
+    monkeypatch.setenv("REUSE_MAMBA_PRE", "0")
+    assert CudaFusedLN(mod).use_mamba_pre is False
+    monkeypatch.delenv("REUSE_MAMBA_PRE")
+    assert CudaFusedLN(mod).use_mamba_pre is True
+
+    mod.mamba_pre = lambda *args: args
+    w = CudaFusedLN(mod)
+    assert w.has_mamba_pre is True
+    t = torch.randn(4, 8)
+    b1 = w._bf16(t)
+    b2 = w._bf16(t)
+    assert b1.dtype == torch.bfloat16 and b1 is b2
+    t.add_(1.0)  # in-place update invalidates the cache key
+    b3 = w._bf16(t)
+    assert b3 is not b1 and torch.equal(b3, t.to(torch.bfloat16))
+
+    class FakeFw:
+        A_log = torch.nn.Parameter(torch.zeros(4, 2))
+        D = torch.nn.Parameter(torch.ones(4))
+        dt_proj = types.SimpleNamespace(bias=torch.nn.Parameter(torch.zeros(4)))
+
+    fw = FakeFw()
+    a1, d1, db1, w1 = w.scan_params(fw)
+    a2, d2, db2, w2 = w.scan_params(fw)
+    assert a1 is a2 and d1 is d2 and db1 is db2 and w1 is w2
+    assert torch.equal(a1, -torch.exp(fw.A_log.float()))
+    assert w1.dtype == torch.bfloat16 and w1.is_contiguous()
