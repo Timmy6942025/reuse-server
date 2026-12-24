@@ -427,6 +427,58 @@ def test_cancel_mid_file_stops_at_the_next_window(tmp_path):
     assert len(enh.calls) < 8  # a 2 s file at 0.5/0.25 is far more windows than this
 
 
+# ---------------------------------------------------------------- peak guard
+@pytest.mark.parametrize("channels", [1, 2])
+def test_overshoot_is_scaled_to_fit_instead_of_clipping(tmp_path, channels):
+    """A model transient above full scale (e.g. a start burst on loud noise)
+    must be scaled by one constant, not hard-clipped by the PCM encoder."""
+    src = make_wav(tmp_path / "in.wav", seconds=1.0, channels=channels, freq=440)
+
+    class Hot:
+        def __call__(self, wav, sr):
+            return wav * 5.0  # 0.3 * 5 = 1.5: past full scale
+
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=Hot(), window=0.5, hop=0.25)
+    _, _, frames = read_wav(out)
+    assert float(np.abs(frames).max()) == pytest.approx(0.999, abs=1e-3)
+    _, _, src_frames = read_wav(src)
+    x, y = src_frames[:, 0], frames[:, 0]
+    body = slice(int(0.05 * SR), int(0.95 * SR))
+    loud = np.abs(x[body]) > 0.05
+    ratio = y[body][loud] / x[body][loud]
+    assert np.allclose(ratio, 5.0 * 0.999 / 1.5, rtol=0.03)  # scaled, not clipped
+
+
+def test_overshoot_does_not_clip_in_flac(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=1.0, channels=1, freq=440)
+
+    class Hot:
+        def __call__(self, wav, sr):
+            return wav * 5.0
+
+    out = tmp_path / "out.flac"
+    _process(src, out, enh=Hot(), window=0.5, hop=0.25, out_fmt="flac")
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "f32le",
+                        "-ac", "1", "-ar", str(SR), "-"], capture_output=True, check=True)
+    y = np.frombuffer(r.stdout, "<f4")
+    assert float(np.abs(y).max()) == pytest.approx(0.999, abs=1e-3)
+    assert not np.any(np.abs(y) >= 0.9999)  # no full-scale clipped samples
+
+
+def test_output_within_full_scale_is_not_scaled(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=1.0, channels=1, freq=440)
+
+    class Loud:
+        def __call__(self, wav, sr):
+            return wav * 2.0  # 0.6: fits, must be left alone
+
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=Loud(), window=0.5, hop=0.25)
+    _, _, frames = read_wav(out)
+    assert float(np.abs(frames).max()) == pytest.approx(0.6, abs=0.01)
+
+
 # ---------------------------------------------------------------- formats
 def test_unknown_output_format_is_rejected(tmp_path):
     src = make_wav(tmp_path / "in.wav", seconds=0.5, channels=1)
