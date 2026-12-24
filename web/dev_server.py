@@ -87,6 +87,9 @@ TERMINAL = ("done", "error", "unknown", "cancelled")
 DEFAULT_RESULT_TTL_HOURS = 24.0
 DEFAULT_CALLBACK_TIMEOUT_S = 5.0
 DEFAULT_CALLBACK_RETRY_S = 0.5
+DEFAULT_UPLOAD_TIMEOUT_S = 300.0
+DEFAULT_REQUEST_TIMEOUT_S = 300.0
+CALLBACK_CLAIM_TTL_S = 60.0
 
 
 def _env_number(name: str, default: float, *, minimum: float | None = None) -> float:
@@ -132,7 +135,62 @@ def _mb_label(limit: int) -> str:
     return f"{mb:.2f}".rstrip("0").rstrip(".")
 
 
+def _upload_timeout_s() -> float:
+    return _env_number("REUSE_UPLOAD_TIMEOUT_S", DEFAULT_UPLOAD_TIMEOUT_S, minimum=0.001)
+
+
+def _request_timeout_s() -> float:
+    return _env_number("REUSE_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, minimum=0.0)
+
+
+def _callback_allow_loopback() -> bool:
+    return (os.environ.get("REUSE_ALLOW_LOOPBACK_CALLBACKS") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _callback_ip_allowed(ip_text: str) -> bool:
+    """Whether a resolved callback IP is a public unicast address."""
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(str(ip_text).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return _callback_allow_loopback()
+    if (addr.is_private or addr.is_link_local or addr.is_multicast
+            or addr.is_reserved or addr.is_unspecified or not addr.is_global):
+        return False
+    return True
+
+
+def _resolve_callback_host(host: str, port: int) -> list[str]:
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError(f"callback_url host could not be resolved: {host}") from None
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and sockaddr[0] not in ips:
+            ips.append(sockaddr[0])
+    if not ips:
+        raise ValueError(f"callback_url host could not be resolved: {host}")
+    return ips
+
+
 def _validate_callback_url(url: str | None) -> str:
+    """Return a validated http/https callback URL, or '' when unset.
+
+    Resolves the host and rejects non-public targets (loopback, private,
+    link-local, multicast, reserved, unspecified and IPv4-mapped IPv6) so a
+    callback cannot be pointed at internal services. Local tests can opt in
+    to loopback with REUSE_ALLOW_LOOPBACK_CALLBACKS=1.
+    """
     from urllib.parse import urlsplit
 
     if url is None:
@@ -149,11 +207,26 @@ def _validate_callback_url(url: str | None) -> str:
         raise ValueError("callback_url must be an http or https URL")
     if parts.username or parts.password:
         raise ValueError("callback_url must not include credentials")
+    host = parts.hostname
+    if "%" in host:
+        raise ValueError("callback_url host is not allowed")
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        raise ValueError("callback_url has an invalid port") from None
+    for ip in _resolve_callback_host(host, port):
+        if not _callback_ip_allowed(ip):
+            raise ValueError("callback_url must target a public address")
     return raw
 
 
 def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
                       retries: int = 1, retry_delay: float | None = None) -> dict:
+    """POST a JSON callback with a bounded timeout and at most one retry.
+
+    Redirects are refused and the URL is re-validated before every attempt so
+    DNS changes cannot bypass the SSRF check made when the job was submitted.
+    """
     import urllib.error
     import urllib.request
 
@@ -165,13 +238,24 @@ def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
     attempts = max(1, min(2, int(retries) + 1))
     last_error = ""
     status = 0
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect())
     for attempt in range(attempts):
+        try:
+            _validate_callback_url(url)
+        except ValueError as e:
+            return {"ok": False, "status": 0, "attempts": attempt,
+                    "error": str(e)[:300]}
         req = urllib.request.Request(
             url, data=body, method="POST",
             headers={"Content-Type": "application/json",
                      "User-Agent": "reuse-server-callback/1"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 try:
                     resp.read(1024)
@@ -254,7 +338,35 @@ def _callback_batch_payload(batch_id: str, rec: dict) -> dict:
     }
 
 
+def _claim_callback(store: dict, key: str, rec: dict, now: float) -> dict | None:
+    claim = rec.get("callback_claim")
+    try:
+        if claim and now - float(claim) < CALLBACK_CLAIM_TTL_S:
+            return None
+    except (TypeError, ValueError):
+        pass
+    claimed = {**rec, "callback_claim": now, "callback_at": round(now)}
+    store[key] = claimed
+    return claimed
+
+
+def _finish_callback(store: dict, key: str, result: dict, now: float) -> None:
+    cur = store.get(key)
+    if not isinstance(cur, dict):
+        return
+    upd = {**cur, "callback_ok": bool(result.get("ok")),
+           "callback_sent": bool(result.get("ok")),
+           "callback_status": result.get("status", 0),
+           "callback_error": result.get("error", ""),
+           "callback_attempts": result.get("attempts", 0)}
+    upd.pop("callback_claim", None)
+    if result.get("ok"):
+        upd["callback_at"] = round(now)
+    store[key] = upd
+
+
 def _maybe_callback_job(job_id: str) -> dict | None:
+    now = time.time()
     with LOCK:
         rec = JOBS.get(job_id)
         if not isinstance(rec, dict):
@@ -262,19 +374,17 @@ def _maybe_callback_job(job_id: str) -> dict | None:
         url = rec.get("callback_url") or ""
         if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
             return None
-        JOBS[job_id] = {**rec, "callback_sent": True, "callback_at": round(time.time())}
-    result = _deliver_callback(url, _callback_job_payload(job_id, rec))
+        claimed = _claim_callback(JOBS, job_id, rec, now)
+        if claimed is None:
+            return None
+    result = _deliver_callback(url, _callback_job_payload(job_id, claimed))
     with LOCK:
-        cur = JOBS.get(job_id)
-        if isinstance(cur, dict):
-            JOBS[job_id] = {**cur, "callback_ok": bool(result.get("ok")),
-                            "callback_status": result.get("status", 0),
-                            "callback_error": result.get("error", ""),
-                            "callback_attempts": result.get("attempts", 0)}
+        _finish_callback(JOBS, job_id, result, time.time())
     return result
 
 
 def _maybe_callback_batch(batch_id: str) -> dict | None:
+    now = time.time()
     with LOCK:
         rec = BATCHES.get(batch_id)
         if not isinstance(rec, dict):
@@ -282,15 +392,12 @@ def _maybe_callback_batch(batch_id: str) -> dict | None:
         url = rec.get("callback_url") or ""
         if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
             return None
-        BATCHES[batch_id] = {**rec, "callback_sent": True, "callback_at": round(time.time())}
-    result = _deliver_callback(url, _callback_batch_payload(batch_id, rec))
+        claimed = _claim_callback(BATCHES, batch_id, rec, now)
+        if claimed is None:
+            return None
+    result = _deliver_callback(url, _callback_batch_payload(batch_id, claimed))
     with LOCK:
-        cur = BATCHES.get(batch_id)
-        if isinstance(cur, dict):
-            BATCHES[batch_id] = {**cur, "callback_ok": bool(result.get("ok")),
-                                 "callback_status": result.get("status", 0),
-                                 "callback_error": result.get("error", ""),
-                                 "callback_attempts": result.get("attempts", 0)}
+        _finish_callback(BATCHES, batch_id, result, time.time())
     return result
 
 
@@ -500,7 +607,7 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
                 return False
             CANCELED.discard(job_id)
             if job_id not in DELETED:
-                JOBS[job_id] = {"stage": "error", "message": "cancelled",
+                JOBS[job_id] = {"stage": "cancelled", "message": "cancelled",
                                 "elapsed": round(OVERHEAD + RTF * duration, 1),
                                 "created": created, "finished": time.time(),
                                 "filename": filename, "callback_url": callback_url,
@@ -853,14 +960,25 @@ def _youtube_download(ingest_id: str) -> None:
             duration = _probe(path)[0]
         except Exception:
             duration = 0.0  # metadata is best effort; the file is what matters
+        cap_error = ""
         with LOCK:
             rec = INGESTS.get(ingest_id)
             if rec is None or rec["stage"] == "cancelled":
                 shutil.rmtree(d, ignore_errors=True)
                 return
-            rec.update(stage="done", progress=1.0, path=str(path), size=size,
-                       duration=duration, finished=time.time(),
-                       backend=info.get("backend", ""))
+            if size > _max_total_bytes():
+                cap_error = f"download too large ({_mb_label(_max_total_bytes())} MB max)"
+            elif _ingest_bytes() + size > MAX_INGEST:
+                cap_error = "download storage is full - clear downloads and retry"
+            elif _store_bytes() + size > _max_store_bytes():
+                cap_error = "server storage is full - clear results and retry"
+            else:
+                rec.update(stage="done", progress=1.0, path=str(path), size=size,
+                           duration=duration, finished=time.time(),
+                           backend=info.get("backend", ""))
+        if cap_error:
+            shutil.rmtree(d, ignore_errors=True)
+            raise yt.YouTubeError(cap_error, "error")
     except yt.YouTubeError as e:
         _ingest_fail(ingest_id, str(e))
     except Exception as e:
@@ -890,22 +1008,29 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
             return {"detail": "that download is not finished yet"}, 409
         src = Path(rec["path"])
         try:
-            if src.stat().st_size <= 0:
-                return {"detail": "that download is empty"}, 409
+            size = src.stat().st_size
         except OSError:
             return {"detail": "that download is gone - fetch it again"}, 404
+        if size <= 0:
+            return {"detail": "that download is empty"}, 409
+        total_cap = _max_total_bytes()
+        batch_bytes = sum(int(f.get("size") or 0) for f in b["files"])
+        if batch_bytes + size > total_cap:
+            return {"detail": f"batch upload too large ({_mb_label(total_cap)} MB max)"}, 413
+        if _store_bytes() + size > _max_store_bytes():
+            return {"detail": "server storage is full - clear results and retry"}, 507
         suffix = src.suffix.lower() or ".wav"
         dest = Path(b["dir"]) / "src" / f"{index + 1:04d}{suffix}"
         entry["staging"] = True  # reserve the slot before the move leaves LOCK
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))  # the batch owns it now: one copy, cleaned with the batch
-        size = dest.stat().st_size
+        moved_size = dest.stat().st_size
     except OSError as e:
         with LOCK:
             entry.pop("staging", None)
         return {"detail": f"could not stage that download: {e}"[:300]}, 409
-    if size <= 0:
+    if moved_size <= 0:
         try:
             dest.unlink()
         except OSError:
@@ -915,11 +1040,20 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
             _drop_ingest(ingest_id)
         return {"detail": "that download is empty"}, 409
     with LOCK:
+        b = BATCHES.get(batch_id)
+        if b is None or not 0 <= index < len(b["files"]):
+            if dest.exists() and not src.exists():
+                try:
+                    shutil.move(str(dest), str(src))
+                except OSError:
+                    pass
+            return {"detail": "no such batch"}, 404
+        entry = b["files"][index]
         entry.pop("staging", None)
-        entry.update(staged=str(dest), suffix=suffix, size=size,
+        entry.update(staged=str(dest), suffix=suffix, size=moved_size,
                      duration=round(rec.get("duration") or 0.0, 2))
         _drop_ingest(ingest_id)
-    return {"ok": True, "index": index, "size": size,
+    return {"ok": True, "index": index, "size": moved_size,
             "duration": entry["duration"]}, 200
 
 
@@ -1516,6 +1650,9 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         with LOCK:
             if job_id in DELETED:
                 return
+            cancelled = job_id in CANCELED
+        if cancelled:
+            raise RuntimeError("cancelled")
         if proc.returncode != 0:
             raise RuntimeError("modal run failed: " + (" | ".join(log[-3:]) or f"exit {proc.returncode}"))
         data = dst.read_bytes()
@@ -1543,7 +1680,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         with LOCK:
             cancelled = job_id in CANCELED
             if job_id not in DELETED:
-                JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
+                JOBS[job_id] = {"stage": "cancelled" if cancelled else "error",
+                                "elapsed": round(time.time() - t0, 1),
                                 "finished": time.time(), "created": created,
                                 "filename": filename, "callback_url": callback_url,
                                 "base_url": base_url,
@@ -1573,7 +1711,11 @@ class _Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 600  # a stalled connection must not pin a handler thread forever
+    timeout = 600  # fallback; setup() applies REUSE_REQUEST_TIMEOUT_S
+
+    def setup(self):
+        self.timeout = _request_timeout_s() or None
+        super().setup()
 
     def log_message(self, *a):
         pass
@@ -1613,6 +1755,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _rate_limited(self) -> bool:
         key = self.client_address[0] if self.client_address else "unknown"
+        try:
+            hops = int(float(os.environ.get("REUSE_TRUSTED_PROXY_HOPS") or 0))
+        except (TypeError, ValueError):
+            hops = 0
+        if hops > 0:
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if len(parts) >= hops:
+                key = parts[-hops]
         ok, wait = _rate_take(key)
         if ok:
             return False
@@ -1706,12 +1857,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"detail": f"audio too large ({_mb_label(limit)} MB max)"}, 413)
             return None
         chunks, left = [], n
-        while left:
-            chunk = self.rfile.read(left)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            left -= len(chunk)
+        try:
+            self.connection.settimeout(_upload_timeout_s())
+        except OSError:
+            pass
+        try:
+            while left:
+                chunk = self.rfile.read(left)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                left -= len(chunk)
+        except TimeoutError:
+            self._json({"detail": "upload timed out"}, 408)
+            return None
         if left:  # the client half-closed: never hand a truncated job to the backend
             self.send_error(400, "short body")
             return None

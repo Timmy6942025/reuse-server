@@ -351,18 +351,26 @@ restarts. The deployed console's history drawer uses the server-side results
 library (`GET /results`, `DELETE /results/{id}`) instead of browser-local
 history; finished results expire after `REUSE_RESULT_TTL_HOURS` (default 24,
 `0` disables; cleanup runs on new jobs/batches, `POST /store/clear`,
-`GET /results` and in the GPU container's `run()`). Ops hardening is
-configurable: per-token/IP rate limiting (`REUSE_RATE_LIMIT_RPM` default 120,
-`REUSE_RATE_LIMIT_BURST` default 40), upload caps (`REUSE_MAX_FILE_MB` default
-512, `REUSE_MAX_TOTAL_MB` default 1024, `REUSE_MAX_STORE_MB` default 1024,
-`REUSE_MAX_BATCH_FILES` default 500), CORS (same-origin by default;
-`REUSE_CORS_ORIGINS` comma-separated or `*`) and timeouts
-(`REUSE_UPLOAD_TIMEOUT_S`, `REUSE_REQUEST_TIMEOUT_S` default 300 s). Single
-jobs and batches accept `callback_url` (http/https): the server POSTs JSON on
-completion/failure with id, status, result URL(s), size and error, with a
-bounded timeout (`REUSE_CALLBACK_TIMEOUT_S` default 5 s) and at most one
-retry (`REUSE_CALLBACK_RETRY_S` default 0.5 s). The endpoint is public - keep
-the token secret, use the HTTPS URL, and stop the app when done with
+`GET /results` and in the GPU container's `run()`, and also removes finished
+YouTube downloads/ingest records and their `/results/yt/{id}` staging dirs).
+Ops hardening is configurable: per-token/IP rate limiting
+(`REUSE_RATE_LIMIT_RPM` default 120, `REUSE_RATE_LIMIT_BURST` default 40;
+`X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS` is set), upload
+caps (`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
+`REUSE_MAX_STORE_MB` default 1024, `REUSE_MAX_BATCH_FILES` default 500,
+enforced atomically for uploads, batch ingests and YouTube downloads), CORS
+(same-origin by default; `REUSE_CORS_ORIGINS` comma-separated or `*`) and
+timeouts (`REUSE_UPLOAD_TIMEOUT_S`, `REUSE_REQUEST_TIMEOUT_S` default 300 s).
+Single jobs and batches accept `callback_url` (http/https): the host must
+resolve to a public address (loopback/private/link-local/multicast/reserved
+and IPv4-mapped IPv6 targets are rejected; local tests can opt in with
+`REUSE_ALLOW_LOOPBACK_CALLBACKS=1`), redirects are not followed, and the URL
+is re-validated before each delivery attempt. The server POSTs JSON on
+completion/failure/cancellation with id, status, result URL(s), size and
+error, with a bounded timeout (`REUSE_CALLBACK_TIMEOUT_S` default 5 s) and at
+most one retry (`REUSE_CALLBACK_RETRY_S` default 0.5 s); a failed delivery is
+retried by a later terminal `GET`. The endpoint is public - keep the token
+secret, use the HTTPS URL, and stop the app when done with
 `reuse deploy --stop`. See [`docs/web-console.md`](../../docs/web-console.md).
 The local `reuse web` console stays on `127.0.0.1`, needs no token and keeps
 browser-local history.

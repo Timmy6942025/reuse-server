@@ -121,9 +121,11 @@ local console (`web/dev_server.py`) serves the same `GET /results` and
 Finished results expire after `REUSE_RESULT_TTL_HOURS` (default `24`; set `0`
 to disable expiry). Cleanup runs on every new job or batch, on
 `POST /store/clear`, on `GET /results`, and in the GPU container's `run()`
-before a job starts; it removes finished jobs/batches older than the TTL along
-with their result files and batch directories, plus unreferenced files/dirs on
-`/results` older than the TTL. Live jobs and batches are never removed. The
+before a job starts; it removes finished jobs, batches and YouTube downloads
+(ingest records) older than the TTL along with their result files, batch
+directories and `/results/yt/{ingest_id}` staging directories, plus
+unreferenced files/dirs on `/results` (including under `/results/yt`) older
+than the TTL. Live jobs, batches and downloads are never removed. The
 existing 7-day `_gc()` pass remains as a backstop.
 
 The console's history drawer uses `GET /results` when connected to the
@@ -147,6 +149,8 @@ All limits are configurable through environment variables on the deployed
 | `REUSE_MAX_STORE_MB` | `1024` | result-volume budget reported by `/store` and enforced before uploads |
 | `REUSE_MAX_BATCH_FILES` | `500` | maximum files in one batch |
 | `REUSE_CORS_ORIGINS` | empty | comma-separated cross-origin allowlist, or `*`; empty means same-origin only |
+| `REUSE_TRUSTED_PROXY_HOPS` | `0` | trusted proxies appending `X-Forwarded-For`; `0` ignores XFF for rate limiting |
+| `REUSE_ALLOW_LOOPBACK_CALLBACKS` | empty | allow loopback callback targets (local tests only; off by default) |
 | `REUSE_UPLOAD_TIMEOUT_S` | `300` | overall timeout for reading an upload body |
 | `REUSE_REQUEST_TIMEOUT_S` | `300` | per-request timeout for API handlers (`0` disables) |
 | `REUSE_CALLBACK_TIMEOUT_S` | `5` | timeout for one webhook POST |
@@ -154,11 +158,16 @@ All limits are configurable through environment variables on the deployed
 
 - **Rate limiting:** a thread-safe token bucket keyed by the authenticated
   token (or by client IP when the token is missing/wrong, so bad-token
-  attempts are limited per IP). Exceeding it returns `429` with
-  `Retry-After`, `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers.
+  attempts are limited per IP). The client IP is the connection peer;
+  `X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS=N` is set, in
+  which case the Nth entry from the right (the hop appended by the trusted
+  proxy) is used. Exceeding the limit returns `429` with `Retry-After`,
+  `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers.
 - **Upload caps:** oversized uploads return `413` with a JSON `detail` naming
-  the configured MB limit; a full result volume returns `507`. Batch uploads
-  are checked against both the per-batch total and the store budget.
+  the configured MB limit; a full result volume returns `507`. Batch uploads,
+  batch ingests and YouTube downloads are checked against both the per-batch
+  total and the store budget, and the check-and-reserve is atomic so
+  concurrent uploads cannot overshoot the cap.
 - **CORS:** requests with an `Origin` that is neither same-origin nor in
   `REUSE_CORS_ORIGINS` are refused with `403` (CSRF/DNS-rebinding guard).
   Allowlisted origins get `Access-Control-Allow-Origin` (echoed),
@@ -166,15 +175,23 @@ All limits are configurable through environment variables on the deployed
   preflight response for `OPTIONS`.
 - **Timeouts:** upload bodies are read with an overall deadline (`408` on
   timeout), API handlers are bounded by `REUSE_REQUEST_TIMEOUT_S` (`504` on
-  timeout), and webhook POSTs use `REUSE_CALLBACK_TIMEOUT_S`.
+  timeout), and webhook POSTs use `REUSE_CALLBACK_TIMEOUT_S`. The local dev
+  server applies `REUSE_UPLOAD_TIMEOUT_S` to body reads (`408` on timeout) and
+  `REUSE_REQUEST_TIMEOUT_S` as the per-connection socket timeout (`0`
+  disables it).
 
 ### Webhooks (`callback_url`)
 
 `POST /enhance` and `POST /batch` accept an optional `callback_url` query
 parameter (alias `callback`). It must be an `http` or `https` URL without
-credentials; anything else is rejected with `400`. When the job or batch
-reaches a terminal state (`done`, `error` or `cancelled`), the server POSTs a
-JSON body once with a bounded timeout and at most one retry:
+credentials; anything else is rejected with `400`. The host is resolved and
+must target a public address: loopback, private, link-local, multicast,
+reserved, unspecified and IPv4-mapped IPv6 targets are rejected with `400`.
+Redirects are not followed, and the URL is re-validated before every delivery
+attempt. Local tests can opt in to loopback callbacks with
+`REUSE_ALLOW_LOOPBACK_CALLBACKS=1`. When the job or batch reaches a terminal
+state (`done`, `error` or `cancelled`), the server POSTs a JSON body once with
+a bounded timeout and at most one retry:
 
 ```json
 {
@@ -200,8 +217,12 @@ file's index, name, status, size, format and result URL. `result_url` /
 succeeded). The absolute URL is built from the request base URL at submission
 time; the local dev server uses `http://<Host>`. Delivery state is recorded on
 the job/batch record (`callback_sent`, `callback_ok`, `callback_status`,
-`callback_error`, `callback_attempts`) and a terminal `GET` also triggers a
-pending callback as a fallback if the container vanished before delivering.
+`callback_error`, `callback_attempts`). `callback_sent` becomes true only after
+a successful delivery; a failed delivery leaves it false so a later terminal
+`GET` retries (concurrent terminal `GET`s claim the delivery so it is not sent
+twice), and a terminal `GET` also triggers a pending callback as a fallback if
+the container vanished before delivering. Cancelled jobs and batches report
+`status: "cancelled"`.
 
 ```bash
 curl -X POST "https://<endpoint>/enhance?filename=clip.wav&callback_url=https://example.com/hook" \

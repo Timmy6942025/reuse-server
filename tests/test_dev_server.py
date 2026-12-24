@@ -3637,7 +3637,8 @@ class _CallbackServer:
 
 
 @pytest.fixture
-def callback_server():
+def callback_server(monkeypatch):
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
     srv = _CallbackServer()
     try:
         yield srv
@@ -3654,15 +3655,39 @@ def _wait_for(pred, timeout=5):
     return False
 
 
-def test_callback_url_validation_dev_server(http_server):
+def test_callback_url_validation_dev_server(http_server, monkeypatch):
+    import socket
+
+    real = socket.getaddrinfo
+
+    def fake(host, port, *args, **kwargs):
+        if host in ("example.com", "public.example"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
     for bad in ("ftp://example.com/hook", "javascript:alert(1)", "http://",
-                "http://user:pass@example.com/hook"):
+                "http://user:pass@example.com/hook", "https://example.com/a%20b",
+                "http://127.0.0.1:1234/hook", "http://localhost:1234/hook",
+                "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5/hook",
+                "http://[::1]:1234/hook", "http://[::ffff:127.0.0.1]:1234/hook",
+                "http://192.168.1.5/hook", "http://0.0.0.0/hook",
+                "http://224.0.0.1/hook", "http://100.64.0.1/hook",
+                "http://[fc00::1]/hook", "http://[fe80::1]/hook"):
         code, body, _ = _request(f"{http_server}/enhance?filename=a.wav&callback_url={bad}",
                                  "POST", b"audio")
         assert code == 400, bad
         code, body, _ = _request(f"{http_server}/batch?filename=a.wav&callback_url={bad}",
                                  "POST", b"")
         assert code == 400, bad
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    assert ds._validate_callback_url("http://127.0.0.1:1234/hook") == "http://127.0.0.1:1234/hook"
+    monkeypatch.delenv("REUSE_ALLOW_LOOPBACK_CALLBACKS")
+    for bad in ("http://127.0.0.1:1234/hook", "http://localhost:1234/hook",
+                "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5/hook",
+                "http://[::1]:1234/hook"):
+        with pytest.raises(ValueError):
+            ds._validate_callback_url(bad)
 
 
 def test_single_job_callback_dev_server(http_server, callback_server):
@@ -3845,3 +3870,259 @@ def test_console_history_drawer_wiring_in_markup():
     assert "await refreshServerRuns();" in html
     assert 'id="drawerFoot"' in html
     assert "fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' })" in html
+
+
+# ---------------------------------------------------------------- audit regressions
+class _RedirectServer:
+    def __init__(self, location):
+        self.location = location
+        self.requests = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                outer.requests.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", outer.location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                outer.requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.srv.server_address[1]}/hook"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+
+
+def test_callback_delivery_refuses_redirects_and_private_targets_dev_server(monkeypatch):
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    target = _CallbackServer()
+    try:
+        res = ds._deliver_callback(target.url, {"x": 1}, timeout=1.0, retries=0)
+        assert res["ok"] is False and res["attempts"] == 0
+        assert "public address" in res["error"] and target.requests == []
+    finally:
+        target.close()
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    target = _CallbackServer()
+    redirect = _RedirectServer(target.url)
+    try:
+        res = ds._deliver_callback(redirect.url, {"x": 1}, timeout=2.0, retries=0)
+        assert res["ok"] is False and res["status"] == 302
+        assert target.requests == []
+        assert redirect.requests == ["/hook"]
+    finally:
+        redirect.close()
+        target.close()
+
+
+def test_callback_failure_retries_on_terminal_get_dev_server(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    srv = _CallbackServer(statuses=[500, 500, 200])
+    try:
+        payload = _wav_bytes(0.1)
+        code, body, _ = _request(
+            f"{http_server}/enhance?filename=a.wav&callback_url={srv.url}", "POST", payload)
+        assert code == 200
+        job = json.loads(body)["job"]
+        _wait_job(http_server, job)
+        assert _wait_for(lambda: len(srv.requests) >= 2)
+        with ds.LOCK:
+            assert ds.JOBS[job].get("callback_sent") is not True
+            assert ds.JOBS[job].get("callback_ok") is False
+        code, body, _ = _request(f"{http_server}/jobs/{job}")
+        assert code == 200 and json.loads(body)["callback_sent"] is True
+        assert len(srv.requests) == 3
+    finally:
+        srv.close()
+
+
+def test_batch_ingest_enforces_caps_dev_server(http_server, tmp_path, monkeypatch):
+    code, raw, _ = _request(f"{http_server}/batch?filename=clip.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    src = tmp_path / "clip.wav"
+    src.write_bytes(b"x" * 10000)
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "clip", "duration": 1.0,
+                            "size": 10000, "path": str(src), "error": "",
+                            "created": time.time(), "finished": time.time(),
+                            "dir": str(tmp_path / "i1")}
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")  # ~1 KB
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+    assert code == 413 and "batch upload too large" in payload["detail"]
+    assert "i1" in ds.INGESTS and src.exists()
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+    assert code == 507 and "storage is full" in payload["detail"]
+    assert "i1" in ds.INGESTS and src.exists()
+
+
+def test_youtube_download_enforces_caps_dev_server(monkeypatch, tmp_path):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        p = Path(dest) / "clip.wav"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * 10000)
+        return p
+
+    monkeypatch.setattr(ds.yt, "download", fake_download)
+    monkeypatch.setattr(ds, "_probe", lambda p: (1.0, 8000, 1))
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")
+    d1 = tmp_path / "i1"
+    d1.mkdir()
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(),
+                            "finished": None, "dir": str(d1)}
+    ds._youtube_download("i1")
+    rec = ds.INGESTS["i1"]
+    assert rec["stage"] == "error" and "download too large" in rec["error"]
+    assert not d1.exists()
+
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")
+    d2 = tmp_path / "i2"
+    d2.mkdir()
+    with ds.LOCK:
+        ds.INGESTS["i2"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(),
+                            "finished": None, "dir": str(d2)}
+    ds._youtube_download("i2")
+    rec = ds.INGESTS["i2"]
+    assert rec["stage"] == "error" and "storage is full" in rec["error"]
+    assert not d2.exists()
+
+
+def test_concurrent_batch_uploads_dev_server(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")  # ~20 KB
+    code, raw, _ = _request(
+        f"{http_server}/batch?filename=a.wav&filename=b.wav&filename=c.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    barrier = threading.Barrier(3)
+    codes = {}
+
+    def upload(i):
+        barrier.wait(5)
+        code, _, _ = _request(f"{http_server}/batch/{batch}/upload?index={i}",
+                              "POST", b"x" * 15000)
+        codes[i] = code
+
+    threads = [threading.Thread(target=upload, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(codes.values()) == [200, 413, 413]
+    with ds.LOCK:
+        rec = ds.BATCHES[batch]
+        assert sum(int(f.get("size") or 0) for f in rec["files"]) <= int(0.02 * 1048576)
+
+
+def test_single_job_cancel_sets_cancelled_stage_dev_server(monkeypatch):
+    class FakeProc:
+        returncode = 1
+
+        def __init__(self, cmd, **kw):
+            self.stdout = io.StringIO("")
+
+        def poll(self):
+            return 1
+
+        def wait(self):
+            return 1
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    with ds.LOCK:
+        ds.JOBS["jc"] = {"stage": "submitted", "created": time.time(),
+                         "filename": "a.wav"}
+        ds.CANCELED.add("jc")
+    ds._run_modal_job("jc", b"audio", ".wav", {})
+    assert ds.JOBS["jc"]["stage"] == "cancelled"
+    assert ds.JOBS["jc"]["message"] == "cancelled"
+
+
+def test_stub_job_cancel_sets_cancelled_stage_dev_server(monkeypatch):
+    monkeypatch.setattr(ds, "STUB_TICK", 0.001)
+    with ds.LOCK:
+        ds.JOBS["js"] = {"stage": "submitted", "created": time.time(),
+                         "filename": "a.wav"}
+        ds.CANCELED.add("js")
+    ds._walk_job("js", 1.0)
+    assert ds.JOBS["js"]["stage"] == "cancelled"
+
+
+def test_rate_limit_ignores_xff_dev_server(http_server, monkeypatch):
+    ds._RATE_BUCKETS.clear()
+    try:
+        monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "60")
+        monkeypatch.setenv("REUSE_RATE_LIMIT_BURST", "1")
+        codes = []
+        for i in range(3):
+            code, _, _ = _request(f"{http_server}/store",
+                                  headers={"X-Forwarded-For": f"10.0.0.{i}"})
+            codes.append(code)
+        assert codes == [200, 429, 429]
+        # with trusted proxy hops configured, the rightmost hop is the key
+        ds._RATE_BUCKETS.clear()
+        monkeypatch.setenv("REUSE_TRUSTED_PROXY_HOPS", "1")
+        codes = []
+        for xff in ("10.0.0.1, 203.0.113.5", "10.0.0.2, 203.0.113.5",
+                    "10.0.0.1, 203.0.113.6"):
+            code, _, _ = _request(f"{http_server}/store", headers={"X-Forwarded-For": xff})
+            codes.append(code)
+        assert codes == [200, 429, 200]
+    finally:
+        ds._RATE_BUCKETS.clear()
+
+
+def test_dev_server_timeout_env_vars(http_server, monkeypatch):
+    import socket
+
+    assert ds._upload_timeout_s() == 300.0
+    assert ds._request_timeout_s() == 300.0
+    monkeypatch.setenv("REUSE_UPLOAD_TIMEOUT_S", "0.05")
+    monkeypatch.setenv("REUSE_REQUEST_TIMEOUT_S", "0")
+    assert ds._upload_timeout_s() == 0.05
+    assert ds._request_timeout_s() == 0.0
+    port = int(http_server.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(b"POST /enhance HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  b"Content-Length: 10\r\n\r\nabc")
+        s.settimeout(5)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+    assert b" 408 " in resp.split(b"\r\n")[0]
+    assert b"upload timed out" in resp
