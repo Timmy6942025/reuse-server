@@ -620,6 +620,7 @@ def test_youtube_download_error_and_cancel(ma, monkeypatch):
 
 def test_youtube_volume_mkdir_error_settles_as_error(ma, monkeypatch):
     _fake_enhance(monkeypatch, ma)
+    _fake_yt(monkeypatch, ma)
 
     class FakeYtFetch:
         def spawn(self, **kw):
