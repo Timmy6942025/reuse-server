@@ -281,6 +281,159 @@ def test_all_quiet_file_still_skips_every_window(tmp_path):
     assert enh.calls == []
 
 
+# ---------------------------------------------------------------- start context
+def _quiet_intro(seconds=1.5, total=4.0, freq=440.0, seed=7):
+    """`seconds` of -40 dBFS room tone followed by a speech-like tone."""
+    rng = np.random.default_rng(seed)
+    tone = (rng.standard_normal(int(seconds * SR)) * 0.01).astype(np.float32)
+    t = np.arange(int(round((total - seconds) * SR))) / SR
+    speech = (0.3 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+    return np.concatenate([tone, speech])
+
+
+class StartMute:
+    """Mimics the model's start-of-chunk transient: mutes the first 0.5 s of
+    every chunk it is given."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, wav, sr):
+        self.calls.append(len(wav))
+        out = np.array(wav, dtype=np.float32, copy=True)
+        out[:int(0.5 * sr)] = 0.0
+        return out
+
+
+def test_quiet_intro_first_chunk_gets_left_context(tmp_path):
+    """A quiet head chunk is padded with 0.5 s of its own start, so the
+    model's start-of-chunk transient lands in the pad and is trimmed off."""
+    x = _quiet_intro()
+    src = _write_mono(tmp_path / "quiet_intro.wav", x)
+    enh = StartMute()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, silence_skip=True, window=2.0, hop=1.0)
+
+    assert enh.calls[0] == int(1.5 * SR)  # 1 s head chunk + 0.5 s pad
+    assert enh.calls[1] == int(2.0 * SR)  # later windows are not padded
+    _, _, frames = read_wav(out)
+    y = frames[:, 0]
+    # Without the pad the head chunk's first 0.5 s is muted; with it the
+    # transient is trimmed away and the intro keeps its level.
+    assert np.sqrt(np.mean(y[:int(0.1 * SR)] ** 2)) > 0.5 * np.sqrt(np.mean(x[:int(0.1 * SR)] ** 2))
+
+
+def test_quiet_intro_pad_is_trimmed_and_aligned(tmp_path):
+    """The pad is trimmed off the output: a linear enhancer gives 2x the input
+    at the original alignment, not a 0.5 s shift."""
+    x = _quiet_intro()
+    src = _write_mono(tmp_path / "quiet_intro.wav", x)
+
+    class Doubler:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, wav, sr):
+            self.calls.append(len(wav))
+            return wav * 2.0
+
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, silence_skip=True, window=2.0, hop=1.0)
+    assert enh.calls[0] == int(1.5 * SR)  # padded
+    _, _, frames = read_wav(out)
+    y = frames[:, 0]
+    assert len(y) == len(x)
+    assert np.allclose(y, 2.0 * x, atol=1e-3)
+
+
+def test_quiet_intro_padding_leaves_the_body_identical(tmp_path, monkeypatch):
+    """Only the first window's support [0, W/2] changes; the rest is bit-identical."""
+    import pipeline
+
+    x = _quiet_intro()
+    src = _write_mono(tmp_path / "quiet_intro.wav", x)
+    padded = tmp_path / "padded.wav"
+    _process(src, padded, enh=StartMute(), silence_skip=True, window=2.0, hop=1.0)
+    monkeypatch.setattr(pipeline, "_start_pad", lambda *a, **k: 0)
+    plain = tmp_path / "plain.wav"
+    _process(src, plain, enh=StartMute(), silence_skip=True, window=2.0, hop=1.0)
+
+    _, _, a = read_wav(padded)
+    _, _, b = read_wav(plain)
+    body = slice(int(1.0 * SR), None)  # W/2 = 1.0 s: window 0's weight is 0 here
+    assert np.array_equal(a[body, 0], b[body, 0])
+    assert not np.array_equal(a[:int(0.5 * SR), 0], b[:int(0.5 * SR), 0])
+
+
+def test_normal_speech_start_is_not_padded(tmp_path, monkeypatch):
+    """A normal speech start (loud first chunk) is left exactly as it was."""
+    import pipeline
+
+    t = np.arange(int(4.0 * SR)) / SR
+    x = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    src = _write_mono(tmp_path / "speech.wav", x)
+    enh = StubEnhancer()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, silence_skip=True, window=2.0, hop=1.0)
+    assert enh.calls[0] == (int(1.0 * SR), SR)  # head half-window, no pad
+    assert all(n in (int(1.0 * SR), int(2.0 * SR)) for n, _ in enh.calls)
+
+    monkeypatch.setattr(pipeline, "_start_pad", lambda *a, **k: 0)
+    plain = tmp_path / "plain.wav"
+    _process(src, plain, enh=StubEnhancer(), silence_skip=True, window=2.0, hop=1.0)
+    assert out.read_bytes() == plain.read_bytes()
+
+
+def test_quiet_intro_with_speech_in_first_chunk_is_not_padded(tmp_path):
+    """A short quiet intro inside a chunk that also has speech does not trigger
+    the pad: the model already suppresses it without a start transient."""
+    x = _quiet_intro(seconds=0.5, total=4.0)
+    src = _write_mono(tmp_path / "quiet_then_speech.wav", x)
+    enh = StubEnhancer()
+    _process(src, tmp_path / "out.wav", enh=enh, silence_skip=True, window=2.0, hop=1.0)
+    assert enh.calls[0] == (int(1.0 * SR), SR)
+
+
+def test_quiet_intro_pads_each_stereo_channel(tmp_path):
+    rng = np.random.default_rng(7)
+    n = int(4.0 * SR)
+    t = np.arange(n) / SR
+    head = int(1.5 * SR)
+    left = np.concatenate([rng.standard_normal(head) * 0.01,
+                           0.3 * np.sin(2 * np.pi * 440 * t[:n - head])]).astype(np.float32)
+    right = np.concatenate([rng.standard_normal(head) * 0.01,
+                            0.3 * np.sin(2 * np.pi * 660 * t[:n - head])]).astype(np.float32)
+    pcm = np.clip(np.round(np.stack([left, right], axis=1) * 32767), -32768, 32767).astype("<i2")
+    src = tmp_path / "stereo_quiet.wav"
+    with wave.open(str(src), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+    enh = StubEnhancer()
+    _process(src, tmp_path / "out.wav", enh=enh, silence_skip=True, window=2.0, hop=1.0)
+    assert len(enh.calls) == 10  # 5 windows x 2 channels
+    assert enh.calls[0] == (int(1.5 * SR), SR)  # channel 0's head chunk padded
+    assert enh.calls[5] == (int(1.5 * SR), SR)  # channel 1's head chunk padded
+
+
+def test_start_pad_gate():
+    from reusemac.chunking import Window
+    from pipeline import _start_pad
+
+    W = 2 * SR
+    quiet = np.full(20, 10 ** (-40 / 20), dtype=np.float32)
+    loud = np.full(20, 10 ** (-10 / 20), dtype=np.float32)
+    head = [Window(-W // 2, W // 2), Window(0, W)]
+    assert _start_pad(quiet, SR, head, 4 * SR) == int(0.5 * SR)
+    assert _start_pad(loud, SR, head, 4 * SR) == 0
+    assert _start_pad(quiet, SR, [Window(-W // 2, W // 2, skip=True), Window(0, W)], 4 * SR) == 0
+    assert _start_pad(quiet, SR, [Window(0, W), Window(W // 2, W + W // 2)], 4 * SR) == 0
+    assert _start_pad(quiet, SR, [Window(0, 5 * SR)], 5 * SR) == int(0.5 * SR)
+    assert _start_pad(quiet, SR, [Window(0, 30 * SR)], 30 * SR) == 0  # 30 s ceiling
+
+
 # ---------------------------------------------------------------- progress
 def test_progress_events_are_monotonic_0_to_1(tmp_path):
     src = make_wav(tmp_path / "tone.wav", seconds=1.0, channels=2)

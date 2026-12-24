@@ -44,6 +44,58 @@ def auto_window(duration_s: float) -> tuple[float, float]:
     return w, w / 2
 
 
+# Start-of-chunk context: the first window of a long file is a half-window
+# [0, W/2] fed to the model with no left context. When that chunk is quiet
+# (room tone, hum, a steady tone), the model emits a short near-full-scale
+# transient at ~15 ms before settling into suppression. Padding the first
+# chunk with 0.5 s of its own start moves the transient into the pad, which
+# is trimmed off; later windows are untouched, so the body is bit-identical.
+# Only quiet first chunks are padded: normal speech starts are left alone.
+_START_PAD_S = 0.5
+_START_QUIET_DBFS = -20.0
+
+
+class _StartPadEnhancer:
+    """Pad the first chunk with a copy of its own start, then trim the pad."""
+
+    def __init__(self, enh, pad: int):
+        self.enh = enh
+        self.pad = pad
+        self.done = False
+
+    def __call__(self, wav, sr):
+        if self.done or self.pad <= 0 or len(wav) <= self.pad:
+            self.done = True
+            return self.enh(wav, sr)
+        self.done = True
+        pad = np.asarray(wav[:self.pad], dtype=np.float32)
+        out = np.asarray(self.enh(np.concatenate([pad, wav]), sr), dtype=np.float32)
+        return out[self.pad:self.pad + len(wav)]
+
+
+def _start_pad(env, sr: int, windows, n_region: int, frame_s: float = 0.1) -> int:
+    """Left-context samples to prepend to the first window's chunk, or 0.
+
+    Only the head half-window (or the single window of a short file) is
+    eligible, and only when its chunk is quiet: the loudest 0.1 s frame is
+    below -20 dBFS. Normal speech starts stay bit-identical. The padded chunk
+    never exceeds the 30 s window ceiling.
+    """
+    if not windows or windows[0].skip:
+        return 0
+    if not (windows[0].start < 0 or len(windows) == 1):
+        return 0
+    b0 = min(windows[0].end, n_region)
+    if b0 <= 0 or not len(env):
+        return 0
+    f = max(1, int(round(frame_s * sr)))
+    f1 = min(max((b0 - 1) // f + 1, 1), len(env))
+    if float(np.max(env[:f1])) >= 10 ** (_START_QUIET_DBFS / 20.0):
+        return 0
+    ceiling = int(round(30.0 * sr)) - b0
+    return max(0, min(int(round(_START_PAD_S * sr)), b0, ceiling))
+
+
 def _has_video(path: str) -> bool:
     # V selects real video streams, not attached pictures (cover art)
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0",
@@ -282,6 +334,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             # it instead and let the next window cover the start with its own
             # (enhanced) output. A wholly silent file still skips every window.
             windows = windows[1:]
+        start_pad = _start_pad(env, sr, windows, n_region)
         total_work = max(len(windows) * nch, 1)
         if report:
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
@@ -310,7 +363,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
 
                 # write straight into the channel's strided view of out.raw:
                 # bit-identical to a per-channel temp file, without the copy
-                run_ola_engine(col_in, out[:, c], sr, windows, enh, progress=progress)
+                run_ola_engine(col_in, out[:, c], sr, windows,
+                               _StartPadEnhancer(enh, start_pad) if start_pad else enh,
+                               progress=progress)
             out.flush()
             del out
         else:
@@ -327,7 +382,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                            channels=1, sample_rate=sr, progress=round(frac, 4),
                            processed=round(frac * n_region / sr, 1))
 
-            run_ola_engine(inp, out, sr, windows, enh, progress=progress)
+            run_ola_engine(inp, out, sr, windows,
+                           _StartPadEnhancer(enh, start_pad) if start_pad else enh,
+                           progress=progress)
             out.flush()
             del out
         del inp
