@@ -4364,3 +4364,14 @@ process.stdout.write(JSON.stringify({ html: $('#estimate').innerHTML }));
     assert "total" in out["html"]
     assert "2 files" in out["html"]
     assert "one container" in out["html"]
+
+
+def test_history_toggle_uses_hamburger_icon():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    assert 'class="brand-mark" id="historyToggle"' in html
+    assert 'aria-label="Previous runs"' in html
+    assert 'aria-expanded="false"' in html
+    assert 'aria-controls="drawerHistory"' in html
+    assert 'title="Previous runs"' in html
+    assert '<path d="M4 7h16M4 12h16M4 17h16"/>' in html
+    assert 'M4 12a8 8 0 0 1 13.7-5.6L20 8.7' not in html
