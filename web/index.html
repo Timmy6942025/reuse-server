@@ -1442,6 +1442,9 @@
     .empty-glyph .trace { stroke-dashoffset: 0; }
     .confirm, .confirm::backdrop { transition: none !important; }
     .theme-toggle svg { transition: none !important; }
+    details.adv::details-content, details.link-more::details-content {
+      transition: none !important; animation: none !important;
+    }
   }
 
   @media (min-width: 901px) and (min-height: 640px) {
@@ -1524,7 +1527,7 @@
   </div>
   <ol class="run-list" id="runList"></ol>
   <p class="drawer-empty" id="runEmpty">Nothing yet.<br>Enhanced runs appear here - and survive a reload.</p>
-  <div class="drawer-foot">stays in this browser · up to 8 runs</div>
+  <div class="drawer-foot" id="drawerFoot">stays in this browser · up to 8 runs</div>
 </aside>
 
 <main class="workspace" id="main" tabindex="-1">
@@ -4358,6 +4361,42 @@
   let runs = [];          // newest first: {id, job, apiBase, endpoint, filename, savedAt, state}
   let activeRunId = null;
   const deletedRuns = new Set();  // ids removed here: the merge must not resurrect them
+  let serverHistory = false;      // deployed console: runs live on the server (/results)
+  let serverTtlHours = 24;
+
+  function serverRunEntry(x) {
+    const files = Array.isArray(x.files) ? x.files : [];
+    const first = files.find((f) => f.url) || files[0] || {};
+    const status = x.status || 'unknown';
+    const kind = x.kind || 'job';
+    const state = status === 'done'
+      ? { stage: 'done', fmt: first.fmt || x.fmt || 'flac', size: x.size || first.size || 0,
+          elapsed: x.elapsed || 0, gpu: x.gpu || 'L40S', duration: x.audio || 0 }
+      : { stage: status };
+    return {
+      id: x.id, job: kind === 'job' ? x.id : null, kind, apiBase: '', endpoint: '/enhance',
+      filename: x.filename || first.name || (kind === 'batch' ? `batch ${x.id}` : x.id),
+      savedAt: (x.created || x.finished || 0) * 1000 || Date.now(),
+      state, server: true, files, size: x.size || 0,
+      download_url: x.download_url || first.url || '',
+    };
+  }
+
+  async function refreshServerRuns() {
+    if (!serverHistory) return;
+    try {
+      const r = await fetch('/results');
+      if (!r.ok) return;
+      const data = await r.json();
+      if (typeof data.ttl_hours === 'number') serverTtlHours = data.ttl_hours;
+      const entries = [];
+      for (const j of (data.jobs || [])) entries.push(serverRunEntry(j));
+      for (const b of (data.batches || [])) entries.push(serverRunEntry(b));
+      entries.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+      runs = entries;
+      renderRuns();
+    } catch { /* keep what we have */ }
+  }
 
   async function trackJob(job, apiBase, gen) {
     let state = {};
@@ -4838,6 +4877,7 @@
       const r = await fetch('/modal/status');
       if (!r.ok) return;
       const st = await r.json();
+      if (st.mode === 'deployed') { serverHistory = true; return; }
       if (st.mode === 'stub') {
         stubBackend = true;
         setText(apiState, 'stub');
@@ -4977,6 +5017,7 @@
   };
 
   function saveRuns() {
+    if (serverHistory) return;  // server history is not mirrored into localStorage
     // merge with what another tab may have written: never drop its runs
     let stored = [];
     try { stored = JSON.parse(lsGet(HISTORY_KEY) || '[]'); } catch { stored = []; }
@@ -4996,10 +5037,12 @@
     const i = runs.findIndex((x) => x.id === entry.id);
     if (i >= 0) runs[i] = { ...runs[i], ...entry };
     else runs.unshift(entry);
-    for (const old of runs.splice(8)) {  // keep the 8 newest
-      // the batch in flight keeps its audio even past the cap: re-running costs GPU
-      if (!protectedRuns.has(old.id)) dropRunFiles(old.id);
-      if (old.id === activeRunId) activeRunId = null;
+    if (!serverHistory) {
+      for (const old of runs.splice(8)) {  // keep the 8 newest
+        // the batch in flight keeps its audio even past the cap: re-running costs GPU
+        if (!protectedRuns.has(old.id)) dropRunFiles(old.id);
+        if (old.id === activeRunId) activeRunId = null;
+      }
     }
     saveRuns();
     renderRuns();
@@ -5022,6 +5065,9 @@
     savedRunsFocus = hadFocus ? i : -1;
     runs = runs.filter((x) => x.id !== id);
     dropBatchResult(id);
+    if (serverHistory) {
+      fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    }
     if (activeRunId === id) {
       saveRuns();
       clearFile();  // cancels the live job (it still knows activeRunId), then resets
@@ -5048,6 +5094,10 @@
       : null;
     $('#runEmpty').hidden = runs.length > 0;
     setText($('#runCount'), runs.length ? `${runs.length} run${runs.length > 1 ? 's' : ''}` : '');
+    const foot = $('#drawerFoot');
+    if (foot) foot.textContent = serverHistory
+      ? `stored on the server · expires after ${serverTtlHours} h`
+      : 'stays in this browser · up to 8 runs';
     const dayLabel = (ts) => {
       const d = new Date(ts || 0), now = new Date();
       const same = (a, b) => a.toDateString() === b.toDateString();
@@ -5063,7 +5113,9 @@
       const group = day !== lastDay ? `<li class="run-group" role="presentation">${esc(day)}</li>` : '';
       lastDay = day;
       const cost = st.elapsed ? `$${costOf(st.gpu, st.elapsed).toFixed(3)}` : '';
-      const meta = [st.duration ? fmtClock(st.duration) : '', cost, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
+      const count = e.server && e.kind === 'batch' && e.files
+        ? `${e.files.length} file${e.files.length === 1 ? '' : 's'}` : '';
+      const meta = [st.duration ? fmtClock(st.duration) : '', cost, count, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
       const cur = e.id === activeRunId;
       return group + `<li class="run-item${cur ? ' active' : ''}">
         <button type="button" class="run-open" data-id="${esc(e.id)}"${cur ? ' aria-current="true"' : ''}>
@@ -5092,9 +5144,35 @@
     }
   }
 
+  async function openServerRun(e) {
+    closeDrawer();
+    const files = (e.files || []).filter((f) => f.url);
+    const url = e.download_url || (files[0] && files[0].url) || '';
+    if (!url) return toast('That run has no finished result to open.');
+    const gen = runGen;
+    activeRunId = e.id;
+    renderRuns();
+    setBusy(true, 'job');
+    try {
+      const r = await fetch(url, { signal: runAbort.signal });
+      if (!r.ok) throw new Error(await serverError(r));
+      const blob = await r.blob();
+      if (gen !== runGen) return;
+      const state = { ...(e.state || {}),
+        fmt: (files[0] && files[0].fmt) || (e.state && e.state.fmt) || 'flac', size: blob.size };
+      await applyResult(e.id, state, blob, e.filename || 'restored.wav');
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (gen === runGen) toast('Could not open that run - it may have expired.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function openRun(e) {
     if (!e) return;
     if (busy) { notice('Finish or stop the current run before opening another.'); return; }
+    if (e.server) { await openServerRun(e); return; }
     closeDrawer();
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
     if (!inBlob) return toast("This run's audio is no longer stored.");
@@ -5158,6 +5236,7 @@
     drawerToggle.setAttribute('aria-expanded', 'true');
     scrim.hidden = false;
     requestAnimationFrame(() => scrim.classList.add('show'));
+    if (serverHistory) refreshServerRuns();
     renderRuns();
     $('#newRun').focus();
   }
@@ -5205,18 +5284,23 @@
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();
-  modalLinkStatus();
   checkYouTube();  // is yt-dlp here, and can this CLI batch MP4
   (async () => {
-    try {
-      const parsed = JSON.parse(lsGet(HISTORY_KEY) || '[]');
-      runs = Array.isArray(parsed) ? parsed.filter((x) => x && typeof x === 'object' && x.id) : [];
-    } catch { runs = []; }
-    activeRunId = lsGet(ACTIVE_KEY);
-    await migrateRuns();
-    renderRuns();
+    await modalLinkStatus();
+    if (serverHistory) {
+      await refreshServerRuns();
+    } else {
+      try {
+        const parsed = JSON.parse(lsGet(HISTORY_KEY) || '[]');
+        runs = Array.isArray(parsed) ? parsed.filter((x) => x && typeof x === 'object' && x.id) : [];
+      } catch { runs = []; }
+      activeRunId = lsGet(ACTIVE_KEY);
+      await migrateRuns();
+      renderRuns();
+    }
     if (qDemo || busy || file) return;  // the user already did something
     if (await restoreQueue()) return;  // a queued batch was waiting
+    if (serverHistory) return;
     const restoreId = activeRunId;
     const e = runs.find((x) => x.id === restoreId);
     if (e && activeRunId === restoreId) openRun(e);

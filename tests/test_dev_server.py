@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,7 @@ def clean_state():
         ds.DELETED.clear()
         ds.DELETED_BATCH_DIRS.clear()
         ds.PROCS.clear()
+        ds._RATE_BUCKETS.clear()
     yield
     with ds.LOCK:
         for b in ds.BATCHES.values():  # no temp dir left behind by a test batch
@@ -74,6 +76,7 @@ def clean_state():
         ds.LINK.update(link)
         ds.STUB_FAIL_ONCE.clear()
         ds.STUB_FAIL_ONCE.update(fail_once)
+        ds._RATE_BUCKETS.clear()
 
 
 class _FastTime:
@@ -3308,6 +3311,8 @@ def test_console_motion_system_tokens_and_reduced_motion():
     assert ".q-item.q-enter" in rm and ".confirm, .confirm::backdrop { transition: none !important; }" in rm
     assert ".meter::after, .meter i::after, .q-bar i::after, .batch-bar i::after { content: none !important; }" in rm
     assert ".theme-toggle svg { transition: none !important; }" in rm
+    assert "details.adv::details-content, details.link-more::details-content {" in rm
+    assert "transition: none !important; animation: none !important;" in rm
     # JS side: motion preference is checked before scripted animation
     assert "function reduceMotion()" in html
     assert "root.classList.add('theme-anim')" in html
@@ -3454,3 +3459,389 @@ def test_batch_note_ignores_a_done_line_pointing_at_a_folder():
     (out_dir / "0001.enhanced.flac").mkdir()
     ds._batch_note("b1", f"a.wav -> {out_dir / '0001.enhanced.flac'}")
     assert b["files"][0]["status"] == "pending"
+
+
+# ---------------------------------------------------------------- results library + TTL
+def _wait_job(http, job, want=("done", "error", "cancelled"), timeout=5):
+    deadline = time.monotonic() + timeout
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http}/jobs/{job}")[1])
+        if st.get("stage") in want:
+            return st
+        time.sleep(0.01)
+    raise AssertionError(f"job never reached {want}: {st}")
+
+
+def test_results_library_lists_and_deletes_jobs_and_batches(http_server):
+    payload = _wav_bytes(0.1)
+    code, body, _ = _request(f"{http_server}/enhance?filename=clip.wav", "POST", payload)
+    assert code == 200
+    job = json.loads(body)["job"]
+    _wait_job(http_server, job)
+    batch = _batch(http_server, ["a.wav", "b.wav"], [_wav_bytes(0.1), _wav_bytes(0.1)])
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    _wait_stage(http_server, batch)
+
+    code, body, _ = _request(f"{http_server}/results")
+    assert code == 200
+    data = json.loads(body)
+    assert data["ttl_hours"] == 24.0
+    jobs = {j["id"]: j for j in data["jobs"]}
+    assert jobs[job]["kind"] == "job" and jobs[job]["status"] == "done"
+    assert jobs[job]["filename"] == "clip.wav" and jobs[job]["size"] == len(payload)
+    assert jobs[job]["download_url"] == f"/jobs/{job}/result"
+    batches = {b["id"]: b for b in data["batches"]}
+    b = batches[batch]
+    assert b["kind"] == "batch" and b["status"] == "done" and b["total"] == 2
+    assert b["size"] == 2 * len(_wav_bytes(0.1))
+    assert [f["url"] for f in b["files"]] == [
+        f"/batch/{batch}/file/0/result", f"/batch/{batch}/file/1/result"]
+    assert _request(f"{http_server}{jobs[job]['download_url']}")[0] == 200
+    assert _request(f"{http_server}{b['files'][0]['url']}")[0] == 200
+
+    code, body, _ = _request(f"{http_server}/results/{job}", "DELETE")
+    assert code == 200 and json.loads(body) == {"deleted": True, "kind": "job"}
+    assert job not in ds.JOBS
+    code, body, _ = _request(f"{http_server}/results/{batch}", "DELETE")
+    assert code == 200 and json.loads(body) == {"deleted": True, "kind": "batch"}
+    assert batch not in ds.BATCHES
+    code, body, _ = _request(f"{http_server}/results/nope", "DELETE")
+    assert code == 200 and json.loads(body) == {"deleted": False}
+
+
+def test_result_ttl_cleanup_dev_server(http_server, monkeypatch):
+    old = time.time() - 2 * 3600
+    with ds.LOCK:
+        ds.JOBS["oldjob"] = {"stage": "done", "finished": old, "created": old, "fmt": "flac"}
+        ds.FILES["oldjob"] = b"old"
+        ds.JOBS["livejob"] = {"stage": "enhancing", "created": old}
+        ds.BATCHES["oldbatch"] = {"stage": "done", "finished": old, "created": old,
+                                  "fmt": "flac", "files": [], "dir": tempfile.mkdtemp()}
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "1")
+    code, body, _ = _request(f"{http_server}/results")
+    assert code == 200
+    with ds.LOCK:
+        assert "oldjob" not in ds.JOBS and "oldjob" not in ds.FILES
+        assert "livejob" in ds.JOBS
+        assert "oldbatch" not in ds.BATCHES
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "0")
+    with ds.LOCK:
+        ds.JOBS["oldjob2"] = {"stage": "done", "finished": old, "created": old}
+    _request(f"{http_server}/results")
+    with ds.LOCK:
+        assert "oldjob2" in ds.JOBS  # TTL disabled: listing does not expire it
+    _request(f"{http_server}/store/clear", "POST", b"")
+    with ds.LOCK:
+        assert "oldjob2" not in ds.JOBS  # store/clear still clears finished jobs
+
+
+# ---------------------------------------------------------------- ops hardening
+def test_upload_caps_are_configurable_dev_server(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "0.01")
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"x" * 20000)
+    assert code == 413 and "audio too large (0.01 MB max)" in json.loads(body)["detail"]
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"x" * 20000)
+    assert code == 413 and "audio too large (0.01 MB max)" in json.loads(body)["detail"]
+
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+    assert _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"x" * 15000)[0] == 200
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=1", "POST", b"y" * 15000)
+    assert code == 413 and "batch upload too large (0.02 MB max)" in json.loads(body)["detail"]
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"x" * 30000)
+    assert code == 413 and "audio too large (0.02 MB max)" in json.loads(body)["detail"]
+
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.01")
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"x" * 20000)
+    assert code == 507 and "storage is full" in json.loads(body)["detail"]
+    assert json.loads(_request(f"{http_server}/store")[1])["max"] == int(0.01 * 1048576)
+
+    monkeypatch.setenv("REUSE_MAX_BATCH_FILES", "2")
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav&filename=c.wav",
+                             "POST", b"")
+    assert code == 400 and "at most 2 files per batch" in json.loads(body)["detail"]
+
+
+def test_rate_limit_dev_server(http_server, monkeypatch):
+    ds._RATE_BUCKETS.clear()
+    try:
+        for _ in range(5):
+            assert _request(f"{http_server}/store")[0] == 200  # off by default
+        monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "60")
+        monkeypatch.setenv("REUSE_RATE_LIMIT_BURST", "1")
+        assert _request(f"{http_server}/store")[0] == 200
+        code, body, headers = _request(f"{http_server}/store")
+        assert code == 429 and json.loads(body)["detail"] == "rate limit exceeded"
+        assert int(headers["Retry-After"]) >= 1
+    finally:
+        ds._RATE_BUCKETS.clear()
+
+
+def test_cors_dev_server(http_server, monkeypatch):
+    code, _, _ = _request(f"{http_server}/store", headers={"Origin": "https://evil.example"})
+    assert code == 403
+    code, _, _ = _request(f"{http_server}/store",
+                          headers={"Origin": f"http://127.0.0.1:{http_server.rsplit(':', 1)[1]}"})
+    assert code == 200
+    monkeypatch.setenv("REUSE_CORS_ORIGINS", "https://app.example.com")
+    code, _, headers = _request(f"{http_server}/store",
+                                headers={"Origin": "https://app.example.com"})
+    assert code == 200 and headers["Access-Control-Allow-Origin"] == "https://app.example.com"
+    code, _, headers = _request(f"{http_server}/store", "OPTIONS", None,
+                                headers={"Origin": "https://app.example.com",
+                                         "Access-Control-Request-Method": "GET"})
+    assert code == 204 and "GET" in headers["Access-Control-Allow-Methods"]
+    code, _, _ = _request(f"{http_server}/store", headers={"Origin": "https://other.example"})
+    assert code == 403
+
+
+# ---------------------------------------------------------------- callbacks
+class _CallbackServer:
+    def __init__(self, statuses=None):
+        self.requests = []
+        self.statuses = list(statuses or [200])
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n)
+                outer.requests.append({"path": self.path, "headers": dict(self.headers),
+                                       "body": body})
+                code = outer.statuses.pop(0) if len(outer.statuses) > 1 else outer.statuses[0]
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.srv.server_address[1]}/hook"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+
+
+@pytest.fixture
+def callback_server():
+    srv = _CallbackServer()
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def _wait_for(pred, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_callback_url_validation_dev_server(http_server):
+    for bad in ("ftp://example.com/hook", "javascript:alert(1)", "http://",
+                "http://user:pass@example.com/hook"):
+        code, body, _ = _request(f"{http_server}/enhance?filename=a.wav&callback_url={bad}",
+                                 "POST", b"audio")
+        assert code == 400, bad
+        code, body, _ = _request(f"{http_server}/batch?filename=a.wav&callback_url={bad}",
+                                 "POST", b"")
+        assert code == 400, bad
+
+
+def test_single_job_callback_dev_server(http_server, callback_server):
+    payload = _wav_bytes(0.1)
+    code, body, _ = _request(
+        f"{http_server}/enhance?filename=a.wav&callback_url={callback_server.url}",
+        "POST", payload)
+    assert code == 200
+    job = json.loads(body)["job"]
+    _wait_job(http_server, job)
+    assert _wait_for(lambda: len(callback_server.requests) >= 1)
+    body = json.loads(callback_server.requests[0]["body"])
+    assert body["kind"] == "job" and body["id"] == job and body["status"] == "done"
+    assert body["result_url"] == f"{http_server}/jobs/{job}/result"
+    assert body["size"] == len(payload) and body["error"] == ""
+    _request(f"{http_server}/jobs/{job}")
+    assert len(callback_server.requests) == 1
+
+
+def test_batch_callback_dev_server(http_server, callback_server, monkeypatch):
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    payload = _wav_bytes(0.1)
+    batch = _batch(http_server, ["a.wav"], [payload], callback_url=callback_server.url)
+    assert _request(f"{http_server}/batch/{batch}/start", "POST", b"")[0] == 200
+    _wait_stage(http_server, batch)
+    assert _wait_for(lambda: len(callback_server.requests) >= 1)
+    body = json.loads(callback_server.requests[0]["body"])
+    assert body["kind"] == "batch" and body["id"] == batch and body["status"] == "done"
+    assert body["files"][0]["url"] == f"{http_server}/batch/{batch}/file/0/result"
+    assert body["size"] == len(payload) and body["error"] == ""
+    _request(f"{http_server}/batch/{batch}")
+    assert len(callback_server.requests) == 1
+
+    # failure callback with one retry
+    retry_srv = _CallbackServer(statuses=[500, 200])
+    try:
+        batch2 = _batch(http_server, ["fail.wav"], [_wav_bytes(0.1)],
+                        callback_url=retry_srv.url)
+        assert _request(f"{http_server}/batch/{batch2}/start", "POST", b"")[0] == 200
+        st = _wait_stage(http_server, batch2)
+        assert st["stage"] == "error"
+        assert _wait_for(lambda: len(retry_srv.requests) >= 2)
+        body = json.loads(retry_srv.requests[-1]["body"])
+        assert body["status"] == "error" and "simulated failure" in body["error"]
+    finally:
+        retry_srv.close()
+
+
+# ---------------------------------------------------------------- console history drawer
+_HISTORY_PRELUDE = r'''
+const __log = { fetches: [], results: [], toasts: [], notices: [] };
+const __els = new Map();
+function __fakeEl() {
+  return { hidden: false, textContent: '', innerHTML: '', value: '', disabled: false, dataset: {},
+    classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    setAttribute(){}, getAttribute(){ return null; }, removeAttribute(){},
+    addEventListener(){}, querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; },
+    appendChild(){}, focus(){}, click(){}, closest(){ return null; }, contains(){ return false; },
+  };
+}
+function $(sel) { if (!__els.has(sel)) __els.set(sel, __fakeEl()); return __els.get(sel); }
+const document = { title: '', activeElement: null, querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; }, createElement(){ return __fakeEl(); } };
+const window = { addEventListener(){} };
+const __store = new Map();
+const lsGet = (k) => __store.has(k) ? __store.get(k) : null;
+const lsSet = (k, v) => { __store.set(k, v); return true; };
+const lsDel = (k) => { __store.delete(k); };
+const idbGet = async (k) => null;
+const idbPut = () => {};
+const idbDel = async () => {};
+const storageWarn = () => {};
+const esc = (t) => String(t);
+const fmtBytes = (n) => String(n) + ' B';
+const fmtClock = (s) => String(s);
+const toast = (m) => { __log.toasts.push(m); };
+const notice = (m) => { __log.notices.push(m); };
+const setText = (el, t) => { el.textContent = t; };
+const costOf = (gpu, s) => (s / 3600) * 1.99;
+const downloadAllBtn = __fakeEl();
+const protectedRuns = new Set();
+let busy = false, runGen = 0;
+let runAbort = new AbortController();
+let lastApiBase = '';
+let file = null;
+const endpointIn = { value: '' };
+let pick = async (f) => { file = f; return true; };
+let serverError = async (res) => 'HTTP ' + res.status;
+let applyResult = async (job, state, blob, name) => { __log.results.push({ job, state, size: blob.size, name }); };
+let trackJob = async (job, apiBase, gen) => ({ state: { stage: 'done', fmt: 'flac' }, blob: new Blob(['x']) });
+let clearFile = () => { __log.cleared = (__log.cleared || 0) + 1; };
+let closeDrawer = () => {};
+let setBusy = (on) => { busy = on; };
+let __fetchHandler = async (url, opts = {}) => ({ ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) });
+let fetch = async (url, opts = {}) => {
+  __log.fetches.push({ url: String(url), method: (opts.method || 'GET').toUpperCase() });
+  return __fetchHandler(String(url), opts);
+};
+'''
+
+
+def _run_history_console(driver):
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    start = src.index("  const HISTORY_KEY = 'reuseHistory', ACTIVE_KEY = 'reuseActive';")
+    mid = src.index("  async function trackJob(job, apiBase, gen) {")
+    start2 = src.index("  function saveRuns() {")
+    end2 = src.index("  /* one-time migration from the single last-run storage */")
+    script = _HISTORY_PRELUDE + "\n" + src[start:mid] + "\n" + src[start2:end2] + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "history.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_history_drawer_uses_server_history_when_deployed():
+    out = _run_history_console(r'''
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/results') return { ok: true, status: 200, json: async () => ({
+    jobs: [{ id: 'j1', kind: 'job', status: 'done', created: 1000, filename: 'a.wav', size: 10,
+             files: [{ name: 'a.wav', size: 10, status: 'done', fmt: 'flac', url: '/jobs/j1/result' }],
+             download_url: '/jobs/j1/result' }],
+    batches: [{ id: 'b1', kind: 'batch', status: 'done', created: 2000, filename: 'batch b1', size: 20,
+                files: [{ name: 'x.wav', size: 20, status: 'done', fmt: 'flac', url: '/batch/b1/file/0/result' }],
+                download_url: '/batch/b1/file/0/result' }],
+    ttl_hours: 12 }) };
+  if (url === '/jobs/j1/result') return { ok: true, status: 200, blob: async () => new Blob(['abc']) };
+  return { ok: true, status: 200, json: async () => ({}), blob: async () => new Blob(['x']) };
+};
+serverHistory = true;
+await refreshServerRuns();
+const afterRefresh = { ids: runs.map((r) => r.id), kinds: runs.map((r) => r.kind),
+  foot: $('#drawerFoot').textContent, count: $('#runCount').textContent,
+  html: $('#runList').innerHTML };
+deleteRun('j1');
+await new Promise((r) => globalThis.setTimeout(r, 10));
+const deletes = __log.fetches.filter((f) => f.method === 'DELETE').map((f) => f.url);
+await openRun(runs.find((r) => r.id === 'b1'));
+process.stdout.write(JSON.stringify({ afterRefresh, deletes, opened: __log.results, busy }));
+''')
+    assert out["afterRefresh"]["ids"] == ["b1", "j1"]
+    assert out["afterRefresh"]["kinds"] == ["batch", "job"]
+    assert out["afterRefresh"]["foot"] == "stored on the server · expires after 12 h"
+    assert out["afterRefresh"]["count"] == "2 runs"
+    assert "batch b1" in out["afterRefresh"]["html"]
+    assert out["deletes"] == ["/results/j1"]
+    assert out["opened"][0]["job"] == "b1" and out["opened"][0]["size"] == 1
+    assert out["busy"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_history_drawer_keeps_local_history_for_dev_server():
+    out = _run_history_console(r'''
+serverHistory = false;
+runs = [{ id: 'l1', job: 'l1', apiBase: '', endpoint: '/enhance', filename: 'local.wav',
+          savedAt: Date.now(), state: { stage: 'done', fmt: 'flac' } }];
+saveRuns();
+const storedBefore = JSON.parse(lsGet('reuseHistory') || '[]').map((x) => x.id);
+deleteRun('l1');
+const storedAfter = JSON.parse(lsGet('reuseHistory') || '[]').map((x) => x.id);
+await refreshServerRuns();
+process.stdout.write(JSON.stringify({
+  storedBefore, storedAfter, foot: $('#drawerFoot').textContent,
+  deletes: __log.fetches.filter((f) => f.method === 'DELETE'),
+  resultsFetches: __log.fetches.filter((f) => f.url === '/results'),
+}));
+''')
+    assert out["storedBefore"] == ["l1"]
+    assert out["storedAfter"] == []
+    assert out["foot"] == "stays in this browser · up to 8 runs"
+    assert out["deletes"] == [] and out["resultsFetches"] == []
+
+
+def test_console_history_drawer_wiring_in_markup():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    assert "if (st.mode === 'deployed') { serverHistory = true; return; }" in html
+    assert "await modalLinkStatus();" in html
+    assert "await refreshServerRuns();" in html
+    assert 'id="drawerFoot"' in html
+    assert "fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' })" in html
