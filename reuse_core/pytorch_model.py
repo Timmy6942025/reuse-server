@@ -226,33 +226,47 @@ class MambaBlock(nn.Module):
         self.output_proj = nn.Linear(2 * d_model, d_model)
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pad_to: int | None = None) -> torch.Tensor:
+        # pad_to: pad both scan directions to this length. The forward branch
+        # gets trailing zeros (causal-neutral); the backward branch is flipped
+        # first and then padded at the end, so its zeros are trailing in scan
+        # order too. Padding the original sequence at the end instead would put
+        # zeros first in the backward scan, where conv1d's bias makes them
+        # nonzero and the state accumulates into the real positions.
+        L = x.shape[1]
+        pad = max(0, (pad_to or L) - L)
         # getattr: on CUDA these may be mamba_ssm.Mamba modules (no scan_mode)
         if getattr(self.forward_blocks, "scan_mode", None) == "loop":
             # Batch fwd+bwd scans into one loop, sliced over the batch so scan
             # tensors stay bounded (~64M elements) at any sr/window — this is
             # what makes 48 kHz processing fit in 8 GB.
-            Bsz, L = x.shape[0], x.shape[1]
-            per_seq = max(1, 2 * L * self.forward_blocks.d_inner * self.forward_blocks.d_state)
+            Bsz = x.shape[0]
+            per_seq = max(1, 2 * (L + pad) * self.forward_blocks.d_inner * self.forward_blocks.d_state)
             bs = max(8, min(Bsz, 64_000_000 // per_seq))
             fw_parts, bw_parts = [], []
             for s0 in range(0, Bsz, bs):
                 xs = x[s0:s0 + bs]
                 nb = xs.shape[0]
-                pf = self.forward_blocks.prep(xs)
+                xf = F.pad(xs, (0, 0, 0, pad)) if pad else xs
                 xb = torch.flip(xs, dims=[1])
+                if pad:
+                    xb = F.pad(xb, (0, 0, 0, pad))
+                pf = self.forward_blocks.prep(xf)
                 pb = self.backward_blocks.prep(xb)
                 a = torch.cat([pf["a"], pb["a"]], dim=0)
                 b = torch.cat([pf["b"], pb["b"]], dim=0)
                 h = loop_scan_bln(a, b)
-                fw_parts.append(self.forward_blocks.finish(pf, h[:nb]) + xs)
-                bw_parts.append(torch.flip(self.backward_blocks.finish(pb, h[nb:]) + xb, dims=[1]))
+                fw_parts.append(self.forward_blocks.finish(pf, h[:nb])[:, :L] + xs)
+                bw_parts.append(torch.flip(self.backward_blocks.finish(pb, h[nb:])[:, :L], dims=[1]) + xs)
             out_fw = torch.cat(fw_parts, dim=0) if len(fw_parts) > 1 else fw_parts[0]
             out_bw = torch.cat(bw_parts, dim=0) if len(bw_parts) > 1 else bw_parts[0]
         else:
-            out_fw = self.forward_blocks(x) + x
+            xf = F.pad(x, (0, 0, 0, pad)) if pad else x
+            out_fw = self.forward_blocks(xf)[:, :L] + x
             xb = torch.flip(x, dims=[1])
-            out_bw = torch.flip(self.backward_blocks(xb) + xb, dims=[1])
+            if pad:
+                xb = F.pad(xb, (0, 0, 0, pad))
+            out_bw = torch.flip(self.backward_blocks(xb)[:, :L], dims=[1]) + x
         out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
         return self.norm(out)
 
@@ -267,8 +281,10 @@ class TFMambaBlock(nn.Module):
         # the patched warp kernel's 512-slot chunks (CUDA-only knob).
         # mamba_ssm picks chunk sizes from seqlen at compile time and uses a
         # masked, non-vectorized load path when seqlen % chunk != 0. Padding the
-        # sequence to a multiple is exact: the scan is causal, and the reverse
-        # direction processes the zeros first, leaving its state at zero.
+        # sequence to a multiple is exact: the scan is causal, and each branch
+        # is padded on its causal-neutral side (trailing zeros for the forward
+        # scan; trailing zeros after the flip for the backward scan), so the
+        # padded positions never affect the real outputs.
         self.pad_mode = 0
 
     @staticmethod
@@ -280,10 +296,13 @@ class TFMambaBlock(nn.Module):
         # x 16 items); the stock kernel uses 2048 (128 x 16)
         return 512 if pad_mode >= 3 else 2048
 
+    def _pad_to(self, L: int) -> int:
+        ch = self._chunk_for(L, self.pad_mode)
+        return -(-L // ch) * ch
+
     def _pad(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
         L = x.shape[1]
-        ch = self._chunk_for(L, self.pad_mode)
-        Lp = -(-L // ch) * ch
+        Lp = self._pad_to(L)
         if Lp == L:
             return x, L
         return torch.nn.functional.pad(x, (0, 0, 0, Lp - L)), L
@@ -292,14 +311,12 @@ class TFMambaBlock(nn.Module):
         b, c, t, f = x.size()
         xt = x.permute(0, 3, 2, 1).contiguous().view(b * f, t, c)
         if self.pad_mode >= 2:
-            xp, tl_ = self._pad(xt)
-            xt = self.time_mamba(xp)[:, :tl_] + xt
+            xt = self.time_mamba(xt, pad_to=self._pad_to(xt.shape[1])) + xt
         else:
             xt = self.time_mamba(xt) + xt
         xf = xt.view(b, f, t, c).permute(0, 2, 1, 3).contiguous().view(b * t, f, c)
         if self.pad_mode >= 1:
-            xp, fl = self._pad(xf)
-            xf = self.freq_mamba(xp)[:, :fl] + xf
+            xf = self.freq_mamba(xf, pad_to=self._pad_to(xf.shape[1])) + xf
         else:
             xf = self.freq_mamba(xf) + xf
         return xf.view(b, t, f, c).permute(0, 3, 1, 2)

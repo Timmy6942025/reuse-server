@@ -1788,13 +1788,16 @@ class Enhance:
         self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
         # pad_mode 3: exact padding of both scans to the patched warp kernel's
         # 512-slot chunks (freq 481->512, time 1501->1536). Measured on L40S:
-        # 1.98 s vs 2.30 s per 30 s window with the stock wheel kernel, SI-SDR
-        # 43.2 dB vs the fp32 reference (stock bf16: 43.8 dB). The patched
-        # extension is mounted at /kernel/ship; if it is missing or the GPU is
-        # not sm_89, CudaEnhancer falls back to the stock kernel and pad_mode 1.
-        # The padding is exact in the math (a causal scan; the backward
-        # direction sees the zeros first); the fp reassociation is inaudible
-        # (PESQ 4.64 vs unpadded).
+        # 2.00 s vs 2.31 s per 30 s window with the stock wheel kernel (1.73 vs
+        # 2.03 s in an earlier run), SI-SDR 44.4 dB vs the fp32 reference
+        # (stock bf16: 44.2-44.3 dB). The patched extension is mounted at
+        # /kernel/ship; if it is missing or the GPU is not sm_89, CudaEnhancer
+        # falls back to the stock kernel and pad_mode 1.
+        # The padding is exact in the math: each scan branch is padded on its
+        # causal-neutral side (trailing zeros for the forward scan; trailing
+        # zeros after the flip for the backward scan, so conv1d's bias cannot
+        # leak state into the real positions); the fp reassociation is
+        # inaudible (PESQ 4.64 vs unpadded).
         # warm up so the snapshot captures the CUDA context and compiled kernels
         import numpy as np
         self.enh(np.zeros(48000, np.float32), 48000)

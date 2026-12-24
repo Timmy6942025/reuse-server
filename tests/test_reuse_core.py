@@ -117,10 +117,75 @@ def test_pad_mode_3_uses_512_slot_chunks():
     assert blk._chunk_for(481, 3) == 512
     assert blk._chunk_for(100, 3) == 128
     assert blk._chunk_for(1024, 3) == 1024
+    assert blk._pad_to(1501) == 2048
     blk.pad_mode = 3
+    assert blk._pad_to(1501) == 1536
+    assert blk._pad_to(481) == 512
     x = torch.zeros(1, 1501, 8)
     xp, n = blk._pad(x)
     assert n == 1501 and xp.shape[1] == 1536
     x = torch.zeros(1, 481, 8)
     xp, n = blk._pad(x)
     assert n == 481 and xp.shape[1] == 512
+
+
+def test_mamba_block_padding_is_exact_for_both_directions():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(0)
+    cfg = {"model_cfg": {"d_state": 4, "d_conv": 4, "expand": 2}}
+    blk = pm.MambaBlock(8, cfg)
+    with torch.no_grad():
+        blk.forward_blocks.conv1d.bias.uniform_(-0.5, 0.5)
+        blk.backward_blocks.conv1d.bias.uniform_(-0.5, 0.5)
+    x = torch.randn(2, 17, 8)
+    with torch.no_grad():
+        y = blk(x)
+        yp = blk(x, pad_to=64)
+    assert torch.allclose(y, yp, atol=1e-5, rtol=1e-4), (y - yp).abs().max()
+
+
+def test_mamba_block_fused_path_padding_is_exact():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    class FusedLike(torch.nn.Module):
+        """PureMamba without scan_mode: exercises MambaBlock's fused branch."""
+
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, u):
+            p = self.inner.prep(u)
+            return self.inner.finish(p, self.inner.scan(p))
+
+    torch.manual_seed(1)
+    cfg = {"model_cfg": {"d_state": 4, "d_conv": 4, "expand": 2}}
+    blk = pm.MambaBlock(8, cfg)
+    blk.forward_blocks = FusedLike(blk.forward_blocks)
+    blk.backward_blocks = FusedLike(blk.backward_blocks)
+    with torch.no_grad():
+        blk.forward_blocks.inner.conv1d.bias.uniform_(-0.5, 0.5)
+        blk.backward_blocks.inner.conv1d.bias.uniform_(-0.5, 0.5)
+    x = torch.randn(2, 17, 8)
+    with torch.no_grad():
+        y = blk(x)
+        yp = blk(x, pad_to=64)
+    assert torch.allclose(y, yp, atol=1e-5, rtol=1e-4), (y - yp).abs().max()
+
+
+def test_tfmamba_pad_mode_is_exact():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(2)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2}}
+    blk = pm.TFMambaBlock(cfg)
+    x = torch.randn(1, 8, 17, 9)
+    with torch.no_grad():
+        y0 = blk(x)
+        blk.pad_mode = 3
+        y3 = blk(x)
+    assert torch.allclose(y0, y3, atol=1e-5, rtol=1e-4), (y0 - y3).abs().max()
