@@ -30,22 +30,33 @@ Starter plan includes **$30/month free credits** (Team: $100).
 
 ## Measured on this project (48 kHz)
 
-**Full sermon (616 s), L40S, 30 s windows / 25 % overlap, bf16: 93.3 s wall
-(RTF 0.151) ≈ $0.05.** This is the practical number: short-clip measurements
-below overstate cost because model load and kernel JIT dominate them. It
-predates the patched scan kernel, the fused LayerNorm+residual kernels, the
-conv-stack fixes, the fused dt_proj+scan path and the mega-fused pre-scan
-kernel, which together cut one 30 s window from ~2.3 s to ~1.03 s (-55 %, see
-the hill-climb log).
+**10-minute file (600 s mono 48 kHz 16-bit WAV, 20× tiled 30 s speech clip,
+57.6 MB), L40S, 30 s windows / hop 15 s (25 % overlap), bf16, FLAC output:
+69.0 s end-to-end wall (RTF 0.115), ≈ $0.04 (Dec 25 2026, main bcb68882).**
+The GPU pass is 37.4 s of that (GPU-only RTF 0.062, $0.12/audio-hour ≈
+£0.097/audio-hour): 39 full 30 s windows + 2 half windows at 0.915 s per full
+window (blocks ~0.83 s), 37.4 s measured including OLA. The rest is ephemeral
+`modal run` startup + 57.6 MB upload (~22.7 s), decode (~0.4 s), peak check
+(~0.1 s) and FLAC encode + 53.6 MB result transfer (~8.6 s). The old 93.3 s /
+RTF 0.151 headline (616 s) was GPU-only (no startup or result transfer) and
+predates the patched scan, fused LayerNorm+residual, conv-stack fixes, fused
+dt_proj+scan, mega-fused pre-scan and fused conv-stack kernels, which cut one
+30 s window from ~2.3 s to 0.915 s (-60 %, see the hill-climb log);
+like-for-like GPU time per audio-second is 2.4x lower (93.3 s for 616 s →
+37.4 s for 600 s), while ~46 % of the end-to-end wall is now
+startup/CPU/transfer.
 
-| GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
-|---|---|---|---|---|
-| L40S | 30 s windows, 25 % overlap, bf16 | **0.151** | ~$0.005 | ~1.5 min, ~$0.05 |
-| L40S | 30 s windows, no overlap, bf16 | 0.135 | ~$0.0045 | ~1.4 min, ~$0.045 |
-| H100 | 30 s windows, no overlap, bf16 | 0.130 | ~$0.009 | ~1.3 min, ~$0.09 |
+| GPU | config | RTF (GPU-only) | RTF (end-to-end wall) | $ per audio-minute (GPU-only) | 10-min file (wall, cost) |
+|---|---|---|---|---|---|
+| L40S | 30 s windows, 25 % overlap, bf16 | **0.062** | **0.115** | ~$0.0021 | 69.0 s, ~$0.04 end-to-end (~$0.021 GPU-only) |
+| L40S | 30 s windows, no overlap, bf16 | 0.032 | 0.083 | ~$0.0011 | 49.8 s, ~$0.029 end-to-end (~$0.011 GPU-only) |
+| H100 | 30 s windows, no overlap, bf16 | 0.130* | — | ~$0.009* | ~1.3 min, ~$0.09* |
 
-RTF is flat from L40S to H100: the workload is not GPU-bound at this
-model size. H100 buys nothing; use L40S.
+*Dec 19 measurement, not re-measured after the kernel work; the single-pass
+table below also predates the kernel work. GPU-only cost per audio-hour:
+25 % overlap $0.12 ≈ £0.097, no overlap $0.064 ≈ £0.050 (L40S $1.99/GPU-hour,
+GBP/USD 0.78278). RTF is flat from L40S to H100: the workload is not
+GPU-bound at this model size. H100 buys nothing; use L40S.
 
 | GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
 |---|---|---|---|---|
@@ -204,10 +215,15 @@ loss on wideband material - yet still bought the best value.
 
 ## What "under one minute" would take
 
-For a 10-minute file: RTF 0.1. Best measured is **0.151** (L40S, 30 s / 25 %)
-→ only ~1.5× short. Dropping the remaining overlap (hop = window) gets
-≈0.11 (~70 s); H100 or a 50 %-cheaper config gets under a minute.
-For 1-minute inputs it is already comfortably achieved.
+For a 10-minute file the GPU pass is already under a minute: **37.4 s**
+(GPU-only RTF 0.062, L40S, 30 s / 25 %) and **19.4 s** with no overlap
+(hop = window, GPU-only RTF 0.032). End-to-end wall on ephemeral `modal run`
+is **69.0 s** (RTF 0.115) and **49.8 s** (RTF 0.083): the remaining ~30-32 s
+is startup + 57.6 MB upload (~22.7-23.0 s), decode/peak (~0.5 s) and FLAC
+encode + result transfer (~7-9 s). A snapshot-restored deployed app (4 s
+startup) would put the no-overlap run at ~31 s end-to-end and the
+25 %-overlap run at ~50 s. For 1-minute inputs it is already comfortably
+achieved.
 
 ## Batches and GPU choice
 
@@ -229,10 +245,11 @@ depends on how even the durations are: measured about 1.0x-1.5x on skewed
 durations, better on uniform batches - not N-fold.
 
 GPU choice does not change with batching. Cost per audio-hour at the measured
-configs: L40S $0.30 (mono, 25 % overlap), H100 $0.56, L4 $1.24, A100-40GB
-$1.24; the default stereo 48 kHz 50 % overlap config is 0.31 × $1.99 ≈
-$0.62/audio-hour GPU-only (≈$0.65 with the 1.05 CPU/RAM factor). L40S stays
-the value pick; H100 only buys wall time.
+configs: L40S $0.12 (mono, 25 % overlap, Dec 25 kernels; ≈ £0.097), H100 $0.56,
+L4 $1.24, A100-40GB $1.24 (the H100/L4/A100 rows predate the kernel work);
+the default stereo 48 kHz 50 % overlap config is 0.31 × $1.99 ≈
+$0.62/audio-hour GPU-only (≈$0.65 with the 1.05 CPU/RAM factor, pre-kernel
+`RTF_48K` constant). L40S stays the value pick; H100 only buys wall time.
 
 ## Startup / cold start
 
@@ -467,13 +484,18 @@ single 10-min file. The 16 s startup is conservative: measured ephemeral
 startup is 8.8-11 s and a snapshot-restored deployed app is 1.8-3.9 s call ->
 first event (plus up to 10 s scaledown idle billing after the last call); with
 `--deployed` / `REUSE_DEPLOYED=1` the estimate uses the 4 s deployed snapshot
-constant instead.
+constant instead. **The `RTF_48K` constants predate the Dec 24-25 kernel
+work** (one 30 s window is now 0.915 s vs 2.31 s): the measured mono 48 kHz
+bf16 hop = window/2 rate is 0.062 GPU-only (37.4 s per 10 min, $0.021
+GPU-only; 69.0 s end-to-end wall, $0.04), so the stereo, 32 kHz, 24 kHz,
+16 kHz and fp32 rows below are about twice as conservative until
+`batch_cost.py` is recalibrated.
 
 | config | RTF | 10-min file | cost |
 |---|---|---|---|
-| old default: mono, 48 k, bf16, 25 % overlap | 0.151 (measured) | 93 s | $0.05 |
-| new default: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317) | ~186 s GPU / ~205 s wall | ~$0.12 |
-| new default, mono source | 0.155 | ~93 s GPU / ~112 s wall | ~$0.06 |
+| old default: mono, 48 k, bf16, 25 % overlap | 0.062 GPU-only / 0.115 wall (measured Dec 25) | 37 s GPU / 69 s wall | $0.021 GPU-only / $0.04 end-to-end |
+| new default: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317, pre-kernel) | ~186 s GPU / ~205 s wall | ~$0.12 |
+| new default, mono source | 0.155 (pre-kernel model) | ~93 s GPU / ~112 s wall | ~$0.06 |
 | new default + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |
 | same, mono source | 0.11 | ~66 s GPU / ~85 s wall | ~$0.05 |
 | 24 kHz stereo | 0.16 | ~96 s GPU / ~115 s wall | ~$0.07 |

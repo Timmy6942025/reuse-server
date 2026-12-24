@@ -837,17 +837,26 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Han
 
 Measured on this project at 48 kHz (see [docs/performance.md](docs/performance.md)):
 
-| GPU | config | RTF | 10-min file | cost |
+| GPU | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
 |---|---|---|---|---|
-| L40S | 30 s windows, 25 % overlap, bf16 | 0.151 | 93 s | ~$0.05 |
-| L40S | 30 s windows, no overlap, bf16 | 0.135 | 83 s | ~$0.045 |
+| L40S | 30 s windows, 25 % overlap, bf16 | 0.062 | 37 s | ~$0.021 |
+| L40S | 30 s windows, no overlap, bf16 | 0.032 | 19 s | ~$0.011 |
 | H100 | 30 s windows, no overlap, bf16 | 0.130 | 80 s | ~$0.09 |
 | L4 | 24 s windows, 50 % overlap | 1.68 | ~17 min | ~$0.21 |
 | A100 40 GB | single pass | 0.564 | ~6 min | ~$0.21 |
 
+The two L40S rows are the Dec 25 2026 measurement (600 s mono 48 kHz WAV,
+30 s windows, bf16, main bcb68882): end-to-end wall on ephemeral `modal run`
+is 69.0 s (RTF 0.115) with 25 % overlap and 49.8 s (RTF 0.083) with no
+overlap, including ~22.7-23.0 s startup + upload and ~7-9 s encode/transfer;
+the GPU pass is 37.4 s / 19.4 s. The H100, L4 and A100 rows predate the kernel
+work and were not re-measured.
+
 The default settings (stereo, bf16, 50 % overlap) measured on a warm L40S
 container at 48 kHz: **RTF 0.317 steady state (0.327 including decode + FLAC
-encode)** - a 10-min stereo file is ~190 s of GPU time, ~210 s wall including
+encode)** (pre-kernel measurement; the Dec 24-25 kernels cut the GPU time by
+more than half) -
+a 10-min stereo file is ~190 s of GPU time, ~210 s wall including
 startup and encode, for ~$0.12. Band-limited input at 32 kHz is 0.22 (~2.2 min
 GPU, ~2.5 min wall, ~$0.09), 24 kHz 0.16, 16 kHz 0.105. Channels run
 sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
