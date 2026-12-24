@@ -2925,6 +2925,52 @@ process.stdout.write(JSON.stringify({ after, entries: entries.map((e) => e.name)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_single_resume_after_paused_reload_joins_batch_results():
+    out = _run_console(r'''
+probeDuration = async () => 1;
+const entries = [];
+zipStore = (list) => { entries.push(...list); return new Blob([]); };
+let zipName = '';
+document.createElement = () => {
+  const el = __fakeEl();
+  el.click = () => { zipName = el.download; };
+  return el;
+};
+__store.set('reuseQueue', JSON.stringify({ v: 2, paused: true, items: [
+  { id: 'c', name: 'c.wav', status: 'queued' }] }));
+__idb.set('q:c', { name: 'c.wav', size: 10 });
+__fetchHandler = async (url, opts = {}) => {
+  if (url.startsWith('/enhance?')) {
+    return { ok: true, status: 200, json: async () => ({ job: 'j3' }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+const restored = await restoreQueue();
+const before = { restored, batch: batch, queuePaused, statuses: queue.map((q) => q.status) };
+resumeQueue();
+await new Promise((r) => setTimeout(r, 20));
+renderQueue();
+const html = $('#queueList').innerHTML;
+const after = { statuses: queue.map((q) => q.status), results: batch ? [...batch.results.keys()] : null,
+  summary: batch ? batch.summary : null, meta: $('#batchMeta').textContent,
+  stripHidden: $('#batchStrip').hidden, hasRow: !!rowResult(queue[0]),
+  dl: (html.match(/class="q-dl"/g) || []).length };
+await downloadBatch();
+process.stdout.write(JSON.stringify({ before, after, entries: entries.map((e) => e.name), zipName }));
+''')
+    assert out["before"]["restored"] is True and out["before"]["batch"] is None, out
+    assert out["before"]["queuePaused"] is True and out["before"]["statuses"] == ["queued"], out
+    a = out["after"]
+    assert a["statuses"] == ["done"], out
+    assert a["results"] == ["c"], out
+    assert a["summary"] == "" and a["meta"] == "1/1 done", out
+    assert a["stripHidden"] is False, out
+    assert a["hasRow"] is True and a["dl"] == 1, out
+    assert out["entries"] == ["c.enhanced.flac"], out
+    assert out["zipName"] == "reuse-batch-result.zip", out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_console_multitab_guard_survives_closed_tab_until_server_batch_ends():
     out = _run_multitab_console(r'''
 await new Promise((r) => setTimeout(r, 20));
@@ -2953,4 +2999,39 @@ process.stdout.write(JSON.stringify({ first, cleared, detached, job, retired }))
     assert out["detached"]["tab"] == "tabB" and out["detached"]["detached"] is True, out
     assert out["detached"]["run"] == {"kind": "batch", "id": "b2", "apiBase": ""}, out
     assert out["job"]["run"] == {"kind": "job", "id": "j9", "apiBase": ""}, out
+    assert out["retired"] is None, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_multitab_stale_record_retired_after_run_finishes():
+    out = _run_multitab_console(r'''
+await new Promise((r) => setTimeout(r, 20));
+const first = { hidden: $('#tabNotice').hidden, busy: !!otherTabBusy, fetches: __batchFetches };
+__stage = 'done';
+__intervals.forEach((fn) => fn());
+await new Promise((r) => setTimeout(r, 20));
+const cleared = { hidden: $('#tabNotice').hidden, busy: !!otherTabBusy, fetches: __batchFetches,
+  stored: __store.get('reuseActiveTab') || null };
+__intervals.forEach((fn) => fn());
+await new Promise((r) => setTimeout(r, 20));
+const after = { hidden: $('#tabNotice').hidden, busy: !!otherTabBusy, fetches: __batchFetches };
+const stale = { tab: 'tabA', label: 'batch', at: Date.now() - 10000, detached: true,
+  run: { kind: 'batch', id: 'b1', apiBase: '' } };
+__store.set('reuseActiveTab', JSON.stringify({ ...stale, tab: 'tabC' }));
+tabRetireRecord(stale);
+const otherTab = JSON.parse(__store.get('reuseActiveTab') || 'null');
+__store.set('reuseActiveTab', JSON.stringify({ ...stale, run: { kind: 'batch', id: 'b2', apiBase: '' } }));
+tabRetireRecord(stale);
+const otherRun = JSON.parse(__store.get('reuseActiveTab') || 'null');
+__store.set('reuseActiveTab', JSON.stringify(stale));
+tabRetireRecord(stale);
+const retired = __store.get('reuseActiveTab') || null;
+process.stdout.write(JSON.stringify({ first, cleared, after, otherTab, otherRun, retired }));
+''')
+    assert out["first"]["hidden"] is False and out["first"]["busy"] is True, out
+    assert out["first"]["fetches"] == 1, out
+    assert out["cleared"] == {"hidden": True, "busy": False, "fetches": 2, "stored": None}, out
+    assert out["after"] == {"hidden": True, "busy": False, "fetches": 2}, out
+    assert out["otherTab"]["tab"] == "tabC", out
+    assert out["otherRun"]["run"]["id"] == "b2", out
     assert out["retired"] is None, out

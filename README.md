@@ -361,12 +361,13 @@ row (keyboard accessible; the order is saved across reloads). **pause** in the
 queue header stops after the file that is currently running: finished results
 stay downloadable, the remaining items return to the queue, and **resume**
 continues them as a new batch (or a single job when one file is left, whose
-result still joins the batch download). Pause works for both the batch path
-and the single-file path, and the paused state survives a reload. While
-another tab is running a batch or job, this tab shows a notice and will not
-start a second run; the notice clears when the run finishes (even if the tab
-that started it was closed while the server batch kept going), and an Enhance
-pressed in the meantime starts the queue then.
+result still joins the batch download, including after a reload). Pause works
+for both the batch path and the single-file path, and the paused state
+survives a reload. While another tab is running a batch or job, this tab
+shows a notice and will not start a second run; the notice clears when the
+run finishes and stays hidden (even if the tab that started it was closed
+while the server batch kept going), and an Enhance pressed in the meantime
+starts the queue then.
 
 ```bash
 reuse web                         # local console, real GPU jobs through your account

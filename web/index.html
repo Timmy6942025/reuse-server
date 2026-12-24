@@ -2448,7 +2448,11 @@
         if (file !== f) return;
         await applyResult(job, state, blob, f.name);
         const item = queue.find((q) => q.status === 'running');
-        if (item && batch) {  // a single job resumed from a paused batch still joins the batch download
+        if (item) {  // a single job resumed from a paused batch still joins the batch download
+          if (!batch) {  // after a paused reload the batch container is gone: rebuild it for the zip
+            batch = { id: null, apiBase, gen, items: queue.slice(), results: new Map(),
+                      fetching: new Set(), started: Date.now(), summary: '' };
+          }
           batch.results.set(item.id, { blob, fmt: state.fmt || outfmtSel.value });
           if (batch.summary) batch.summary = '';
         }
@@ -3542,6 +3546,15 @@
       return rec;
     } catch { return null; }
   }
+  function tabRetireRecord(rec) {
+    // only retire the record we verified: another tab or a newer run may own the key now
+    try {
+      const cur = JSON.parse(lsGet(TAB_KEY) || 'null');
+      if (!cur || cur.tab !== rec.tab) return;
+      if (rec.run && (!cur.run || cur.run.kind !== rec.run.kind || cur.run.id !== rec.run.id)) return;
+      lsDel(TAB_KEY);
+    } catch { /* ignore */ }
+  }
   function renderTabNotice() {
     const el = $('#tabNotice');
     if (!el) return;
@@ -3566,22 +3579,30 @@
     try {
       const run = rec.run;
       const base = run.apiBase || '';
-      let live = false, collecting = false;
+      let live = false, collecting = false, known = false;
       if (run.kind === 'batch') {
-        const st = await fetchBatch(base, run.id).catch(() => null);
+        const r = await fetch(`${base}/batch/${run.id}`).catch(() => null);
+        const st = r && r.ok ? await r.json().catch(() => null) : null;
+        known = !!(st || (r && r.status === 404));
         collecting = !!(st && st.stage === 'collecting');
         live = !!(st && (['queued', 'running'].includes(st.stage) || (collecting && !rec.detached)));
       } else {
         const r = await fetch(`${base}/jobs/${run.id}`).catch(() => null);
         const st = r && r.ok ? await r.json().catch(() => null) : null;
+        known = !!(st || (r && r.status === 404));
         live = !!(st && !['done', 'error', 'cancelled', 'unknown'].includes(st.stage));
       }
       if (!otherTabBusy || otherTabBusy.tab !== rec.tab) return;  // superseded while fetching
-      if (!live) { setOtherTabBusy(null); return; }
+      if (!live) {
+        if (!known) return;  // a network blip: keep the guard and retry on the next tick
+        tabRetireRecord(rec);
+        setOtherTabBusy(null);
+        return;
+      }
       const next = { ...otherTabBusy, at: Date.now() };
       if (collecting) {  // an upload that never starts (crashed tab) must not block forever
         next.collectingSince = otherTabBusy.collectingSince || Date.now();
-        if (Date.now() - next.collectingSince > 30000) { setOtherTabBusy(null); return; }
+        if (Date.now() - next.collectingSince > 30000) { tabRetireRecord(rec); setOtherTabBusy(null); return; }
       }
       otherTabBusy = next;
     } finally { tabVerifying = false; }
@@ -3641,7 +3662,7 @@
     if (otherTabBusy) {
       const stale = Date.now() - (otherTabBusy.at || 0) > TAB_TTL_MS;
       if (otherTabBusy.run && (otherTabBusy.detached || stale)) verifyOtherTabRun(otherTabBusy);
-      else if (stale) setOtherTabBusy(null);
+      else if (stale) { tabRetireRecord(otherTabBusy); setOtherTabBusy(null); }
     } else {
       const rec = tabReadActive();
       if (rec) setOtherTabBusy(rec);

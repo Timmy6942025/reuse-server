@@ -822,6 +822,63 @@ def test_pause_with_one_left_resumes_single_job_and_zip_includes_it(console):
     assert console.eval("window.__zipName").endswith(".zip")
 
 
+def test_pause_reload_single_resume_downloads_and_zips(console):
+    files = [console.wav(f"prl{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#queuePause').hidden === false")
+    console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
+                 "document.querySelectorAll('#queueList .q-item.running').length !== 2) return false; "
+                 "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
+    console.wait("document.querySelector('#queuePause').textContent === 'resume'")
+    console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.done').length") == 2
+    assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 1
+
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 1
+    assert console.eval("document.querySelector('#queuePause').textContent") == "resume"
+    assert console.eval("document.querySelector('#queuePausedTag').textContent") == "paused"
+
+    console.click("#queuePause")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 1", timeout=10)
+    console.wait("document.querySelector('#batchMeta').textContent.includes('1/1 done')", timeout=10)
+    assert console.eval("document.querySelector('#batchStrip').hidden") is False
+    assert console.eval("document.querySelector('#batchDownload').getAttribute('aria-disabled')") == "false"
+    assert console.eval("document.querySelector('#queueList .q-dl').getAttribute('download')") == "prl3.enhanced.wav"
+    assert "stub" in console.eval("document.querySelector('#receipt').textContent")
+
+    console.eval("""(() => {
+      window.__zipBlob = null; window.__zipName = '';
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
+      HTMLAnchorElement.prototype.click = function () { window.__zipName = this.download; };
+    })()""")
+    console.click("#batchDownload")
+    console.wait("window.__zipBlob !== null", timeout=10)
+    names = console.eval("""(async () => {
+      const buf = new Uint8Array(await window.__zipBlob.arrayBuffer());
+      const dv = new DataView(buf.buffer);
+      const out = [];
+      let off = 0;
+      while (off + 30 <= buf.length && dv.getUint32(off, true) === 0x04034b50) {
+        const size = dv.getUint32(off + 18, true);
+        const nlen = dv.getUint16(off + 26, true), elen = dv.getUint16(off + 28, true);
+        out.push(new TextDecoder().decode(buf.subarray(off + 30, off + 30 + nlen)));
+        off += 30 + nlen + elen + size;
+      }
+      return out;
+    })()""")
+    assert names == ["prl3.enhanced.wav"]
+    assert console.eval("window.__zipName").startswith("reuse-batch-")
+    assert console.eval("window.__zipName").endswith(".zip")
+
+
 def test_pause_resume_single_file_path(console):
     console.upload(console.wav("single-a.wav"))
     console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
@@ -934,3 +991,57 @@ def test_closed_running_tab_keeps_guard_until_server_batch_finishes(console):
     wait_for(other, "document.querySelector('#tabNotice').hidden === true", timeout=10)
     wait_for(other, "document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
     wait_for(other, "document.querySelectorAll('#queueList .q-dl').length === 2", timeout=10)
+
+
+def test_closed_tab_stale_record_retires_without_notice_flicker(console):
+    other = open_page(console.browser, console.base + "/")
+    wait_for(other, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    wait_for(other, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+
+    files_a = [console.wav(f"stale-a{i}.wav") for i in range(1, 4)]
+    console.cdp.call("Page.bringToFront")
+    console.upload(*files_a)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    wait_for(other, "document.querySelector('#tabNotice').hidden === false", timeout=5)
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    batch_a = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    deadline = time.time() + 10
+    st_a = {}
+    while time.time() < deadline:
+        st_a = _batch_status(console.base, batch_a)
+        if st_a.get("stage") == "running":
+            break
+        time.sleep(0.05)
+    assert st_a.get("stage") == "running", st_a
+
+    console.browser.close_tab(console.cdp)
+    time.sleep(0.5)
+    assert other.eval("document.querySelector('#tabNotice').hidden") is False
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        st_a = _batch_status(console.base, batch_a)
+        if st_a["stage"] in ("done", "error", "cancelled"):
+            break
+        time.sleep(0.1)
+    assert st_a["stage"] == "done", st_a
+    wait_for(other, "document.querySelector('#tabNotice').hidden === true", timeout=10)
+    assert other.eval("localStorage.getItem('reuseActiveTab')") is None
+
+    other.eval("""(() => {
+      window.__staleGets = 0;
+      const orig = window.fetch.bind(window);
+      window.fetch = (u, o) => {
+        if (String(u).includes('/batch/' + %s)) window.__staleGets++;
+        return orig(u, o);
+      };
+    })()""" % json.dumps(batch_a))
+    samples = []
+    for _ in range(6):
+        samples.append(other.eval("document.querySelector('#tabNotice').hidden"))
+        time.sleep(0.5)
+    assert samples == [True] * 6, samples
+    assert other.eval("window.__staleGets") == 0
+    assert other.eval("localStorage.getItem('reuseActiveTab')") is None
