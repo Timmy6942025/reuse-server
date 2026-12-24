@@ -447,6 +447,8 @@ def test_quick_action_script_enhances_selected_files_and_skips_existing(tmp_path
 
 
 def test_quick_action_script_handles_hostile_filenames_and_mixed_case_video(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Windows forbids quotes/newlines in filenames; Finder Quick Action is macOS-only")
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash not installed")

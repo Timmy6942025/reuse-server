@@ -1675,10 +1675,12 @@ def _pid_alive(pid: int) -> bool:
     """
     if pid <= 0:
         return True
+    if pid > 0xFFFFFFFF:
+        return False  # larger than any OS pid (DWORD on Windows, pid_t on POSIX)
     if os.name == "nt":
         try:
             return _pid_alive_windows(pid)
-        except (OverflowError, ValueError, OSError):
+        except Exception:
             return False
     try:
         os.kill(pid, 0)
