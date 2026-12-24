@@ -40,7 +40,15 @@ Optionally run `reuse analyze` on one or two representative files per bucket
 (it takes whole folders too and prints a per-bucket summary; `--json` for
 scripting) to preview what auto will decide - bandwidth, noise floor, suggested
 rate - before spending anything. The audit gives the shape; analyze gives the
-content.
+content. `reuse analyze` also prints a `content:` line (speech % and seconds vs
+non-speech) and a `warning:` line for files with no detectable speech, mostly
+non-speech content (under 25 % speech-like - music, rain, noise) or an audible
+non-speech intro/outro of 1 s or more, with a suggested `--start`/`--end` crop
+when one is available. `--json` adds `speech_ratio`, `speech_seconds`,
+`non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
+`analyzed_seconds`, `content_warning` and `suggested_crop`. The heuristic is
+advisory: RE-USE is a speech enhancer and may silence music or noise, so check
+flagged files before spending GPU time.
 
 ### What the audit decides
 
@@ -88,10 +96,16 @@ reuse enhance recordings/ --out-dir enhanced/ --mono --sr 0 --dry-run
 It prints the file count, audio hours, the settings it would use, a per-bucket
 `(1 pass or N ch, rate)` breakdown with share of GPU, estimated GPU minutes,
 dollars and wall time (including startup per container and CPU work), output
-size (with a warning above 20 GB), and exits. Show that output to the user and
-get a yes before dropping `--dry-run`. `--json` adds `buckets`, `groups`,
-`parallel_effective`, `containers`, `output_gb`, `startup_seconds`,
-`cpu_seconds`, `dual_mono_files` and `settings.out_ext` to the older keys.
+size (with a warning above 20 GB), content warnings (same speech/non-speech
+check as `reuse analyze`, up to 30 s per file and sampled above 50 files), and
+exits. Show that output to the user and get a yes before dropping `--dry-run`.
+`--json` adds `buckets`, `groups`, `parallel_effective`, `containers`,
+`output_gb`, `startup_seconds`, `cpu_seconds`, `dual_mono_files`, `deployed`,
+`content_checked`, `content_sampled`, `content_warnings` and
+`settings.out_ext` to the older keys. Without `--json`, content warnings print
+as `warning: <name>: <message>` on stderr plus a
+`content: N file(s) checked, M flagged` line; each `content_warnings` object
+carries `file`, the speech metrics, `suggested_crop` and `message`.
 
 The model is `batch_cost.py`, shared by the dry run, the batch summary and the
 audit script:
@@ -147,10 +161,19 @@ and band-limited ones at 32 kHz. H100 is not faster for this model and costs
 about twice as much, so stay on the L40S default.
 
 Every finished manifest entry also records the measured `gpu_s` and `audio_s`
-with its bucket (`rate`, effective `channels`, `amp`, `overlap`, `cpu_s`), and
-the batch `--json` summary adds `estimated_gpu_seconds`, `estimate_ratio`
-(measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when unknown) and
-`distinct_containers` (containers started; `containers` counts calls). After a
+with its bucket (`rate`, effective `channels`, `amp`, `overlap`, `cpu_s`), plus
+the loudness report fields when `--loudness` was used, and the batch `--json`
+summary adds `estimated_gpu_seconds` (model GPU + CPU/encode seconds, matching
+measured `gpu_seconds`), `estimated_model_gpu_seconds`, `estimated_cpu_seconds`,
+`estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
+unknown), `gpu_only_seconds`, `cpu_seconds`, `rtf_gpu` (GPU-only seconds per
+audio second), `loudness_target`, `true_peak_target`, `input_lufs`,
+`output_lufs`, `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files` and
+`distinct_containers` (containers started; `containers` counts calls). The
+GPU-only/CPU split keeps short clips honest: startup and per-file CPU work
+dominate a few-second clip, so `rtf` (which includes them) is much higher than
+the steady-state RTF table while `rtf_gpu` and `estimate_ratio` show the
+model's accuracy. After a
 real run, `reuse calibrate [DIR] [--json]` reads `.reuse-batch.json` manifests
 under DIR (default `./enhanced` if it exists, else cwd), aggregates actual RTF
 by bucket, compares it with `batch_cost.rtf_at` (normalizing by channels, amp,
@@ -263,8 +286,8 @@ a file's size and mtime stay unchanged for `--settle` seconds (default 1.0)
 before picking it up, skips partial files (`*.part`, `*.tmp`, `*.crdownload`,
 ...), hidden files, previous outputs and files whose `<stem>.enhanced.<ext>`
 already exists, and forwards `--preset`, `--sr`, `--window`, `--hop`, `--amp`,
-`--gpu`, `--mono`, `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress`
-and `--deployed`. `--once` does one pass and exits with the batch status;
+`--gpu`, `--mono`, `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress`,
+`--deployed`, `--loudness` and `--true-peak`. `--once` does one pass and exits with the batch status;
 without it, Ctrl-C stops cleanly (exit 130). A failed file is not retried until
 it is replaced or changed. On macOS, `reuse quick-action install` adds the
 Finder Service "Enhance Audio with reuse" (calls the installed `reuse enhance`
@@ -280,13 +303,22 @@ Non-macOS systems get a clear "macOS-only" error (exit 2).
   `out_dir`, `done`, `failed` (excludes cancelled files), `seconds`, `gpu`,
   `cost_usd`, `audio_seconds`, `gpu_seconds`, `container_seconds`,
   `throughput`, `rtf` (GPU seconds per audio second; the human `x realtime` is
-  its reciprocal), `estimated_gpu_seconds` (the model's GPU-seconds for the
-  files in this run), `estimate_ratio` (measured `gpu_seconds` /
-  `estimated_gpu_seconds`, 0 when the estimate is unknown), `failed_files`,
-  `skipped`, `retried`, `containers` (container calls), `distinct_containers`
-  (containers started, matching the dry-run's `containers`), `deployed`,
-  `cancelled`, `cancelled_files`, `youtube`, plus `error` on an early failure.
-  Early exits still emit the JSON object.
+  its reciprocal), `gpu_only_seconds` (measured GPU-only seconds: `gpu_seconds`
+  minus recorded per-file CPU/encode time), `cpu_seconds` (measured CPU/encode
+  seconds), `rtf_gpu` (`gpu_only_seconds` / `audio_seconds`),
+  `estimated_gpu_seconds` (the model's total GPU-seconds for the files in this
+  run, including per-file CPU/encode work so it matches measured `gpu_seconds`),
+  `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
+  the estimate is unknown), `estimated_model_gpu_seconds` (the model's GPU-only
+  part), `estimated_cpu_seconds` (the model's CPU/encode part),
+  `loudness_target`, `true_peak_target`, `input_lufs`, `output_lufs`,
+  `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files` (null/0 when `--loudness`
+  was not used), `failed_files`, `skipped`, `retried`, `containers` (container
+  calls), `distinct_containers` (containers started, matching the dry-run's
+  `containers`), `deployed`, `cancelled`, `cancelled_files`, `youtube`, plus
+  `error` on an early failure. Early exits still emit the JSON object. When
+  `--loudness` is on, the summary also prints one `loudness:` line (files,
+  energy-weighted input -> output LUFS, max true peak vs target).
 
 The `youtube` field lists each link passed to `reuse enhance` with `url`,
 `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
@@ -412,6 +444,22 @@ Two format cases deserve a look before launching:
   mp4` (which needs a video stream and errors on audio-only input). Use
   `--out-ext mp4` when the picture has to survive.
 
+## Config file and completions
+
+Defaults for repeated batches can live in `~/.config/reuse/config.toml` (or
+`REUSE_CONFIG=/path/to/config.toml`): keys are the long option names in
+snake_case (`preset`, `sr`, `window`, `hop`, `amp`, `gpu`, `mono`,
+`no_silence_skip`, `out_ext`, `out_dir`, `preserve_tree`, `skip_existing`,
+`trust_existing`, `parallel`, `deployed`, `loudness`, `true_peak`, `progress`).
+Explicit CLI flags win over the config file, which wins over built-in defaults;
+batch-only keys (`out_ext`, `out_dir`, `preserve_tree`, `skip_existing`,
+`trust_existing`, `parallel`) are ignored in single-file mode; `force`, `start`,
+`end`, `dry_run` and `json` are not configurable. A missing default file is
+silent, a missing explicit `REUSE_CONFIG` warns, unknown keys warn and are
+ignored, and invalid TOML or out-of-range values exit 2. `reuse enhance` and
+`reuse watch` both read it. `reuse completion bash|zsh|fish` prints a shell
+completion script for the subcommands and flags.
+
 ## Repo checks
 
 When changing this repo, run `python scripts/check_docs.py` (docs/skills match
@@ -432,6 +480,10 @@ trailers or agent names); the CI `guardrails` job runs both, and
   speech, but not a default you should force on music.
 - One bad file does not stop a batch, but one bad setting applies to all of
   it.
+- `--loudness` / `--true-peak` are local post-processing on the enhanced
+  output (not in the GPU cost estimate, a few seconds of local ffmpeg work per
+  file); `--true-peak` without `--loudness` exits 2, and the settings hash
+  includes both so changing them re-runs `--skip-existing` files.
 - Never lower quality to save money silently. If you suggest 32 kHz or m4a,
   say what is lost (nothing audible for band-limited speech, a small loss for
   AAC) and let the user decide.

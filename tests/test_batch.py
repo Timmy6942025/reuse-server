@@ -1445,7 +1445,10 @@ def test_overall_progress_excludes_failed_files_from_the_denominator(tmp_path, m
     rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--progress", "--json"])
     assert rc == 1
     captured = capsys.readouterr()
-    assert "audio 50%" in captured.err
+    # a is done (1.0 s) and c is half-way (0.5 s) over the 2.0 s non-failed
+    # denominator -> 75%; including failed b would read 50%
+    assert "audio 75%" in captured.err
+    assert "audio 50%" not in captured.err
     assert "audio 33%" not in captured.err
     data = json.loads(captured.out)
     assert data["done"] == 2 and data["failed"] == 1

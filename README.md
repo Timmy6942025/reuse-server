@@ -76,6 +76,7 @@ reuse enhance in.wav out.wav --preset fast         # 32 kHz, auto windows, ~1.4x
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
 reuse enhance in.wav out.wav --amp none            # exact fp32 (~12 % slower)
+reuse enhance in.wav out.wav --loudness -16        # normalize to -16 LUFS, true peak -1 dBTP
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
@@ -86,6 +87,7 @@ reuse doctor                                      # check ffmpeg, Modal sign-in,
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
 reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
+reuse completion bash                              # shell completions: bash | zsh | fish
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
 reuse enhance "https://youtu.be/dQw4w9WgXcQ"       # YouTube video/playlist/channel -> enhanced audio
@@ -105,6 +107,8 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 | `--json` | off | machine-readable result on stdout (progress stays on stderr) |
 | `--progress` | off | keep the live progress bar even when stderr is not a terminal (for UIs that parse it) |
 | `--deployed` | off | run on the deployed app (`reuse deploy`) so GPU memory snapshots apply; `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
+| `--loudness LUFS` | off | opt-in loudness normalization of the enhanced output to an integrated target (-70 to -5 LUFS, e.g. `-16` for podcasts, `-14` for streaming) |
+| `--true-peak dBTP` | -1.0 | true-peak ceiling for `--loudness` (-9 to 0 dBTP; requires `--loudness`) |
 
 The output format follows the output extension: `flac` (lossless default),
 `wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video
@@ -114,6 +118,51 @@ most 2 channels / 48 kHz, `m4a` and `mp4` at most 8 channels / 96 kHz. Two
 paths mean INPUT OUTPUT; a folder, more than two paths, `--out-dir` or a
 YouTube link mean a batch (in a batch, `--out-ext` picks the format, including
 `mp4`).
+
+### Loudness and true-peak
+
+`--loudness LUFS` is opt-in and runs locally after the GPU pass (single file,
+batch, watch and YouTube batches): it measures the enhanced output with
+ffmpeg's `ebur128` (integrated loudness + true peak), applies a linear gain
+(`volume={gain}dB`) and, when the true peak would exceed the ceiling, a
+4x-oversampled `alimiter` at `--true-peak` (default `-1.0` dBTP; range -9 to 0
+dBTP). It re-measures and retries up to 3 times until the output is within
+0.3 LU of the target and at or under the true-peak ceiling. Lossless outputs
+stay lossless (`flac` / `wav` f32); lossy outputs (`mp3`, `m4a`, `mp4` audio,
+`ogg`, `opus`) are re-encoded in the same format at the probed bitrate, and
+`mp4` copies the video stream untouched. Silent or sub-400 ms outputs are
+skipped (`loudness_skipped: "silent"`). `--true-peak` without `--loudness` is
+a usage error (exit 2). The single-file `--json` adds the loudness report
+fields (`input_lufs`, `input_tp_dbtp`, `output_lufs`, `output_tp_dbtp`,
+`loudness_target`, `true_peak_target`, `loudness_gain_db`, `loudness_limited`,
+`loudness_attempts`, `loudness_skipped`), and the batch manifest records the
+same per-file fields. The batch summary prints one `loudness:` line and
+`--json` adds `loudness_target`, `true_peak_target`, `input_lufs`,
+`output_lufs`, `input_tp_dbtp`, `output_tp_dbtp` and `loudness_files`
+(energy-weighted mean loudness, max true peak). The settings hash includes
+`loudness` and `true_peak`, so changing the target re-runs `--skip-existing`
+files.
+
+### Content checks
+
+`reuse analyze` and `reuse enhance --dry-run` run a local, free speech vs
+non-speech heuristic on the analyzed audio (25 ms frames, speech-band energy,
+spectral flatness, harmonicity and 2-8 Hz modulation; `analyze` covers up to
+120 s, dry-run up to 30 s per file and samples above 50 files). `analyze`
+prints a `content:` line (speech %, speech seconds, non-speech seconds,
+analyzed seconds) and a `warning:` line when the file is mostly non-speech
+(under 25 % speech-like), has no detectable speech, or has an audible
+non-speech intro/outro at least 1 s long (median edge level above -55 dBFS;
+silent edges are not flagged). Warnings suggest a `--start`/`--end` crop when
+one is available. `analyze --json` adds `speech_ratio`, `speech_seconds`,
+`non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
+`analyzed_seconds`, `content_warning` and `suggested_crop` to each row.
+Without `--json`, `--dry-run` prints `warning: <name>: <message>` lines to
+stderr and a `content: N file(s) checked, M flagged` summary to stdout;
+`--json` adds `content_checked`, `content_sampled` and `content_warnings`
+(objects with `file`, the speech metrics, `suggested_crop` and `message`). The
+heuristic is advisory: RE-USE is a speech enhancer and may silence music, rain
+or noise.
 
 ### Batches
 
@@ -204,6 +253,9 @@ Starter plan allows 10 concurrent GPUs - with a note when clamped). A slow
 file never blocks the others, memory stays bounded by `parallel` files, and
 `--progress` works in parallel (the parseable `[i/N] ... %` prefix is
 unchanged; lines add files done, overall audio %, ETA and the file name).
+Overall audio % includes the in-flight file's progress and reaches 100% when
+the last file finishes (no ETA is printed at completion); single-file batches
+track audio % the same way.
 Wall-time gain depends on how even the durations are: measured about 1.0x-1.5x
 on skewed durations, better on uniform batches - never assume N-fold, and
 every extra container pays its own startup, so parallel is faster but not
@@ -244,15 +296,23 @@ object on stdout (progress stays on stderr) with `out_dir`, `done`, `failed`,
 `seconds`, `gpu`, `cost_usd`, `audio_seconds`, `gpu_seconds`,
 `container_seconds`, `throughput`, `rtf` (GPU seconds per audio second,
 matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
+`gpu_only_seconds` (measured GPU-only seconds: `gpu_seconds` minus the
+recorded per-file CPU/encode time), `cpu_seconds` (measured CPU/encode
+seconds), `rtf_gpu` (`gpu_only_seconds` / `audio_seconds`),
 `failed_files`, `skipped`, `retried`, `containers` (container calls),
 `distinct_containers` (containers started, i.e. cold starts, matching the
 dry-run's `containers`), `deployed` (true when the run used the deployed
 snapshot app), `cancelled`, `cancelled_files`, `youtube` (one object per
-YouTube link, empty for local batches), `estimated_gpu_seconds`
-(the model's GPU-seconds for the files in this run) and `estimate_ratio`
-(measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
-unknown), plus `error` on an early failure. Early exits in batch mode still
-emit the JSON object (including a missing bundled engine or Modal client).
+YouTube link, empty for local batches), `estimated_gpu_seconds` (the model's
+total GPU-seconds for the files in this run, including per-file CPU/encode
+work so it matches measured `gpu_seconds`), `estimate_ratio` (measured
+`gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is unknown),
+`estimated_model_gpu_seconds` (the model's GPU-only part),
+`estimated_cpu_seconds` (the model's CPU/encode part), `loudness_target`,
+`true_peak_target`, `input_lufs`, `output_lufs`, `input_tp_dbtp`,
+`output_tp_dbtp`, `loudness_files` (all null/0 when `--loudness` was not
+used), plus `error` on an early failure. Early exits in batch mode still emit
+the JSON object (including a missing bundled engine or Modal client).
 
 The `youtube` field lists each link passed to `reuse enhance` with `url`,
 `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
@@ -263,15 +323,55 @@ count in `failed`.
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
 wall and cost including startup per container and CPU work, output size (with
-a warning above 20 GB), and notes when `REUSE_BATCH_MB` limits parallel
-fan-out or `--parallel` was given for a single file. `--json` adds `buckets`,
-`groups`, `parallel_effective`, `containers`, `output_gb`, `startup_seconds`,
-`cpu_seconds`, `dual_mono_files`, `deployed` and `settings.out_ext` to the
-older keys. With `--deployed` / `REUSE_DEPLOYED=1` the estimate uses the 4 s
-deployed snapshot startup instead of 16 s and notes the 10 s scaledown idle.
-Dry-run buckets come from probing each file, sampling content analysis above
-50 files, pricing identical channels (any channel count) and mono files as one
-pass, and pricing video inputs by their audio stream.
+a warning above 20 GB), content warnings (see Content checks), and notes when
+`REUSE_BATCH_MB` limits parallel fan-out or `--parallel` was given for a
+single file. `--json` adds `buckets`, `groups`, `parallel_effective`,
+`containers`, `output_gb`, `startup_seconds`, `cpu_seconds`,
+`dual_mono_files`, `deployed`, `content_checked`, `content_sampled`,
+`content_warnings` and `settings.out_ext` (plus `settings.loudness` /
+`settings.true_peak` when `--loudness` is on; loudness runs locally after the
+GPU pass and is not in the estimate) to the older keys. With `--deployed`
+/ `REUSE_DEPLOYED=1` the estimate uses the 4 s deployed snapshot startup
+instead of 16 s and notes the 10 s scaledown idle. Dry-run buckets come from
+probing each file, sampling content analysis above 50 files, pricing identical
+channels (any channel count) and mono files as one pass, and pricing video
+inputs by their audio stream.
+
+### Config file
+
+Defaults can live in `~/.config/reuse/config.toml` (override the path with
+`REUSE_CONFIG=/path/to/config.toml`). Keys are the long option names in
+snake_case: `preset`, `sr`, `window`, `hop`, `amp`, `gpu`, `mono`,
+`no_silence_skip`, `out_ext`, `out_dir`, `preserve_tree`, `skip_existing`,
+`trust_existing`, `parallel`, `deployed`, `loudness`, `true_peak`, `progress`.
+Explicit CLI flags always win over the config file, which wins over built-in
+defaults (`REUSE_DEPLOYED=1` still enables deployed mode). Batch-only keys
+(`out_ext`, `out_dir`, `preserve_tree`, `skip_existing`, `trust_existing`,
+`parallel`) are ignored in single-file mode; `force`, `start`, `end`,
+`dry_run` and `json` are not configurable. A missing default file is silent,
+a missing explicit `REUSE_CONFIG` prints a warning, unknown keys warn and are
+ignored, and an invalid TOML file or out-of-range value exits 2 with a clear
+message. `reuse enhance` and `reuse watch` both read it.
+
+```toml
+# ~/.config/reuse/config.toml
+gpu = "L40S"
+out_ext = "mp3"
+parallel = 4
+skip_existing = true
+loudness = -16.0
+```
+
+### Shell completions
+
+`reuse completion bash|zsh|fish` prints a completion script for the CLI's
+subcommands and flags. Load it from your shell profile, for example:
+
+```bash
+reuse completion bash > ~/.local/share/bash-completion/completions/reuse
+reuse completion zsh  > ~/.zfunc/_reuse        # with fpath=(~/.zfunc $fpath) before compinit
+reuse completion fish > ~/.config/fish/completions/reuse.fish
+```
 
 ### Drop folder and Finder Quick Action
 
@@ -289,7 +389,7 @@ as `reuse enhance`: each wave is one batch call (one container per wave by
 default; `--parallel N` passes through), outputs land in `<folder>/enhanced`
 or `--out-dir`, and the enhance flags `--preset`, `--sr`, `--window`, `--hop`,
 `--amp`, `--gpu`, `--mono`, `--no-silence-skip`, `--out-ext`, `--parallel`,
-`--progress` and `--deployed` are forwarded. A file is picked up only after
+`--progress`, `--deployed`, `--loudness` and `--true-peak` are forwarded. A file is picked up only after
 its size and mtime stay unchanged for `--settle` seconds (default 1.0, polled
 every `--interval` seconds, default 1.0), so a copy still in progress is not
 sent early. Partial files (`*.part`, `*.tmp`, `*.download`, `*.crdownload`,
@@ -412,9 +512,16 @@ from one module, `batch_cost.py`:
   event or the local probe in every path.
 - Every finished manifest entry records the measured `gpu_s` and `audio_s`
   with the bucket it ran in (`rate`, effective `channels`, `amp`, `overlap`,
-  `cpu_s`). The batch summary compares the run with the model: `--json` adds
-  `estimated_gpu_seconds` and `estimate_ratio` (measured `gpu_seconds` /
-  `estimated_gpu_seconds`, 0 when unknown) without changing existing fields.
+  `cpu_s`), plus the loudness report fields when `--loudness` was used. The
+  batch summary compares the run with the model: `--json` adds
+  `estimated_gpu_seconds` (model GPU + CPU/encode seconds, matching measured
+  `gpu_seconds`), `estimated_model_gpu_seconds`, `estimated_cpu_seconds`,
+  `estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
+  unknown), `gpu_only_seconds`, `cpu_seconds` and `rtf_gpu` without changing
+  existing fields. Separating GPU-only time from per-file CPU/encode time
+  keeps short clips honest: startup and CPU work dominate a few-second clip,
+  so `rtf` (which includes them) is much higher than the steady-state RTF
+  table, while `rtf_gpu` and `estimate_ratio` show the model's accuracy.
 
 `skills/reuse-batch/scripts/audit.py` is the free local pre-flight for a
 folder: it probes audio-stream durations, detects identical channels at any

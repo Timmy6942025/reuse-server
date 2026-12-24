@@ -296,6 +296,45 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   quiet first chunks are padded with 0.5 s of their own start to remove the
   start transient.
 
+## CLI quality and ergonomics
+
+- **Opt-in loudness and true-peak control.** `reuse enhance --loudness LUFS`
+  (single file, batch, watch and YouTube batches) normalizes the enhanced
+  output locally with ffmpeg `ebur128` + linear gain + a 4x-oversampled
+  `alimiter` at `--true-peak` (default -1.0 dBTP, range -9..0; target range
+  -70..-5 LUFS). It re-measures and retries up to 3 times to land within
+  0.3 LU and under the ceiling, keeps lossless outputs lossless (flac/wav f32),
+  re-encodes lossy outputs in the same format at the probed bitrate (mp4 copies
+  the video stream), and skips silent or sub-400 ms outputs. `--true-peak`
+  without `--loudness` exits 2. The settings hash includes both values; the
+  single-file `--json`, batch manifest entries and batch summary carry the
+  loudness report fields.
+- **Content-aware speech/non-speech warnings.** `reuse_core.audio.speech_metrics`
+  is a local heuristic (25 ms frames, speech-band ratio, spectral flatness,
+  harmonicity, 2-8 Hz modulation) that `reuse analyze` and
+  `reuse enhance --dry-run` use to warn on no detectable speech, mostly
+  non-speech content (under 25 % speech-like) and audible non-speech
+  intro/outro of 1 s or more (median edge above -55 dBFS; silent edges are not
+  flagged), with a suggested `--start`/`--end` crop when available. `analyze`
+  prints `content:`/`warning:` lines and adds the speech fields to `--json`;
+  `--dry-run` prints `warning: <name>: <message>` to stderr, a
+  `content: N file(s) checked, M flagged` line, and adds `content_checked`,
+  `content_sampled` and `content_warnings` to `--json`.
+- **Short-clip cost-model accuracy and progress completion.** The batch summary
+  separates measured GPU-only time from per-file CPU/encode time
+  (`gpu_only_seconds`, `cpu_seconds`, `rtf_gpu`), and `estimated_gpu_seconds`
+  now includes the model's CPU/encode seconds so it matches measured
+  `gpu_seconds` (with `estimated_model_gpu_seconds` and `estimated_cpu_seconds`
+  as its parts; `estimate_ratio` = measured `gpu_seconds` /
+  `estimated_gpu_seconds`). Overall progress counts the in-flight file's
+  progress and reaches 100% when the last file finishes (no ETA at completion);
+  single-file batches track audio % too.
+- **Config file and shell completions.** `~/.config/reuse/config.toml` (or
+  `REUSE_CONFIG`) supplies defaults for `enhance` and `watch` (snake_case long
+  option names; CLI flags win; batch-only keys ignored in single-file mode;
+  unknown keys warn; invalid TOML/values exit 2). `reuse completion bash|zsh|fish`
+  prints completion scripts for subcommands and flags.
+
 ## Self-contained audio core
 
 - **Bundled engine.** The external audio package dependency was removed:
