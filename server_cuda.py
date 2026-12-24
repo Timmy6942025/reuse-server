@@ -11,6 +11,7 @@ Requires: torch (CUDA), mamba-ssm, causal-conv1d.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,39 @@ import torch
 
 from reuse_core.pytorch_model import SEMamba
 from reuse_core.stft import mag_phase_istft, mag_phase_stft
+
+PATCHED_SCAN_SO = "/kernel/ship/selective_scan_cuda_patched.so"
+
+
+def _load_patched_scan(device: torch.device | None = None) -> bool:
+    """Swap mamba_ssm's selective_scan extension for the patched build, if usable.
+
+    The patched extension (mamba_ssm 2.3.0 with the warp-per-row forward kernel
+    for RE-USE's two sequence buckets) is built by experiments/kernel_speedup
+    and mounted at PATCHED_SCAN_SO (override: REUSE_SCAN_SO). It is compiled
+    for sm_89 (L40S) only, so other GPUs keep the stock wheel kernel. Returns
+    True when the swap happened; a missing or incompatible file falls back.
+    """
+    path = Path(os.environ.get("REUSE_SCAN_SO") or PATCHED_SCAN_SO)
+    if not path.is_file():
+        return False
+    if device is not None:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        if torch.cuda.get_device_capability(device) != (8, 9):
+            print(f"[cuda-backend] patched scan kernel is sm_89-only; device is "
+                  f"{torch.cuda.get_device_name(device)}; using stock kernel", flush=True)
+            return False
+    try:
+        import mamba_ssm.ops.selective_scan_interface as ssi
+        spec = importlib.util.spec_from_file_location("selective_scan_cuda_patched", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ssi.selective_scan_cuda = mod
+        return True
+    except Exception as e:  # ImportError / OSError / undefined symbol
+        print(f"[cuda-backend] patched scan kernel unavailable ({type(e).__name__}: {e}); using stock kernel", flush=True)
+        return False
 
 
 def _weights_dir() -> Path:
@@ -47,7 +81,7 @@ class CudaEnhancer:
         self._compiled_fwd = None
         self.use_graphs = graphs
         self._graph_cache: dict = {}
-        self.pad_mode = pad_mode
+        self._requested_pad_mode = pad_mode
         try:
             from mamba_ssm import Mamba
         except Exception as e:  # ImportError or ABI mismatch (undefined symbol)
@@ -55,8 +89,16 @@ class CudaEnhancer:
             Mamba = None
             use_fused = False
         self.use_fused = use_fused
+        self.patched_scan = False
         if use_fused:
-            print("[cuda-backend] using fused mamba_ssm kernel", flush=True)
+            self.patched_scan = _load_patched_scan(torch.device(device))
+            if self.patched_scan:
+                print("[cuda-backend] using fused mamba_ssm kernel (patched warp-per-row scan)", flush=True)
+            else:
+                print("[cuda-backend] using fused mamba_ssm kernel", flush=True)
+            if pad_mode >= 3 and not self.patched_scan:
+                pad_mode = 1  # the 512-slot time padding only pays off with the patched kernel
+        self.pad_mode = pad_mode
         wd = Path(weights_dir) if weights_dir else _weights_dir()
         cfg = json.load(open(wd / "config.json"))
         model = SEMamba(cfg)
@@ -96,6 +138,11 @@ class CudaEnhancer:
         self._graph_cache.clear()
         self._compiled_fwd = None
         self.device = torch.device(device)
+        if self.use_fused and not self.patched_scan and self.device.type == "cuda":
+            self.patched_scan = _load_patched_scan(self.device)
+            if self.patched_scan and self._requested_pad_mode >= 3:
+                for blk in self.model.TSMamba:
+                    blk.pad_mode = self._requested_pad_mode
         self.model = self.model.to(self.device)
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True

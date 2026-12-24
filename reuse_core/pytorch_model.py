@@ -263,7 +263,8 @@ class TFMambaBlock(nn.Module):
         hid = cfg["model_cfg"]["hid_feature"]
         self.time_mamba = MambaBlock(hid, cfg, scan_chunk, scan_mode, scan_dtype)
         self.freq_mamba = MambaBlock(hid, cfg, scan_chunk, scan_mode, scan_dtype)
-        # 0 = off; 1 = pad freq scan; 2 = pad freq + time scan (CUDA-only knob).
+        # 0 = off; 1 = pad freq scan; 2 = pad freq + time scan; 3 = pad both to
+        # the patched warp kernel's 512-slot chunks (CUDA-only knob).
         # mamba_ssm picks chunk sizes from seqlen at compile time and uses a
         # masked, non-vectorized load path when seqlen % chunk != 0. Padding the
         # sequence to a multiple is exact: the scan is causal, and the reverse
@@ -271,15 +272,17 @@ class TFMambaBlock(nn.Module):
         self.pad_mode = 0
 
     @staticmethod
-    def _chunk_for(L: int) -> int:
+    def _chunk_for(L: int, pad_mode: int = 0) -> int:
         for lim, ch in ((128, 128), (256, 256), (512, 512), (1024, 1024)):
             if L <= lim:
                 return ch
-        return 2048
+        # the patched kernel scans long sequences in 512-slot chunks (32 threads
+        # x 16 items); the stock kernel uses 2048 (128 x 16)
+        return 512 if pad_mode >= 3 else 2048
 
     def _pad(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
         L = x.shape[1]
-        ch = self._chunk_for(L)
+        ch = self._chunk_for(L, self.pad_mode)
         Lp = -(-L // ch) * ch
         if Lp == L:
             return x, L
