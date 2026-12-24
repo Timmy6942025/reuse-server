@@ -108,11 +108,10 @@ to end in the same-container A/B (1.100 s before the fused conv kernels; 1.03 s
 before them in the REUS-58 container) - encoder 60 ms, 30 blocks ~830 ms,
 decoders 25 ms, STFT/iSTFT ~1.3 ms, post 0.9 ms. The blocks are ~91 % of the
 window and the scans are most of each block; the non-scan stages dropped from
-516 ms (encoder 325 + decoders 191) to 227 ms (REUS-57) to 85 ms.
-block; the non-scan stages dropped from 516 ms (encoder 325 + decoders 191) to
-227 ms (REUS-57) to 85 ms. One MambaBlock (two scans) at the padded 1536-slot
-time length takes 15.9 ms and the freq block 16.6 ms (glue_probe,
-same-container before/after: 17.96/18.69 ms -> 15.87/16.62 ms, -12 %).
+516 ms (encoder 325 + decoders 191) to 227 ms (REUS-57) to 85 ms. One
+MambaBlock (two scans) at the padded 1536-slot time length takes 15.9 ms and
+the freq block 16.6 ms (glue_probe, same-container before/after: 17.96/18.69 ms
+-> 15.87/16.62 ms, -12 %).
 
 The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
 (matmul/tensor-core) form, which requires weight conversion + short
