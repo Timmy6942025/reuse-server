@@ -327,7 +327,8 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   25 % speech-like) and audible non-speech intro/outro of 1 s or more (median
   edge above -55 dBFS and the edge is not speech-like; silent edges are not
   flagged), with a suggested `--start`/`--end` crop when available. A suggested
-  crop covers every detected speech segment and never cuts detected speech.
+  crop covers every detected speech segment (bounds rounded outward to 0.1 s)
+  and never cuts detected speech.
   `analyze` prints `content:`/`warning:` lines and adds the speech fields to
   `--json`; `--dry-run` prints `warning: <name>: <message>` to stderr, a
   `content: N file(s) checked, M flagged` line, and adds `content_checked`,

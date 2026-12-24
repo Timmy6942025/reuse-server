@@ -1493,10 +1493,7 @@
   <div class="brand">
     <button class="brand-mark" id="historyToggle" type="button" aria-label="Previous runs" aria-expanded="false" aria-controls="drawerHistory" title="Previous runs">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.7"/>
-        <path d="M20 4v4.7h-4.7"/>
-        <path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.3"/>
-        <path d="M4 20v-4.7h4.7"/>
+        <path d="M4 7h16M4 12h16M4 17h16"/>
       </svg>
     </button>
     <h1 class="brand-name">RE<i>·</i>USE</h1>
@@ -2840,7 +2837,7 @@
     const est = batchEstimate(queued);  // startup once for the whole queue
     const cost = costOf(gpuSel.value, est);
     const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
-    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${queued.length} files · one container · ${gpuSel.value}</div>`;
+    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)} total</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${queued.length} files · one container · ${gpuSel.value}</div>`;
   }
 
   function setBatchMeta(text, pct) {

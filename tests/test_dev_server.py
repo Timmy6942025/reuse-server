@@ -4128,3 +4128,250 @@ def test_dev_server_timeout_env_vars(http_server, monkeypatch):
             resp += chunk
     assert b" 408 " in resp.split(b"\r\n")[0]
     assert b"upload timed out" in resp
+
+
+# ---------------------------------------------------------------- re-audit regressions
+def test_callback_delivery_refuses_dns_rebinding_to_loopback_dev_server(monkeypatch):
+    import socket
+
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    srv = _CallbackServer()
+    real = socket.getaddrinfo
+    calls = []
+
+    def rebind(host, port, *args, **kwargs):
+        if host == "rebind.example":
+            calls.append((host, port))
+            if len(calls) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                         ("93.184.216.34", port or 80))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("127.0.0.1", port or 80))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebind)
+    try:
+        port = srv.srv.server_address[1]
+        res = ds._deliver_callback(f"http://rebind.example:{port}/hook", {"x": 1},
+                                   timeout=0.5, retries=0)
+        assert res["ok"] is False and res["attempts"] == 1
+        assert srv.requests == []
+        assert len(calls) == 1
+    finally:
+        srv.close()
+
+
+def test_callback_delivery_pins_validated_ip_and_preserves_host_dev_server(monkeypatch):
+    import socket
+
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    srv = _CallbackServer()
+    real = socket.getaddrinfo
+    calls = []
+
+    def fake(host, port, *args, **kwargs):
+        if host == "public.example":
+            calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("127.0.0.1", port or 80))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    try:
+        port = srv.srv.server_address[1]
+        res = ds._deliver_callback(f"http://public.example:{port}/hook?x=1", {"x": 1},
+                                   timeout=2.0, retries=0)
+        assert res == {"ok": True, "status": 200, "attempts": 1, "error": ""}
+        assert len(calls) == 1
+        assert len(srv.requests) == 1
+        assert srv.requests[0]["path"] == "/hook?x=1"
+        assert srv.requests[0]["headers"]["Host"] == f"public.example:{port}"
+    finally:
+        srv.close()
+
+
+def test_callback_delivery_supports_ipv6_loopback_dev_server(monkeypatch):
+    import socket
+
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 unavailable")
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+
+    class V6Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    requests = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    try:
+        srv = V6Server(("::1", 0), H)
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        res = ds._deliver_callback(f"http://[::1]:{port}/hook", {"x": 1},
+                                   timeout=2.0, retries=0)
+        assert res["ok"] is True and res["status"] == 200
+        assert requests == ["/hook"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def _ingest_fixture(tmp_path, name, size=15000):
+    d = tmp_path / name
+    d.mkdir()
+    src = d / "clip.wav"
+    src.write_bytes(b"x" * size)
+    return {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+            "quality": "audio", "title": name, "duration": 1.0, "size": size,
+            "path": str(src), "error": "", "created": time.time(),
+            "finished": time.time(), "dir": str(d)}
+
+
+def test_concurrent_batch_ingests_cannot_exceed_total_cap_dev_server(http_server, tmp_path,
+                                                                     monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")  # ~20 KB
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "1024")
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["ing0"] = _ingest_fixture(tmp_path, "ing0")
+        ds.INGESTS["ing1"] = _ingest_fixture(tmp_path, "ing1")
+    entered = threading.Event()
+    release = threading.Event()
+    orig_move = ds.shutil.move
+
+    def slow_move(src, dest):
+        entered.set()
+        assert release.wait(5)
+        return orig_move(src, dest)
+
+    monkeypatch.setattr(ds.shutil, "move", slow_move)
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault("first",
+                                                           ds._batch_ingest(batch, 0, "ing0")))
+    first.start()
+    assert entered.wait(5)
+    second = ds._batch_ingest(batch, 1, "ing1")
+    assert second[1] == 413 and "batch upload too large" in second[0]["detail"]
+    release.set()
+    first.join(10)
+    assert out["first"][1] == 200
+    with ds.LOCK:
+        rec = ds.BATCHES[batch]
+        assert sum(int(f.get("size") or 0) for f in rec["files"]) <= int(0.02 * 1048576)
+        assert sum(1 for f in rec["files"] if f.get("staged")) == 1
+        assert "ing0" not in ds.INGESTS and "ing1" in ds.INGESTS
+
+
+def test_concurrent_batch_ingests_cannot_exceed_store_cap_dev_server(http_server, tmp_path,
+                                                                     monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.02")  # ~20 KB
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["ing0"] = _ingest_fixture(tmp_path, "ing0")
+        ds.INGESTS["ing1"] = _ingest_fixture(tmp_path, "ing1")
+    entered = threading.Event()
+    release = threading.Event()
+    orig_move = ds.shutil.move
+
+    def slow_move(src, dest):
+        entered.set()
+        assert release.wait(5)
+        return orig_move(src, dest)
+
+    monkeypatch.setattr(ds.shutil, "move", slow_move)
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault("first",
+                                                           ds._batch_ingest(batch, 0, "ing0")))
+    first.start()
+    assert entered.wait(5)
+    second = ds._batch_ingest(batch, 1, "ing1")
+    assert second[1] == 507 and "storage is full" in second[0]["detail"]
+    release.set()
+    first.join(10)
+    assert out["first"][1] == 200
+    with ds.LOCK:
+        rec = ds.BATCHES[batch]
+        assert sum(int(f.get("size") or 0) for f in rec["files"]) <= int(0.02 * 1048576)
+
+
+def test_batch_ingest_failure_releases_reserved_bytes_dev_server(http_server, tmp_path,
+                                                                 monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "1024")
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["ing0"] = _ingest_fixture(tmp_path, "ing0")
+    orig_move = ds.shutil.move
+
+    def boom(src, dest):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ds.shutil, "move", boom)
+    payload, code = ds._batch_ingest(batch, 0, "ing0")
+    assert code == 409 and "could not stage" in payload["detail"]
+    with ds.LOCK:
+        entry = ds.BATCHES[batch]["files"][0]
+        assert "staging" not in entry and entry["size"] == 0
+        assert ds._store_bytes() == 0
+        assert "ing0" in ds.INGESTS
+    monkeypatch.setattr(ds.shutil, "move", orig_move)
+    payload, code = ds._batch_ingest(batch, 0, "ing0")
+    assert code == 200 and payload["size"] == 15000
+
+
+def test_mb_label_never_rounds_small_caps_to_zero_dev_server():
+    assert ds._mb_label(1024) == "0.001"
+    assert ds._mb_label(1048) == "0.001"
+    assert ds._mb_label(10485) == "0.01"
+    assert ds._mb_label(20971) == "0.02"
+    assert ds._mb_label(1048576) == "1"
+    assert ds._mb_label(1024 * 1048576) == "1024"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_batch_estimate_is_labelled_total():
+    out = _run_console(r'''
+queue = [
+  { id: 'q1', file: { name: 'a.wav', size: 12000 }, status: 'queued', dur: 10 },
+  { id: 'q2', file: { name: 'b.wav', size: 12000 }, status: 'queued', dur: 10 },
+];
+renderBatchEstimate();
+process.stdout.write(JSON.stringify({ html: $('#estimate').innerHTML }));
+''')
+    assert "total" in out["html"]
+    assert "2 files" in out["html"]
+    assert "one container" in out["html"]
+
+
+def test_history_toggle_uses_hamburger_icon():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    assert 'class="brand-mark" id="historyToggle"' in html
+    assert 'aria-label="Previous runs"' in html
+    assert 'aria-expanded="false"' in html
+    assert 'aria-controls="drawerHistory"' in html
+    assert 'title="Previous runs"' in html
+    assert '<path d="M4 7h16M4 12h16M4 17h16"/>' in html
+    assert 'M4 12a8 8 0 0 1 13.7-5.6L20 8.7' not in html
