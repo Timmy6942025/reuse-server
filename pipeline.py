@@ -247,6 +247,13 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
         windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
                                silence_dbfs=-55.0 if silence_skip else -math.inf)
+        if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
+            # The head window is a half-window [0, W/2] whose Hann peak sits at
+            # t=0: passing its quiet intro through would dominate the OLA over
+            # the first half-window, so the first ~1 s sounds unenhanced. Drop
+            # it instead and let the next window cover the start with its own
+            # (enhanced) output. A wholly silent file still skips every window.
+            windows = windows[1:]
         total_work = max(len(windows) * nch, 1)
         if report:
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
