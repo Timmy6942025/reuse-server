@@ -58,6 +58,44 @@ DEFAULT_CALLBACK_TIMEOUT_S = 5.0
 DEFAULT_CALLBACK_RETRY_S = 0.5
 DEFAULT_UPLOAD_TIMEOUT_S = 300.0
 DEFAULT_REQUEST_TIMEOUT_S = 300.0
+CALLBACK_CLAIM_TTL_S = 60.0
+
+_STORE_LOCK = threading.RLock()
+_CALLBACK_LOCK = threading.Lock()
+
+
+class _JobCancelled(RuntimeError):
+    """Raised inside a GPU job when the console cancelled or deleted it."""
+
+
+def _is_meta_key(key) -> bool:
+    return str(key).startswith(("cancel:", "deleted:"))
+
+
+def _store_bytes() -> int:
+    """Bytes currently accounted against the result-volume budget."""
+    with _STORE_LOCK:
+        total = 0
+        try:
+            for k, v in jobs.items():
+                if isinstance(v, dict) and not _is_meta_key(k):
+                    total += int(v.get("size") or 0)
+        except Exception:
+            pass
+        try:
+            for k, v in batches.items():
+                if isinstance(v, dict) and not _is_meta_key(k):
+                    total += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
+                                 for f in (v.get("files") or []))
+        except Exception:
+            pass
+        try:
+            for k, v in ingests.items():
+                if isinstance(v, dict):
+                    total += int(v.get("size") or 0)
+        except Exception:
+            pass
+        return total
 
 
 def _env_number(name: str, default: float, *, minimum: float | None = None) -> float:
@@ -170,11 +208,25 @@ class _TokenBucket:
 
 
 def _client_ip(request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()
+    """The caller's IP for rate limiting.
+
+    X-Forwarded-For is client-controlled unless a trusted proxy appends to it,
+    so it is ignored by default. Set REUSE_TRUSTED_PROXY_HOPS=N when running
+    behind N trusted proxies that append the peer address: the Nth entry from
+    the right is then used.
+    """
     client = getattr(request, "client", None)
-    return getattr(client, "host", "") or "unknown"
+    peer = getattr(client, "host", "") or "unknown"
+    try:
+        hops = int(float(os.environ.get("REUSE_TRUSTED_PROXY_HOPS") or 0))
+    except (TypeError, ValueError):
+        hops = 0
+    if hops > 0:
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if len(parts) >= hops:
+            return parts[-hops]
+    return peer
 
 
 def _request_base_url(request) -> str:
@@ -237,8 +289,54 @@ async def _read_stream_limited(stream, limit: int, timeout: float = 0.0) -> byte
     return b"".join(chunks)
 
 
+def _callback_allow_loopback() -> bool:
+    return (os.environ.get("REUSE_ALLOW_LOOPBACK_CALLBACKS") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _callback_ip_allowed(ip_text: str) -> bool:
+    """Whether a resolved callback IP is a public unicast address."""
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(str(ip_text).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return _callback_allow_loopback()
+    if (addr.is_private or addr.is_link_local or addr.is_multicast
+            or addr.is_reserved or addr.is_unspecified or not addr.is_global):
+        return False
+    return True
+
+
+def _resolve_callback_host(host: str, port: int) -> list[str]:
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError(f"callback_url host could not be resolved: {host}") from None
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and sockaddr[0] not in ips:
+            ips.append(sockaddr[0])
+    if not ips:
+        raise ValueError(f"callback_url host could not be resolved: {host}")
+    return ips
+
+
 def _validate_callback_url(url: str | None) -> str:
-    """Return a validated http/https callback URL, or '' when unset."""
+    """Return a validated http/https callback URL, or '' when unset.
+
+    Resolves the host and rejects non-public targets (loopback, private,
+    link-local, multicast, reserved, unspecified and IPv4-mapped IPv6) so a
+    callback cannot be pointed at internal services. Local tests can opt in
+    to loopback with REUSE_ALLOW_LOOPBACK_CALLBACKS=1.
+    """
     from urllib.parse import urlsplit
 
     if url is None:
@@ -255,12 +353,27 @@ def _validate_callback_url(url: str | None) -> str:
         raise ValueError("callback_url must be an http or https URL")
     if parts.username or parts.password:
         raise ValueError("callback_url must not include credentials")
+    host = parts.hostname
+    if "%" in host:
+        raise ValueError("callback_url host is not allowed")
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        raise ValueError("callback_url has an invalid port") from None
+    for ip in _resolve_callback_host(host, port):
+        if not _callback_ip_allowed(ip):
+            raise ValueError("callback_url must target a public address")
     return raw
 
 
 def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
                       retries: int = 1, retry_delay: float | None = None) -> dict:
-    """POST a JSON callback with a bounded timeout and at most one retry."""
+    """POST a JSON callback with a bounded timeout and at most one retry.
+
+    Redirects are refused (no following to a different target) and the URL is
+    re-validated before every attempt so DNS changes cannot bypass the SSRF
+    check made when the job was submitted.
+    """
     import time
     import urllib.error
     import urllib.request
@@ -271,13 +384,24 @@ def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
     attempts = max(1, min(2, int(retries) + 1))
     last_error = ""
     status = 0
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect())
     for attempt in range(attempts):
+        try:
+            _validate_callback_url(url)
+        except ValueError as e:
+            return {"ok": False, "status": 0, "attempts": attempt,
+                    "error": str(e)[:300]}
         req = urllib.request.Request(
             url, data=body, method="POST",
             headers={"Content-Type": "application/json",
                      "User-Agent": "reuse-server-callback/1"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 try:
                     resp.read(1024)
@@ -369,36 +493,67 @@ def _callback_batch_payload(batch_id: str, rec: dict, base_url: str = "") -> dic
     }
 
 
+def _claim_callback(store, key: str, rec: dict, now: float) -> dict | None:
+    """Atomically claim a terminal record for callback delivery.
+
+    Returns the claimed record, or None when another attempt is in flight or
+    the record vanished. A claim older than CALLBACK_CLAIM_TTL_S is treated as
+    abandoned so a crashed container cannot block retries forever.
+    """
+    claim = rec.get("callback_claim")
+    try:
+        if claim and now - float(claim) < CALLBACK_CLAIM_TTL_S:
+            return None
+    except (TypeError, ValueError):
+        pass
+    claimed = {**rec, "callback_claim": now, "callback_at": round(now)}
+    try:
+        store[key] = claimed
+    except Exception:
+        return None
+    return claimed
+
+
+def _finish_callback(store, key: str, result: dict, now: float) -> None:
+    """Record delivery outcome; never resurrect a deleted record."""
+    try:
+        cur = store.get(key)
+        if not isinstance(cur, dict):
+            return
+        upd = {**cur, "callback_ok": bool(result.get("ok")),
+               "callback_sent": bool(result.get("ok")),
+               "callback_status": result.get("status", 0),
+               "callback_error": result.get("error", ""),
+               "callback_attempts": result.get("attempts", 0)}
+        upd.pop("callback_claim", None)
+        if result.get("ok"):
+            upd["callback_at"] = round(now)
+        store[key] = upd
+    except Exception:
+        pass
+
+
 def _maybe_callback_job(job_id: str) -> dict | None:
     """Deliver a single job's callback once it reaches a terminal stage."""
     import time
 
-    try:
-        rec = jobs.get(job_id)
-    except Exception:
-        return None
-    if not isinstance(rec, dict):
-        return None
-    url = rec.get("callback_url") or ""
-    if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
-        return None
-    try:
-        cur = jobs.get(job_id)
-        if not isinstance(cur, dict) or cur.get("callback_sent"):
+    now = time.time()
+    with _CALLBACK_LOCK:
+        try:
+            rec = jobs.get(job_id)
+        except Exception:
             return None
-        jobs[job_id] = {**cur, "callback_sent": True, "callback_at": round(time.time())}
-    except Exception:
-        return None
-    result = _deliver_callback(url, _callback_job_payload(job_id, rec))
-    try:
-        cur = jobs.get(job_id)
-        if isinstance(cur, dict):
-            jobs[job_id] = {**cur, "callback_ok": bool(result.get("ok")),
-                            "callback_status": result.get("status", 0),
-                            "callback_error": result.get("error", ""),
-                            "callback_attempts": result.get("attempts", 0)}
-    except Exception:
-        pass
+        if not isinstance(rec, dict):
+            return None
+        url = rec.get("callback_url") or ""
+        if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+            return None
+        claimed = _claim_callback(jobs, job_id, rec, now)
+        if claimed is None:
+            return None
+    result = _deliver_callback(url, _callback_job_payload(job_id, claimed))
+    with _CALLBACK_LOCK:
+        _finish_callback(jobs, job_id, result, time.time())
     return result
 
 
@@ -406,32 +561,23 @@ def _maybe_callback_batch(batch_id: str) -> dict | None:
     """Deliver a batch's callback once it reaches a terminal stage."""
     import time
 
-    try:
-        rec = batches.get(batch_id)
-    except Exception:
-        return None
-    if not isinstance(rec, dict):
-        return None
-    url = rec.get("callback_url") or ""
-    if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
-        return None
-    try:
-        cur = batches.get(batch_id)
-        if not isinstance(cur, dict) or cur.get("callback_sent"):
+    now = time.time()
+    with _CALLBACK_LOCK:
+        try:
+            rec = batches.get(batch_id)
+        except Exception:
             return None
-        batches[batch_id] = {**cur, "callback_sent": True, "callback_at": round(time.time())}
-    except Exception:
-        return None
-    result = _deliver_callback(url, _callback_batch_payload(batch_id, rec))
-    try:
-        cur = batches.get(batch_id)
-        if isinstance(cur, dict):
-            batches[batch_id] = {**cur, "callback_ok": bool(result.get("ok")),
-                                 "callback_status": result.get("status", 0),
-                                 "callback_error": result.get("error", ""),
-                                 "callback_attempts": result.get("attempts", 0)}
-    except Exception:
-        pass
+        if not isinstance(rec, dict):
+            return None
+        url = rec.get("callback_url") or ""
+        if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+            return None
+        claimed = _claim_callback(batches, batch_id, rec, now)
+        if claimed is None:
+            return None
+    result = _deliver_callback(url, _callback_batch_payload(batch_id, claimed))
+    with _CALLBACK_LOCK:
+        _finish_callback(batches, batch_id, result, time.time())
     return result
 
 
@@ -487,19 +633,24 @@ def _result_batch_view(batch_id: str, rec: dict) -> dict:
 
 def _cleanup_expired(ttl_hours: float | None = None, now: float | None = None,
                      root: str | None = None) -> dict:
-    """Remove finished jobs/batches (and their files) older than the result TTL."""
+    """Remove finished jobs/batches/downloads (and their files) older than the TTL."""
     import time
 
     ttl = _result_ttl_hours() if ttl_hours is None else float(ttl_hours)
     if ttl <= 0:
-        return {"jobs": 0, "batches": 0, "files": 0, "disabled": True}
+        return {"jobs": 0, "batches": 0, "ingests": 0, "files": 0, "disabled": True}
     now = time.time() if now is None else float(now)
     cutoff = now - ttl * 3600
     base = Path(root or RESULTS_ROOT)
-    removed = {"jobs": 0, "batches": 0, "files": 0}
+    removed = {"jobs": 0, "batches": 0, "ingests": 0, "files": 0}
     try:
         for k, v in list(jobs.items()):
-            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+            if not isinstance(v, dict):
+                continue
+            if str(k).startswith(("cancel:", "deleted:")):
+                ts = v.get("updated_at") or 0
+                if ts and ts < cutoff:
+                    jobs.pop(k, None)
                 continue
             if v.get("stage") not in ("done", "error", "cancelled"):
                 continue
@@ -537,6 +688,23 @@ def _cleanup_expired(ttl_hours: float | None = None, now: float | None = None,
     except Exception:
         pass
     try:
+        for k, v in list(ingests.items()):
+            if not isinstance(v, dict):
+                continue
+            if v.get("stage") not in ("done", "error", "cancelled"):
+                continue
+            ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
+            if not ts or ts >= cutoff:
+                continue
+            ingests.pop(k, None)
+            removed["ingests"] += 1
+            target = _yt_dir(str(k), str(base))
+            if target is not None and target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+                removed["files"] += 1
+    except Exception:
+        pass
+    try:
         results.reload()
     except Exception:
         pass
@@ -564,9 +732,23 @@ def _cleanup_expired(ttl_hours: float | None = None, now: float | None = None,
                         removed["files"] += 1
                 except OSError:
                     pass
+        ydir = base / "yt"
+        if ydir.is_dir():
+            for d in ydir.iterdir():
+                if str(d.name) in ingests:
+                    continue  # a live download's staging dir is not an orphan
+                try:
+                    if d.stat().st_mtime < cutoff:
+                        if d.is_dir():
+                            shutil.rmtree(d, ignore_errors=True)
+                        else:
+                            d.unlink()
+                        removed["files"] += 1
+                except OSError:
+                    pass
     except Exception:
         pass
-    if removed["jobs"] or removed["batches"] or removed["files"]:
+    if removed["jobs"] or removed["batches"] or removed["ingests"] or removed["files"]:
         try:
             results.commit()
         except Exception:
@@ -580,6 +762,16 @@ def _batch_dir(batch_id: str, root: str | None = None) -> Path | None:
         return None
     base = (Path(root or RESULTS_ROOT) / "batches").resolve()
     target = (base / batch_id).resolve()
+    return target if target.parent == base else None
+
+
+def _yt_dir(ingest_id: str, root: str | None = None) -> Path | None:
+    """The download's staging directory under /results/yt, or None for an unsafe id."""
+    if (not isinstance(ingest_id, str) or not ingest_id
+            or Path(ingest_id).name != ingest_id or ingest_id in (".", "..")):
+        return None
+    base = (Path(root or RESULTS_ROOT) / "yt").resolve()
+    target = (base / ingest_id).resolve()
     return target if target.parent == base else None
 
 
@@ -1114,18 +1306,62 @@ def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
     import time
 
     root = Path(root or RESULTS_ROOT)
-    rec = ingests.get(ingest_id)
-    if not rec:
-        return
+    with _STORE_LOCK:
+        rec = ingests.get(ingest_id)
+        if not rec:
+            return
+        if _store_bytes() >= _max_store_bytes():
+            rec.update(stage="error", error="server storage is full - clear results and retry",
+                       finished=time.time(), size=0)
+            ingests[ingest_id] = rec
+            return
+        rec.update(stage="resolving", progress=0.0)
+        ingests[ingest_id] = rec
     dest = root / "yt" / ingest_id
-    rec.update(stage="resolving", progress=0.0)
-    ingests[ingest_id] = rec
     stop_watch = threading.Event()
+    limit = {"error": ""}
+
+    def _dir_bytes(path: Path) -> int:
+        total = 0
+        try:
+            for p in path.rglob("*"):
+                if p.is_file():
+                    try:
+                        total += p.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def _reserve(size: int) -> str:
+        """Reserve `size` bytes for this download; return an error when over cap."""
+        with _STORE_LOCK:
+            cur = ingests.get(ingest_id)
+            if cur is None or cur.get("stage") == "cancelled":
+                return ""
+            other = _store_bytes() - int(cur.get("size") or 0)
+            if size > _max_total_bytes():
+                return f"download too large ({_mb_label(_max_total_bytes())} MB max)"
+            if other + size > _max_store_bytes():
+                return "server storage is full - clear results and retry"
+            if size != int(cur.get("size") or 0):
+                cur["size"] = size
+                ingests[ingest_id] = cur
+            return ""
 
     def watch(proc) -> None:
         while proc.poll() is None and not stop_watch.is_set():
             cur = ingests.get(ingest_id)
             if not cur or cur.get("stage") == "cancelled":
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+            err = _reserve(_dir_bytes(dest))
+            if err:
+                limit["error"] = err
                 try:
                     proc.kill()
                 except Exception:
@@ -1149,25 +1385,36 @@ def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
         path = yt.download(url, dest, quality, on_progress=progress,
                            register=register, info=info)
         size = path.stat().st_size
+        err = _reserve(size)
+        if err:
+            raise RuntimeError(err)
         duration = _probe_duration_file(path)
-        cur = ingests.get(ingest_id)
-        if cur is None or cur.get("stage") == "cancelled":
-            shutil.rmtree(dest, ignore_errors=True)
-            return
-        cur.update(stage="done", progress=1.0, path=str(path), size=size,
-                   duration=round(duration, 2), finished=time.time(),
-                   backend=info.get("backend", ""))
-        ingests[ingest_id] = cur
+        with _STORE_LOCK:
+            cur = ingests.get(ingest_id)
+            if cur is None or cur.get("stage") == "cancelled":
+                if cur is not None:
+                    cur["size"] = 0
+                    ingests[ingest_id] = cur
+                shutil.rmtree(dest, ignore_errors=True)
+                return
+            cur.update(stage="done", progress=1.0, path=str(path), size=size,
+                       duration=round(duration, 2), finished=time.time(),
+                       backend=info.get("backend", ""))
+            ingests[ingest_id] = cur
         try:
             _volume_commit()
         except Exception:
             pass
     except Exception as e:
-        cur = ingests.get(ingest_id)
-        if cur is not None and cur.get("stage") != "cancelled":
-            cur.update(stage="error", error=f"{type(e).__name__}: {e}"[:300],
-                       finished=time.time())
-            ingests[ingest_id] = cur
+        with _STORE_LOCK:
+            cur = ingests.get(ingest_id)
+            if cur is not None and cur.get("stage") != "cancelled":
+                msg = limit["error"] or f"{type(e).__name__}: {e}"
+                cur.update(stage="error", error=msg[:300], finished=time.time(), size=0)
+                ingests[ingest_id] = cur
+            elif cur is not None:
+                cur["size"] = 0
+                ingests[ingest_id] = cur
         shutil.rmtree(dest, ignore_errors=True)
         try:
             _volume_commit()
@@ -1175,6 +1422,104 @@ def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
             pass
     finally:
         stop_watch.set()
+
+
+def _run_job(enh, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+             silence_skip: bool = True, out_fmt: str = "flac", mono: bool = False,
+             amp: str = "bf16", start: float = 0.0, end: float = 0.0,
+             callback_url: str = "", gpu_name: str = "L40S") -> None:
+    """Run one single-file job, writing its result and terminal state."""
+    import time
+
+    t0 = time.time()
+    try:
+        prev = jobs.get(job_id) or {}
+    except Exception:
+        prev = {}
+    base = {"gpu": gpu_name, "deadline": round(time.time() + 4 * 3600),
+            "created": prev.get("created") or round(t0),
+            "filename": prev.get("filename") or "",
+            "fmt": out_fmt if out_fmt in OUTPUT_FORMATS else "flac",
+            "callback_url": prev.get("callback_url") or callback_url or "",
+            "base_url": prev.get("base_url") or "",
+            "size": int(prev.get("size") or 0)}
+
+    def report(stage: str, **info):
+        for k in ("window", "hop", "duration", "sample_rate", "channels"):
+            if k in info:
+                meta[k] = info[k]
+        try:
+            deleted = bool(jobs.get("deleted:" + job_id))
+            cancel = jobs.get("cancel:" + job_id)
+        except Exception:
+            deleted, cancel = False, None
+        if deleted:
+            raise _JobCancelled("job was deleted")
+        if cancel:  # the console asked to stop this job (POST /jobs/{id}/cancel)
+            try:
+                jobs.pop("cancel:" + job_id, None)
+            except Exception:
+                pass
+            raise _JobCancelled("cancelled by the client")
+        try:
+            if jobs.get("deleted:" + job_id):
+                raise _JobCancelled("job was deleted")
+            jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1),
+                            **base, **meta, **info, "updated_at": round(time.time())}
+        except _JobCancelled:
+            raise
+        except Exception:
+            pass  # telemetry is best effort; never abort the enhancement
+
+    meta: dict = {}
+    ext = out_fmt if out_fmt in OUTPUT_FORMATS else "flac"
+    target = f"/results/{job_id}.{ext}"
+    _cleanup_expired()
+    _gc()
+    try:
+        report("queued")
+        # encode straight into the results volume: a long file never has to
+        # exist as one bytes object in container RAM
+        process_audio(enh, audio, suffix, sr, window, hop,
+                      silence_skip, report, ext, mono=mono, start=start, end=end,
+                      out_path=target)
+        for attempt in range(3):
+            try:
+                results.commit()
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(1)
+                results.reload()  # another container committed first
+        report("done", size=os.path.getsize(target), fmt=ext)
+        _maybe_callback_job(job_id)
+    except Exception as e:  # surface real errors to the UI
+        try:
+            os.unlink(target)  # never leave a half-written result behind
+        except OSError:
+            pass
+        try:
+            deleted = bool(jobs.get("deleted:" + job_id))
+        except Exception:
+            deleted = False
+        if deleted:
+            try:
+                jobs.pop("cancel:" + job_id, None)
+            except Exception:
+                pass
+            return  # the console deleted this job: never resurrect it
+        cancelled = isinstance(e, _JobCancelled)
+        try:
+            jobs[job_id] = {
+                "stage": "cancelled" if cancelled else "error",
+                "elapsed": round(time.time() - t0, 1),
+                "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:500],
+                **base, "size": 0, "updated_at": round(time.time())}
+        except Exception:
+            pass
+        _maybe_callback_job(job_id)
+        raise
 
 
 @app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900, volumes={"/results": results},
@@ -1297,76 +1642,13 @@ class Enhance:
             silence_skip: bool = True, out_fmt: str = "flac", mono: bool = False,
             amp: str = "bf16", start: float = 0.0, end: float = 0.0,
             callback_url: str = "") -> None:
-        import time
-
         import torch
-        t0 = time.time()
+
         dev_name = torch.cuda.get_device_name(0)
         gpu_name = "H100" if "H100" in dev_name else "L40S" if "L40S" in dev_name else dev_name
-        try:
-            prev = jobs.get(job_id) or {}
-        except Exception:
-            prev = {}
-        base = {"gpu": gpu_name, "deadline": round(time.time() + 4 * 3600),
-                "created": prev.get("created") or round(t0),
-                "filename": prev.get("filename") or "",
-                "fmt": out_fmt if out_fmt in OUTPUT_FORMATS else "flac",
-                "callback_url": prev.get("callback_url") or callback_url or "",
-                "base_url": prev.get("base_url") or ""}
-
-        def report(stage: str, **info):
-            for k in ("window", "hop", "duration", "sample_rate", "channels"):
-                if k in info:
-                    meta[k] = info[k]
-            try:
-                cancel = jobs.get("cancel:" + job_id)
-            except Exception:
-                cancel = None
-            if cancel:  # the console asked to stop this job (POST /jobs/{id}/cancel)
-                try:
-                    jobs.pop("cancel:" + job_id, None)
-                except Exception:
-                    pass
-                raise RuntimeError("cancelled by the client")
-            try:
-                jobs[job_id] = {"stage": stage, "elapsed": round(time.time() - t0, 1),
-                                **base, **meta, **info, "updated_at": round(time.time())}
-            except Exception:
-                pass  # telemetry is best effort; never abort the enhancement
-
-        meta: dict = {}
-        ext = out_fmt if out_fmt in OUTPUT_FORMATS else "flac"
-        target = f"/results/{job_id}.{ext}"
-        _cleanup_expired()
-        _gc()
-        report("queued")
-        try:
-            # encode straight into the results volume: a long file never has to
-            # exist as one bytes object in container RAM
-            process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                          silence_skip, report, ext, mono=mono, start=start, end=end,
-                          out_path=target)
-            for attempt in range(3):
-                try:
-                    results.commit()
-                    break
-                except Exception:
-                    if attempt == 2:
-                        raise
-                    time.sleep(1)
-                    results.reload()  # another container committed first
-            report("done", size=os.path.getsize(target), fmt=ext)
-            _maybe_callback_job(job_id)
-        except Exception as e:  # surface real errors to the UI
-            try:
-                os.unlink(target)  # never leave a half-written result behind
-            except OSError:
-                pass
-            jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                            "message": f"{type(e).__name__}: {e}"[:500], **base,
-                            "updated_at": round(time.time())}
-            _maybe_callback_job(job_id)
-            raise
+        _run_job(self._enh(amp), job_id, audio, suffix, sr, window, hop,
+                 silence_skip=silence_skip, out_fmt=out_fmt, mono=mono, amp=amp,
+                 start=start, end=end, callback_url=callback_url, gpu_name=gpu_name)
 
     @modal.method()
     def run_web_batch(self, batch_id: str) -> None:
@@ -1514,42 +1796,20 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         except TimeoutError:
             raise HTTPException(408, "upload timed out") from None
 
-    def _store_bytes() -> int:
-        total = 0
-        try:
-            for k, v in jobs.items():
-                if isinstance(v, dict) and not str(k).startswith("cancel:"):
-                    total += int(v.get("size") or 0)
-        except Exception:
-            pass
-        try:
-            for k, v in batches.items():
-                if isinstance(v, dict) and not str(k).startswith("cancel:"):
-                    total += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
-                                 for f in (v.get("files") or []))
-        except Exception:
-            pass
-        try:
-            for k, v in ingests.items():
-                if isinstance(v, dict):
-                    total += int(v.get("size") or 0)
-        except Exception:
-            pass
-        return total
-
     def _store_view() -> dict:
-        try:
-            n_jobs = sum(1 for k, v in jobs.items()
-                         if isinstance(v, dict) and not str(k).startswith("cancel:"))
-        except Exception:
-            n_jobs = 0
-        try:
-            n_batches = sum(1 for k, v in batches.items()
-                            if isinstance(v, dict) and not str(k).startswith("cancel:"))
-        except Exception:
-            n_batches = 0
-        return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": n_jobs,
-                "batches": n_batches}
+        with _STORE_LOCK:
+            try:
+                n_jobs = sum(1 for k, v in jobs.items()
+                             if isinstance(v, dict) and not _is_meta_key(k))
+            except Exception:
+                n_jobs = 0
+            try:
+                n_batches = sum(1 for k, v in batches.items()
+                                if isinstance(v, dict) and not _is_meta_key(k))
+            except Exception:
+                n_batches = 0
+            return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": n_jobs,
+                    "batches": n_batches}
 
     def _batch_view(rec: dict) -> dict:
         files = [{"name": f.get("name", ""), "size": f.get("size", 0),
@@ -1605,28 +1865,32 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                    fmt: str, gpu: str, mono: bool, amp: str, start: float, end: float,
                    filename: str = "input.wav", callback_url: str = "", base_url: str = ""):
         _cleanup_expired()
-        if len(data) > _max_total_bytes():
-            raise HTTPException(413, f"audio too large ({_mb_label(_max_total_bytes())} MB max)")
-        if _store_bytes() + len(data) > _max_store_bytes():
-            raise HTTPException(507, "server storage is full - clear results and retry")
-        job_id = uuid.uuid4().hex[:16]
-        now = time.time()
-        # the deadline lets /jobs/{id} mark a job dead if its container vanishes
-        jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu,
-                        "deadline": round(now + 4 * 3600 + 900),
-                        "created": round(now), "updated_at": round(now),
-                        "filename": filename, "fmt": fmt, "size": 0,
-                        "callback_url": callback_url, "base_url": base_url}
+        with _STORE_LOCK:
+            if len(data) > _max_total_bytes():
+                raise HTTPException(413, f"audio too large ({_mb_label(_max_total_bytes())} MB max)")
+            if _store_bytes() + len(data) > _max_store_bytes():
+                raise HTTPException(507, "server storage is full - clear results and retry")
+            job_id = uuid.uuid4().hex[:16]
+            now = time.time()
+            # the deadline lets /jobs/{id} mark a job dead if its container vanishes
+            jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu,
+                            "deadline": round(now + 4 * 3600 + 900),
+                            "created": round(now), "updated_at": round(now),
+                            "filename": filename, "fmt": fmt, "size": len(data),
+                            "callback_url": callback_url, "base_url": base_url}
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
                 silence_skip=True, out_fmt=fmt, mono=mono, amp=amp, start=start, end=end,
                 callback_url=callback_url)
         except Exception as e:
-            jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
-                            "gpu": gpu, "updated_at": round(time.time()),
-                            "created": round(now), "filename": filename, "fmt": fmt,
-                            "callback_url": callback_url, "base_url": base_url}
+            with _STORE_LOCK:
+                if jobs.get(job_id) is not None:
+                    jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
+                                    "gpu": gpu, "updated_at": round(time.time()),
+                                    "created": round(now), "filename": filename, "fmt": fmt,
+                                    "size": 0, "callback_url": callback_url,
+                                    "base_url": base_url}
             _maybe_callback_job(job_id)
             raise
         return {"job": job_id, "gpu": gpu}
@@ -1672,7 +1936,9 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             # the container died without reporting: say so instead of "running" forever
             st = {**st, "stage": "error", "finished": round(time.time()),
                   "message": "job expired - its container stopped without reporting (see the Modal app logs)"}
-            jobs[job_id] = {**st, "updated_at": round(time.time())}
+            with _STORE_LOCK:
+                if jobs.get(job_id) is not None:
+                    jobs[job_id] = {**st, "updated_at": round(time.time())}
         if st.get("stage") in ("done", "error", "cancelled"):
             _maybe_callback_job(job_id)
             st = jobs.get(job_id) or st
@@ -1694,13 +1960,16 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                             filename=f"enhanced-{job_id}.{ext}")
 
     def _delete_job(job_id: str) -> dict:
-        st = jobs.get(job_id)
-        if not st:
-            return {"deleted": False}
-        live = st.get("stage") not in TERMINAL
-        if live:
-            jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
-        jobs.pop(job_id, None)
+        with _STORE_LOCK:
+            st = jobs.get(job_id)
+            if not st:
+                return {"deleted": False}
+            live = st.get("stage") not in TERMINAL
+            if live:
+                now = round(time.time())
+                jobs["cancel:" + job_id] = {"updated_at": now}
+                jobs["deleted:" + job_id] = {"updated_at": now}
+            jobs.pop(job_id, None)
         ext = st.get("fmt", "flac")
         try:
             _volume_reload()
@@ -1770,36 +2039,62 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         return {"batch": batch_id, "total": len(names), "gpu": gpu}
 
     def _finish_upload(batch_id: str, index: int, data: bytes):
-        rec = batches.get(batch_id)
-        if not rec:
-            raise HTTPException(404, "no such batch")
-        if rec.get("stage") != "collecting":
-            raise HTTPException(409, "batch already started")
-        files = rec.get("files") or []
-        if not 0 <= index < len(files):
-            raise HTTPException(400, "index out of range")
-        entry = files[index]
-        if entry.get("uploaded"):
-            raise HTTPException(409, "file already uploaded")
-        if not data:
-            raise HTTPException(400, "empty upload")
-        total_cap = _max_total_bytes()
-        batch_bytes = sum(int(f.get("size") or 0) for f in files)
-        if batch_bytes + len(data) > total_cap:
-            raise HTTPException(413, f"batch upload too large ({_mb_label(total_cap)} MB max)")
-        if _store_bytes() + len(data) > _max_store_bytes():
-            raise HTTPException(507, "server storage is full - clear results and retry")
+        with _STORE_LOCK:
+            rec = batches.get(batch_id)
+            if not rec:
+                raise HTTPException(404, "no such batch")
+            if rec.get("stage") != "collecting":
+                raise HTTPException(409, "batch already started")
+            files = rec.get("files") or []
+            if not 0 <= index < len(files):
+                raise HTTPException(400, "index out of range")
+            entry = files[index]
+            if entry.get("uploaded") or entry.get("uploading"):
+                raise HTTPException(409, "file already uploaded")
+            if not data:
+                raise HTTPException(400, "empty upload")
+            total_cap = _max_total_bytes()
+            batch_bytes = sum(int(f.get("size") or 0) for f in files)
+            if batch_bytes + len(data) > total_cap:
+                raise HTTPException(413, f"batch upload too large ({_mb_label(total_cap)} MB max)")
+            if _store_bytes() + len(data) > _max_store_bytes():
+                raise HTTPException(507, "server storage is full - clear results and retry")
+            # Reserve the slot and its bytes before writing outside the lock.
+            entry.update(uploading=True, size=len(data))
+            rec["files"] = files
+            batches[batch_id] = rec
         suffix = entry.get("suffix") or ".wav"
         dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        duration = _probe_duration_file(dest)
-        if duration <= 0:
-            duration = max(len(data) / 12000.0, 2.0)
-        rec = batches.get(batch_id) or rec
-        entry = rec["files"][index]
-        entry.update(size=len(data), uploaded=True, duration=round(duration, 2))
-        batches[batch_id] = rec
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            duration = _probe_duration_file(dest)
+            if duration <= 0:
+                duration = max(len(data) / 12000.0, 2.0)
+        except Exception:
+            with _STORE_LOCK:
+                cur = batches.get(batch_id)
+                if cur and 0 <= index < len(cur.get("files") or []):
+                    f = cur["files"][index]
+                    if f.get("uploading"):
+                        f.pop("uploading", None)
+                        f["size"] = 0
+                        batches[batch_id] = cur
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            raise
+        with _STORE_LOCK:
+            cur = batches.get(batch_id)
+            if not cur or not 0 <= index < len(cur.get("files") or []):
+                # the batch was deleted mid-upload: clean up, never resurrect it
+                shutil.rmtree(_root() / "batches" / batch_id, ignore_errors=True)
+                raise HTTPException(404, "no such batch")
+            entry = cur["files"][index]
+            entry.pop("uploading", None)
+            entry.update(size=len(data), uploaded=True, duration=round(duration, 2))
+            batches[batch_id] = cur
         try:
             _volume_commit()
         except Exception:
@@ -1813,45 +2108,100 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         return await run_in_threadpool(_finish_upload, batch_id, index, data)
 
     def _finish_ingest(batch_id: str, index: int, ingest_id: str):
-        rec = batches.get(batch_id)
-        if not rec:
-            raise HTTPException(404, "no such batch")
-        if rec.get("stage") != "collecting":
-            raise HTTPException(409, "batch already started")
-        files = rec.get("files") or []
-        if not 0 <= index < len(files):
-            raise HTTPException(400, "index out of range")
-        if files[index].get("uploaded"):
-            raise HTTPException(409, "file already uploaded")
-        ing = ingests.get(ingest_id)
-        if not ing:
-            raise HTTPException(404, "that download is gone - fetch it again")
-        if ing.get("stage") != "done" or not ing.get("path"):
-            raise HTTPException(409, "that download is not finished yet")
-        src = Path(ing["path"])
-        _volume_reload()
-        if not src.is_file():
-            raise HTTPException(404, "that download is gone - fetch it again")
-        suffix = src.suffix.lower() or ".wav"
-        dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        with _STORE_LOCK:
+            rec = batches.get(batch_id)
+            if not rec:
+                raise HTTPException(404, "no such batch")
+            if rec.get("stage") != "collecting":
+                raise HTTPException(409, "batch already started")
+            files = rec.get("files") or []
+            if not 0 <= index < len(files):
+                raise HTTPException(400, "index out of range")
+            if files[index].get("uploaded") or files[index].get("uploading"):
+                raise HTTPException(409, "file already uploaded")
+            ing = ingests.get(ingest_id)
+            if not ing:
+                raise HTTPException(404, "that download is gone - fetch it again")
+            if ing.get("stage") != "done" or not ing.get("path"):
+                raise HTTPException(409, "that download is not finished yet")
+            src = Path(ing["path"])
+            _volume_reload()
+            if not src.is_file():
+                raise HTTPException(404, "that download is gone - fetch it again")
+            try:
+                size = src.stat().st_size
+            except OSError:
+                raise HTTPException(404, "that download is gone - fetch it again") from None
+            if size <= 0:
+                raise HTTPException(409, "that download is empty")
+            total_cap = _max_total_bytes()
+            batch_bytes = sum(int(f.get("size") or 0) for f in files)
+            if batch_bytes + size > total_cap:
+                raise HTTPException(413, f"batch upload too large ({_mb_label(total_cap)} MB max)")
+            # the ingest's bytes are already counted in _store_bytes; moving them
+            # into the batch keeps the total the same
+            store_after = _store_bytes() - int(ing.get("size") or 0) + size
+            if store_after > _max_store_bytes():
+                raise HTTPException(507, "server storage is full - clear results and retry")
+            suffix = src.suffix.lower() or ".wav"
+            dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
+            files[index].update(uploading=True, size=size, suffix=suffix)
+            rec["files"] = files
+            batches[batch_id] = rec
+            ing["stage"] = "claiming"
+            ingests[ingest_id] = ing
         try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
-            size = dest.stat().st_size
-        except OSError as e:
+            moved_size = dest.stat().st_size
+        except Exception as e:
+            with _STORE_LOCK:
+                cur = batches.get(batch_id)
+                if cur and 0 <= index < len(cur.get("files") or []):
+                    f = cur["files"][index]
+                    if f.get("uploading"):
+                        f.pop("uploading", None)
+                        f["size"] = 0
+                        batches[batch_id] = cur
+                cur_ing = ingests.get(ingest_id)
+                if cur_ing and cur_ing.get("stage") == "claiming":
+                    cur_ing["stage"] = "done"
+                    ingests[ingest_id] = cur_ing
+            if dest.exists() and not src.exists():
+                try:
+                    shutil.move(str(dest), str(src))
+                except OSError:
+                    pass
             raise HTTPException(409, f"could not stage that download: {e}"[:300]) from None
         duration = float(ing.get("duration") or 0.0)
-        rec = batches.get(batch_id) or rec
-        entry = rec["files"][index]
-        entry.update(size=size, suffix=suffix, uploaded=True, duration=round(duration, 2))
-        batches[batch_id] = rec
-        ingests.pop(ingest_id, None)
+        with _STORE_LOCK:
+            cur = batches.get(batch_id)
+            if not cur or not 0 <= index < len(cur.get("files") or []):
+                # the batch was deleted mid-move: restore the download, never resurrect it
+                if dest.exists() and not src.exists():
+                    try:
+                        shutil.move(str(dest), str(src))
+                    except OSError:
+                        pass
+                shutil.rmtree(_root() / "batches" / batch_id, ignore_errors=True)
+                cur_ing = ingests.get(ingest_id)
+                if cur_ing and cur_ing.get("stage") == "claiming":
+                    cur_ing["stage"] = "done"
+                    ingests[ingest_id] = cur_ing
+                raise HTTPException(404, "no such batch")
+            entry = cur["files"][index]
+            entry.pop("uploading", None)
+            entry.update(size=moved_size, suffix=suffix, uploaded=True,
+                         duration=round(duration, 2))
+            batches[batch_id] = cur
+            ingests.pop(ingest_id, None)
         shutil.rmtree(_root() / "yt" / ingest_id, ignore_errors=True)
         try:
             _volume_commit()
         except Exception:
             pass
-        return {"ok": True, "index": index, "size": size, "duration": round(duration, 2)}
+        return {"ok": True, "index": index, "size": moved_size,
+                "duration": round(duration, 2)}
 
     @api.post("/batch/{batch_id}/ingest")
     async def ingest_batch_file(batch_id: str, request: Request, index: int):
@@ -1882,10 +2232,12 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         try:
             Enhance.with_options(gpu=gpu)().run_web_batch.spawn(batch_id=batch_id)
         except Exception as e:
-            rec = batches.get(batch_id) or rec
-            rec.update(stage="error", message=f"{type(e).__name__}: {e}"[:300],
-                       finished=time.time())
-            batches[batch_id] = rec
+            with _STORE_LOCK:
+                cur = batches.get(batch_id)
+                if cur is not None:
+                    cur.update(stage="error", message=f"{type(e).__name__}: {e}"[:300],
+                               finished=time.time())
+                    batches[batch_id] = cur
             _maybe_callback_batch(batch_id)
             raise HTTPException(500, f"could not start the batch: {e}"[:300]) from None
         return {"batch": batch_id, "stage": "queued", "gpu": gpu}
@@ -1903,7 +2255,9 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                 if f.get("status") in ("pending", "running"):
                     f["status"] = "error"
                     f["error"] = f.get("error") or msg
-            batches[batch_id] = rec
+            with _STORE_LOCK:
+                if batches.get(batch_id) is not None:
+                    batches[batch_id] = rec
         if rec.get("stage") in ("done", "error", "cancelled"):
             _maybe_callback_batch(batch_id)
             rec = batches.get(batch_id) or rec
@@ -1945,31 +2299,36 @@ def _web_api(token: str | None = None, index_path: str | None = None):
 
     @api.post("/batch/{batch_id}/cancel")
     def cancel_batch(batch_id: str):
-        rec = batches.get(batch_id)
-        if not rec:
-            raise HTTPException(404, "no such batch")
-        if rec.get("stage") in TERMINAL:
-            return {"cancelled": False}
-        if rec.get("stage") in ("collecting", "queued"):
-            rec = {**rec, "stage": "cancelled", "finished": time.time()}
-            for f in rec.get("files") or []:
-                if f.get("status") in ("pending", "running"):
-                    f["status"] = "cancelled"
-                    f["error"] = ""
-            batches[batch_id] = rec
-            batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+        with _STORE_LOCK:
+            rec = batches.get(batch_id)
+            if not rec:
+                raise HTTPException(404, "no such batch")
+            if rec.get("stage") in TERMINAL:
+                return {"cancelled": False}
+            if rec.get("stage") in ("collecting", "queued"):
+                rec = {**rec, "stage": "cancelled", "finished": time.time()}
+                for f in rec.get("files") or []:
+                    if f.get("status") in ("pending", "running"):
+                        f["status"] = "cancelled"
+                        f["error"] = ""
+                batches[batch_id] = rec
+                batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+                settled = True
+            else:
+                batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+                settled = False
+        if settled:
             _maybe_callback_batch(batch_id)
-            return {"cancelled": True}
-        batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
         return {"cancelled": True}
 
     def _delete_batch(batch_id: str) -> dict:
-        rec = batches.get(batch_id)
-        if rec is None:
-            return {"deleted": False}
-        if rec.get("stage") not in TERMINAL:
-            batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
-        batches.pop(batch_id, None)
+        with _STORE_LOCK:
+            rec = batches.get(batch_id)
+            if rec is None:
+                return {"deleted": False}
+            if rec.get("stage") not in TERMINAL:
+                batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+            batches.pop(batch_id, None)
         try:
             _volume_reload()
             target = _batch_dir(batch_id)
@@ -1997,7 +2356,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         except Exception:
             pass
         for k, v in list(jobs.items()):
-            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+            if not isinstance(v, dict) or _is_meta_key(k):
                 continue
             if v.get("stage") in TERMINAL:
                 freed += int(v.get("size") or 0)
@@ -2010,7 +2369,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                 except OSError:
                     pass
         for k, v in list(batches.items()):
-            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+            if not isinstance(v, dict) or _is_meta_key(k):
                 continue
             if v.get("stage") in TERMINAL:
                 freed += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
@@ -2035,11 +2394,11 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         _cleanup_expired()
         jobs_out = []
         for k, v in jobs.items():
-            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+            if isinstance(v, dict) and not _is_meta_key(k):
                 jobs_out.append(_result_job_view(str(k), v))
         batches_out = []
         for k, v in batches.items():
-            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+            if isinstance(v, dict) and not _is_meta_key(k):
                 batches_out.append(_result_batch_view(str(k), v))
         jobs_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
         batches_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
@@ -2094,18 +2453,24 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             return JSONResponse({"detail": f"{type(e).__name__}: {e}"[:300]}, status_code=500)
 
     def _start_yt_download(link: str, quality: str, title: str):
-        ingest_id = uuid.uuid4().hex[:12]
-        ingests[ingest_id] = {
-            "stage": "queued", "progress": 0.0, "url": link, "quality": quality,
-            "title": title, "duration": 0.0, "size": 0, "path": "", "error": "",
-            "created": time.time(), "finished": None,
-        }
+        with _STORE_LOCK:
+            if _store_bytes() >= _max_store_bytes():
+                raise HTTPException(507, "server storage is full - clear results and retry")
+            ingest_id = uuid.uuid4().hex[:12]
+            ingests[ingest_id] = {
+                "stage": "queued", "progress": 0.0, "url": link, "quality": quality,
+                "title": title, "duration": 0.0, "size": 0, "path": "", "error": "",
+                "created": time.time(), "finished": None,
+            }
         try:
             yt_fetch.spawn(ingest_id=ingest_id, url=link, quality=quality, title=title)
         except Exception as e:
-            ingests[ingest_id] = {**ingests.get(ingest_id, {}), "stage": "error",
-                                  "error": f"{type(e).__name__}: {e}"[:300],
-                                  "finished": time.time()}
+            with _STORE_LOCK:
+                cur = ingests.get(ingest_id)
+                if cur is not None:
+                    cur.update(stage="error", error=f"{type(e).__name__}: {e}"[:300],
+                               finished=time.time())
+                    ingests[ingest_id] = cur
             raise HTTPException(500, f"could not start the download: {e}"[:300]) from None
         return {"ingest": ingest_id, "quality": quality}
 

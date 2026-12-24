@@ -631,13 +631,16 @@ created, files, status, size, download links) and `DELETE /results/{id}`
 removes one; the deployed console's history drawer uses it automatically.
 Finished results expire after `REUSE_RESULT_TTL_HOURS` (default `24`; `0`
 disables expiry); cleanup runs on new jobs/batches, `POST /store/clear`,
-`GET /results` and in the GPU container's `run()`.
+`GET /results` and in the GPU container's `run()`, and also removes finished
+YouTube downloads/ingest records and their `/results/yt/{id}` staging dirs.
 
 **Ops hardening:** the deployed API rate-limits per token/IP with a token
 bucket (`REUSE_RATE_LIMIT_RPM` default `120`, `REUSE_RATE_LIMIT_BURST` default
-`40`; `429` + `Retry-After`), caps uploads per file and per batch
+`40`; `429` + `Retry-After`; `X-Forwarded-For` is ignored unless
+`REUSE_TRUSTED_PROXY_HOPS` is set), caps uploads per file and per batch
 (`REUSE_MAX_FILE_MB` default `512`, `REUSE_MAX_TOTAL_MB` default `1024`,
-`REUSE_MAX_STORE_MB` default `1024`, `REUSE_MAX_BATCH_FILES` default `500`),
+`REUSE_MAX_STORE_MB` default `1024`, `REUSE_MAX_BATCH_FILES` default `500`,
+enforced atomically for uploads, batch ingests and YouTube downloads),
 refuses cross-origin requests unless listed in `REUSE_CORS_ORIGINS`
 (comma-separated or `*`; same-origin by default), and bounds uploads and
 handlers with `REUSE_UPLOAD_TIMEOUT_S` / `REUSE_REQUEST_TIMEOUT_S` (default
@@ -645,11 +648,16 @@ handlers with `REUSE_UPLOAD_TIMEOUT_S` / `REUSE_REQUEST_TIMEOUT_S` (default
 is off by default there).
 
 **Webhooks:** `POST /enhance` and `POST /batch` accept `callback_url` (http or
-https, no credentials). On completion, failure or cancellation the server
-POSTs JSON with the job/batch id, status, result URL(s), size and error, with
-a bounded timeout (`REUSE_CALLBACK_TIMEOUT_S`, default `5` s) and at most one
-retry (`REUSE_CALLBACK_RETRY_S`, default `0.5` s). See
-[`docs/web-console.md`](docs/web-console.md) for the payload shape.
+https, no credentials). The host must resolve to a public address (loopback,
+private, link-local, multicast, reserved and IPv4-mapped IPv6 targets are
+rejected; local tests can opt in with `REUSE_ALLOW_LOOPBACK_CALLBACKS=1`),
+redirects are not followed, and the URL is re-validated before each delivery
+attempt. On completion, failure or cancellation the server POSTs JSON with the
+job/batch id, status, result URL(s), size and error, with a bounded timeout
+(`REUSE_CALLBACK_TIMEOUT_S`, default `5` s) and at most one retry
+(`REUSE_CALLBACK_RETRY_S`, default `0.5` s); a failed delivery is retried by a
+later terminal `GET`. See [`docs/web-console.md`](docs/web-console.md) for the
+payload shape.
 
 The console offers **Sign in with Modal** - one browser authorization, no token
 copying - and runs jobs through the local `reuse` CLI on this repo. Signing in

@@ -1116,7 +1116,8 @@ class _CallbackServer:
 
 
 @pytest.fixture
-def callback_server():
+def callback_server(monkeypatch):
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
     srv = _CallbackServer()
     try:
         yield srv
@@ -1124,11 +1125,32 @@ def callback_server():
         srv.close()
 
 
+def _fake_public_dns(monkeypatch):
+    import socket
+
+    real = socket.getaddrinfo
+
+    def fake(host, port, *args, **kwargs):
+        if host in ("example.com", "public.example"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+
+
 def test_callback_url_validation(ma, monkeypatch):
     _fake_enhance(monkeypatch, ma)
+    _fake_public_dns(monkeypatch)
     client = _client(ma)
     for bad in ("ftp://example.com/hook", "javascript:alert(1)", "http://",
-                "http://user:pass@example.com/hook", "https://example.com/a b"):
+                "http://user:pass@example.com/hook", "https://example.com/a b",
+                "http://127.0.0.1:1234/hook", "http://localhost:1234/hook",
+                "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5/hook",
+                "http://[::1]:1234/hook", "http://[::ffff:127.0.0.1]:1234/hook",
+                "http://[::ffff:10.0.0.5]/hook", "http://192.168.1.5/hook",
+                "http://0.0.0.0/hook", "http://224.0.0.1/hook",
+                "http://100.64.0.1/hook", "http://[fc00::1]/hook",
+                "http://[fe80::1]/hook"):
         r = client.post(f"/enhance?filename=a.wav&callback_url={bad}", content=b"audio",
                         headers=AUTH)
         assert r.status_code == 400, bad
@@ -1137,6 +1159,16 @@ def test_callback_url_validation(ma, monkeypatch):
     r = client.post("/enhance?filename=a.wav&callback_url=https://example.com/hook",
                     content=b"audio", headers=AUTH)
     assert r.status_code == 200
+    # loopback is allowed only with the explicit local-test opt-in
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    assert ma._validate_callback_url("http://127.0.0.1:1234/hook") == "http://127.0.0.1:1234/hook"
+    assert ma._validate_callback_url("http://localhost:1234/hook") == "http://localhost:1234/hook"
+    monkeypatch.delenv("REUSE_ALLOW_LOOPBACK_CALLBACKS")
+    for bad in ("http://127.0.0.1:1234/hook", "http://localhost:1234/hook",
+                "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5/hook",
+                "http://[::1]:1234/hook"):
+        with pytest.raises(ValueError):
+            ma._validate_callback_url(bad)
 
 
 def test_single_job_callback_posts_once_on_done_and_error(ma, monkeypatch, callback_server):
@@ -1207,6 +1239,7 @@ def test_batch_callback_posts_on_completion_and_failure(ma, monkeypatch, callbac
 
 def test_callback_delivery_retries_at_most_once_and_bounds_timeout(ma, monkeypatch):
     monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
     srv = _CallbackServer(statuses=[500, 200])
     try:
         res = ma._deliver_callback(srv.url, {"x": 1}, timeout=2.0)
@@ -1231,3 +1264,469 @@ def test_callback_delivery_retries_at_most_once_and_bounds_timeout(ma, monkeypat
     # an unreachable endpoint fails fast with a bounded timeout
     res = ma._deliver_callback("http://127.0.0.1:1/hook", {"x": 1}, timeout=0.2, retries=0)
     assert res["ok"] is False and res["attempts"] == 1 and res["error"]
+
+
+class _RedirectServer:
+    def __init__(self, location):
+        self.location = location
+        self.requests = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                outer.requests.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", outer.location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                outer.requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.srv.server_address[1]}/hook"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+
+
+def test_callback_delivery_refuses_redirects_and_private_targets(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    # without the local-test opt-in, loopback is rejected before any request
+    target = _CallbackServer()
+    try:
+        res = ma._deliver_callback(target.url, {"x": 1}, timeout=1.0, retries=0)
+        assert res["ok"] is False and res["attempts"] == 0
+        assert "public address" in res["error"]
+        assert target.requests == []
+    finally:
+        target.close()
+    # with loopback allowed, a 302 is not followed to another local target
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    target = _CallbackServer()
+    redirect = _RedirectServer(target.url)
+    try:
+        res = ma._deliver_callback(redirect.url, {"x": 1}, timeout=2.0, retries=0)
+        assert res["ok"] is False and res["status"] == 302
+        assert target.requests == []
+        assert redirect.requests == ["/hook"]
+    finally:
+        redirect.close()
+        target.close()
+
+
+def test_callback_delivery_state_retries_after_failure_and_claims_concurrent(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    client = _client(ma)
+    srv = _CallbackServer(statuses=[500, 500, 200])
+    try:
+        job_id = "a" * 16
+        ma.jobs[job_id] = {"stage": "done", "fmt": "flac", "size": 3,
+                           "created": time.time(), "updated_at": time.time(),
+                           "finished": time.time(), "callback_url": srv.url}
+        r = client.get(f"/jobs/{job_id}", headers=AUTH)
+        assert r.status_code == 200
+        assert r.json()["callback_sent"] is False
+        assert ma.jobs[job_id]["callback_ok"] is False
+        assert ma.jobs[job_id]["callback_attempts"] == 2
+        assert len(srv.requests) == 2
+        # a later terminal GET retries the failed delivery and marks it sent
+        r = client.get(f"/jobs/{job_id}", headers=AUTH)
+        assert r.json()["callback_sent"] is True
+        assert len(srv.requests) == 3
+        client.get(f"/jobs/{job_id}", headers=AUTH)
+        assert len(srv.requests) == 3
+    finally:
+        srv.close()
+
+    # concurrent terminal GETs deliver once
+    srv = _CallbackServer()
+    try:
+        job_id = "b" * 16
+        ma.jobs[job_id] = {"stage": "done", "fmt": "flac", "size": 3,
+                           "created": time.time(), "updated_at": time.time(),
+                           "finished": time.time(), "callback_url": srv.url}
+        barrier = threading.Barrier(4)
+        results = []
+
+        def hit():
+            c = _client(ma)
+            barrier.wait(5)
+            results.append(c.get(f"/jobs/{job_id}", headers=AUTH).status_code)
+
+        threads = [threading.Thread(target=hit) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert results == [200] * 4
+        assert len(srv.requests) == 1
+        assert ma.jobs[job_id]["callback_sent"] is True
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------- audit regressions
+def test_concurrent_batch_uploads_cannot_exceed_total_cap(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")  # ~20 KB
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav&filename=b.wav&filename=c.wav",
+                    headers=AUTH).json()["batch"]
+    barrier = threading.Barrier(3)
+    codes = {}
+
+    def upload(i):
+        c = _client(ma)
+        barrier.wait(5)
+        r = c.post(f"/batch/{b}/upload?index={i}", content=b"x" * 15000, headers=AUTH)
+        codes[i] = r.status_code
+
+    threads = [threading.Thread(target=upload, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(codes.values()) == [200, 413, 413]
+    rec = ma.batches[b]
+    assert sum(int(f.get("size") or 0) for f in rec["files"]) <= int(0.02 * 1048576)
+    assert sum(1 for f in rec["files"] if f.get("uploaded")) == 1
+
+
+def test_concurrent_jobs_cannot_exceed_store_cap(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.02")  # ~20 KB
+    barrier = threading.Barrier(3)
+    codes = {}
+
+    def submit(i):
+        c = _client(ma)
+        barrier.wait(5)
+        r = c.post(f"/enhance?filename={i}.wav", content=b"x" * 15000, headers=AUTH)
+        codes[i] = r.status_code
+
+    threads = [threading.Thread(target=submit, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(codes.values()) == [200, 507, 507]
+    assert ma._store_bytes() <= int(0.02 * 1048576)
+
+
+def test_batch_ingest_enforces_total_and_store_caps(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    b = client.post("/batch?filename=clip.wav", headers=AUTH).json()["batch"]
+    yt_dir = ma._test_root / "yt" / "ing1"
+    yt_dir.mkdir(parents=True)
+    src = yt_dir / "clip.wav"
+    src.write_bytes(b"x" * 10000)
+    ma.ingests["ing1"] = {"stage": "done", "path": str(src), "size": 10000,
+                          "duration": 2.5, "quality": "audio", "title": "Clip",
+                          "progress": 1.0, "backend": "yt-dlp", "created": time.time(),
+                          "finished": time.time(), "error": ""}
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")  # ~1 KB
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")
+    r = client.post(f"/batch/{b}/ingest?index=0", json={"ingest": "ing1"}, headers=AUTH)
+    assert r.status_code == 413 and "batch upload too large" in r.json()["detail"]
+    assert "ing1" in ma.ingests and src.exists()
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    r = client.post(f"/batch/{b}/ingest?index=0", json={"ingest": "ing1"}, headers=AUTH)
+    assert r.status_code == 507 and "storage is full" in r.json()["detail"]
+    assert "ing1" in ma.ingests and src.exists()
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "1024")
+    r = client.post(f"/batch/{b}/ingest?index=0", json={"ingest": "ing1"}, headers=AUTH)
+    assert r.status_code == 200 and r.json()["size"] == 10000
+    assert "ing1" not in ma.ingests
+
+
+def test_concurrent_ingests_cannot_exceed_total_cap(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")  # ~20 KB
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "1024")
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav&filename=b.wav", headers=AUTH).json()["batch"]
+    for i in range(2):
+        yt_dir = ma._test_root / "yt" / f"ing{i}"
+        yt_dir.mkdir(parents=True)
+        src = yt_dir / "clip.wav"
+        src.write_bytes(b"x" * 15000)
+        ma.ingests[f"ing{i}"] = {"stage": "done", "path": str(src), "size": 15000,
+                                 "duration": 1.0, "created": time.time(),
+                                 "finished": time.time()}
+    barrier = threading.Barrier(2)
+    codes = {}
+
+    def ingest(i):
+        c = _client(ma)
+        barrier.wait(5)
+        r = c.post(f"/batch/{b}/ingest?index={i}", json={"ingest": f"ing{i}"}, headers=AUTH)
+        codes[i] = r.status_code
+
+    threads = [threading.Thread(target=ingest, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(codes.values()) == [200, 413]
+    rec = ma.batches[b]
+    assert sum(int(f.get("size") or 0) for f in rec["files"]) <= int(0.02 * 1048576)
+
+
+def test_yt_fetch_enforces_size_caps(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+
+    class FakeYtFetch:
+        def spawn(self, **kw):
+            pass
+
+    monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
+
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        path = Path(dest) / "clip.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 10000)
+        return path
+
+    _fake_yt(monkeypatch, ma, download=fake_download)
+    client = _client(ma)
+    ingest_id = client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                            headers=AUTH).json()["ingest"]
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")  # ~1 KB
+    ma._run_yt_fetch(ingest_id, "https://youtu.be/abc", root=str(ma._test_root))
+    view = client.get(f"/youtube/download/{ingest_id}", headers=AUTH).json()
+    assert view["stage"] == "error" and "download too large" in view["error"]
+    assert view["size"] == 0
+    assert not (ma._test_root / "yt" / ingest_id).exists()
+
+    ingest_id2 = client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                             headers=AUTH).json()["ingest"]
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")
+    ma._run_yt_fetch(ingest_id2, "https://youtu.be/abc", root=str(ma._test_root))
+    view = client.get(f"/youtube/download/{ingest_id2}", headers=AUTH).json()
+    assert view["stage"] == "error" and "storage is full" in view["error"]
+    assert view["size"] == 0
+    assert not (ma._test_root / "yt" / ingest_id2).exists()
+
+
+def test_concurrent_yt_fetches_respect_store_cap(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+
+    class FakeYtFetch:
+        def spawn(self, **kw):
+            pass
+
+    monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
+    barrier = threading.Barrier(2)
+
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        barrier.wait(5)
+        path = Path(dest) / "clip.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 15000)
+        return path
+
+    _fake_yt(monkeypatch, ma, download=fake_download)
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.02")  # ~20 KB
+    client = _client(ma)
+    ids = [client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                       headers=AUTH).json()["ingest"] for _ in range(2)]
+    threads = [threading.Thread(target=ma._run_yt_fetch,
+                                args=(i, "https://youtu.be/abc"),
+                                kwargs={"root": str(ma._test_root)}) for i in ids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    views = [client.get(f"/youtube/download/{i}", headers=AUTH).json() for i in ids]
+    assert sorted(v["stage"] for v in views) == ["done", "error"]
+    err = next(v for v in views if v["stage"] == "error")
+    assert "storage is full" in err["error"] and err["size"] == 0
+
+
+def test_rate_limit_ignores_untrusted_xff(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "60")
+    monkeypatch.setenv("REUSE_RATE_LIMIT_BURST", "1")
+    client = _client(ma)
+    codes = []
+    for i in range(4):
+        r = client.get("/jobs/x", headers={"X-Reuse-Token": "wrong",
+                                           "X-Forwarded-For": f"10.0.0.{i}"})
+        codes.append(r.status_code)
+    assert codes == [401, 429, 429, 429]
+
+    # with trusted proxy hops configured, the rightmost hop is the client key
+    monkeypatch.setenv("REUSE_TRUSTED_PROXY_HOPS", "1")
+    client2 = _client(ma)
+    r1 = client2.get("/jobs/x", headers={"X-Reuse-Token": "wrong",
+                                         "X-Forwarded-For": "10.0.0.1, 203.0.113.5"})
+    r2 = client2.get("/jobs/x", headers={"X-Reuse-Token": "wrong",
+                                         "X-Forwarded-For": "10.0.0.2, 203.0.113.5"})
+    r3 = client2.get("/jobs/x", headers={"X-Reuse-Token": "wrong",
+                                         "X-Forwarded-For": "10.0.0.1, 203.0.113.6"})
+    assert [r1.status_code, r2.status_code, r3.status_code] == [401, 429, 401]
+
+
+def test_single_job_cancel_sets_cancelled_stage_and_callback(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    srv = _CallbackServer()
+    try:
+        def process(enh, audio, suffix, sr, window, hop, silence_skip, report=None,
+                    out_fmt="flac", mono=False, start=0.0, end=0.0, out_path=None, cancel=None):
+            report("enhancing", progress=0.5)
+            ma.jobs["cancel:j1"] = {"updated_at": time.time()}
+            report("enhancing", progress=0.6)
+
+        monkeypatch.setattr(ma, "process_audio", process)
+        ma.jobs["j1"] = {"stage": "submitted", "created": time.time(),
+                         "filename": "a.wav", "fmt": "flac", "size": 5,
+                         "callback_url": srv.url, "base_url": "http://x"}
+        with pytest.raises(ma._JobCancelled):
+            ma._run_job(object(), "j1", b"audio", ".wav", 48000, 0.0, 0.0)
+        rec = ma.jobs["j1"]
+        assert rec["stage"] == "cancelled" and rec["message"] == "cancelled"
+        assert rec["size"] == 0
+        assert len(srv.requests) == 1
+        body = json.loads(srv.requests[0]["body"])
+        assert body["status"] == "cancelled" and body["error"] == "cancelled"
+    finally:
+        srv.close()
+
+
+def test_deleted_live_job_is_not_resurrected_by_run(ma, monkeypatch):
+    def process(enh, audio, suffix, sr, window, hop, silence_skip, report=None,
+                out_fmt="flac", mono=False, start=0.0, end=0.0, out_path=None, cancel=None):
+        report("enhancing", progress=0.5)
+        ma.jobs["cancel:j2"] = {"updated_at": time.time()}
+        ma.jobs["deleted:j2"] = {"updated_at": time.time()}
+        ma.jobs.pop("j2", None)
+        report("enhancing", progress=0.6)
+
+    monkeypatch.setattr(ma, "process_audio", process)
+    ma.jobs["j2"] = {"stage": "submitted", "created": time.time(),
+                     "filename": "a.wav", "fmt": "flac", "size": 5}
+    ma._run_job(object(), "j2", b"audio", ".wav", 48000, 0.0, 0.0)
+    assert "j2" not in ma.jobs
+    assert "cancel:j2" not in ma.jobs
+
+
+def test_delete_live_job_sets_tombstone_and_hides_meta_keys(ma):
+    client = _client(ma)
+    ma.jobs["j3"] = {"stage": "enhancing", "created": time.time(), "fmt": "flac"}
+    assert client.delete("/jobs/j3", headers=AUTH).json() == {"deleted": True}
+    assert "j3" not in ma.jobs
+    assert "deleted:j3" in ma.jobs and "cancel:j3" in ma.jobs
+    data = client.get("/results", headers=AUTH).json()
+    assert all(j["id"] != "deleted:j3" for j in data["jobs"])
+    assert client.get("/store", headers=AUTH).json()["jobs"] == 0
+
+
+def test_result_ttl_cleanup_removes_expired_ingests_and_yt_dirs(ma, monkeypatch):
+    import os
+
+    now = time.time()
+    old = now - 2 * 3600
+    ma.ingests["old123456789"] = {"stage": "done", "size": 5, "created": old,
+                                  "finished": old}
+    old_dir = ma._test_root / "yt" / "old123456789"
+    old_dir.mkdir(parents=True)
+    (old_dir / "clip.wav").write_bytes(b"old")
+    ma.ingests["live12345678"] = {"stage": "downloading", "size": 0, "created": old}
+    live_dir = ma._test_root / "yt" / "live12345678"
+    live_dir.mkdir(parents=True)
+    (live_dir / "clip.wav").write_bytes(b"live")
+    orphan_dir = ma._test_root / "yt" / "orphan123456"
+    orphan_dir.mkdir(parents=True)
+    (orphan_dir / "x.wav").write_bytes(b"x")
+    os.utime(orphan_dir, (old, old))
+    ma.jobs["deleted:oldjob"] = {"updated_at": old}
+    ma.jobs["cancel:oldjob"] = {"updated_at": old}
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "1")
+    removed = ma._cleanup_expired(now=now)
+    assert removed["ingests"] == 1
+    assert "old123456789" not in ma.ingests and "live12345678" in ma.ingests
+    assert not old_dir.exists() and live_dir.exists() and not orphan_dir.exists()
+    assert "deleted:oldjob" not in ma.jobs and "cancel:oldjob" not in ma.jobs
+
+
+def test_upload_deleted_batch_mid_upload_is_not_resurrected(ma, monkeypatch):
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+
+    def probe(path):
+        ma.batches.pop(b, None)
+        return 1.0
+
+    monkeypatch.setattr(ma, "_probe_duration_file", probe)
+    r = client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    assert r.status_code == 404
+    assert b not in ma.batches
+    assert not (ma._test_root / "batches" / b).exists()
+
+
+def test_ingest_deleted_batch_mid_move_is_not_resurrected(ma, monkeypatch):
+    client = _client(ma)
+    b = client.post("/batch?filename=clip.wav", headers=AUTH).json()["batch"]
+    yt_dir = ma._test_root / "yt" / "ing9"
+    yt_dir.mkdir(parents=True)
+    src = yt_dir / "clip.wav"
+    src.write_bytes(b"youtube-bytes")
+    ma.ingests["ing9"] = {"stage": "done", "path": str(src), "size": 13,
+                          "duration": 1.0, "created": time.time(),
+                          "finished": time.time()}
+    orig_move = ma.shutil.move
+
+    def move(s, d):
+        ma.batches.pop(b, None)
+        return orig_move(s, d)
+
+    monkeypatch.setattr(ma.shutil, "move", move)
+    r = client.post(f"/batch/{b}/ingest?index=0", json={"ingest": "ing9"}, headers=AUTH)
+    assert r.status_code == 404
+    assert b not in ma.batches
+    assert ma.ingests["ing9"]["stage"] == "done"
+
+
+def test_batch_callback_failure_retries_on_terminal_get(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    srv = _CallbackServer(statuses=[500, 500, 200])
+    try:
+        client = _client(ma)
+        b = client.post(f"/batch?filename=a.wav&callback_url={srv.url}",
+                        headers=AUTH).json()["batch"]
+        client.post(f"/batch/{b}/upload?index=0", content=b"a", headers=AUTH)
+        client.post(f"/batch/{b}/start", headers=AUTH)
+        ma._run_web_batch(lambda amp: amp, b, process=StubProcess(payload=b"OUT"),
+                          root=str(ma._test_root))
+        assert len(srv.requests) == 2
+        assert ma.batches[b]["callback_sent"] is False
+        assert ma.batches[b]["callback_ok"] is False
+        r = client.get(f"/batch/{b}", headers=AUTH)
+        assert r.status_code == 200
+        assert ma.batches[b]["callback_sent"] is True
+        assert len(srv.requests) == 3
+    finally:
+        srv.close()
