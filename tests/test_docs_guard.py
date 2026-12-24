@@ -284,4 +284,12 @@ def test_ci_workflow_runs_guardrails() -> None:
     assert "fetch-depth: 0" in text
     assert "python scripts/check_docs.py" in text
     assert "python scripts/check_attribution.py" in text
-    assert "os: [macos-latest, ubuntu-latest, windows-latest]" in text
+    assert "os: [ubuntu-latest, windows-latest]" in text
+    assert "macos-latest" not in text
+
+
+def test_readme_documents_ci_matrix_and_eval_gate() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "macOS is not in the CI matrix" in readme
+    assert "Ubuntu and Windows" in readme
+    assert "scripts/eval_quality.py" in readme

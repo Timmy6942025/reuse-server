@@ -714,7 +714,7 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 Two stdlib guardrails keep the docs and history honest; the CI `guardrails`
 job runs both on every push and pull request, alongside the test matrix
-(`pytest tests/ -q` on macOS, Ubuntu and Windows):
+(`pytest tests/ -q` on Ubuntu and Windows):
 
 ```bash
 python scripts/check_docs.py        # docs/skills match cli.py, batch_cost.py and web/dev_server.py
@@ -726,6 +726,29 @@ cost-model constants, batch `--json` fields, web endpoints and stale feature
 claims; `check_attribution.py` scans commit messages in the PR/push range.
 `tests/test_docs_guard.py` and `tests/test_attribution_guard.py` cover drift in
 both.
+
+macOS is not in the CI matrix: GitHub's hosted macOS runners queue and cancel
+with 0 steps often enough to make every PR look failed, while the dev machine
+is a Mac and runs the suite locally. Ubuntu and Windows cover the
+cross-platform paths (path handling, ffmpeg install, shell differences); run
+`pytest tests/ -q` locally on macOS before merging.
+
+The quality gate is a script too (it spends a little GPU time):
+
+```bash
+python scripts/eval_quality.py --list       # reference set, configs, gate (free)
+python scripts/eval_quality.py --selftest   # metric math and clip generator (free)
+python scripts/eval_quality.py --run        # enhance on Modal, score vs fp32, print REX
+```
+
+`eval_quality.py` enhances a small fixed reference set twice on Modal - once
+with the fp32 reference config and once with the candidate config (default
+`48 kHz bf16`) - scores each output against the reference with SI-SDR and
+log-spectral distance (LSD), prints the REX table from
+`experiments/hillclimb/rex.py`, and exits non-zero when the worst clip is
+below the 40 dB SI-SDR gate. `--clips` scores real speech files instead of the
+built-in generated set; see
+[docs/performance.md](docs/performance.md#quality-eval-harness-scriptseval_qualitypy).
 
 ## Repo layout
 
@@ -739,6 +762,7 @@ youtube.py        shared YouTube adapter (yt-dlp; CLI and web console)
 web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
+scripts/          docs/attribution guardrails and the quality eval gate
 experiments/      kernel/serving research and measurements
 docs/             performance log and engineering log
 ```
