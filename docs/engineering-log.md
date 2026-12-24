@@ -261,6 +261,15 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   server run finishes (no notice flicker or repeated status GETs), and a
   single job resumed after a paused reload still joins the batch download and
   zip.
+- **Web console UX and accessibility audit.** WCAG AA contrast in both themes
+  (muted/faint/amber/control-line/amber-border, broken pulse keyframe fixed),
+  skip link, screen-reader statuses on queue rows, job progressbar, aria-live
+  on copy/zoom/YouTube counts, labelled confirm dialog, keyboard-shortcuts
+  dialog (`⌘ ↵` button) with `aria-keyshortcuts`, Escape closes the YouTube
+  panel from anywhere, focus preserved across queue/history re-renders and
+  restored after clear/queue-clear/retry/pause/modal actions, single-file
+  queue rows now mark running/done, clearer network-error state, 24 px touch
+  targets, long-filename titles and 390 px layout polish.
 
 ## Account linking
 

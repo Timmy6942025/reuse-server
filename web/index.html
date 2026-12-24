@@ -18,20 +18,20 @@
     --raise: #f0ede5;
     --line: #e3dfd4;
     --line-soft: #ece8de;
-    --control-line: #a39c8b;  /* >=3:1 on panel: inputs and buttons stay visible */
+    --control-line: #8c8574;  /* >=3:1 on panel, panel-2 and bg-2: inputs and buttons stay visible */
 
     /* ink */
     --text: #1d1b17;
     --text-2: #3b382f;
-    --muted: #6f6a5e;
-    --faint: #847d6b;
+    --muted: #625d52;
+    --faint: #706a5c;
 
     /* one accent + signal colors */
-    --amber: #b26b00;
+    --amber: #9c5c00;
     --amber-hi: #f2a93e;
     --amber-deep: #7a4a00;
     --on-amber: #231703;
-    --amber-border: #d9902c;
+    --amber-border: #b0731a;
     --amber-hover: #f6b452;
     --red: #a8342a;
     --ok: #3f7d4e;
@@ -63,7 +63,7 @@
     --text: #ece9e2;
     --text-2: #cbc7bd;
     --muted: #938e82;
-    --faint: #807a6d;
+    --faint: #8a8476;
     --amber: #d2a45c;
     --amber-hi: #e8a33d;
     --amber-deep: #a97b2c;
@@ -71,7 +71,6 @@
     --amber-border: #b3801f;
     --amber-hover: #f2b25c;
     --red: #d96c5f;
-    --ok: #82b894;
     --ok: #82b894;
   }
   [data-theme="dark"] ::selection { background: #3a2f1d; color: var(--text); }
@@ -83,6 +82,17 @@
   [hidden] { display: none !important; }
   html { -webkit-text-size-adjust: 100%; }
   html, body { margin: 0; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .skip-link {
+    position: absolute; left: 12px; top: -48px; z-index: 70;
+    padding: 8px 12px; border: 1px solid var(--control-line); border-radius: var(--radius-sm);
+    background: var(--panel); color: var(--text); font-size: 12px; text-decoration: none;
+    transition: top .15s var(--ease);
+  }
+  .skip-link:focus { top: 12px; }
   body {
     -webkit-tap-highlight-color: transparent;
     min-height: 100dvh;
@@ -165,9 +175,9 @@
     background: var(--ok);
   }
   .api.busy::before { background: var(--amber); animation: pulse 1.2s var(--ease) infinite; }
-  .api.stub::before { background: var(--amber-hi); }
+  .api.stub::before { background: var(--amber); }
   .api.err::before { background: var(--red); }
-  @keyframes pulse { 50 % { opacity: .35; } }
+  @keyframes pulse { 50% { opacity: .35; } }
   @media (prefers-reduced-motion: reduce) { .api.busy::before { animation: none; } }
   .top-sep { width: 1px; height: 14px; background: var(--line); }
   .top-link {
@@ -421,7 +431,7 @@
     background: var(--panel-2);
   }
   .yt-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .yt-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .yt-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding-block: 5px; }
   .yt-check input { accent-color: var(--amber); width: 13px; height: 13px; margin: 0; }
   .yt-check:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 2px; }
   .yt-count { font-family: var(--mono); font-size: 9.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
@@ -489,10 +499,10 @@
   .q-bar { flex: 1; height: 3px; min-width: 24px; border-radius: 2px; background: var(--bg-2); overflow: hidden; }
   .q-bar i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .3s var(--ease); }
   .q-retry { color: var(--amber); }
-  .q-x { all: unset; cursor: pointer; flex: none; width: 14px; height: 14px; display: grid; place-items: center; border-radius: 2px; color: var(--faint); font-size: 10px; }
+  .q-x { all: unset; cursor: pointer; flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 2px; color: var(--faint); font-size: 10px; }
   @media (hover: hover) { .q-x:hover { color: var(--text); background: var(--raise); } }
   .q-x:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
-  .q-dl { all: unset; cursor: pointer; flex: none; padding: 0 3px; border-radius: 2px; color: var(--amber); font-size: 11px; line-height: 1; }
+  .q-dl { all: unset; cursor: pointer; flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 2px; color: var(--amber); font-size: 11px; line-height: 1; }
   @media (hover: hover) { .q-dl:hover { background: var(--raise); } }
   .q-dl:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
   .q-item.error .q-err { flex: 1 1 auto; min-width: 0; color: var(--red); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -528,7 +538,7 @@
   .link-wait { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
   .link-more summary {
     list-style: none; cursor: pointer; font-size: 10px; letter-spacing: .06em;
-    text-transform: uppercase; color: var(--muted);
+    text-transform: uppercase; color: var(--muted); padding-block: 5px;
   }
   .link-more summary::-webkit-details-marker { display: none; }
   .link-more summary::before { content: "+ "; color: var(--faint); }
@@ -592,9 +602,14 @@
   .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
   @media (hover: none), (pointer: coarse) {
     .run-del { opacity: 1; width: 32px; height: 32px; }
-    .q-x { width: 24px; height: 24px; }
+    .q-x, .q-dl { width: 32px; height: 32px; }
+    .zoom-ctl button, .vol-btn { width: 32px; height: 32px; }
+    .gpu-opt { min-height: 32px; }
+    .yt-check { padding-block: 8px; }
+    .yt-item label { padding: 8px 4px; }
+    .yt-check input, .yt-item input { width: 16px; height: 16px; }
     .theme-toggle, .brand-mark, .icon-btn { width: 40px; height: 40px; }
-    details.adv summary, .linkish { padding-block: 8px; }
+    details.adv summary, .link-more summary, .linkish { padding-block: 8px; }
   }
   @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
   .field { display: grid; gap: 5px; min-width: 0; }
@@ -632,6 +647,7 @@
     outline: 2px solid var(--amber); outline-offset: 1px;
     border-color: var(--amber);
   }
+  .field input[aria-invalid="true"] { border-color: var(--red); }
   .auto-readout { display: flex; align-items: baseline; gap: 8px; padding: 7px 0 0; }
   .auto-val { font-size: 13.5px; font-weight: 500; color: var(--text); }
   .auto-sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
@@ -654,7 +670,8 @@
   .receipt-grid b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gpu-list { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 12px; padding: 2px 0 1px; }
   .gpu-opt {
-    all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 10px;
+    all: unset; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    min-height: 24px;
     font-family: var(--mono); font-size: 10px; letter-spacing: .02em; padding: 2px 4px; margin-inline: -4px;
     border-radius: 4px; color: var(--faint); font-variant-numeric: tabular-nums;
     transition: color .15s var(--ease), background-color .15s var(--ease);
@@ -685,6 +702,7 @@
   details.adv summary {
     list-style: none; cursor: pointer; user-select: none;
     display: flex; align-items: center; gap: 8px;
+    min-height: 24px;
     margin: -3px -6px; padding: 3px 6px; border-radius: 3px;
     font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
     color: var(--muted);
@@ -729,9 +747,13 @@
   .run-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .run-head .sec-label { flex: 1; }
   .kbd-hint {
+    cursor: pointer;
     font-family: var(--mono); font-size: 9.5px; letter-spacing: .04em; color: var(--muted);
     border: 1px solid var(--line); border-radius: 3px; padding: 1px 6px; background: var(--bg);
+    transition: color .15s var(--ease), border-color .15s var(--ease);
   }
+  @media (hover: hover) { .kbd-hint:hover { color: var(--text); border-color: var(--faint); } }
+  .kbd-hint:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .btn {
     all: unset;
     cursor: pointer;
@@ -843,11 +865,11 @@
   .zoom-ctl {
     position: absolute; right: 8px; bottom: 8px; z-index: 2;
     display: flex; align-items: center; gap: 2px;
-    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--panel); border: 1px solid var(--control-line); border-radius: var(--radius-sm);
     padding: 1px;
   }
   .zoom-ctl button {
-    all: unset; cursor: pointer; width: 20px; height: 20px; display: grid; place-items: center;
+    all: unset; cursor: pointer; width: 24px; height: 24px; display: grid; place-items: center;
     border-radius: 2px; color: var(--muted); font-family: var(--mono); font-size: 12px;
   }
   .zoom-ctl button:hover { background: var(--raise); color: var(--text); }
@@ -858,7 +880,7 @@
   .scope.zoomed:active { cursor: grabbing; }
   .scope.spec-mode #spec { display: block; }
   .scope.spec-mode #wave { display: none; }
-  .seg.mini button { padding: 3px 9px; font-size: 9px; letter-spacing: .06em; }
+  .seg.mini button { padding: 4px 9px; min-height: 24px; font-size: 9px; letter-spacing: .06em; }
   .seg button.on { background: var(--raise); color: var(--text); }
   .scope .empty {
     position: absolute; inset: 0; z-index: 1;
@@ -1001,7 +1023,7 @@
   .vol-row { display: flex; align-items: center; gap: 8px; }
   .vol-btn {
     all: unset; cursor: pointer; display: grid; place-items: center;
-    width: 24px; height: 22px; border-radius: 3px; color: var(--muted);
+    width: 24px; height: 24px; border-radius: 3px; color: var(--muted);
     transition: color .15s var(--ease);
   }
   .vol-btn:hover { color: var(--text); }
@@ -1010,7 +1032,7 @@
   .vol-btn[aria-pressed="true"] .vw { opacity: 0; }
   .vol-slider {
     -webkit-appearance: none; appearance: none;
-    width: 74px; height: 22px; background: transparent; cursor: pointer;
+    width: 74px; height: 24px; background: transparent; cursor: pointer;
   }
   .vol-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; border: 1px solid var(--line); background: var(--bg-2); }
   .vol-slider::-webkit-slider-thumb {
@@ -1020,7 +1042,7 @@
   .vol-slider:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .scrub {
     -webkit-appearance: none; appearance: none;
-    width: 100%; height: 22px;
+    width: 100%; height: 24px;
     background: transparent; cursor: pointer;
   }
   .scrub::-webkit-slider-runnable-track {
@@ -1050,7 +1072,7 @@
   .ab { display: grid; gap: 2px; justify-items: end; }
   .seg {
     display: inline-flex; overflow: hidden;
-    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    border: 1px solid var(--control-line); border-radius: var(--radius-sm);
     background: var(--panel);
   }
   .seg button {
@@ -1101,6 +1123,14 @@
   .confirm p { margin: 10px 0 16px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
   .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .confirm .btn { min-height: 36px; padding: 0 14px; font-size: 11px; }
+  .keys-dlg { max-width: 420px; }
+  .keys-list { list-style: none; margin: 12px 0 16px; padding: 0; display: grid; gap: 8px; }
+  .keys-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; font-size: 12px; color: var(--text-2); }
+  .keys-list kbd {
+    font-family: var(--mono); font-size: 10px; letter-spacing: .02em; color: var(--text);
+    border: 1px solid var(--control-line); border-radius: 3px; padding: 1px 6px; background: var(--bg);
+    white-space: nowrap;
+  }
   .toast {
     max-height: 40vh; overflow: auto;
     position: fixed; left: 50%; bottom: 96px;
@@ -1161,11 +1191,15 @@
     .workspace { padding: 8px; }
     .rack-body { padding: 12px; }
     .monitor-body { padding: 12px; }
+    .transport-bar { padding: 12px; }
+    .statusbar { padding: 8px 12px; }
     .receipt { min-height: 0; }
   }
 </style>
 </head>
 <body>
+
+<a class="skip-link" href="#main">Skip to content</a>
 
 <header class="topbar">
   <div class="brand">
@@ -1181,7 +1215,7 @@
     <span class="brand-tag">Enhancement console</span>
   </div>
   <div class="topbar-right">
-    <span class="api" id="apiState">ready</span>
+    <span class="api" id="apiState" role="status">ready</span>
     <span class="top-sep" aria-hidden="true"></span>
     <button class="theme-toggle" id="theme" type="button" aria-label="Toggle dark mode" title="Toggle theme">
       <svg class="i-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8z"/></svg>
@@ -1199,7 +1233,7 @@
     <span class="drawer-count" id="runCount"></span>
     <button class="btn ghost" id="newRun" type="button">
       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-      New
+      New run
     </button>
     <button class="btn ghost" id="drawerClose" type="button" aria-label="Close runs">Close</button>
   </div>
@@ -1208,7 +1242,7 @@
   <div class="drawer-foot">stays in this browser · up to 8 runs</div>
 </aside>
 
-<main class="workspace">
+<main class="workspace" id="main" tabindex="-1">
 
   <!-- ================= SESSION RACK ================= -->
   <aside class="panel rack" aria-label="Session rack">
@@ -1228,11 +1262,11 @@
       <section class="rack-sec" id="modalLink" aria-label="Modal account" hidden>
         <div class="sec-label"><span>Modal account</span></div>
         <div class="link-box">
-          <span class="link-status" id="modalLinkStatus">Not connected - sign in to run jobs on the GPU.</span>
+          <span class="link-status" id="modalLinkStatus" role="status">Not connected - sign in to run jobs on the GPU.</span>
           <div class="link-actions">
             <button class="btn" id="modalSignin" type="button">Sign in with Modal</button>
             <a class="link-flow" id="modalFlow" target="_blank" rel="noopener" hidden>Open the authorization page</a>
-            <span class="link-wait" id="modalWait" hidden>waiting for you to approve…</span>
+            <span class="link-wait" id="modalWait" role="status" hidden>waiting for you to approve…</span>
           </div>
           <span class="hint">No account? <a href="https://modal.com/signup" target="_blank" rel="noopener">Sign up at modal.com</a> - it includes $30/month of free compute.</span>
           <details class="link-more">
@@ -1287,10 +1321,10 @@
       </div>
       <div class="yt-wrap" id="ytWrap" data-open="false" inert aria-hidden="true">
         <div class="yt-inner">
-          <div class="yt-panel" id="ytPanel" role="region" aria-label="YouTube input" data-stage="input">
+          <div class="yt-panel" id="ytPanel" role="region" aria-label="YouTube input" aria-busy="false" data-stage="input">
             <div class="yt-box">
               <div class="yt-row" id="ytInputRow">
-                <input id="ytUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video, playlist or channel link" aria-label="YouTube link">
+                <input id="ytUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video, playlist or channel link" aria-label="YouTube link" aria-describedby="ytStatus">
               </div>
               <div class="yt-choice" id="ytChoice" role="group" aria-label="YouTube output" inert aria-hidden="true">
                 <button class="btn" id="ytVideo" type="button" data-q="video">Video · MP4</button>
@@ -1301,7 +1335,7 @@
             <div class="yt-list-wrap" id="ytListWrap" hidden>
               <div class="yt-list-head">
                 <label class="yt-check"><input type="checkbox" id="ytAll" checked><span>Select all</span></label>
-                <span class="yt-count" id="ytCount"></span>
+                <span class="yt-count" id="ytCount" aria-live="polite"></span>
               </div>
               <ol class="yt-list" id="ytList"></ol>
               <div class="yt-list-foot">
@@ -1318,7 +1352,7 @@
         <div class="fields">
           <div class="field">
             <label for="sr">Rate</label>
-            <select id="sr">
+            <select id="sr" aria-describedby="srHint">
               <option value="48000" selected>48 kHz</option>
               <option value="0">Auto · content</option>
               <option value="32000">32 kHz</option>
@@ -1355,7 +1389,7 @@
 
           </div>
           <div class="field wide">
-            <label id="computeLabel">Compute</label>
+            <span class="label" id="computeLabel">Compute</span>
             <div class="gpu-list" id="gpuList" role="radiogroup" aria-labelledby="computeLabel"></div>
             <input type="hidden" id="gpu" value="L40S">
 
@@ -1425,9 +1459,9 @@
       <div class="tab-notice" id="tabNotice" role="status" aria-live="polite" hidden></div>
       <div class="run-head">
         <span class="sec-label">Run</span>
-        <span class="kbd-hint" aria-hidden="true">⌘ ↵</span>
+        <button class="kbd-hint" id="keysHelp" type="button" aria-haspopup="dialog" aria-controls="keysDlg" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">⌘ ↵</button>
       </div>
-      <button class="btn" id="run" type="button">
+      <button class="btn" id="run" type="button" aria-keyshortcuts="Meta+Enter Control+Enter">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
         Enhance
       </button>
@@ -1468,7 +1502,7 @@
           <canvas id="spec" role="img" aria-label="Spectrogram"></canvas>
           <div class="zoom-ctl" id="zoomCtl" hidden>
             <button id="zoomOut" type="button" aria-label="Zoom out">−</button>
-            <b id="zoomLabel">1×</b>
+            <b id="zoomLabel" aria-live="polite">1×</b>
             <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
           </div>
           <div class="empty" id="scopeEmpty">
@@ -1495,7 +1529,7 @@
           <span class="console-stage" id="stage" role="status" tabindex="-1">idle</span>
           <b class="console-clock" id="elapsed" aria-hidden="true">0:00</b>
         </div>
-        <div class="meter" aria-hidden="true"><i></i></div>
+        <div class="meter" id="jobMeter" role="progressbar" aria-label="Job progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
         <ol class="telemetry" id="telemetry" aria-live="off"></ol>
       </div>
 
@@ -1503,12 +1537,12 @@
         <div class="receipt-head">
           <span class="micro">Job receipt</span>
           <div class="receipt-actions">
-            <button class="btn ghost" id="copyReceipt" aria-disabled="true" title="Copy receipt">
+            <button class="btn ghost" id="copyReceipt" type="button" aria-disabled="true" title="Copy receipt">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
-              <span id="copyLabel">Copy</span>
+              <span id="copyLabel" aria-live="polite">Copy</span>
             </button>
-            <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip every stored result">All</button>
-            <a class="btn ghost" id="download" aria-disabled="true" download>
+            <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip every stored result" aria-label="Download all stored results as zip">All</button>
+            <a class="btn ghost" id="download" aria-disabled="true" aria-label="Download" download>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
               Download
             </a>
@@ -1525,7 +1559,7 @@
 <section class="transport-bar" aria-label="Transport">
   <span class="transport-tag" aria-hidden="true">Transport</span>
 
-  <button class="play" id="play" aria-label="Play or pause">
+  <button class="play" id="play" type="button" aria-label="Play or pause" aria-keyshortcuts="Space">
     <svg class="i-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
     <svg class="i-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zM14 5h4v14h-4z"/></svg>
   </button>
@@ -1553,8 +1587,8 @@
   <div class="ab">
     <span class="micro">Monitor A/B</span>
     <div class="seg" role="tablist" aria-label="Monitor source">
-      <button id="tabIn" class="on" role="tab" aria-selected="true" aria-controls="scope"><span class="ab-key" aria-hidden="true">A</span>Input</button>
-      <button id="tabOut" role="tab" aria-selected="false" aria-controls="scope" disabled><span class="ab-key" aria-hidden="true">B</span>Enhanced</button>
+      <button id="tabIn" class="on" role="tab" aria-selected="true" aria-controls="scope" aria-keyshortcuts="A"><span class="ab-key" aria-hidden="true">A</span>Input</button>
+      <button id="tabOut" role="tab" aria-selected="false" aria-controls="scope" aria-keyshortcuts="A" disabled><span class="ab-key" aria-hidden="true">B</span>Enhanced</button>
     </div>
   </div>
 </section>
@@ -1573,12 +1607,28 @@
   </span>
 </footer>
 
-<dialog class="confirm" id="confirmDlg" aria-labelledby="confirmText">
-  <span class="micro">Confirm run</span>
+<dialog class="confirm" id="confirmDlg" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+  <span class="micro" id="confirmTitle">Confirm run</span>
   <p id="confirmText"></p>
   <div class="confirm-actions">
     <button class="btn ghost" id="confirmCancel" type="button">Cancel</button>
     <button class="btn" id="confirmOk" type="button">Continue</button>
+  </div>
+</dialog>
+
+<dialog class="confirm keys-dlg" id="keysDlg" aria-labelledby="keysTitle">
+  <span class="micro" id="keysTitle">Keyboard shortcuts</span>
+  <ul class="keys-list">
+    <li><span>Enhance or stop the run</span><kbd>⌘/Ctrl + Enter</kbd></li>
+    <li><span>Play or pause (outside a control)</span><kbd>Space</kbd></li>
+    <li><span>Switch Input / Enhanced (outside a control)</span><kbd>A</kbd></li>
+    <li><span>Close the runs drawer or YouTube panel</span><kbd>Esc</kbd></li>
+    <li><span>Move between controls</span><kbd>Tab / Shift+Tab</kbd></li>
+    <li><span>Choose a GPU or A/B tab</span><kbd>Arrow keys</kbd></li>
+    <li><span>Activate the focused control</span><kbd>Enter / Space</kbd></li>
+  </ul>
+  <div class="confirm-actions">
+    <button class="btn" id="keysClose" type="button">Done</button>
   </div>
 </dialog>
 
@@ -1677,6 +1727,19 @@
     } catch { /* not JSON */ }
     const plain = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     return (plain || `HTTP ${res.status}`).slice(0, 300);
+  }
+  const errText = (err, fallback) => (err && err.name === 'TypeError')
+    ? 'Could not reach the server - is it still running?'
+    : ((err && err.message) || fallback);
+  let apiErrTimer = null;
+  function flashApiError() {
+    apiState.classList.add('err');
+    apiState.textContent = 'error';
+    clearTimeout(apiErrTimer);
+    apiErrTimer = setTimeout(() => {
+      apiState.classList.remove('err');
+      if (!busy) apiState.textContent = stubBackend ? 'stub' : 'ready';
+    }, 4000);
   }
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
@@ -1952,6 +2015,7 @@
     renderRuns();
     resetResult();
     fname.textContent = f.name;
+    fname.title = f.name;
     fspecs.textContent = `${fmtBytes(f.size)} · reading…`;
     sessionMeta.textContent = fmtBytes(f.size);
     const hadFocus = drop.contains(document.activeElement) || $('.drop-more').contains(document.activeElement)
@@ -1977,6 +2041,7 @@
       fspecs.textContent = `${fmtBytes(f.size)} · no preview`;
       toast('Could not preview this file in the browser - the server may still decode it.');
     }
+    updateOutSizes();
     runBtn.disabled = false;  // busy shows 'Stop', it never disables
     if (hadFocus) runBtn.focus();
     active = 'in';
@@ -2008,13 +2073,16 @@
     tabOut.disabled = true;
     download.removeAttribute('href');
     download.setAttribute('aria-disabled', 'true');
+    download.setAttribute('aria-label', 'Download');
     receipt.textContent = 'no job yet · drop a file to begin';
     receiptText = '';
     copyReceipt.setAttribute('aria-disabled', 'true');
+    $('#copyLabel').textContent = 'Copy';
     active = 'in';
     if (!busy) {
       stageEl.textContent = 'idle';
-      $('#progress .meter i').style.width = '0%';
+      elapsedEl.textContent = '0:00';
+      setJobProgress(0);
       telemetry.innerHTML = '';  // a new session starts with an empty activity log
     }
   }
@@ -2158,6 +2226,14 @@
 
   const rowResult = (q) => (batch ? batch.results.get(q.id) : null);
 
+  function setJobProgress(pct) {
+    const p = Math.max(0, Math.min(100, Number(pct) || 0));
+    const bar = $('#jobMeter');
+    if (!bar) return;
+    bar.querySelector('i').style.width = `${p > 0 ? Math.max(2, p) : 0}%`;
+    bar.setAttribute('aria-valuenow', String(Math.round(p)));
+  }
+
   function rowURL(q) {
     const r = rowResult(q);
     if (!r) return null;
@@ -2172,6 +2248,8 @@
   }
 
   function renderQueue() {
+    const activeEl = document.activeElement;
+    const focusLabel = activeEl && $('#queueList').contains(activeEl) ? activeEl.getAttribute('aria-label') : null;
     $('#queuePanel').hidden = !queue.length;
     $('#queueCount').textContent = queue.length
       ? `${queue.filter((q) => q.status === 'done').length}/${queue.length}` : '';
@@ -2184,6 +2262,7 @@
       const cls = base + (queuePaused && q.status === 'queued' ? ' paused' : '');
       const status = q.status === 'running' ? 'processing'
         : (queuePaused && q.status === 'queued' ? 'queued (paused)' : q.status);
+      const srStatus = q.status === 'error' ? 'failed' : status;
       const busyRow = q.status === 'running' || q.status === 'downloading' || q.status === 'resolving';
       const bar2 = busyRow
         ? `<span class="q-bar" role="progressbar" aria-label="${esc(name)} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(q.progress || 0)}"><i style="width:${Math.max(2, q.progress || 0)}%"></i></span>`
@@ -2191,6 +2270,7 @@
       const err = q.status === 'error' && q.error ? `<span class="q-err" title="${esc(q.error)}">${esc(q.error)}</span>` : '';
       const ytTag = q.yt ? `<span class="q-yt" title="${esc(q.yt.url)}">YT</span>` : '';
       const state = q.yt && q.status !== 'error' ? `<span class="q-state">${esc(qState(q))}</span>` : '';
+      const sr = q.yt && q.status !== 'error' ? '' : `<span class="sr-only">${esc(srStatus)}</span>`;
       const url = rowURL(q);
       const dl = url
         ? `<a class="q-dl" href="${url}" download="${esc(outName(q, rowResult(q)))}" aria-label="Download ${esc(outName(q, rowResult(q)))}" title="Download this result">↓</a>`
@@ -2203,7 +2283,7 @@
       const move = !busy && !starting && q.status === 'queued'
         ? `<button class="q-x q-move" type="button" data-move="${i}" data-dir="-1" aria-label="Move ${esc(name)} up"${i === 0 ? ' disabled' : ''}>↑</button><button class="q-x q-move" type="button" data-move="${i}" data-dir="1" aria-label="Move ${esc(name)} down"${i === queue.length - 1 ? ' disabled' : ''}>↓</button>`
         : '';
-      return `<li class="q-item ${cls}" aria-label="${esc(name)}: ${status}"><i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${state}${err}${bar2}${dl}${move}${x}</li>`;
+      return `<li class="q-item ${cls}"><i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${sr}${state}${err}${bar2}${dl}${move}${x}</li>`;
     }).join('');
     $('#queueList').querySelectorAll('.q-retry').forEach((b) => b.addEventListener('click', () => {
       const i = Number(b.dataset.q);
@@ -2241,6 +2321,13 @@
     $('#queueList').querySelectorAll('.q-move').forEach((b) => b.addEventListener('click', () => {
       moveQueueItem(Number(b.dataset.move), Number(b.dataset.dir));
     }));
+    if (focusLabel) {
+      const match = [...$('#queueList').querySelectorAll('button, a')]
+        .find((el) => el.getAttribute('aria-label') === focusLabel && !el.disabled);
+      if (match) match.focus();
+      else if (!$('#queuePanel').hidden) $('#queueClear').focus();
+      else $('#run').focus();
+    }
     renderPause();
     renderBatchStrip();
   }
@@ -2265,6 +2352,7 @@
     const btn = $('#queuePause'), tag = $('#queuePausedTag');
     if (!btn || !tag) return;
     btn.hidden = !active && !queuePaused;
+    if (btn.hidden && document.activeElement === btn) $('#run').focus();
     btn.textContent = queuePaused ? 'resume' : 'pause';
     btn.setAttribute('aria-pressed', String(queuePaused));
     btn.setAttribute('aria-label', queuePaused ? 'Resume the queue' : 'Pause the queue after the current file');
@@ -2314,6 +2402,7 @@
     const bar = $('#batchBar');
     bar.querySelector('i').style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
     bar.setAttribute('aria-valuenow', String(Math.round(pct || 0)));
+    bar.setAttribute('aria-valuetext', text);
   }
 
   function renderBatchStrip() {
@@ -2404,7 +2493,10 @@
     try {
       const crop = cropInfo();
       if (!crop.ok) {
-        finishQueueItem('error');
+        const bad = queue.find((q) => q.status === 'running') || queue.find((q) => q.status === 'queued' && q.file === file);
+        if (bad) { bad.status = 'error'; bad.error = 'crop outside the file'; }
+        renderQueue();
+        saveQueue();
         starting = false;
         driveQueue();
         return toast('Crop range is outside the file.');
@@ -2416,6 +2508,13 @@
         return;
       }
       const f = file;  // the file this job belongs to
+      const activeItem = queue.find((q) => q.status === 'running')
+        || queue.find((q) => q.status === 'queued' && q.file === f);
+      if (activeItem && activeItem.status !== 'running') {
+        activeItem.status = 'running';
+        renderQueue();
+        saveQueue();
+      }
       const gen = runGen;
       const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
       const apiBase = endpoint.replace(/\/enhance$/, '');
@@ -2464,9 +2563,8 @@
       } catch (err) {
         if (err && err.name === 'AbortError') return;
         finishQueueItem('error');
-        apiState.classList.add('err');
-        setTimeout(() => apiState.classList.remove('err'), 4000);
-        toast(err.message || 'Is the server deployed? Try `modal serve modal_app.py`.');
+        flashApiError();
+        toast(errText(err, 'Is the server deployed? Try `modal serve modal_app.py`.'));
       } finally {
         setBusy(false);
         starting = false;
@@ -2489,6 +2587,7 @@
     if (busy) return;
     const failed = queue.filter((q) => q.status === 'error');  // cancelled rows are not failures
     if (!failed.length) return;
+    const hadFocus = document.activeElement === $('#batchRetry');
     const downloads = failed.filter((q) => q.yt && !q.file);  // never reached the batch
     const ready = failed.filter((q) => !downloads.includes(q));
     downloads.forEach((q) => { q.status = 'resolving'; q.progress = 0; q.error = ''; });
@@ -2498,6 +2597,7 @@
     renderQueue();
     saveQueue();
     downloads.forEach((q) => downloadYouTube(q));
+    if (hadFocus) $('#run').focus();
     driveQueue();
   }
 
@@ -2735,7 +2835,7 @@
       setBatchMeta(bits.join(' · '), frac * 100);
       const running = st.files[b.index || 0];
       if (running) {
-        $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, (running.progress || 0) * 100))}%`;
+        setJobProgress((running.progress || 0) * 100);
         stageEl.textContent = 'enhancing';
       }
       // a queue of files that all fail at once is a broken connection, not bad audio
@@ -2863,9 +2963,8 @@
     queue.forEach((q) => {
       if (q.status === 'running') { q.status = 'error'; q.error = err.message || 'batch failed'; }
     });
-    apiState.classList.add('err');
-    setTimeout(() => apiState.classList.remove('err'), 4000);
-    toast(err.message || 'The batch failed. Is the server running? `reuse web --stub` for UI work.');
+    flashApiError();
+    toast(errText(err, 'The batch failed. Is the server running? `reuse web --stub` for UI work.'));
     if (batch) { batch.summary = 'stopped by an error'; queueDone = true; saveQueue(); }
     renderQueue();
   }
@@ -2983,6 +3082,7 @@
     $('#ytUrl').disabled = missing;
     $('#ytVideo').disabled = missing || on;
     $('#ytAudio').disabled = missing || on;
+    $('#ytPanel').setAttribute('aria-busy', String(on));
   }
 
   function ytOpen(open) {
@@ -3044,6 +3144,7 @@
     const sel = boxes.filter((b) => b.checked);
     const dur = sel.reduce((s, b) => s + ((ytResolved && ytResolved.entries[Number(b.dataset.i)].duration) || 0), 0);
     $('#ytCount').textContent = `${sel.length} of ${boxes.length} selected${dur ? ` · ${fmtDur(dur)}` : ''}`;
+    $('#ytAll').indeterminate = sel.length > 0 && sel.length < boxes.length;
     $('#ytQueue').disabled = !sel.length;
     $('#ytQueue').textContent = sel.length ? `Add ${sel.length} to queue` : 'Add to queue';
   }
@@ -3253,6 +3354,7 @@
   setYtStage('input');
 
   function clearFile() {
+    const hadFocus = slot.contains(document.activeElement) || $('#queuePanel').contains(document.activeElement);
     pickSeq++;
     runGen++;
     queuePaused = false;
@@ -3291,9 +3393,12 @@
     active = 'in';
     renderMonitor(); syncClock();
     updateEstimate();
+    for (const opt of outfmtSel.options) if (opt.dataset.base) opt.textContent = opt.dataset.base;
+    if (hadFocus) fileInput.focus();
   }
   clearBtn.addEventListener('click', clearFile);
   $('#queueClear').addEventListener('click', () => {
+    const hadFocus = $('#queuePanel').contains(document.activeElement);
     dropQueueItems(queue.filter((q) => q.status !== 'running'));
     queue = queue.filter((q) => q.status === 'running');
     if (!queue.some((q) => q.status === 'queued' || q.status === 'running')) { queuePaused = false; pendingDrive = false; }
@@ -3304,6 +3409,7 @@
     }
     renderQueue();
     saveQueue();
+    if (hadFocus && $('#queuePanel').hidden) (drop.style.display === 'none' ? runBtn : fileInput).focus();
   });
   $('#queuePause').addEventListener('click', () => {
     if (queuePaused) resumeQueue(); else pauseQueue();
@@ -3320,7 +3426,7 @@
     e.returnValue = '';
   });
 
-  drop.addEventListener('click', (e) => { if (e.target !== fileInput) fileInput.click(); });
+  drop.addEventListener('click', (e) => { if (e.target !== fileInput) { e.preventDefault(); fileInput.click(); } });
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
@@ -3342,7 +3448,7 @@
 
   /* ---------- output size estimates ---------- */
   function updateOutSizes() {
-    const dur = audio.duration || (file ? file.size / 12000 : 0);
+    const dur = inInfo.duration || audio.duration || (file ? file.size / 12000 : 0);
     if (!dur) return;
     const sr = inInfo.rate || 48000, ch = inInfo.ch || 2;
     const wav = dur * sr * ch * 4;                 // float32 PCM
@@ -3682,7 +3788,7 @@
     busy = on;
     if (on) tabAnnounceBusy(label || 'job');
     else tabAnnounceIdle();
-    if (on) apiState.classList.remove('err');
+    if (on) { apiState.classList.remove('err'); clearTimeout(apiErrTimer); }
     ['#sr', '#window', '#hop', '#amp', '#chan', '#cropStart', '#cropEnd', '#outfmt'].forEach((sel) => {
       const el = $(sel);
       if (el) el.disabled = on;
@@ -3690,7 +3796,8 @@
     document.querySelectorAll('#gpuList .gpu-opt').forEach((el) => { el.disabled = on; });
     progress.classList.toggle('busy', on);
     apiState.classList.toggle('busy', on);
-    apiState.textContent = on ? 'working' : stubBackend ? 'stub' : 'ready';
+    if (on) apiState.textContent = 'working';
+    else if (!apiState.classList.contains('err')) apiState.textContent = stubBackend ? 'stub' : 'ready';
     runBtn.classList.toggle('stop', on);
     runBtn.innerHTML = on
       ? '<span class="stop-mark" aria-hidden="true"></span> Stop'
@@ -3700,7 +3807,7 @@
       started = Date.now();
       stageEl.textContent = 'queued';
       elapsedEl.textContent = '0:00';
-      $('#progress .meter i').style.width = '0%';
+      setJobProgress(0);
       telemetry.innerHTML = '';
       telemetry.dataset.n = 0;
       clearInterval(tick);
@@ -3748,7 +3855,7 @@
       const pct = job.progress != null ? job.progress * 100
         : job.duration ? (proc / job.duration) * 100
         : job.windows_total ? (100 * (job.windows_done || 0)) / job.windows_total : 0;
-      $('#progress .meter i').style.width = `${Math.max(2, Math.min(100, pct))}%`;
+      setJobProgress(pct);
       const qItem = queue.find((q) => q.status === 'running');
       if (qItem) qItem.progress = Math.max(2, Math.min(100, pct));
       const qb = document.querySelector('#queueList .q-item.running .q-bar i');
@@ -3757,7 +3864,7 @@
     else if (job.stage === 'running') {
       logLine(`running on <b>${esc(job.gpu || 'GPU')}</b> · <b>${Number(job.elapsed || 0).toFixed(1)} s</b> elapsed`);
       const rpct = job.progress != null ? Math.max(2, Math.min(100, job.progress * 100)) : 45;
-      $('#progress .meter i').style.width = `${rpct}%`;
+      setJobProgress(rpct);
       const rItem = queue.find((q) => q.status === 'running');
       if (rItem) rItem.progress = rpct;
       const rq = document.querySelector('#queueList .q-item.running .q-bar i');
@@ -3766,7 +3873,7 @@
     else if (job.stage === 'encoding') logLine('encoding result');
     else if (job.stage === 'done') {
       logLine(`done · <b>${Number(job.elapsed || 0).toFixed(1)} s</b> gpu · ${fmtBytes(Number(job.size) || 0)}`);
-      $('#progress .meter i').style.width = '100%';
+      setJobProgress(100);
     }
     else if (job.stage === 'error') logLine(`<b>error</b> · ${esc(job.message || 'unknown')}`);
     stageEl.textContent = job.stage;
@@ -3810,6 +3917,7 @@
     const base = fileName.replace(/\.[^.]+$/, '');
     download.href = outURL;
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
+    download.setAttribute('aria-label', `Download ${download.download}`);
     download.setAttribute('aria-disabled', 'false');
     const cost = costOf(state.gpu, state.elapsed || 0);
     const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
@@ -3882,21 +3990,29 @@
     downloadAll();
   });
 
+  let copyTimer = null;
   copyReceipt.addEventListener('click', async () => {
     if (!receiptText) return;
     try {
       await navigator.clipboard.writeText(receiptText);
       $('#copyLabel').textContent = 'Copied';
-      setTimeout(() => { $('#copyLabel').textContent = 'Copy'; }, 1600);
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { $('#copyLabel').textContent = 'Copy'; }, 1600);
     } catch { toast('Clipboard not available.'); }
   });
 
   /* ---------- keyboard ---------- */
+  const keysDlg = $('#keysDlg');
+  $('#keysHelp').addEventListener('click', () => keysDlg.showModal());
+  $('#keysClose').addEventListener('click', () => keysDlg.close());
   document.addEventListener('keydown', (e) => {
-    if (e.target.closest('input, select, textarea, button, a, summary, [contenteditable]')) return;
-    if (e.code === 'Space') { e.preventDefault(); play.click(); }
+    if (document.querySelector('dialog[open]')) return;
+    if ($('#drawerHistory').classList.contains('open')) return;
+    const t = e.target;
+    if (t instanceof Element && t.closest('input, select, textarea, button, a, summary, [contenteditable]')) return;
+    if (e.code === 'Space' && !e.repeat) { e.preventDefault(); play.click(); }
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
-    if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat && outURL)
+    if ((e.key || '').toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat && outURL)
       switchTab(active === 'in' ? 'out' : 'in');
   });
 
@@ -4164,6 +4280,7 @@
     $('#modeWave').setAttribute('aria-pressed', String(m === 'wave'));
     $('#modeSpec').setAttribute('aria-pressed', String(m === 'spec'));
     $('#scopeLabel').textContent = m === 'wave' ? 'Waveform' : 'Spectrogram';
+    scope.setAttribute('aria-label', m === 'wave' ? 'Waveform scope' : 'Spectrogram scope');
     renderMonitor();
   }
   $('#modeWave').addEventListener('click', () => setScopeMode('wave'));
@@ -4192,10 +4309,12 @@
   if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
     document.documentElement.dataset.theme = 'dark';
   }
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
   const syncThemeBtn = () => {
     const dark = document.documentElement.dataset.theme === 'dark';
     themeBtn.setAttribute('aria-pressed', String(dark));
     themeBtn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
+    if (themeMeta) themeMeta.setAttribute('content', dark ? '#0b0b0c' : '#faf9f6');
   };
   syncThemeBtn();
   themeBtn.addEventListener('click', () => {
@@ -4254,9 +4373,11 @@
           return;
         }
         if (st.connected) {
+          const hadFocus = $('#modalLink').contains(document.activeElement);
           $('#modalFlow').hidden = true;
           $('#modalWait').hidden = true;
           $('#modalLink').hidden = true;
+          if (hadFocus) fileInput.focus();
           return;
         }
       } catch { /* keep trying until the cap */ }
@@ -4265,7 +4386,9 @@
     tick();
   }
   $('#modalSignin').addEventListener('click', async () => {
-    $('#modalSignin').disabled = true;
+    const btn = $('#modalSignin');
+    const hadFocus = document.activeElement === btn;
+    btn.disabled = true;
     try {
       const r = await fetch('/modal/login/start', { method: 'POST' });
       const st = await r.json().catch(() => ({}));
@@ -4282,16 +4405,19 @@
         toast('The sign-in flow did not start. Try pasting a token instead.');
       }
     } catch (e) {
-      toast(e.message || 'Could not reach the local server.');
+      toast(errText(e, 'Could not reach the local server.'));
     } finally {
-      $('#modalSignin').disabled = false;
+      btn.disabled = false;
+      if (hadFocus && document.activeElement === document.body) btn.focus();
     }
   });
   $('#modalConnect').addEventListener('click', async () => {
+    const btn = $('#modalConnect');
+    const hadFocus = document.activeElement === btn;
     const token_id = $('#modalTokenId').value.trim();
     const token_secret = $('#modalTokenSecret').value.trim();
     if (!token_id || !token_secret) return toast('Token ID and secret are required.');
-    $('#modalConnect').disabled = true;
+    btn.disabled = true;
     try {
       const r = await fetch('/modal/token', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -4302,11 +4428,13 @@
       $('#modalTokenId').value = '';
       $('#modalTokenSecret').value = '';
       $('#modalLinkStatus').textContent = `Connected to ${st.workspace || 'Modal'}.`;
-      modalLinkStatus();
+      await modalLinkStatus();
+      if ($('#modalLink').hidden) fileInput.focus();
     } catch (e) {
-      toast(e.message || 'Could not reach the local server.');
+      toast(errText(e, 'Could not reach the local server.'));
     } finally {
-      $('#modalConnect').disabled = false;
+      btn.disabled = false;
+      if (hadFocus && document.activeElement === document.body && !$('#modalLink').hidden) btn.focus();
     }
   });
 
@@ -4393,13 +4521,13 @@
     const i = runs.findIndex((x) => x.id === id);
     deletedRuns.add(id);
     const hadFocus = document.activeElement?.dataset?.del === id;
+    savedRunsFocus = hadFocus ? i : -1;
     runs = runs.filter((x) => x.id !== id);
     dropBatchResult(id);
     if (activeRunId === id) {
       saveRuns();
       clearFile();  // cancels the live job (it still knows activeRunId), then resets
     } else {
-      savedRunsFocus = hadFocus ? i : -1;
       saveRuns();
       renderRuns();
     }
@@ -4415,6 +4543,11 @@
 
   let savedRunsFocus = -1;
   function renderRuns() {
+    const activeEl = document.activeElement;
+    const focusRun = activeEl && $('#runList').contains(activeEl)
+      ? (activeEl.dataset.id ? { key: 'id', val: activeEl.dataset.id }
+        : activeEl.dataset.del ? { key: 'del', val: activeEl.dataset.del } : null)
+      : null;
     $('#runEmpty').hidden = runs.length > 0;
     $('#runCount').textContent = runs.length ? `${runs.length} run${runs.length > 1 ? 's' : ''}` : '';
     const dayLabel = (ts) => {
@@ -4436,7 +4569,7 @@
       const cur = e.id === activeRunId;
       return group + `<li class="run-item${cur ? ' active' : ''}">
         <button type="button" class="run-open" data-id="${esc(e.id)}"${cur ? ' aria-current="true"' : ''}>
-          <span class="run-name">${esc(e.filename || 'audio')}</span>
+          <span class="run-name" title="${esc(e.filename || 'audio')}">${esc(e.filename || 'audio')}</span>
           <span class="run-meta"><i class="run-dot${e.state ? (e.state.stage === 'done' ? ' done' : ' err') : ''}"></i>${esc(meta)}</span>
         </button>
         <button type="button" class="run-del" data-del="${esc(e.id)}" aria-label="Delete run ${esc(e.filename || '')}" title="Delete">
@@ -4453,11 +4586,17 @@
       const opens = $('#runList').querySelectorAll('.run-open');
       (opens[Math.min(savedRunsFocus, opens.length - 1)] || $('#newRun')).focus();
       savedRunsFocus = -1;
+    } else if (focusRun) {
+      const match = [...$('#runList').querySelectorAll('button')]
+        .find((b) => focusRun.key === 'id' ? b.dataset.id === focusRun.val : b.dataset.del === focusRun.val);
+      if (match) match.focus();
+      else if ($('#drawerHistory').classList.contains('open')) $('#newRun').focus();
     }
   }
 
   async function openRun(e) {
-    if (!e || busy) return;
+    if (!e) return;
+    if (busy) { notice('Finish or stop the current run before opening another.'); return; }
     closeDrawer();
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
     if (!inBlob) return toast("This run's audio is no longer stored.");
@@ -4542,7 +4681,19 @@
   });
   scrim.addEventListener('click', closeDrawer);
   $('#drawerClose').addEventListener('click', closeDrawer);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeDrawer();
+    const wrap = $('#ytWrap');
+    if (wrap.dataset.open === 'true') {
+      const ae = document.activeElement;
+      if (ae === $('#ytToggle') || ae === document.body || !ae || wrap.contains(ae)) {
+        e.preventDefault();
+        ytOpen(false);
+        $('#ytToggle').focus();
+      }
+    }
+  });
   $('#newRun').addEventListener('click', () => {
     clearFile();
     closeDrawer();

@@ -1922,7 +1922,7 @@ function __fakeEl() {
 }
 const __els = new Map();
 function $(sel) { if (!__els.has(sel)) __els.set(sel, __fakeEl()); return __els.get(sel); }
-const document = { title: '', querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; }, createElement(){ return __fakeEl(); } };
+const document = { title: '', activeElement: null, querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; }, createElement(){ return __fakeEl(); } };
 const window = { addEventListener(){} };
 const location = { search: '' };
 const __store = new Map();
@@ -3035,3 +3035,183 @@ process.stdout.write(JSON.stringify({ first, cleared, after, otherTab, otherRun,
     assert out["otherTab"]["tab"] == "tabC", out
     assert out["otherRun"]["run"]["id"] == "b2", out
     assert out["retired"] is None, out
+
+
+# ---------------------------------------------------------------- console a11y / UX
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_queue_rows_expose_status_to_screen_readers():
+    out = _run_console(r'''
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'running', progress: 42 },
+  { id: 'c', file: { name: 'c.wav', size: 10 }, status: 'done', progress: 100 },
+  { id: 'd', file: { name: 'd.wav', size: 10 }, status: 'error', progress: 0, error: 'decode failed' },
+  { id: 'e', file: { name: 'e.wav', size: 10 }, status: 'cancelled', progress: 0 },
+  { id: 'f', yt: { url: 'https://youtu.be/x', title: 'YT clip', quality: 'audio' }, status: 'queued', progress: 0 },
+  { id: 'g', yt: { url: 'https://youtu.be/y', title: 'YT bad', quality: 'audio' }, status: 'error', progress: 0, error: 'download failed' },
+];
+queuePaused = true;
+renderQueue();
+process.stdout.write(JSON.stringify({ html: $('#queueList').innerHTML }));
+''')
+    html = out["html"]
+    assert 'aria-label="a.wav:' not in html  # status is real text, not a listitem label
+    assert '<span class="sr-only">queued (paused)</span>' in html
+    assert '<span class="sr-only">processing</span>' in html
+    assert '<span class="sr-only">done</span>' in html
+    assert '<span class="sr-only">failed</span>' in html
+    assert '<span class="sr-only">cancelled</span>' in html
+    assert '<span class="q-state">queued</span>' in html  # YouTube rows keep their visible state
+    assert 'decode failed' in html and 'download failed' in html
+    assert 'role="progressbar" aria-label="b.wav progress"' in html
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_render_queue_preserves_focus_across_poll_rerenders():
+    out = _run_console(r'''
+const focused = [];
+function fakeBtn(label) {
+  const b = __fakeEl();
+  b.__attrs = { 'aria-label': label };
+  b.setAttribute = (k, v) => { b.__attrs[k] = String(v); };
+  b.getAttribute = (k) => (k in b.__attrs ? b.__attrs[k] : null);
+  b.focus = () => { document.activeElement = b; focused.push(label); };
+  return b;
+}
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'queued', progress: 0 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'queued', progress: 0 },
+];
+const removeB = fakeBtn('Remove b.wav from queue');
+document.activeElement = removeB;
+const ql = $('#queueList');
+ql.contains = (el) => el === removeB;
+ql.querySelectorAll = (sel) => sel === 'button, a' ? [removeB] : [];
+renderQueue();
+const kept = document.activeElement === removeB;
+queue[1].status = 'running';  // the focused row's remove button disappears
+ql.querySelectorAll = () => [];
+const clearBtn = $('#queueClear');
+clearBtn.focus = () => { document.activeElement = clearBtn; focused.push('queueClear'); };
+const runEl = $('#run');
+runEl.focus = () => { document.activeElement = runEl; focused.push('run'); };
+renderQueue();
+const fallback = document.activeElement === clearBtn ? 'queueClear' : (document.activeElement === runEl ? 'run' : null);
+const pauseBtn = $('#queuePause');
+pauseBtn.focus = () => { document.activeElement = pauseBtn; focused.push('pause'); };
+queue = []; queuePaused = false; batch = null;
+document.activeElement = pauseBtn;
+renderPause();
+const pauseFallback = document.activeElement === runEl ? 'run' : null;
+process.stdout.write(JSON.stringify({ kept, fallback, pauseFallback, focused }));
+''')
+    assert out["kept"] is True, out
+    assert out["fallback"] == "queueClear", out
+    assert out["pauseFallback"] == "run", out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_job_progress_meter_reports_aria_valuenow():
+    out = _run_console(r'''
+const meter = $('#jobMeter');
+const inner = __fakeEl();
+meter.__attrs = {};
+meter.setAttribute = (k, v) => { meter.__attrs[k] = String(v); };
+meter.getAttribute = (k) => (k in meter.__attrs ? meter.__attrs[k] : null);
+meter.querySelector = () => inner;
+const snap = () => ({ now: meter.getAttribute('aria-valuenow'), width: inner.style.width });
+setJobProgress(42); const mid = snap();
+setJobProgress(0); const zero = snap();
+setJobProgress(150); const high = snap();
+setJobProgress(-5); const low = snap();
+process.stdout.write(JSON.stringify({ mid, zero, high, low }));
+''')
+    assert out["mid"] == {"now": "42", "width": "42%"}, out
+    assert out["zero"] == {"now": "0", "width": "0%"}, out
+    assert out["high"] == {"now": "100", "width": "100%"}, out
+    assert out["low"] == {"now": "0", "width": "0%"}, out
+
+
+def _theme_block(html: str, selector: str) -> str:
+    m = re.search(re.escape(selector) + r"\s*\{(.*?)\}", html, re.S)
+    assert m, f"missing {selector} block"
+    return m.group(1)
+
+
+def _theme_vars(html: str, selector: str) -> dict[str, str]:
+    block = _theme_block(html, selector)
+    keys = re.findall(r"(--[a-z0-9-]+)\s*:", block)
+    assert len(keys) == len(set(keys)), f"duplicate CSS variables in {selector}: {keys}"
+    return dict(re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", block))
+
+
+def _luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def f(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+
+def _contrast(a: str, b: str) -> float:
+    la, lb = _luminance(a), _luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_console_theme_contrast_meets_wcag():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    themes = {
+        "light": _theme_vars(html, ":root"),
+        'dark': _theme_vars(html, '[data-theme="dark"]'),
+    }
+    surfaces = ("--bg", "--bg-2", "--panel", "--panel-2", "--raise")
+    for name, v in themes.items():
+        assert len(v) >= 20, name
+        for fg in ("--text", "--text-2", "--muted", "--faint", "--amber", "--red"):
+            for bg in surfaces:
+                ratio = _contrast(v[fg], v[bg])
+                assert ratio >= 4.5, f"{name} {fg} on {bg}: {ratio:.2f}"
+        for bg in surfaces:
+            ratio = _contrast(v["--control-line"], v[bg])
+            assert ratio >= 3.0, f"{name} --control-line on {bg}: {ratio:.2f}"
+            ratio = _contrast(v["--amber-border"], v[bg])
+            assert ratio >= 3.0, f"{name} --amber-border on {bg}: {ratio:.2f}"
+        assert _contrast(v["--on-amber"], v["--amber-hi"]) >= 4.5, name
+        assert _contrast(v["--amber-deep"], v["--panel"]) >= 3.0, name
+        assert _contrast(v["--ok"], v["--panel"]) >= 3.0, name
+
+
+def test_console_markup_accessibility_and_shortcuts():
+    html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    assert '<a class="skip-link" href="#main">' in html
+    assert 'id="main" tabindex="-1"' in html
+    assert 'id="apiState" role="status"' in html
+    assert 'id="modalLinkStatus" role="status"' in html
+    assert 'id="ytCount" aria-live="polite"' in html
+    assert 'id="copyLabel" aria-live="polite"' in html
+    assert 'id="zoomLabel" aria-live="polite"' in html
+    assert 'id="jobMeter" role="progressbar" aria-label="Job progress"' in html
+    assert 'id="ytUrl"' in html and 'aria-describedby="ytStatus"' in html
+    assert 'id="sr" aria-describedby="srHint"' in html
+    assert '<span class="label" id="computeLabel">Compute</span>' in html
+    assert 'id="copyReceipt" type="button"' in html
+    assert 'id="play" type="button"' in html
+    assert 'id="downloadAll"' in html and 'aria-label="Download all stored results as zip"' in html
+    assert 'id="confirmDlg" aria-labelledby="confirmTitle" aria-describedby="confirmText"' in html
+    assert 'id="keysDlg"' in html and 'id="keysHelp"' in html
+    assert 'aria-keyshortcuts="Meta+Enter Control+Enter"' in html
+    assert 'aria-keyshortcuts="Space"' in html
+    assert html.count('aria-keyshortcuts="A"') == 2
+    assert 'id="newRun"' in html and 'New run' in html
+    assert 'role="progressbar" aria-label="Batch progress"' in html
+    assert 'id="toast" role="alert"' in html
+    assert 'id="stage" role="status"' in html
+    assert 'id="tabNotice" role="status"' in html
+    assert 'id="queuePausedTag" role="status"' in html
+    assert 'id="ytStatus" role="status"' in html
+    assert 'id="receipt" aria-live="polite"' in html
+    assert 'class="sr-only"' in html
+    assert '@keyframes pulse { 50%' in html
