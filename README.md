@@ -574,6 +574,23 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 - Model weights are NVIDIA's (OpenMDW-1.1) and are fetched from Hugging Face
   on first import; they are gitignored.
 
+## Checks and CI
+
+Two stdlib guardrails keep the docs and history honest; the CI `guardrails`
+job runs both on every push and pull request, alongside the test matrix
+(`pytest tests/ -q` on macOS, Ubuntu and Windows):
+
+```bash
+python scripts/check_docs.py        # docs/skills match cli.py, batch_cost.py and web/dev_server.py
+python scripts/check_attribution.py # commit messages carry no attribution trailers or agent names
+```
+
+`check_docs.py` checks CLI flags and subcommands, `--out-ext` choices, the
+cost-model constants, batch `--json` fields, web endpoints and stale feature
+claims; `check_attribution.py` scans commit messages in the PR/push range.
+`tests/test_docs_guard.py` and `tests/test_attribution_guard.py` cover drift in
+both.
+
 ## Repo layout
 
 ```

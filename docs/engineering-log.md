@@ -207,6 +207,41 @@ on main after PRs #3-#9 (shared test venv; `tests/test_batch.py`,
 and `test_dev_server.py` carry the new coverage). No Modal GPU spend was used
 for the implementation PRs; the one RTF measurement cost $0.0602.
 
+## Batch mode polish (PRs #10-#19)
+
+- **Docs and CLI edge cases (PRs #10, #11, #13).** README, skills and docs
+  updated to match shipped batch mode; audit CLI edge cases fixed (hop/crop
+  validation, `--out-ext mp4` on audio-only input, manifest duplicate keys,
+  stale-lock handling, Ctrl-C accounting, dry-run unreadable files,
+  `REUSE_BATCH_MB` validation) and residual skill lines corrected.
+- **Web console queue state machine and server races (PR #12).** Single-flight
+  queue start, persistent batch-unsupported state, placeholder rows on
+  reattach and a distinct `cancelled` status; server fixes for delete/start
+  races, malformed requests, write errors, concurrent ingest and JSON
+  validation.
+- **YouTube input (PRs #14, #15).** Paste box then Video · MP4 / Audio only
+  buttons; `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` sessions,
+  bounded retries for transient failures, clearer errors and playlist
+  handling.
+- **Cost actuals and calibration (PR #16).** Manifest entries record measured
+  `gpu_s`/`audio_s` and bucket metadata; `reuse calibrate [DIR] [--json]`
+  compares actual RTF with `batch_cost.rtf_at` offline and suggests `RTF_48K`
+  constants; batch `--json` adds `estimated_gpu_seconds`, `estimate_ratio` and
+  `distinct_containers`.
+- **Deployed snapshot startup (PR #19).** `reuse deploy` / `reuse deploy
+  --stop`, `--deployed` / `REUSE_DEPLOYED=1` run on the deployed `Enhance`
+  class with a 4 s snapshot startup in the cost model and fall back to
+  ephemeral with one note when the app is unreachable; `deployed` added to
+  batch and dry-run JSON.
+- **Guardrails (PR #17).** CI `guardrails` job runs `scripts/check_docs.py`
+  (flags, subcommands, choices, cost constants, JSON fields, endpoints, stale
+  claims) and `scripts/check_attribution.py` (commit message attribution
+  trailers and agent names); `tests/test_docs_guard.py` and
+  `tests/test_attribution_guard.py` cover drift.
+- **Web console e2e and queue UX (PR #18).** Browser-level e2e tests drive
+  `web/index.html` against `web/dev_server.py --stub` in headless Chrome;
+  queue reorder, pause/resume, multi-tab guard and live batch status.
+
 ## Account linking
 
 - `web/dev_server.py --modal` turns the local UI into a real client.

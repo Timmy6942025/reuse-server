@@ -37,7 +37,26 @@ TRACKED_FLAGS = [
     "--progress",
     "--skip-existing",
     "--preserve-tree",
+    "--deployed",
 ]
+TRACKED_SUBCOMMANDS = [
+    "enhance",
+    "analyze",
+    "calibrate",
+    "deploy",
+    "doctor",
+    "update",
+    "web",
+]
+SUBCOMMAND_DOCS = {
+    "enhance": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "analyze": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "calibrate": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "deploy": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "doctor": ["README.md", "skills/reuse/SKILL.md"],
+    "update": ["README.md", "skills/reuse/SKILL.md"],
+    "web": ["README.md", "skills/reuse/SKILL.md"],
+}
 FORMAT_TOKENS = ("flac", "wav", "mp3", "m4a", "mp4", "ogg", "opus", "aac", "alac", "aiff")
 CODECS = "wav|flac|mp3|m4a|mp4|opus|ogg"
 ENDPOINTS = [
@@ -64,10 +83,14 @@ EXPECTED_JSON_FIELDS = [
     "container_seconds",
     "throughput",
     "rtf",
+    "estimated_gpu_seconds",
+    "estimate_ratio",
     "failed_files",
     "skipped",
     "retried",
     "containers",
+    "distinct_containers",
+    "deployed",
     "cancelled",
     "cancelled_files",
     "error",
@@ -213,6 +236,23 @@ def parse_cli(root: Path) -> tuple[dict[str, dict], int | None, int | None]:
     return enhance, cap, cap_line
 
 
+def parse_subcommands(root: Path) -> list[str]:
+    src = read(root, "cli.py")
+    tree = ast.parse(src)
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.FunctionDef) and node.name == "main"):
+            continue
+        for stmt in ast.walk(node):
+            if not (isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Attribute)
+                    and stmt.func.attr == "add_parser" and stmt.args):
+                continue
+            first = stmt.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                names.append(first.value)
+    return list(dict.fromkeys(names))
+
+
 def parse_summary_fields(root: Path) -> tuple[list[str], int | None]:
     src = read(root, "cli.py")
     tree = ast.parse(src)
@@ -276,6 +316,29 @@ def check_cli_flags(root: Path, docs: dict[str, str], results: list[Result]) -> 
                 failures.append(Result(False, "cli flags", f"missing flag {flag}", doc))
     add_group(results, "cli flags", failures,
               f"cli.py defines all {len(TRACKED_FLAGS)} tracked flags; "
+              f"{', '.join(FLAG_DOCS)} mention them")
+
+
+def check_subcommands(root: Path, docs: dict[str, str], results: list[Result]) -> None:
+    code = set(parse_subcommands(root))
+    failures: list[Result] = []
+    for sub in TRACKED_SUBCOMMANDS:
+        if sub not in code:
+            failures.append(Result(False, "cli subcommands", f"cli.py has no subcommand {sub}",
+                                   "cli.py"))
+    for doc in DOCS:
+        text = docs[doc]
+        for sub in TRACKED_SUBCOMMANDS:
+            pat = re.compile(r"\breuse\s+" + re.escape(sub) + r"(?![A-Za-z0-9_-])")
+            m = pat.search(text)
+            if m and sub not in code:
+                failures.append(Result(False, "cli subcommands",
+                                       f"mentions removed subcommand {sub}",
+                                       doc, line_of(text, m.start())))
+            elif doc in SUBCOMMAND_DOCS.get(sub, []) and not m:
+                failures.append(Result(False, "cli subcommands", f"missing subcommand {sub}", doc))
+    add_group(results, "cli subcommands", failures,
+              f"cli.py defines all {len(TRACKED_SUBCOMMANDS)} tracked subcommands; "
               f"{', '.join(FLAG_DOCS)} mention them")
 
 
@@ -777,6 +840,7 @@ def run_checks(root: Path) -> list[Result]:
         if name not in consts:
             results.append(Result(False, f"batch_cost {name}", "constant missing", "batch_cost.py"))
     check_cli_flags(root, docs, results)
+    check_subcommands(root, docs, results)
     check_cli_choices(root, docs, results)
     check_parallel_cap(root, docs, results)
     check_rtf(root, docs, consts, results)

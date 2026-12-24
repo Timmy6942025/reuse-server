@@ -154,6 +154,9 @@ snapshot-restored deployed app) dominates very short clips. With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.
+After a real run, `reuse calibrate [DIR] [--json]` compares the recorded
+GPU-seconds in `.reuse-batch.json` with the model offline and suggests updated
+RTF constants (it never edits `batch_cost.py`).
 
 ## Web console
 
@@ -235,6 +238,17 @@ Local console batch/YouTube API (`web/dev_server.py`, on `127.0.0.1`):
   `POST /youtube/download` (`{"url", "quality": "audio"|"video", "title"}`);
   `GET`/`DELETE /youtube/download/{id}` (and `/source`)
 - `GET /store`, `POST /store/clear`, `DELETE /jobs/{id}`
+
+## Repo checks
+
+If you change this repo, run the two stdlib guardrails before opening a PR
+(the CI `guardrails` job runs both, alongside `pytest tests/ -q` on macOS,
+Ubuntu and Windows):
+
+```bash
+python scripts/check_docs.py        # docs/skills match cli.py, batch_cost.py and web/dev_server.py
+python scripts/check_attribution.py # commit messages carry no attribution trailers or agent names
+```
 
 ## Pitfalls
 
