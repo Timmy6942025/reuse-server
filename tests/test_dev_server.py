@@ -4349,3 +4349,18 @@ def test_mb_label_never_rounds_small_caps_to_zero_dev_server():
     assert ds._mb_label(20971) == "0.02"
     assert ds._mb_label(1048576) == "1"
     assert ds._mb_label(1024 * 1048576) == "1024"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_batch_estimate_is_labelled_total():
+    out = _run_console(r'''
+queue = [
+  { id: 'q1', file: { name: 'a.wav', size: 12000 }, status: 'queued', dur: 10 },
+  { id: 'q2', file: { name: 'b.wav', size: 12000 }, status: 'queued', dur: 10 },
+];
+renderBatchEstimate();
+process.stdout.write(JSON.stringify({ html: $('#estimate').innerHTML }));
+''')
+    assert "total" in out["html"]
+    assert "2 files" in out["html"]
+    assert "one container" in out["html"]

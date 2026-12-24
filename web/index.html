@@ -2840,7 +2840,7 @@
     const est = batchEstimate(queued);  // startup once for the whole queue
     const cost = costOf(gpuSel.value, est);
     const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
-    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)}</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${queued.length} files · one container · ${gpuSel.value}</div>`;
+    $('#estimate').innerHTML = `<div class="est-main"><b>${short(est)} total</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${queued.length} files · one container · ${gpuSel.value}</div>`;
   }
 
   function setBatchMeta(text, pct) {
