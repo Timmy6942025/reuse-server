@@ -103,6 +103,34 @@ def _dual_mono_raw(raw: str, n: int, nch: int) -> bool:
     return diff <= peak * 10 ** (-50 / 20)
 
 
+def _limit_peak(raw_path: str, n: int, nch: int, ceiling: float = 0.999) -> float:
+    """Scale an output that overshoots full scale back inside [-1, 1].
+
+    The model can produce a rare transient above 1.0 (for example a
+    start-of-chunk burst on loud non-speech noise); PCM encoders hard-clip
+    that to full scale. Scaling the whole file by one constant keeps the
+    waveform shape and only runs when the encoder would otherwise clip.
+    Returns the gain applied (1.0 when the output already fits).
+    """
+    if n <= 0:
+        return 1.0
+    x = np.memmap(raw_path, dtype=np.float32, mode="r+",
+                  shape=(n, nch) if nch > 1 else (n,))
+    blk = 1 << 20
+    peak = 0.0
+    for s0 in range(0, n, blk):
+        peak = max(peak, float(np.abs(np.asarray(x[s0:s0 + blk])).max()))
+    if peak <= 1.0:
+        del x
+        return 1.0
+    gain = ceiling / peak
+    for s0 in range(0, n, blk):
+        x[s0:s0 + blk] = (np.asarray(x[s0:s0 + blk]) * gain).astype(np.float32)
+    x.flush()
+    del x
+    return gain
+
+
 OUTPUT_FORMATS = ("wav", "flac", "mp3", "m4a", "mp4")
 
 # Encoder ceilings per format: (max channels, max sample rate).
@@ -313,6 +341,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             multi.flush()
             del multi, one
             raw_out = multi_path
+        _limit_peak(raw_out, n_region, nch_in)
         check_cancel()
         out_rate = _out_rate(out_fmt, info.sample_rate)  # mp3 tops out at 48 kHz
         if report:
