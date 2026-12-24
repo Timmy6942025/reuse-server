@@ -729,7 +729,7 @@ def _run_modal_batch(batch_id: str) -> None:
                 f["src"] = str(p)
             srcs.append(str(p))
         cmd = _reuse_cmd("enhance", *srcs, "--out-dir", str(out_dir), "--out-ext", fmt,
-                         "--sr", str(int(params.get("sr") or 48000)),
+                         "--sr", _sr_arg(params),
                          "--window", str(float(params.get("window") or 0)),
                          "--hop", str(float(params.get("hop") or 0)),
                          "--amp", str(params.get("amp") or "bf16"),
@@ -950,6 +950,12 @@ def _reuse_cmd(*args: str) -> list[str]:
     return [exe, *args] if exe else [sys.executable, "-m", "cli", *args]
 
 
+def _sr_arg(params: dict) -> str:
+    """The --sr value: 0 means auto (content rate), unset means 48 kHz."""
+    sr = params.get("sr")
+    return "48000" if sr is None or sr == "" else str(int(sr))
+
+
 def _modal_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(_modal_cmd(*args),
                           capture_output=True, text=True, timeout=timeout)
@@ -1090,7 +1096,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         # the streaming CLI (not `modal run`): its progress bar carries the real
         # percentage and per-window state into the activity log
         cmd = _reuse_cmd("enhance", str(src), str(dst),
-                         "--sr", str(int(params.get("sr") or 48000)),
+                         "--sr", _sr_arg(params),
                          "--window", str(float(params.get("window") or 0)),
                          "--hop", str(float(params.get("hop") or 0)),
                          "--amp", str(params.get("amp") or "bf16"),
