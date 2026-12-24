@@ -594,3 +594,57 @@ def test_fused_scan_can_fuse_conditions(monkeypatch):
     assert mod._can_fuse(types.SimpleNamespace(), xz, xp, dp, op, A, None, None, D, db) is False
     torch.is_grad_enabled = lambda: True
     assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, db) is False
+
+
+def _fake_fused_conv_module():
+    mod = types.ModuleType("reuse_core.fused_conv")
+
+    class CudaFusedConv:
+        def __init__(self, ext):
+            self.ext = ext
+
+    mod.CudaFusedConv = CudaFusedConv
+    return mod
+
+
+def test_missing_fused_conv_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(tmp_path / "nope.so"))
+    assert mod._load_fused_conv(torch.device("cuda")) is None
+
+
+def test_unloadable_fused_conv_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    bad = tmp_path / "bad.so"
+    bad.write_bytes(b"not an extension")
+    monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(bad))
+    assert mod._load_fused_conv(torch.device("cuda")) is None
+
+
+def test_valid_fused_conv_loads_wrapper(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_conv", _fake_fused_conv_module())
+    ext = tmp_path / "reuse_fused_conv.py"
+    ext.write_text("def norm_prelu(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(ext))
+    wrapper = mod._load_fused_conv(torch.device("cuda"))
+    assert wrapper is not None
+    assert wrapper.ext.norm_prelu(1) == (1,)
+
+
+def test_non_sm89_fused_conv_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch, capability=(9, 0))
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_conv", _fake_fused_conv_module())
+    ext = tmp_path / "reuse_fused_conv.py"
+    ext.write_text("def norm_prelu(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(ext))
+    assert mod._load_fused_conv(torch.device("cuda")) is None
+
+
+def test_cpu_device_fused_conv_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_conv", _fake_fused_conv_module())
+    ext = tmp_path / "reuse_fused_conv.py"
+    ext.write_text("def norm_prelu(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(ext))
+    assert mod._load_fused_conv(torch.device("cpu")) is None

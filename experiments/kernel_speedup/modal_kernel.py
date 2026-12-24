@@ -50,6 +50,8 @@ BUILD_IMAGE = (
     .add_local_file(HERE / "build_ext.py", remote_path="/root/build_ext.py")
     .add_local_file(HERE / "fused_ln.cu", remote_path="/root/fused_ln.cu")
     .add_local_file(HERE / "build_fused.py", remote_path="/root/build_fused.py")
+    .add_local_file(HERE / "fused_conv.cu", remote_path="/root/fused_conv.cu")
+    .add_local_file(HERE / "build_conv.py", remote_path="/root/build_conv.py")
 )
 
 # same base as modal_app.py's production image (prebuilt wheels, torch cu124)
@@ -71,6 +73,7 @@ GPU_IMAGE = (
     .add_local_file(ROOT / "pipeline.py", remote_path="/root/pipeline.py")
     .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
     .add_local_file(HERE / "bench_kernel.py", remote_path="/root/bench_kernel.py")
+    .add_local_file(HERE / "bench_conv_fusion.py", remote_path="/root/bench_conv_fusion.py")
 )
 
 
@@ -423,6 +426,66 @@ def verify_fused(wav_raw: bytes, repeats: int = 4) -> str:
         checks[f"D{D}"] = {"prep": d_prep, "cat": d_cat, "norm": d_norm, "plain": d_plain}
     out["kernel_checks"] = checks
     return json.dumps(out)
+
+
+@app.function(image=BUILD_IMAGE, cpu=8, timeout=1800, volumes={"/builds": builds})
+def build_conv() -> str:
+    """Build the fused InstanceNorm+PReLU(+cat) extension into /builds/ship."""
+    import subprocess
+
+    r = subprocess.run([sys.executable, "/root/build_conv.py", "/builds/ship"],
+                       capture_output=True, text=True)
+    log = r.stdout + r.stderr
+    keep = [ln for ln in log.splitlines()
+            if "registers" in ln or "spill" in ln or "Compiling entry function" in ln
+            or ln.startswith("[build]") or "error" in ln.lower()]
+    builds.commit()
+    out = "\n".join(keep[-80:])
+    if r.returncode != 0:
+        out += "\n" + log[-4000:]
+    return out
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def verify_conv(wav_raw: bytes, repeats: int = 4) -> str:
+    """A/B the fused conv-stack kernels against base and torch-only on L40S."""
+    sys.path.insert(0, "/root")
+    import bench_conv_fusion
+
+    out = {
+        "kernel_checks": bench_conv_fusion.kernel_checks(),
+        "ab": bench_conv_fusion.ab(wav_raw, repeats=repeats),
+        "profile": bench_conv_fusion.profile(wav_raw),
+        "graphs": bench_conv_fusion.graphs_check(wav_raw),
+        "fallback": bench_conv_fusion.fallback_check(wav_raw),
+        "fp32": bench_conv_fusion.fp32_check(wav_raw),
+    }
+    return json.dumps(out)
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def eval_clips(mono_raw: bytes, stereo_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_conv_fusion
+
+    return json.dumps(bench_conv_fusion.eval_clips_check(mono_raw, stereo_raw))
+
+
+@app.local_entrypoint()
+def eval_clips_main(mono: str = "", stereo: str = ""):
+    print(eval_clips.remote(Path(mono).read_bytes(), Path(stereo).read_bytes()))
+
+
+@app.local_entrypoint()
+def build_conv_main():
+    """Build the fused InstanceNorm+PReLU extension: /builds/ship/reuse_fused_conv.so."""
+    print(build_conv.remote())
+
+
+@app.local_entrypoint()
+def conv_main(wav: str = "", repeats: int = 4):
+    raw = Path(wav).read_bytes()
+    print(verify_conv.remote(raw, repeats=repeats))
 
 
 @app.local_entrypoint()

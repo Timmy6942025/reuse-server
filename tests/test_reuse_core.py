@@ -347,6 +347,8 @@ def test_instance_norm_keeps_layout_and_matches_torch():
 
 def test_sp_conv_transpose_keeps_channels_last_and_matches_reference():
     torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
     import reuse_core.pytorch_model as pm
 
     torch.manual_seed(1)
@@ -354,7 +356,8 @@ def test_sp_conv_transpose_keeps_channels_last_and_matches_reference():
     x = torch.randn(1, 8, 10, 12)
     with torch.no_grad():
         out = sp(x)
-        y = sp.conv(sp.pad1(x))
+        # upstream reference: pad the width by 1 on each side, then a (1, 3) conv
+        y = F.conv2d(F.pad(x, (1, 1, 0, 0)), sp.conv.weight, sp.conv.bias, stride=1, padding=0)
         bs, nch, H, W = y.shape
         ref = y.reshape(bs, sp.r, nch // sp.r, H, W).permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // sp.r, H, -1)
         assert torch.allclose(out, ref, atol=1e-6)
@@ -363,7 +366,7 @@ def test_sp_conv_transpose_keeps_channels_last_and_matches_reference():
         assert out_cl.is_contiguous(memory_format=torch.channels_last)
         assert torch.allclose(out_cl, ref, atol=1e-6)
         # channels_last conv output -> the sub-pixel reshape is a view (no copy)
-        y_cl = sp.conv(sp.pad1(x_cl))
+        y_cl = sp.conv(x_cl)
         view = y_cl.reshape(1, sp.r, sp.out_channels, y_cl.shape[2], y_cl.shape[3]).permute(0, 2, 3, 4, 1).reshape(1, sp.out_channels, y_cl.shape[2], -1)
         assert view.data_ptr() == y_cl.data_ptr()
         assert torch.allclose(view, ref, atol=1e-6)
@@ -450,8 +453,8 @@ def test_semamba_conv_stack_matches_old_path():
                 setattr(mod, name, old)
 
     def sp_forward(self, x):
-        x = self.pad1(x)
-        out = self.conv(x)
+        x = torch.nn.functional.pad(x, (1, 1, 0, 0))
+        out = torch.nn.functional.conv2d(x, self.conv.weight, self.conv.bias)
         bs, nch, H, W = out.shape
         out = out.reshape(bs, self.r, nch // self.r, H, W)
         return out.permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // self.r, H, -1)
@@ -459,7 +462,7 @@ def test_semamba_conv_stack_matches_old_path():
     def old_up(self, x):
         x = self.dense_block(x)
         x = self.up_conv1(x)
-        return self.up_conv2(x.permute(0, 1, 3, 2)).permute(0, 1, 3, 2)
+        return x.permute(0, 1, 3, 2)
 
     for dec in (m_old.mask_decoder, m_old.phase_decoder):
         for seq in (dec.up_conv1, dec.up_conv2):
@@ -474,8 +477,8 @@ def test_semamba_conv_stack_matches_old_path():
         x = self.dense_encoder(x)
         for block in self.TSMamba:
             x = block(x)
-        mag = self.mask_decoder(x).squeeze(1)[:, :T, :F].permute(0, 2, 1)
-        pha = self.phase_decoder(x).squeeze(1)[:, :T, :F].permute(0, 2, 1)
+        mag = self.mask_decoder(x).squeeze(1)[:, :F, :T]
+        pha = self.phase_decoder(x).squeeze(1)[:, :F, :T]
         com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
         return mag, pha, com
 
@@ -589,3 +592,176 @@ def test_cuda_fused_ln_mamba_pre_flags_and_cache(monkeypatch):
     assert a1 is a2 and d1 is d2 and db1 is db2 and w1 is w2
     assert torch.equal(a1, -torch.exp(fw.A_log.float()))
     assert w1.dtype == torch.bfloat16 and w1.is_contiguous()
+
+
+def test_norm_conv_drops_bias_and_norm_cancels_it():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(6)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    enc = pm.DenseEncoder(cfg).eval()
+    x = torch.randn(1, 2, 16, 16)
+    with torch.no_grad():
+        y = enc(x)
+        # same weights, bias kept on every conv: InstanceNorm2d cancels it
+        enc_b = pm.DenseEncoder(cfg).eval()
+        enc_b.load_state_dict(enc.state_dict(), strict=True)
+        for mod in enc_b.modules():
+            if isinstance(mod, pm._NormConv2d):
+                mod.forward = torch.nn.Conv2d.forward.__get__(mod, pm._NormConv2d)
+        y_b = enc_b(x)
+    assert torch.allclose(y, y_b, atol=1e-5, rtol=1e-4), (y - y_b).abs().max()
+    # the bias parameter is still there for checkpoint compatibility
+    conv = enc.dense_block.dense_block[0][0]
+    assert isinstance(conv, pm._NormConv2d) and conv.bias is not None
+    assert conv.bias.abs().max() > 0
+
+
+def test_dense_block_skips_dead_last_cat():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(7)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    blk = pm.DenseBlock(cfg, depth=4).eval()
+    x = torch.randn(1, 8, 12, 10)
+    calls = []
+    orig_cat = torch.cat
+
+    def spy_cat(tensors, dim=0, *a, **kw):
+        calls.append(dim)
+        return orig_cat(tensors, dim, *a, **kw)
+
+    torch.cat = spy_cat
+    try:
+        with torch.no_grad():
+            y = blk(x)
+    finally:
+        torch.cat = orig_cat
+    assert calls == [1, 1, 1]  # depth 4 -> 3 live concats, the last one is dead
+    assert y.shape == x.shape
+
+
+def test_fused_conv_torch_reference_matches_stock():
+    torch = pytest.importorskip("torch")
+
+    import reuse_core.pytorch_model as pm
+    from reuse_core.fused_conv import TorchFusedConv
+
+    torch.manual_seed(8)
+    fused = TorchFusedConv()
+    x = torch.randn(2, 8, 12, 10, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    skip = torch.randn(2, 16, 12, 10, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    w = torch.randn(8)
+    b = torch.randn(8)
+    pw = torch.randn(8)
+    norm = pm.InstanceNorm2d(8, affine=True).eval()
+    norm.weight.data.copy_(w)
+    norm.bias.data.copy_(b)
+    prelu = torch.nn.PReLU(8).to(torch.bfloat16).eval()
+    prelu.weight.data.copy_(pw.to(torch.bfloat16))
+    with torch.no_grad():
+        ref = prelu(norm(x))
+        y = fused.norm_prelu(x, w, b, pw, norm.eps)
+        assert y.dtype == torch.bfloat16 and y.shape == x.shape
+        assert y.is_contiguous(memory_format=torch.channels_last)
+        assert torch.allclose(y.float(), ref.float(), atol=0.02, rtol=0.02), (y.float() - ref.float()).abs().max()
+        ref_cat = torch.cat([ref, skip], dim=1)
+        y_cat = fused.norm_prelu_cat(x, skip, w, b, pw, norm.eps)
+        assert y_cat.shape == (2, 24, 12, 10)
+        assert torch.allclose(y_cat.float(), ref_cat.float(), atol=0.02, rtol=0.02)
+        assert torch.equal(y_cat[:, 8:], skip)
+        # SP conv bias map: bias alternates along W by w % r
+        r = 4
+        bias_map = torch.randn(r, 8)
+        xb = x.float()
+        add = bias_map.to(torch.bfloat16).float()[torch.arange(10) % r].t().reshape(1, 8, 1, 10)
+        x_eff = (xb + add).to(torch.bfloat16)
+        ref_b = prelu(norm(x_eff))
+        y_b = fused.norm_prelu(x, w, b, pw, norm.eps, bias_map, r)
+        assert torch.allclose(y_b.float(), ref_b.float(), atol=0.02, rtol=0.02), (y_b.float() - ref_b.float()).abs().max()
+        # final 1x1 conv and phase convs
+        conv_w = torch.randn(1, 8, 1, 1)
+        conv_b = torch.randn(1)
+        ref_conv = torch.nn.functional.conv2d(ref, conv_w.to(torch.bfloat16), conv_b.to(torch.bfloat16))
+        y_conv = fused.norm_prelu_conv(x, w, b, pw, norm.eps, None, 1, conv_w, conv_b)
+        assert y_conv.shape == (2, 1, 12, 10)
+        assert torch.allclose(y_conv.float(), ref_conv.float(), atol=0.05, rtol=0.05), (y_conv.float() - ref_conv.float()).abs().max()
+        wr, br = torch.randn(1, 8, 1, 1), torch.randn(1)
+        wi, bi = torch.randn(1, 8, 1, 1), torch.randn(1)
+        ref_phase = torch.atan2(
+            torch.nn.functional.conv2d(ref, wi.to(torch.bfloat16), bi.to(torch.bfloat16)),
+            torch.nn.functional.conv2d(ref, wr.to(torch.bfloat16), br.to(torch.bfloat16)))
+        y_phase = fused.norm_prelu_phase(x, w, b, pw, norm.eps, None, 1, wr, br, wi, bi)
+        assert y_phase.shape == (2, 1, 12, 10)
+        assert torch.allclose(torch.cos(y_phase.float()), torch.cos(ref_phase.float()), atol=0.05, rtol=0.05)
+        assert torch.allclose(torch.sin(y_phase.float()), torch.sin(ref_phase.float()), atol=0.05, rtol=0.05)
+
+
+def test_fused_conv_model_path_matches_stock():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+    from reuse_core.fused_conv import TorchFusedConv
+
+    torch.manual_seed(9)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    m = pm.SEMamba(cfg).eval()
+    m_f = pm.SEMamba(cfg).eval()
+    m_f.load_state_dict(m.state_dict(), strict=True)
+    for mod in (m_f.dense_encoder, m_f.mask_decoder, m_f.phase_decoder):
+        mod.to(memory_format=torch.channels_last)
+        mod.set_fused(TorchFusedConv())
+    x = torch.randn(1, 2, 16, 16)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        e = m.dense_encoder(x)
+        e_f = m_f.dense_encoder(x.to(memory_format=torch.channels_last))
+        assert e_f.is_contiguous(memory_format=torch.channels_last)
+        assert torch.allclose(e.float(), e_f.float(), atol=0.05, rtol=0.05), (e.float() - e_f.float()).abs().max()
+        z = torch.randn(1, 8, 12, 10).to(torch.bfloat16).to(memory_format=torch.channels_last)
+        mo, mo_f = m.mask_decoder(z), m_f.mask_decoder(z)
+        assert mo_f.shape == mo.shape == (1, 1, 20, 48)
+        assert mo_f.is_contiguous(memory_format=torch.channels_last)
+        assert torch.allclose(mo.float(), mo_f.float(), atol=0.05, rtol=0.05), (mo.float() - mo_f.float()).abs().max()
+        po, po_f = m.phase_decoder(z), m_f.phase_decoder(z)
+        assert po_f.shape == po.shape == (1, 1, 20, 48)
+        # phase wraps at +-pi: compare cos/sin
+        assert torch.allclose(torch.cos(po.float()), torch.cos(po_f.float()), atol=0.1, rtol=0.1)
+        assert torch.allclose(torch.sin(po.float()), torch.sin(po_f.float()), atol=0.1, rtol=0.1)
+
+
+def test_cuda_fused_conv_falls_back_on_cpu():
+    torch = pytest.importorskip("torch")
+    from reuse_core.fused_conv import CudaFusedConv
+
+    class Boom:
+        def norm_prelu(self, *a):
+            raise AssertionError("extension must not be called for CPU tensors")
+
+        def norm_prelu_cat(self, *a):
+            raise AssertionError("extension must not be called for CPU tensors")
+
+        def norm_prelu_conv(self, *a):
+            raise AssertionError("extension must not be called for CPU tensors")
+
+        def norm_prelu_phase(self, *a):
+            raise AssertionError("extension must not be called for CPU tensors")
+
+    fused = CudaFusedConv(Boom())
+    x = torch.randn(1, 8, 6, 5, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    skip = torch.randn(1, 8, 6, 5, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    w = torch.ones(8)
+    b = torch.zeros(8)
+    pw = torch.full((8,), 0.25)
+    y = fused.norm_prelu(x, w, b, pw, 1e-5)
+    assert y.shape == x.shape and y.dtype == torch.bfloat16
+    y_cat = fused.norm_prelu_cat(x, skip, w, b, pw, 1e-5)
+    assert y_cat.shape == (1, 16, 6, 5)
+    cw, cb = torch.randn(1, 8, 1, 1), torch.randn(1)
+    y_conv = fused.norm_prelu_conv(x, w, b, pw, 1e-5, None, 1, cw, cb)
+    assert y_conv.shape == (1, 1, 6, 5)
+    y_ph = fused.norm_prelu_phase(x, w, b, pw, 1e-5, None, 1, cw, cb, cw, cb)
+    assert y_ph.shape == (1, 1, 6, 5)
