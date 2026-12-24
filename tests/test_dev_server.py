@@ -1970,6 +1970,7 @@ let confirmCost = async () => true;
 let updateEstimate = () => {};
 let resetResult = () => {};
 let setBusy = (on) => { busy = on; };
+let tabAnnounceBusy = () => {};
 let pick = async (f) => { file = f; return true; };
 let serverError = async (res) => 'HTTP ' + res.status;
 let upsertRun = (r) => { __log.results.push(r); };
@@ -2002,6 +2003,59 @@ def _run_console(driver):
     script = _CONSOLE_PRELUDE + "\n" + src[start:end] + "\n" + driver
     with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
         path = Path(td) / "console.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    return json.loads(out.stdout)
+
+
+_MULTITAB_PRELUDE = r'''
+const __intervals = [];
+const __win = {};
+const __els = new Map();
+function __fakeEl() { return { hidden: true, textContent: '', innerHTML: '' }; }
+function $(sel) { if (!__els.has(sel)) __els.set(sel, __fakeEl()); return __els.get(sel); }
+const __store = new Map();
+const lsGet = (k) => __store.has(k) ? __store.get(k) : null;
+const lsSet = (k, v) => { __store.set(k, v); return true; };
+const lsDel = (k) => { __store.delete(k); };
+let busy = false, starting = false, queuePaused = false, pendingDrive = false;
+let otherTabBusy = null;
+let batch = null, activeRunId = null, lastApiBase = '';
+let drives = 0;
+let driveQueue = () => { drives++; };
+let __stage = 'running';
+let __batchFetches = 0;
+let fetch = async (url, opts = {}) => {
+  if (String(url).startsWith('/batch/')) {
+    __batchFetches++;
+    return { ok: true, status: 200, json: async () => ({ stage: __stage, total: 2,
+      done: __stage === 'done' ? 2 : 0, files: [] }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ stage: 'done' }) };
+};
+const fetchBatch = async (base, id) => { const r = await fetch(`${base}/batch/${id}`); return r.ok ? r.json() : null; };
+const BroadcastChannel = undefined;
+const sessionStorage = { getItem: () => 'tabB', setItem() {} };
+const window = { addEventListener(type, fn) { (__win[type] = __win[type] || []).push(fn); } };
+const setInterval = (fn, ms) => { __intervals.push(fn); return __intervals.length; };
+const clearInterval = () => {};
+__store.set('reuseActiveTab', JSON.stringify({
+  tab: 'tabA', label: 'batch', at: Date.now() - 10000, detached: true,
+  run: { kind: 'batch', id: 'b1', apiBase: '' },
+}));
+'''
+
+
+def _run_multitab_console(driver):
+    """Run a driver against the console's own multi-tab block from web/index.html under node."""
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    start = src.index("  /* ---------- multi-tab awareness: one running batch across tabs ---------- */")
+    end = src.index("  /* ---------- run ---------- */")
+    script = _MULTITAB_PRELUDE + "\n" + src[start:end] + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:  # a file, not -e: Windows caps the command line
+        path = Path(td) / "multitab.js"
         path.write_text(script, encoding="utf-8")
         out = subprocess.run(["node", str(path)], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=30)
@@ -2778,3 +2832,125 @@ process.stdout.write(JSON.stringify({ ok, queuePaused, statuses: queue.map((q) =
 ''')
     assert out == {"ok": True, "queuePaused": True, "statuses": ["queued"],
                    "btn": "resume", "tag": "paused"}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_restore_paused_batch_after_terminal_cancel():
+    out = _run_console(r'''
+__store.set('reuseQueue', JSON.stringify({
+  v: 2, paused: true,
+  items: [
+    { id: 'a', name: 'a.wav', status: 'done' },
+    { id: 'b', name: 'b.wav', status: 'done' },
+    { id: 'c', name: 'c.wav', status: 'queued' },
+    { id: 'd', name: 'd.wav', status: 'queued' },
+  ],
+  batch: { id: 'b1', apiBase: '' },
+}));
+__idb.set('q:c', { name: 'c.wav', size: 10 });
+__idb.set('q:d', { name: 'd.wav', size: 10 });
+let gets = 0;
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/batch/b1') {
+    gets++;
+    return { ok: true, status: 200, json: async () => ({ stage: 'cancelled', total: 4, done: 2, failed: 0,
+      files: [{ status: 'done' }, { status: 'done' }, { status: 'cancelled' }, { status: 'cancelled' }] }),
+      text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+const ok = await restoreQueue();
+const restored = { ok, gets, queuePaused, statuses: queue.map((q) => q.status), names: queue.map((q) => qName(q)),
+  btn: $('#queuePause').textContent, tag: $('#queuePausedTag').textContent,
+  saved: JSON.parse(__store.get('reuseQueue') || 'null') };
+let drives = 0;
+driveQueue = () => { drives++; };
+resumeQueue();
+const resumed = { queuePaused, drives, btn: $('#queuePause').textContent, tag: $('#queuePausedTag').textContent };
+process.stdout.write(JSON.stringify({ restored, resumed }));
+''')
+    r = out["restored"]
+    assert r["ok"] is True and r["gets"] == 1, out
+    assert r["queuePaused"] is True and r["statuses"] == ["queued", "queued"], out
+    assert r["names"] == ["c.wav", "d.wav"], out
+    assert r["btn"] == "resume" and r["tag"] == "paused", out
+    assert r["saved"]["paused"] is True and "batch" not in r["saved"], out
+    assert [i["status"] for i in r["saved"]["items"]] == ["queued", "queued"], out
+    assert out["resumed"] == {"queuePaused": False, "drives": 1, "btn": "pause", "tag": ""}, out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_single_resume_result_joins_batch_results():
+    out = _run_console(r'''
+probeDuration = async () => 1;
+const entries = [];
+zipStore = (list) => { entries.push(...list); return new Blob([]); };
+let zipName = '';
+document.createElement = () => {
+  const el = __fakeEl();
+  el.click = () => { zipName = el.download; };
+  return el;
+};
+queue = [
+  { id: 'a', file: { name: 'a.wav', size: 10 }, status: 'done', progress: 100 },
+  { id: 'b', file: { name: 'b.wav', size: 10 }, status: 'done', progress: 100 },
+  { id: 'c', file: { name: 'c.wav', size: 10 }, status: 'queued', progress: 0 },
+];
+batch = { id: 'b1', apiBase: '', gen: 1, items: queue.slice(0, 2), results: new Map([
+  ['a', { blob: new Blob(['A']), fmt: 'flac' }],
+  ['b', { blob: new Blob(['B']), fmt: 'flac' }],
+]), fetching: new Set(), started: Date.now(), summary: 'paused' };
+__fetchHandler = async (url, opts = {}) => {
+  if (url.startsWith('/enhance?')) {
+    return { ok: true, status: 200, json: async () => ({ job: 'j3' }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+await startNext();
+renderQueue();
+const html = $('#queueList').innerHTML;
+const after = { statuses: queue.map((q) => q.status), results: [...batch.results.keys()],
+  summary: batch.summary, meta: $('#batchMeta').textContent, hasRow: !!rowResult(queue[2]),
+  dl: (html.match(/class="q-dl"/g) || []).length };
+await downloadBatch();
+process.stdout.write(JSON.stringify({ after, entries: entries.map((e) => e.name), zipName }));
+''')
+    a = out["after"]
+    assert a["statuses"] == ["done", "done", "done"], out
+    assert a["results"] == ["a", "b", "c"], out
+    assert a["summary"] == "" and a["meta"] == "3/3 done", out
+    assert a["hasRow"] is True and a["dl"] == 3, out
+    assert out["entries"] == ["a.enhanced.flac", "b.enhanced.flac", "c.enhanced.flac"], out
+    assert out["zipName"] == "reuse-batch-b1.zip", out
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_multitab_guard_survives_closed_tab_until_server_batch_ends():
+    out = _run_multitab_console(r'''
+await new Promise((r) => setTimeout(r, 20));
+const first = { hidden: $('#tabNotice').hidden, text: $('#tabNotice').innerHTML, busy: !!otherTabBusy,
+  fetches: __batchFetches, drives };
+pendingDrive = true;
+__stage = 'done';
+__intervals.forEach((fn) => fn());
+await new Promise((r) => setTimeout(r, 20));
+const cleared = { hidden: $('#tabNotice').hidden, busy: !!otherTabBusy, drives, pendingDrive };
+busy = true; batch = { id: 'b2', apiBase: '' }; activeRunId = null;
+__win.pagehide.forEach((fn) => fn());
+const detached = JSON.parse(__store.get('reuseActiveTab') || 'null');
+busy = true; batch = null; activeRunId = 'j9'; lastApiBase = '';
+__win.pagehide.forEach((fn) => fn());
+const job = JSON.parse(__store.get('reuseActiveTab') || 'null');
+busy = true; batch = null; activeRunId = null;
+__win.pagehide.forEach((fn) => fn());
+const retired = __store.get('reuseActiveTab') || null;
+process.stdout.write(JSON.stringify({ first, cleared, detached, job, retired }));
+''')
+    assert out["first"]["hidden"] is False and out["first"]["busy"] is True, out
+    assert "Another tab is running a batch" in out["first"]["text"], out
+    assert out["first"]["fetches"] == 1 and out["first"]["drives"] == 0, out
+    assert out["cleared"] == {"hidden": True, "busy": False, "drives": 1, "pendingDrive": False}, out
+    assert out["detached"]["tab"] == "tabB" and out["detached"]["detached"] is True, out
+    assert out["detached"]["run"] == {"kind": "batch", "id": "b2", "apiBase": ""}, out
+    assert out["job"]["run"] == {"kind": "job", "id": "j9", "apiBase": ""}, out
+    assert out["retired"] is None, out
