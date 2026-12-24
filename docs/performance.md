@@ -405,9 +405,18 @@ Every finished `.reuse-batch.json` entry records the measured per-file `gpu_s`
 and `audio_s` alongside the bucket it ran in (`rate`, effective `channels`,
 `amp`, `overlap`, `cpu_s`; additive fields, old manifests still read). The
 batch `--json` summary adds `estimated_gpu_seconds` (the model's prediction
-for the files in the run), `estimate_ratio` (measured `gpu_seconds` /
-`estimated_gpu_seconds`, 0 when unknown) and `distinct_containers`
-(containers started; `containers` counts calls).
+for the files in the run, GPU + CPU/encode seconds so it matches measured
+`gpu_seconds`), `estimated_model_gpu_seconds`, `estimated_cpu_seconds`,
+`estimate_ratio` (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when
+unknown), `gpu_only_seconds` (measured `gpu_seconds` minus recorded per-file
+`cpu_s`), `cpu_seconds` (measured CPU/encode seconds), `rtf_gpu`
+(`gpu_only_seconds` / `audio_seconds`) and `distinct_containers` (containers
+started; `containers` counts calls). Separating GPU-only time from per-file
+CPU/encode time keeps short clips honest: startup and CPU work dominate a
+few-second clip, so `rtf` (which includes them) is much higher than the
+steady-state RTF table while `rtf_gpu` and `estimate_ratio` show the model's
+accuracy. `--loudness` / `--true-peak` are local post-processing after the GPU
+pass and are not part of the GPU cost estimate.
 
 `reuse calibrate [DIR] [--json]` is the offline feedback loop: it scans
 `.reuse-batch.json` manifests under DIR (default `./enhanced` if it exists,

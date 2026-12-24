@@ -38,6 +38,8 @@ TRACKED_FLAGS = [
     "--skip-existing",
     "--preserve-tree",
     "--deployed",
+    "--loudness",
+    "--true-peak",
 ]
 TRACKED_SUBCOMMANDS = [
     "enhance",
@@ -49,6 +51,7 @@ TRACKED_SUBCOMMANDS = [
     "web",
     "watch",
     "quick-action",
+    "completion",
 ]
 SUBCOMMAND_DOCS = {
     "enhance": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
@@ -60,6 +63,7 @@ SUBCOMMAND_DOCS = {
     "web": ["README.md", "skills/reuse/SKILL.md"],
     "watch": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
     "quick-action": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "completion": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
 }
 FORMAT_TOKENS = ("flac", "wav", "mp3", "m4a", "mp4", "ogg", "opus", "aac", "alac", "aiff")
 CODECS = "wav|flac|mp3|m4a|mp4|opus|ogg"
@@ -87,8 +91,20 @@ EXPECTED_JSON_FIELDS = [
     "container_seconds",
     "throughput",
     "rtf",
+    "gpu_only_seconds",
+    "cpu_seconds",
+    "rtf_gpu",
     "estimated_gpu_seconds",
     "estimate_ratio",
+    "estimated_model_gpu_seconds",
+    "estimated_cpu_seconds",
+    "loudness_target",
+    "true_peak_target",
+    "input_lufs",
+    "output_lufs",
+    "input_tp_dbtp",
+    "output_tp_dbtp",
+    "loudness_files",
     "failed_files",
     "skipped",
     "retried",

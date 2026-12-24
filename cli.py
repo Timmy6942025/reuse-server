@@ -124,6 +124,154 @@ def _deployed_mode(args) -> bool:
     return bool(getattr(args, "deployed", False)) or _env_flag("REUSE_DEPLOYED")
 
 
+CONFIG_ENV = "REUSE_CONFIG"
+DEFAULT_CONFIG = Path("~/.config/reuse/config.toml")
+_CONFIG_KEYS = (
+    "preset", "sr", "window", "hop", "amp", "gpu", "mono", "no_silence_skip",
+    "out_ext", "out_dir", "preserve_tree", "skip_existing", "trust_existing",
+    "parallel", "deployed", "loudness", "true_peak", "progress",
+)
+_CONFIG_BOOLS = ("mono", "no_silence_skip", "preserve_tree", "skip_existing",
+                 "trust_existing", "deployed", "progress")
+
+
+def _config_path() -> Path:
+    raw = os.environ.get(CONFIG_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config" / "reuse" / "config.toml"
+
+
+def _load_config() -> dict:
+    """Read defaults from ~/.config/reuse/config.toml (or REUSE_CONFIG).
+
+    Missing default file is silent; a missing explicit REUSE_CONFIG warns. An
+    unreadable/invalid file raises ValueError so the CLI can exit 2 with a
+    clear message; unknown keys warn and are ignored (forward compatibility).
+    """
+    path = _config_path()
+    explicit = bool(os.environ.get(CONFIG_ENV))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if explicit:
+            print(f"warning: {CONFIG_ENV}={path} does not exist - using defaults",
+                  file=sys.stderr)
+        return {}
+    except OSError as e:
+        print(f"warning: cannot read config {path}: {e}", file=sys.stderr)
+        return {}
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        print("warning: reading config.toml needs Python 3.11+ - ignoring config",
+              file=sys.stderr)
+        return {}
+    try:
+        data = tomllib.loads(text)
+    except Exception as e:
+        raise ValueError(f"invalid config {path}: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid config {path}: expected a TOML table")
+    cfg: dict = {}
+    for key, value in data.items():
+        if key not in _CONFIG_KEYS:
+            print(f"warning: unknown config key '{key}' in {path} - ignored", file=sys.stderr)
+            continue
+        if key in _CONFIG_BOOLS:
+            if not isinstance(value, bool):
+                raise ValueError(f"config {path}: '{key}' must be true or false")
+            cfg[key] = value
+        elif key == "preset":
+            if value not in PRESETS:
+                raise ValueError(f"config {path}: 'preset' must be one of {', '.join(PRESETS)}")
+            cfg[key] = value
+        elif key == "amp":
+            if value not in ("bf16", "none"):
+                raise ValueError(f"config {path}: 'amp' must be 'bf16' or 'none'")
+            cfg[key] = value
+        elif key == "gpu":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"config {path}: 'gpu' must be a non-empty string")
+            cfg[key] = value.strip()
+        elif key == "out_ext":
+            if value not in ("flac", "wav", "mp3", "m4a", "mp4"):
+                raise ValueError(f"config {path}: 'out_ext' must be one of flac, wav, mp3, m4a, mp4")
+            cfg[key] = value
+        elif key == "out_dir":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"config {path}: 'out_dir' must be a non-empty string")
+            cfg[key] = value
+        elif key in ("sr", "parallel"):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"config {path}: '{key}' must be an integer")
+            if key == "sr" and value != 0 and not 8000 <= value <= 48000:
+                raise ValueError(f"config {path}: 'sr' must be 0 or between 8000 and 48000")
+            if key == "parallel" and value < 1:
+                raise ValueError(f"config {path}: 'parallel' must be >= 1")
+            cfg[key] = value
+        elif key in ("window", "hop"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"config {path}: '{key}' must be a finite number")
+            if value < 0 or value > 30:
+                raise ValueError(f"config {path}: '{key}' must be between 0 and 30 seconds")
+            cfg[key] = float(value)
+        elif key == "loudness":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"config {path}: 'loudness' must be a finite number")
+            if not LOUDNESS_RANGE[0] <= value <= LOUDNESS_RANGE[1]:
+                raise ValueError(f"config {path}: 'loudness' must be between "
+                                 f"{LOUDNESS_RANGE[0]:g} and {LOUDNESS_RANGE[1]:g} LUFS")
+            cfg[key] = float(value)
+        elif key == "true_peak":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"config {path}: 'true_peak' must be a finite number")
+            if not TRUE_PEAK_RANGE[0] <= value <= TRUE_PEAK_RANGE[1]:
+                raise ValueError(f"config {path}: 'true_peak' must be between "
+                                 f"{TRUE_PEAK_RANGE[0]:g} and {TRUE_PEAK_RANGE[1]:g} dBTP")
+            cfg[key] = float(value)
+    return cfg
+
+
+def _apply_config(args, cfg: dict, *, watch: bool = False) -> None:
+    """Fill unset CLI options from config defaults; explicit CLI flags win."""
+    if getattr(args, "preset", None) is None and "preset" in cfg:
+        args.preset = cfg["preset"]
+    if getattr(args, "sr", None) is None and "sr" in cfg:
+        args.sr = cfg["sr"]
+    if getattr(args, "window", None) is None and "window" in cfg:
+        args.window = cfg["window"]
+    if getattr(args, "hop", None) is None and "hop" in cfg:
+        args.hop = cfg["hop"]
+    if getattr(args, "amp", None) is None:
+        args.amp = cfg.get("amp", "bf16")
+    if getattr(args, "gpu", None) is None:
+        args.gpu = cfg.get("gpu", "L40S")
+    if cfg.get("mono"):
+        args.mono = True
+    if cfg.get("no_silence_skip"):
+        args.no_silence_skip = True
+    if getattr(args, "out_ext", None) is None and "out_ext" in cfg:
+        args.out_ext = cfg["out_ext"]
+    if not watch:
+        if getattr(args, "preserve_tree", None) is None and "preserve_tree" in cfg:
+            args.preserve_tree = cfg["preserve_tree"]
+        if getattr(args, "skip_existing", None) is None and "skip_existing" in cfg:
+            args.skip_existing = cfg["skip_existing"]
+        if cfg.get("trust_existing"):
+            args.trust_existing = True
+    if getattr(args, "parallel", None) is None and "parallel" in cfg:
+        args.parallel = cfg["parallel"]
+    if cfg.get("deployed"):
+        args.deployed = True
+    if getattr(args, "loudness", None) is None and "loudness" in cfg:
+        args.loudness = cfg["loudness"]
+    if getattr(args, "true_peak", None) is None and "true_peak" in cfg:
+        args.true_peak = cfg["true_peak"]
+    if cfg.get("progress"):
+        args.progress = True
+
+
 def _short_err(e: Exception) -> str:
     stderr = getattr(e, "stderr", None)
     if stderr:
@@ -232,7 +380,8 @@ def _has_video(path: Path) -> bool:
 
 
 def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = None,
-                   single: bool | None = None, probed: dict[Path, dict] | None = None) -> dict:
+                   single: bool | None = None, probed: dict[Path, dict] | None = None,
+                   content: bool = False) -> dict:
     """Price a batch with the shared model: probe, pick buckets, sum GPU/CPU/output.
 
     Shared by `_estimate` (the dry run) and `_run_batch` (the summary's
@@ -240,6 +389,8 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
     same arithmetic. Raises ValueError when REUSE_BATCH_MB is invalid.
     `probed` supplies metadata for files that are not on disk yet (a YouTube
     dry run): duration_s, channels, rate, has_video and identical.
+    `content` keeps the full content analysis (speech metrics) for the dry
+    run's warnings; the batch summary only needs the rate.
     """
     from reuse_core.audio import analyze, probe, recommend_sr
 
@@ -278,6 +429,7 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
     rates: dict[Path, int] = {}
     sampled = False
     n_analyzed = 0
+    analysis: dict[Path, dict] = {}
     if cfg["sr"]:
         rates = {f: int(cfg["sr"]) for f in secs}
     else:
@@ -293,7 +445,13 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
                 decided[f] = int(known[f]["rate"])
                 continue
             try:
-                decided[f] = int(recommend_sr(analyze(f, max_seconds=30.0))[0])
+                if content and f not in known:
+                    span = min(30.0, secs[f]) if secs[f] > 0 else 30.0
+                    a = analyze(f, max_seconds=span, start=args.start)
+                    analysis[f] = a
+                else:
+                    a = analyze(f, max_seconds=30.0, speech=False)
+                decided[f] = int(recommend_sr(a)[0])
             except Exception:
                 decided[f] = 48000  # unanalyzable content: price the safe rate
         n_analyzed = len(sample)
@@ -345,6 +503,7 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
         "cpu_s": cpu_s, "out_gb": out_gb, "audio_s": audio_s,
         "sampled": sampled, "n_analyzed": n_analyzed, "ext": ext,
         "amp": amp, "max_bytes": max_bytes, "single": single,
+        "analysis": analysis,
     }
 
 
@@ -367,7 +526,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     as_json = getattr(args, "json", False)
     try:
         plan = _estimate_plan(files, cfg, args, durations=durations, single=single,
-                              probed=probed)
+                              probed=probed, content=True)
     except ValueError as e:
         msg = str(e)
         print(f"error: {msg}", file=sys.stderr)
@@ -469,6 +628,41 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     cost = price_seconds(gpu_s + cpu_s + startup_s, getattr(args, "gpu", "L40S"))
     dual_n = sum(1 for v in identical.values() if v)
 
+    # content-aware warnings: speech vs non-speech estimate on a bounded sample
+    analysis = plan.get("analysis") or {}
+    readable = [f for f in files if f in work]
+    content_sample = readable
+    content_sampled = False
+    if len(readable) > _ANALYZE_LIMIT:
+        step = len(readable) / _ANALYZE_LIMIT
+        content_sample = [readable[int(i * step)] for i in range(_ANALYZE_LIMIT)]
+        content_sampled = True
+    content_checked = 0
+    content_warnings: list[dict] = []
+    if readable:
+        from reuse_core.audio import analyze
+        for f in content_sample:
+            if probed and f in probed:
+                continue
+            a = analysis.get(f)
+            if a is None:
+                try:
+                    span = min(30.0, secs[f]) if secs[f] > 0 else 30.0
+                    a = analyze(f, max_seconds=span, start=getattr(args, "start", 0.0))
+                except Exception:
+                    continue
+            content_checked += 1
+            rep = _content_report(a, secs[f])
+            if rep["content_warning"]:
+                content_warnings.append({
+                    "file": str(f),
+                    **{k: rep[k] for k in ("speech_ratio", "speech_seconds",
+                                           "non_speech_seconds", "speech_start_s",
+                                           "speech_end_s", "speech_segments",
+                                           "analyzed_seconds", "suggested_crop")},
+                    "message": rep["content_warning"],
+                })
+
     ordered = sorted(buckets.items(), key=lambda kv: -kv[1]["audio_s"])
     if as_json:
         print(json.dumps({
@@ -477,13 +671,17 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
             "settings": {"sr": cfg["sr"] or 48000, "sr_requested": cfg["sr"],
                          "mono": bool(args.mono), "amp": args.amp,
                          "window": cfg["window"], "hop": cfg["hop"], "gpu": args.gpu,
-                         "out_ext": ext},
+                         "out_ext": ext,
+                         "loudness": getattr(args, "loudness", None),
+                         "true_peak": getattr(args, "true_peak", None)},
             "gpu_seconds": round(gpu_s, 1), "cpu_seconds": round(cpu_s, 1),
             "startup_seconds": round(startup_s, 1), "cost_usd": round(cost, 3),
             "wall_seconds": round(wall, 1), "parallel": parallel,
             "parallel_effective": parallel_eff, "containers": containers,
             "groups": n_groups, "output_gb": round(out_gb, 3),
             "dual_mono_files": dual_n, "deployed": deployed,
+            "content_checked": content_checked, "content_sampled": content_sampled,
+            "content_warnings": content_warnings,
             "buckets": [{"rate": rate, "one_pass": one, "files": b["files"],
                          "audio_seconds": round(b["audio_s"], 1),
                          "gpu_seconds": round(b["gpu_s"], 1)}
@@ -495,9 +693,14 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     print(f"dry run: {len(files)} file(s) · {h} h {rem // 60:02d} min audio"
           + (f" · {dual_n} dual-mono" if dual_n else "")
           + (f" · {len(bad)} unreadable" if bad else ""))
+    loud_txt = ""
+    if getattr(args, "loudness", None) is not None:
+        tp = getattr(args, "true_peak", None)
+        tp = DEFAULT_TRUE_PEAK if tp is None else tp
+        loud_txt = f" · loudness {args.loudness:g} LUFS / {tp:g} dBTP"
     print(f"settings: {cfg['sr'] or 'auto'} Hz · {'mono' if args.mono else 'per channel'}"
           f" · amp {args.amp} · window/hop "
-          f"{cfg['window'] or 'auto'}/{cfg['hop'] or 'auto'} s · {args.gpu}")
+          f"{cfg['window'] or 'auto'}/{cfg['hop'] or 'auto'} s · {args.gpu}{loud_txt}")
     if sampled:
         print(f"note: sampled {n_analyzed} of {len(files)} files for the content rate")
     print("buckets:")
@@ -528,6 +731,14 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
         print("note: --parallel is batch-only; this run uses one container")
     if not cfg["sr"]:
         print("note: --sr 0 picks the rate from content (the buckets above show what each costs)")
+    if getattr(args, "loudness", None) is not None:
+        print("note: --loudness runs locally after the GPU pass (not in this estimate)")
+    if content_sampled:
+        print(f"note: content checks sampled {content_checked} of {len(readable)} files")
+    for item in content_warnings:
+        print(f"warning: {Path(item['file']).name}: {item['message']}", file=sys.stderr)
+    if content_checked:
+        print(f"content: {content_checked} file(s) checked, {len(content_warnings)} flagged")
     print("nothing was launched (remove --dry-run to run)")
     return 0
 
@@ -544,6 +755,305 @@ def _require_engine() -> bool:
               "git+https://github.com/Timmy6942025/reuse-server",
               file=sys.stderr)
         return False
+
+
+MOSTLY_NON_SPEECH_RATIO = 0.25   # below this, warn: RE-USE may silence most of the file
+CONTENT_EDGE_MIN_S = 1.0         # non-speech intro/outro shorter than this is not worth a warning
+CONTENT_EDGE_NOISY_DBFS = -55.0  # silent edges are croppable but not "noisy"; above this is audible
+
+
+def _content_report(a: dict, duration_s: float) -> dict:
+    """Turn `analyze()` speech metrics into JSON fields, a warning and a crop hint.
+
+    `duration_s` is the length of the analyzed range (the crop when --start/--end
+    is used). A warning fires when the file is mostly non-speech, when no speech
+    is detected, or when an audible non-speech intro/outro is at least
+    CONTENT_EDGE_MIN_S long. Silent edges are not flagged as noisy.
+    """
+    analyzed = float(a.get("analyzed_seconds") or 0.0)
+    ratio = float(a.get("speech_ratio") or 0.0)
+    speech_s = float(a.get("speech_seconds") or 0.0)
+    non_speech_s = float(a.get("non_speech_seconds") or 0.0)
+    start = a.get("speech_start_s")
+    end = a.get("speech_end_s")
+    intro_db = a.get("intro_dbfs")
+    outro_db = a.get("outro_dbfs")
+    best = a.get("best_speech_segment")
+    whole = duration_s <= analyzed + 0.5
+    span_txt = f"{analyzed:.1f} s" if analyzed < 10 else f"{analyzed:.0f} s"
+    window = f"the analyzed {span_txt}" if analyzed else "the analyzed window"
+    crop = None
+    warning = None
+    if speech_s < 0.1 or ratio <= 0.0:
+        warning = (f"no speech detected in {window} - RE-USE is a speech enhancer and may "
+                   "silence this file; check it before spending GPU time")
+    elif ratio < MOSTLY_NON_SPEECH_RATIO:
+        span = (float(end) - float(start)) if (start is not None and end is not None) else 0.0
+        if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
+            crop = {"start": round(float(start), 1), "end": round(float(end), 1)}
+        elif best and best[1] - best[0] >= 0.5:
+            crop = {"start": round(float(best[0]), 1), "end": round(float(best[1]), 1)}
+        elif span >= 0.5:
+            crop = {"start": round(float(start), 1), "end": round(float(end), 1)}
+        if crop:
+            warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
+                       "RE-USE is a speech enhancer and may silence music, rain or noise; "
+                       f"crop to speech: --start {crop['start']:g} --end {crop['end']:g}")
+        else:
+            warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
+                       "RE-USE is a speech enhancer and may silence music, rain or noise; "
+                       "check the file before spending GPU time")
+    else:
+        intro = float(start) if start is not None else 0.0
+        outro = (duration_s - float(end)) if (whole and end is not None) else 0.0
+        noisy_intro = (intro >= CONTENT_EDGE_MIN_S and intro_db is not None
+                       and float(intro_db) > CONTENT_EDGE_NOISY_DBFS)
+        noisy_outro = (whole and outro >= CONTENT_EDGE_MIN_S and outro_db is not None
+                       and float(outro_db) > CONTENT_EDGE_NOISY_DBFS)
+        if noisy_intro or noisy_outro:
+            crop_start = round(float(start), 1) if start is not None else None
+            crop_end = round(float(end), 1) if (whole and end is not None) else None
+            if crop_start is not None and (crop_end is None or crop_end > crop_start + 0.5):
+                crop = {"start": crop_start, "end": crop_end}
+            parts = []
+            if noisy_intro:
+                parts.append(f"{intro:.1f} s before")
+            if noisy_outro:
+                parts.append(f"{outro:.1f} s after")
+            hint = f"--start {crop['start']:g}" if crop else ""
+            if crop and crop.get("end") is not None:
+                hint += f" --end {crop['end']:g}"
+            warning = (f"non-speech intro/outro ({', '.join(parts)}): RE-USE may suppress it; "
+                       + (f"crop to speech: {hint}" if hint else "check the file before spending GPU time"))
+    return {
+        "speech_ratio": round(ratio, 3),
+        "speech_seconds": round(speech_s, 2),
+        "non_speech_seconds": round(non_speech_s, 2),
+        "speech_start_s": round(float(start), 2) if start is not None else None,
+        "speech_end_s": round(float(end), 2) if end is not None else None,
+        "speech_segments": a.get("speech_segments") or [],
+        "analyzed_seconds": round(analyzed, 2),
+        "content_warning": warning,
+        "suggested_crop": crop,
+    }
+
+
+LOUDNESS_RANGE = (-70.0, -5.0)   # ffmpeg loudnorm/ebur128 usable integrated range
+TRUE_PEAK_RANGE = (-9.0, 0.0)    # dBTP; alimiter supports down to -24 dB
+DEFAULT_TRUE_PEAK = -1.0
+LOUDNESS_SILENT_LUFS = -69.0     # ebur128 reports -70 for silence / clips under 400 ms
+LOUDNESS_MAX_ATTEMPTS = 3
+_LOUDNESS_CODECS = {
+    "wav": ["-c:a", "pcm_f32le"],
+    "flac": ["-c:a", "flac"],
+    "mp3": ["-c:a", "libmp3lame"],
+    "m4a": ["-c:a", "aac"],
+    "aac": ["-c:a", "aac"],
+    "ogg": ["-c:a", "libvorbis"],
+    "opus": ["-c:a", "libopus"],
+}
+_LOUDNESS_ENTRY_KEYS = ("input_lufs", "input_tp_dbtp", "output_lufs", "output_tp_dbtp",
+                        "loudness_target", "true_peak_target", "loudness_gain_db",
+                        "loudness_limited", "loudness_attempts", "loudness_skipped")
+
+
+def _parse_ebur128(text: str) -> tuple[float | None, float | None]:
+    """Last integrated loudness (LUFS) and true peak (dBTP) in ebur128 output."""
+    lufs = tp = None
+    for m in re.finditer(r"^\s*I:\s+(-?[0-9.]+|-inf)\s+LUFS", text, re.M | re.I):
+        lufs = None if m.group(1).lower() == "-inf" else float(m.group(1))
+    for m in re.finditer(r"^\s*Peak:\s+(-?[0-9.]+|-inf)\s+dBFS", text, re.M | re.I):
+        tp = None if m.group(1).lower() == "-inf" else float(m.group(1))
+    return lufs, tp
+
+
+def _measure_loudness(path: Path, *, start: float = 0.0,
+                      duration: float | None = None) -> dict:
+    """Measure integrated loudness and true peak with ffmpeg's ebur128 filter."""
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-v", "info"]
+    if start > 0:
+        cmd += ["-ss", f"{start:g}"]
+    if duration is not None and duration > 0:
+        cmd += ["-t", f"{duration:g}"]
+    cmd += ["-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"ffmpeg ebur128 failed: {e}") from e
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg ebur128 failed: {r.stderr.strip()[-300:]}")
+    lufs, tp = _parse_ebur128(r.stderr)
+    return {"lufs": lufs, "true_peak": tp}
+
+
+def _audio_bitrate(path: Path) -> int | None:
+    """Encoded bitrate of `path` in bits/s, or None when ffprobe cannot tell."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=bit_rate",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=60)
+        value = int((r.stdout or "").strip())
+        return value if value > 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _loudness_filter(gain_db: float, true_peak: float, sample_rate: int, *,
+                     limit: bool) -> str:
+    """Gain to the target, then a 4x-oversampled true-peak limiter when needed."""
+    gain = f"volume={gain_db:.3f}dB"
+    if not limit:
+        return gain
+    lim = 10.0 ** (true_peak / 20.0)
+    os_rate = max(8000, int(sample_rate) * 4)
+    return (f"{gain},aresample={os_rate},"
+            f"alimiter=limit={lim:.6f}:level=false:latency=true,"
+            f"aresample={int(sample_rate)}")
+
+
+def _encode_loudness(src: Path, dst: Path, ext: str, filter_str: str, *,
+                     bitrate: int | None = None) -> None:
+    """Re-encode `src` to `dst` in the same format `ext` with `filter_str`."""
+    ext = ext.lower().lstrip(".")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src)]
+    if ext == "mp4":
+        cmd += ["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy"]
+        cmd += ["-af", filter_str, "-c:a", "aac", "-b:a", str(bitrate or 192000)]
+    else:
+        codec = _LOUDNESS_CODECS.get(ext)
+        if codec is None:
+            raise RuntimeError(f"unsupported loudness output format: {ext}")
+        cmd += ["-map", "0:a:0", "-af", filter_str, *codec]
+        if ext in ("mp3", "m4a", "aac", "ogg", "opus") and bitrate:
+            cmd += ["-b:a", str(bitrate)]
+    cmd += ["-map_metadata", "0", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg loudness encode failed: {r.stderr.strip()[-300:]}")
+    try:
+        if dst.stat().st_size <= 0:
+            raise RuntimeError("ffmpeg loudness encode wrote an empty file")
+    except OSError as e:
+        raise RuntimeError(f"ffmpeg loudness encode wrote no output: {e}") from e
+
+
+def _loudness_report(inp: dict, out: dict, target: float, true_peak: float, *,
+                     gain: float, limited: bool, attempts: int,
+                     skipped: str | None = None) -> dict:
+    def r2(v):
+        return round(float(v), 2) if v is not None else None
+    return {
+        "input_lufs": r2(inp.get("lufs")),
+        "input_tp_dbtp": r2(inp.get("true_peak")),
+        "output_lufs": r2(out.get("lufs")),
+        "output_tp_dbtp": r2(out.get("true_peak")),
+        "loudness_target": round(float(target), 2),
+        "true_peak_target": round(float(true_peak), 2),
+        "loudness_gain_db": round(float(gain), 2),
+        "loudness_limited": bool(limited),
+        "loudness_attempts": int(attempts),
+        "loudness_skipped": skipped,
+    }
+
+
+def _normalize_loudness(path: Path, ext: str, target: float, true_peak: float, *,
+                        input_path: Path, start: float = 0.0,
+                        duration: float | None = None) -> dict:
+    """Normalize `path` (the enhanced output) in place to `target` LUFS / `true_peak` dBTP.
+
+    Measures the original input (crop-aware) and the enhanced output, applies
+    gain to hit the target, and engages a 4x-oversampled true-peak limiter when
+    the gain would push peaks over `true_peak`. Lossless formats stay lossless
+    (flac/wav re-encode with the lossless codec); lossy formats are re-encoded
+    at the enhanced file's own bitrate. Silent or sub-400 ms outputs are left
+    unchanged. Returns the additive loudness fields for --json and the manifest.
+    """
+    from reuse_core.audio import probe
+
+    inp = _measure_loudness(input_path, start=start, duration=duration)
+    pre = _measure_loudness(path)
+    pre_lufs = pre.get("lufs")
+    if pre_lufs is None or pre_lufs <= LOUDNESS_SILENT_LUFS:
+        return _loudness_report(inp, pre, target, true_peak, gain=0.0,
+                                limited=False, attempts=0, skipped="silent")
+    info = probe(path)
+    sample_rate = int(info.sample_rate)
+    bitrate = _audio_bitrate(path) if ext.lower().lstrip(".") in (
+        "mp3", "m4a", "aac", "ogg", "opus", "mp4") else None
+    gain = float(target) - float(pre_lufs)
+    pre_tp = pre.get("true_peak")
+    need_limit = pre_tp is not None and (float(pre_tp) + gain) > float(true_peak) + 1e-6
+    limit_db = float(true_peak)
+    tmp = path.with_name(f"{path.name}.loud.{os.getpid()}.{threading.get_ident()}.{ext}")
+    out = pre
+    attempts = 0
+    try:
+        while True:
+            attempts += 1
+            filter_str = _loudness_filter(gain, limit_db, sample_rate, limit=need_limit)
+            _encode_loudness(path, tmp, ext, filter_str, bitrate=bitrate)
+            out = _measure_loudness(tmp)
+            out_lufs = out.get("lufs")
+            out_tp = out.get("true_peak")
+            tp_over = out_tp is not None and float(out_tp) > float(true_peak) + 0.05
+            loud_off = out_lufs is not None and abs(float(out_lufs) - float(target)) > 0.3
+            if attempts >= LOUDNESS_MAX_ATTEMPTS or (not tp_over and not loud_off):
+                break
+            if tp_over:
+                limit_db = max(-24.0, limit_db - (float(out_tp) - float(true_peak)) - 0.1)
+                need_limit = True
+            elif loud_off:
+                gain += float(target) - float(out_lufs)
+        os.replace(tmp, path)
+    finally:
+        _unlink(tmp)
+    return _loudness_report(inp, out, target, true_peak, gain=gain,
+                            limited=need_limit, attempts=attempts)
+
+
+def _resolve_loudness(args) -> tuple[float | None, float | None]:
+    """Validate --loudness/--true-peak; default true peak to -1.0 when loudness is on."""
+    loudness = getattr(args, "loudness", None)
+    true_peak = getattr(args, "true_peak", None)
+    if loudness is not None:
+        loudness = float(loudness)
+        if not math.isfinite(loudness) or not (LOUDNESS_RANGE[0] <= loudness <= LOUDNESS_RANGE[1]):
+            raise ValueError(f"--loudness must be between {LOUDNESS_RANGE[0]:g} and "
+                             f"{LOUDNESS_RANGE[1]:g} LUFS")
+        if true_peak is None:
+            true_peak = DEFAULT_TRUE_PEAK
+        true_peak = float(true_peak)
+        if not math.isfinite(true_peak) or not (TRUE_PEAK_RANGE[0] <= true_peak <= TRUE_PEAK_RANGE[1]):
+            raise ValueError(f"--true-peak must be between {TRUE_PEAK_RANGE[0]:g} and "
+                             f"{TRUE_PEAK_RANGE[1]:g} dBTP")
+    elif true_peak is not None:
+        raise ValueError("--true-peak requires --loudness TARGET")
+    return loudness, true_peak
+
+
+def _loudness_summary(reports: list[dict], target: float | None,
+                      true_peak: float | None) -> dict:
+    """Aggregate per-file loudness reports for the batch --json summary."""
+    def energy_mean(key: str) -> float | None:
+        vals = [float(r[key]) for r in reports if r.get(key) is not None]
+        if not vals:
+            return None
+        return round(10.0 * math.log10(sum(10.0 ** (v / 10.0) for v in vals) / len(vals)), 2)
+
+    def max_val(key: str) -> float | None:
+        vals = [float(r[key]) for r in reports if r.get(key) is not None]
+        return round(max(vals), 2) if vals else None
+
+    return {
+        "loudness_target": round(float(target), 2) if target is not None else None,
+        "true_peak_target": round(float(true_peak), 2) if true_peak is not None else None,
+        "input_lufs": energy_mean("input_lufs"),
+        "output_lufs": energy_mean("output_lufs"),
+        "input_tp_dbtp": max_val("input_tp_dbtp"),
+        "output_tp_dbtp": max_val("output_tp_dbtp"),
+        "loudness_files": len(reports),
+    }
 
 
 def cmd_analyze(args) -> int:
@@ -567,11 +1077,12 @@ def cmd_analyze(args) -> int:
             continue
         sr, why = recommend_sr(a)
         dm = _dual_mono(f) if info.channels == 2 else None
+        content = _content_report(a, info.duration_s)
         rows.append(dict(file=str(f), duration_s=round(info.duration_s, 2),
                          sample_rate=info.sample_rate, channels=info.channels,
                          dual_mono=dm, bandwidth_hz=round(a["bandwidth_hz"]),
                          noise_floor_dbfs=round(a["noise_floor_dbfs"], 1),
-                         suggested_sr=sr, why=why))
+                         suggested_sr=sr, why=why, **content))
         if args.json:
             continue
         if i:
@@ -583,6 +1094,12 @@ def cmd_analyze(args) -> int:
         print(f"bandwidth:   {a['bandwidth_hz']:.0f} Hz (content edge)")
         print(f"noise floor: {a['noise_floor_dbfs']:.1f} dBFS")
         print(f"suggested:   {sr} Hz ({why})")
+        print(f"content:     {content['speech_ratio'] * 100:.0f}% speech "
+              f"({content['speech_seconds']:.1f} s speech, "
+              f"{content['non_speech_seconds']:.1f} s non-speech in "
+              f"{content['analyzed_seconds']:.1f} s analyzed)")
+        if content["content_warning"]:
+            print(f"warning:     {content['content_warning']}")
 
     if rows and len(rows) > 1 and not args.json:
         buckets: dict[tuple, dict] = {}
@@ -599,6 +1116,9 @@ def cmd_analyze(args) -> int:
             kind = "dual mono" if dm else f"{ch} ch"
             print(f"  {rate / 1000:g} kHz \u00b7 {kind:9s} {v['n']:3d} file(s) \u00b7 "
                   f"{v['s'] / 60:5.1f} min" + (f" \u00b7 {flags}" if flags else ""))
+        flagged = sum(1 for r in rows if r.get("content_warning"))
+        if flagged:
+            print(f"content: {flagged} of {len(rows)} file(s) flagged - see the warnings above")
     if args.json:
         print(json.dumps(rows, indent=2))
     return rc
@@ -1051,7 +1571,9 @@ def _settings_hash(cfg: dict, args, ext: str) -> str:
     payload = json.dumps({"sr": cfg["sr"], "window": cfg["window"], "hop": cfg["hop"],
                           "amp": args.amp, "mono": bool(args.mono), "start": args.start,
                           "end": args.end, "ext": ext, "pipeline": _pipeline_version(),
-                          "silence": not args.no_silence_skip}, sort_keys=True)
+                          "silence": not args.no_silence_skip,
+                          "loudness": getattr(args, "loudness", None),
+                          "true_peak": getattr(args, "true_peak", None)}, sort_keys=True)
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
 
 
@@ -1136,10 +1658,13 @@ class _ManifestWriter:
     def done(self, f: Path, out_size: int = 0, *, gpu_s: float | None = None,
              audio_s: float | None = None, rate: int | None = None,
              channels: int | None = None, amp: str | None = None,
-             overlap: float | None = None, cpu_s: float | None = None) -> None:
+             overlap: float | None = None, cpu_s: float | None = None,
+             gpu_only_s: float | None = None,
+             loudness: dict | None = None) -> None:
         self._write(f, "done", "", out_size, gpu_s=gpu_s, audio_s=audio_s,
                     rate=rate, channels=channels, amp=amp,
-                    overlap=overlap, cpu_s=cpu_s)
+                    overlap=overlap, cpu_s=cpu_s, gpu_only_s=gpu_only_s,
+                    loudness=loudness)
 
     def failed(self, f: Path, error: str) -> None:
         self._write(f, "failed", error, 0)
@@ -1148,7 +1673,8 @@ class _ManifestWriter:
                gpu_s: float | None = None, audio_s: float | None = None,
                rate: int | None = None, channels: int | None = None,
                amp: str | None = None, overlap: float | None = None,
-               cpu_s: float | None = None) -> None:
+               cpu_s: float | None = None, gpu_only_s: float | None = None,
+               loudness: dict | None = None) -> None:
         try:
             st = f.stat()
         except OSError:
@@ -1182,6 +1708,12 @@ class _ManifestWriter:
             entry["overlap"] = round(float(overlap), 4)
         if cpu_s is not None:
             entry["cpu_s"] = round(float(cpu_s), 3)
+        if gpu_only_s is not None:
+            entry["gpu_only_s"] = round(float(gpu_only_s), 3)
+        if loudness:
+            for lk in _LOUDNESS_ENTRY_KEYS:
+                if lk in loudness:
+                    entry[lk] = loudness[lk]
         self.man["files"][key] = entry
         self._dirty += 1
         self.pending = True
@@ -1887,7 +2419,12 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
                "audio_seconds": 0.0, "gpu_seconds": 0.0, "container_seconds": 0.0,
                "throughput": 0.0, "rtf": 0.0,
+               "gpu_only_seconds": 0.0, "cpu_seconds": 0.0, "rtf_gpu": 0.0,
                "estimated_gpu_seconds": 0.0, "estimate_ratio": 0.0,
+               "estimated_model_gpu_seconds": 0.0, "estimated_cpu_seconds": 0.0,
+               "loudness_target": None, "true_peak_target": None,
+               "input_lufs": None, "output_lufs": None,
+               "input_tp_dbtp": None, "output_tp_dbtp": None, "loudness_files": 0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
                "distinct_containers": 0, "deployed": False,
                "cancelled": False, "cancelled_files": 0, "youtube": []}
@@ -1930,6 +2467,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     man = _ManifestWriter(out_dir, names, _settings_hash(cfg, args, ext), sources=sources)
     as_json = bool(getattr(args, "json", False))
     gpu = getattr(args, "gpu", "L40S")
+    loudness = getattr(args, "loudness", None)
+    true_peak = getattr(args, "true_peak", None)
     silence = not args.no_silence_skip
     requested_parallel = getattr(args, "parallel", 1) or 1
     parallel = max(1, min(requested_parallel, 10))
@@ -1941,12 +2480,15 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     parts: set[Path] = set()           # .part files this run must not leave behind
     completed: set[Path] = set()       # saved by this run (a stale manifest entry is not enough)
     durations: dict[Path, float] = {}  # probed locally, used for progress and throughput
+    in_flight: dict[Path, float] = {}  # processed audio seconds of files still streaming
     pos = dict(positions) if positions else {f: i + 1 for i, f in enumerate(files)}
     total = total_files if total_files is not None else max(
         len(files) + len(failed_paths), max(pos.values(), default=0))
     done = retried = containers = distinct_containers = 0
     audio_s = gpu_s = container_s = 0.0
-    estimated_gpu_s = 0.0
+    gpu_only_s = cpu_s_total = 0.0
+    estimated_gpu_s = estimated_model_gpu_s = estimated_cpu_s = 0.0
+    loudness_done: list[dict] = []
     plan_files: dict[Path, dict] = {}
     cancelled = False
     held: list[bool] = []  # only flush the manifest while (or after) holding the lock
@@ -1969,13 +2511,25 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         return out_dir / names[f]
 
     def record_done(f: Path, audio: float, gpu_file: float,
-                    rate: int | None = None, channels: int | None = None) -> None:
+                    rate: int | None = None, channels: int | None = None,
+                    loudness_report: dict | None = None) -> None:
+        nonlocal gpu_only_s, cpu_s_total
         meta = plan_files.get(f) or {}
+        cpu_file = meta.get("cpu_s")
+        gpu_only_file = (max(0.0, gpu_file - float(cpu_file))
+                         if cpu_file is not None else gpu_file)
         extra = dict(gpu_s=gpu_file, audio_s=audio,
                      rate=rate or meta.get("rate"),
                      channels=channels or meta.get("channels"),
                      amp=getattr(args, "amp", "bf16"),
-                     overlap=meta.get("overlap"), cpu_s=meta.get("cpu_s"))
+                     overlap=meta.get("overlap"), cpu_s=cpu_file,
+                     gpu_only_s=gpu_only_file, loudness=loudness_report)
+        with state_lock:
+            gpu_only_s += gpu_only_file
+            if cpu_file is not None:
+                cpu_s_total += float(cpu_file)
+            if loudness_report:
+                loudness_done.append(loudness_report)
         try:
             man.done(f, out_size=out_of(f).stat().st_size, **extra)
         except OSError:
@@ -1984,6 +2538,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     def fail(f: Path, msg: str, retry: bool = False) -> None:
         with state_lock:
             failed_paths[str(f)] = msg
+            in_flight.pop(f, None)
             if retry and f not in retryable:
                 retryable.append(f)
         man.failed(f, msg)
@@ -1994,10 +2549,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     def overall() -> tuple[float, str]:
         with state_lock:
-            if audio_s > 0 and durations:
+            if durations:
                 failed = {Path(p) for p in failed_paths}
                 denom = sum(v for f, v in durations.items() if f not in failed)
-                frac = audio_s / denom if denom > 0 else 1.0
+                live_audio = sum(v for f, v in in_flight.items()
+                                 if f not in failed and f not in completed)
+                frac = (audio_s + live_audio) / denom if denom > 0 else 1.0
             else:
                 remaining = total - len(failed_paths)
                 frac = len(completed) / remaining if remaining > 0 else (1.0 if total else 0.0)
@@ -2005,6 +2562,33 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             el = time.time() - t0
             eta = f"eta {_fmt_s(el / frac - el)}" if 0.03 < frac < 1 else ""
             return frac, eta
+
+    def track_progress(f: Path | None, ev: dict) -> None:
+        """Record the in-flight file's processed audio so overall %/ETA stay honest."""
+        if f is None:
+            return
+        stage = ev.get("stage")
+        if stage == "enhancing":
+            processed = ev.get("processed")
+            if processed is None and ev.get("progress") is not None:
+                dur = ev.get("duration") or durations.get(f, 0.0)
+                processed = float(ev.get("progress") or 0.0) * float(dur or 0.0)
+            processed = float(processed or 0.0)
+        elif stage == "done":
+            processed = float(ev.get("duration") or durations.get(f, 0.0) or 0.0)
+        else:
+            return
+        cap = durations.get(f)
+        if cap is not None and cap > 0:
+            processed = min(processed, cap)
+        with state_lock:
+            in_flight[f] = max(in_flight.get(f, 0.0), max(0.0, processed))
+
+    def apply_loudness(f: Path, part: Path) -> dict | None:
+        if loudness is None:
+            return None
+        return _normalize_loudness(part, ext, loudness, true_peak, input_path=f,
+                                   start=args.start, duration=durations.get(f))
 
     def progress(tag: str, frac: float, extra: str) -> None:
         with state_lock:
@@ -2075,6 +2659,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         def finish(f: Path) -> None:
             nonlocal done, audio_s, gpu_s, prior_elapsed
             s = st[f]
+            with state_lock:
+                in_flight.pop(f, None)
             if s["seen"] < s["expected"]:
                 fail(f, f"incomplete stream: {s['seen']}/{s['expected']} chunks", retry=True)
                 drop(f)
@@ -2084,6 +2670,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 return
             audio = ev_audio.get(f) or durations.get(f, 0.0)
             gpu_file = ev_gpu.get(f, 0.0)
+            loud = None
+            if loudness is not None:
+                try:
+                    loud = apply_loudness(f, s["part"])
+                except Exception as e:
+                    fail(f, f"loudness processing failed: {e}")
+                    drop(f)
+                    return
             suffix = f"  ({audio:.1f} s audio · {gpu_file:.1f} s gpu)" if gpu_file else ""
             try:
                 ok = _save_result(f, s["part"], out_dir, names, suffix=suffix)
@@ -2100,7 +2694,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             audio_s += audio
             gpu_s += gpu_file
             prior_elapsed = max(prior_elapsed, cur_elapsed.get(f, 0.0))
-            record_done(f, audio, gpu_file, ev_rate.get(f), ev_channels.get(f))
+            record_done(f, audio, gpu_file, ev_rate.get(f), ev_channels.get(f),
+                        loudness_report=loud)
 
         try:
             stream = make_pool(gpu=gpu).run_batch.remote_gen(
@@ -2158,6 +2753,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         cur_elapsed[f] = max(cur_elapsed.get(f, 0.0), float(ev["elapsed"]))
                         ev_gpu[f] = max(0.0, cur_elapsed[f] - prior_elapsed)
                         saw_elapsed = max(saw_elapsed, cur_elapsed[f])
+                    track_progress(f, ev)
                 if stage != "enhancing" or not live:
                     continue
                 ofrac, eta = overall()
@@ -2244,7 +2840,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                    "auth": False, "interrupt": False, "container": False,
                    "deployed_missing": False,
                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
-                   "part": None}
+                   "part": None, "loudness": None}
             try:
                 payload = f.read_bytes()  # inside the task: memory is parallel files
             except OSError as e:
@@ -2269,6 +2865,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             stream = None
 
             def on_event(ev: dict) -> None:
+                track_progress(f, ev)
                 if not live or ev.get("stage") != "enhancing":
                     return
                 frac = ev.get("progress")
@@ -2306,6 +2903,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     res["error"] = f"incomplete stream: {info['seen']}/{info['expected']} chunks"
                     res["retry"] = True
                     return res
+                if loudness is not None:
+                    try:
+                        res["loudness"] = apply_loudness(f, part)
+                    except Exception as e:
+                        res["error"] = f"loudness processing failed: {e}"
+                        res["retry"] = False
+                        res["wall"] = max(0.0, time.monotonic() - t_call)
+                        return res
                 res["status"] = "ok"
                 return res
             except _StreamCancelled:
@@ -2367,6 +2972,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                            "gpu": 0.0, "elapsed": 0.0, "wall": 0.0, "part": None}
                 wall = res.get("wall", 0.0)
                 server_s = max(res.get("elapsed", 0.0), res.get("gpu", 0.0))
+                with state_lock:
+                    in_flight.pop(f, None)
                 if res.get("deployed_missing"):
                     deployed_missing.append((f, res))
                     continue
@@ -2405,7 +3012,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     completed.add(f)
                     audio_s += audio
                     gpu_s += gpu_file
-                record_done(f, audio, gpu_file, res.get("rate"), res.get("channels"))
+                record_done(f, audio, gpu_file, res.get("rate"), res.get("channels"),
+                            loudness_report=res.get("loudness"))
             if deployed_missing:
                 with state_lock:
                     can_fallback = not completed and not failed_paths
@@ -2488,6 +3096,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 _unlink(part)
                 fail(f, f"incomplete stream: {info['seen']}/{info['expected']} chunks")
                 continue
+            loud = None
+            if loudness is not None:
+                try:
+                    loud = apply_loudness(f, part)
+                except Exception as e:
+                    _unlink(part)
+                    fail(f, f"loudness processing failed: {e}")
+                    continue
             try:
                 ok = _save_result(f, part, out_dir, names)
             except OSError as e:
@@ -2502,10 +3118,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             done += 1
             completed.add(f)
             failed_paths.pop(str(f), None)
+            with state_lock:
+                in_flight.pop(f, None)
             audio = info["audio"] or durations.get(f, 0.0)
             audio_s += audio
             gpu_s += gpu_file
-            record_done(f, audio, gpu_file, info.get("rate"), info.get("channels"))
+            record_done(f, audio, gpu_file, info.get("rate"), info.get("channels"),
+                        loudness_report=loud)
 
     def summary(rc: int, error: str = "") -> int:
         """The human summary and the --json object: always printed, whatever happened."""
@@ -2536,6 +3155,15 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         else:
             print(f"\nbatch done in {_fmt_s(wall)}: {done} enhanced, {failed} failed -> {out_dir}"
                   f"{_throughput(audio_s, wall)} · {gpu} ~${cost:.2f}", file=sys.stderr)
+        loud_fields = _loudness_summary(loudness_done, loudness, true_peak)
+        if loudness is not None and loudness_done:
+            def _fmt_l(v, unit=""):
+                return f"{v:.1f}{unit}" if v is not None else "n/a"
+            print(f"loudness: {loud_fields['loudness_files']} file(s) · input "
+                  f"{_fmt_l(loud_fields['input_lufs'])} -> output "
+                  f"{_fmt_l(loud_fields['output_lufs'])} LUFS (target {loudness:g}) · "
+                  f"max true peak {_fmt_l(loud_fields['output_tp_dbtp'])} dBTP "
+                  f"(target {true_peak:g})", file=sys.stderr)
         if as_json:
             print(json.dumps(_summary_json(
                 out_dir, args, done=done, failed=failed, seconds=round(wall, 1),
@@ -2543,15 +3171,21 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 gpu_seconds=round(gpu_s, 1), container_seconds=round(container_s, 1),
                 throughput=round(audio_s / wall, 2) if wall > 0 else 0.0,
                 rtf=round(gpu_s / audio_s, 3) if audio_s > 0 else 0.0,
+                gpu_only_seconds=round(gpu_only_s, 1),
+                cpu_seconds=round(cpu_s_total, 1),
+                rtf_gpu=round(gpu_only_s / audio_s, 3) if audio_s > 0 else 0.0,
                 estimated_gpu_seconds=round(estimated_gpu_s, 1),
                 estimate_ratio=(round(gpu_s / estimated_gpu_s, 3)
                                 if estimated_gpu_s > 0 else 0.0),
+                estimated_model_gpu_seconds=round(estimated_model_gpu_s, 1),
+                estimated_cpu_seconds=round(estimated_cpu_s, 1),
                 failed_files=dict(failed_paths), skipped=skipped, retried=retried,
                 containers=containers, distinct_containers=distinct_containers,
                 deployed=deployed,
                 cancelled=cancelled,
                 cancelled_files=cancelled_files,
                 youtube=list(youtube or []),
+                **loud_fields,
                 **({"error": error} if error else {}))))
         if failed_paths:
             print("failed files:", file=sys.stderr)
@@ -2577,7 +3211,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             try:
                 plan = _estimate_plan(runnable, cfg, args, durations=durations, single=False)
                 plan_files.update(plan["per_file"])
-                estimated_gpu_s = plan["gpu_s"]
+                estimated_model_gpu_s = plan["gpu_s"]
+                estimated_cpu_s = plan["cpu_s"]
+                estimated_gpu_s = estimated_model_gpu_s + estimated_cpu_s
             except Exception:
                 pass  # the run still proceeds; the summary reports 0 (unknown)
             groups = list(_groups(runnable, max_bytes))
@@ -2659,35 +3295,61 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
 def cmd_enhance(args) -> int:
     parser = getattr(args, "_parser", None)
-    args.skip_existing = bool(getattr(args, "skip_existing", False))
-    args.preserve_tree = bool(getattr(args, "preserve_tree", False))
     paths = list(args.input)
     url_inputs = list(dict.fromkeys(p for p in paths if _youtube_input(p)))
+    # CLI-only values decide the grammar and the batch-only flag checks; config
+    # defaults must not turn a single-file IN OUT run into a batch.
+    out_ext_cli = getattr(args, "out_ext", None)
+    parallel_cli = getattr(args, "parallel", None)
+    skip_existing_cli = bool(getattr(args, "skip_existing", False))
+    preserve_tree_cli = bool(getattr(args, "preserve_tree", False))
+    trust_existing_cli = bool(getattr(args, "trust_existing", False))
+    try:
+        cfg_file = _load_config()
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        if getattr(args, "json", False) and (getattr(args, "out_dir", None) or len(paths) > 2):
+            print(json.dumps(_summary_json(Path(getattr(args, "out_dir", None) or "enhanced"),
+                                           args, error=str(e))))
+        return 2
+    _apply_config(args, cfg_file)
     # Grammar: two paths = IN OUT (the classic single-file form); a folder,
     # more than two paths, --out-dir or any YouTube link = batch (two files
     # need --out-dir; YouTube links download into one batch).
     batch = (bool(args.out_dir) or len(paths) > 2 or bool(url_inputs)
              or any(Path(i).is_dir() for i in paths))
+    if batch and not args.out_dir and cfg_file.get("out_dir"):
+        args.out_dir = cfg_file["out_dir"]
     out_ext = getattr(args, "out_ext", None)
     parallel_given = getattr(args, "parallel", None)
     trust_existing = bool(getattr(args, "trust_existing", False))
     force = bool(getattr(args, "force", False))
 
     if not batch:
-        for flag, given in (("--out-ext", out_ext is not None),
-                            ("--skip-existing", bool(args.skip_existing)),
-                            ("--preserve-tree", bool(args.preserve_tree)),
-                            ("--trust-existing", trust_existing)):
+        for flag, given in (("--out-ext", out_ext_cli is not None),
+                            ("--skip-existing", skip_existing_cli),
+                            ("--preserve-tree", preserve_tree_cli),
+                            ("--trust-existing", trust_existing_cli)):
             if given:
                 msg = f"{flag} only applies to a batch: pass a folder or --out-dir"
                 if parser is not None:
                     parser.error(msg)  # usage + exit 2, like any other invalid argument
                 print(f"error: {msg}", file=sys.stderr)
                 return 2
-        if parallel_given is not None:
+        if parallel_cli is not None:
             print("note: --parallel only applies to a batch - running one file", file=sys.stderr)
-    args.out_ext = out_ext or "flac"
-    args.parallel = parallel_given or 1
+        # batch-only config defaults do not apply to a single-file run
+        args.out_ext = "flac"
+        args.parallel = parallel_cli or 1
+        args.skip_existing = False
+        args.preserve_tree = False
+        args.trust_existing = False
+    else:
+        args.out_ext = out_ext or "flac"
+        args.parallel = parallel_given or 1
+        args.skip_existing = bool(args.skip_existing)
+        args.preserve_tree = bool(args.preserve_tree)
+        args.trust_existing = bool(args.trust_existing)
     args.deployed = _deployed_mode(args)
     ext = args.out_ext
     yt_sources: list[dict] = []  # YouTube source summaries for --json
@@ -2717,6 +3379,10 @@ def cmd_enhance(args) -> int:
         return 2
 
     # validate locally: a bad config must not cost a GPU startup first
+    try:
+        args.loudness, args.true_peak = _resolve_loudness(args)
+    except ValueError as e:
+        return bad(str(e))
     if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 48000:
         return bad("--sr must be 0 (auto) or between 8000 and 48000")
     if cfg["window"] > 30:
@@ -3206,6 +3872,7 @@ def cmd_enhance(args) -> int:
         print("error: the job returned no audio", file=sys.stderr)
         return 1
     local = None
+    loud_report = None
     try:
         part.replace(tmp)
         local = dst.parent / f".reuse-{os.getpid()}-{time.time_ns()}.{want}"
@@ -3216,6 +3883,14 @@ def cmd_enhance(args) -> int:
                                capture_output=True, text=True)
             if r.returncode != 0:
                 print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
+                return 1
+        if args.loudness is not None:
+            try:
+                loud_report = _normalize_loudness(local, want, args.loudness, args.true_peak,
+                                                  input_path=src, start=args.start,
+                                                  duration=eff)
+            except Exception as e:
+                print(f"error: loudness processing failed: {e}", file=sys.stderr)
                 return 1
         os.replace(local, dst)
         local = None
@@ -3229,12 +3904,26 @@ def cmd_enhance(args) -> int:
         _unlink(local)
     wall = time.time() - t0
     if args.json:
-        print(json.dumps({"output": str(dst), "seconds": round(wall, 1),
-                          "audio_seconds": round(dur, 1), "gpu": args.gpu,
-                          "deployed": deployed,
-                          "cost_usd": round(price_seconds(wall, args.gpu), 4)}))
+        payload = {"output": str(dst), "seconds": round(wall, 1),
+                   "audio_seconds": round(dur, 1), "gpu": args.gpu,
+                   "deployed": deployed,
+                   "cost_usd": round(price_seconds(wall, args.gpu), 4)}
+        if loud_report:
+            payload.update(loud_report)
+        print(json.dumps(payload))
     else:
         print(f"done in {_fmt_s(wall)} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
+        if loud_report:
+            if loud_report.get("loudness_skipped"):
+                print(f"loudness: skipped ({loud_report['loudness_skipped']})")
+            else:
+                def _lv(key):
+                    v = loud_report.get(key)
+                    return f"{v:.1f}" if v is not None else "n/a"
+                print(f"loudness: {_lv('input_lufs')} -> {_lv('output_lufs')} LUFS "
+                      f"· true peak {_lv('output_tp_dbtp')} dBTP "
+                      f"(target {loud_report['loudness_target']:g} LUFS / "
+                      f"{loud_report['true_peak_target']:g} dBTP)")
     return 0
 
 
@@ -3322,6 +4011,8 @@ def _watch_enhance_args(args, wave: list[Path], out_dir: Path) -> argparse.Names
         json=False,
         progress=bool(getattr(args, "progress", False)),
         deployed=bool(getattr(args, "deployed", False)),
+        loudness=getattr(args, "loudness", None),
+        true_peak=getattr(args, "true_peak", None),
         _parser=None,
     )
 
@@ -3352,11 +4043,22 @@ def _watch_run_wave(args, wave: list[Path], out_dir: Path) -> int:
 
 
 def cmd_watch(args) -> int:
+    try:
+        cfg_file = _load_config()
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    _apply_config(args, cfg_file, watch=True)
+    try:
+        args.loudness, args.true_peak = _resolve_loudness(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     folder = Path(args.folder)
     if not folder.is_dir():
         print(f"error: {folder} is not a folder", file=sys.stderr)
         return 2
-    out_dir = Path(args.out_dir) if args.out_dir else folder / "enhanced"
+    out_dir = Path(args.out_dir or cfg_file.get("out_dir") or folder / "enhanced")
     if out_dir.resolve() == folder.resolve():
         print("error: --out-dir must be a different folder from the watched folder", file=sys.stderr)
         return 2
@@ -3581,6 +4283,255 @@ def cmd_quick_action(args) -> int:
     return 0
 
 
+_COMPLETION_BASH = r'''# bash completion for reuse
+_reuse_complete() {
+    local cur prev cmd
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action completion" -- "${cur}") )
+        return 0
+    fi
+    cmd="${COMP_WORDS[1]}"
+    case "${cmd}" in
+        enhance)
+            case "${prev}" in
+                --preset) COMPREPLY=( $(compgen -W "quality fast" -- "${cur}") ); return 0 ;;
+                --amp) COMPREPLY=( $(compgen -W "bf16 none" -- "${cur}") ); return 0 ;;
+                --out-ext) COMPREPLY=( $(compgen -W "flac wav mp3 m4a mp4" -- "${cur}") ); return 0 ;;
+                --gpu) COMPREPLY=( $(compgen -W "L40S H100" -- "${cur}") ); return 0 ;;
+                --out-dir) COMPREPLY=( $(compgen -d -- "${cur}") ); return 0 ;;
+            esac
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--preset --sr --window --hop --amp --gpu --mono --no-silence-skip --force --out-dir --out-ext --preserve-tree --skip-existing --trust-existing --parallel --dry-run --start --end --json --progress --deployed --loudness --true-peak -h --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
+            ;;
+        watch)
+            case "${prev}" in
+                --preset) COMPREPLY=( $(compgen -W "quality fast" -- "${cur}") ); return 0 ;;
+                --amp) COMPREPLY=( $(compgen -W "bf16 none" -- "${cur}") ); return 0 ;;
+                --out-ext) COMPREPLY=( $(compgen -W "flac wav mp3 m4a mp4" -- "${cur}") ); return 0 ;;
+                --gpu) COMPREPLY=( $(compgen -W "L40S H100" -- "${cur}") ); return 0 ;;
+                --out-dir) COMPREPLY=( $(compgen -d -- "${cur}") ); return 0 ;;
+            esac
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--out-dir --once --interval --settle --preset --sr --window --hop --amp --gpu --mono --no-silence-skip --out-ext --parallel --progress --deployed --loudness --true-peak -h --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -d -- "${cur}") )
+            fi
+            ;;
+        analyze|calibrate)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
+            ;;
+        update)
+            COMPREPLY=( $(compgen -W "--check --json -h --help" -- "${cur}") )
+            ;;
+        doctor)
+            COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+            ;;
+        deploy)
+            COMPREPLY=( $(compgen -W "--stop --web --token -h --help" -- "${cur}") )
+            ;;
+        web)
+            COMPREPLY=( $(compgen -W "--port --stub --passthrough -h --help" -- "${cur}") )
+            ;;
+        quick-action)
+            COMPREPLY=( $(compgen -W "install uninstall -h --help" -- "${cur}") )
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+            ;;
+    esac
+}
+complete -F _reuse_complete reuse
+'''
+
+_COMPLETION_ZSH = r'''#compdef reuse
+_reuse() {
+    local -a commands
+    commands=(
+        'enhance:enhance audio files on Modal GPUs'
+        'analyze:inspect files and suggest settings (local)'
+        'calibrate:compare recorded GPU-seconds with the cost model'
+        'update:update a git checkout to the latest main'
+        'doctor:check the local setup'
+        'deploy:deploy or stop the Modal app'
+        'web:serve the local web console'
+        'watch:watch a folder and enhance new files'
+        'quick-action:install or remove the macOS Finder Quick Action'
+        'completion:print a shell completion script'
+    )
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        return
+    fi
+    case "${words[2]}" in
+        enhance)
+            _arguments \
+                '--preset[quality or fast]:preset:(quality fast)' \
+                '--sr[processing rate in Hz]:rate:' \
+                '--window[window in seconds]:seconds:' \
+                '--hop[hop in seconds]:seconds:' \
+                '--amp[compute precision]:amp:(bf16 none)' \
+                '--gpu[GPU type]:gpu:(L40S H100)' \
+                '--mono[mix down to mono]' \
+                '--no-silence-skip[disable silence skipping]' \
+                '--force[overwrite existing output]' \
+                '--out-dir[batch output folder]:folder:_files -/' \
+                '--out-ext[batch output format]:format:(flac wav mp3 m4a mp4)' \
+                '--preserve-tree[mirror input folders]' \
+                '--skip-existing[skip finished files]' \
+                '--trust-existing[trust outputs without a manifest entry]' \
+                '--parallel[run up to N files at once]:n:' \
+                '--dry-run[print the plan without launching]' \
+                '--start[crop start in seconds]:seconds:' \
+                '--end[crop end in seconds]:seconds:' \
+                '--json[machine-readable output]' \
+                '--progress[keep the live progress bar]' \
+                '--deployed[run on the deployed app]' \
+                '--loudness[target integrated loudness in LUFS]:lufs:' \
+                '--true-peak[true-peak ceiling in dBTP]:dbtp:' \
+                '*:input file:_files'
+            ;;
+        watch)
+            _arguments \
+                '--out-dir[output folder]:folder:_files -/' \
+                '--once[scan once and exit]' \
+                '--interval[poll interval in seconds]:seconds:' \
+                '--settle[settle time in seconds]:seconds:' \
+                '--preset[quality or fast]:preset:(quality fast)' \
+                '--sr[processing rate in Hz]:rate:' \
+                '--window[window in seconds]:seconds:' \
+                '--hop[hop in seconds]:seconds:' \
+                '--amp[compute precision]:amp:(bf16 none)' \
+                '--gpu[GPU type]:gpu:(L40S H100)' \
+                '--mono[mix down to mono]' \
+                '--no-silence-skip[disable silence skipping]' \
+                '--out-ext[output format]:format:(flac wav mp3 m4a mp4)' \
+                '--parallel[run up to N files at once]:n:' \
+                '--progress[keep the live progress bar]' \
+                '--deployed[run on the deployed app]' \
+                '--loudness[target integrated loudness in LUFS]:lufs:' \
+                '--true-peak[true-peak ceiling in dBTP]:dbtp:' \
+                '1:folder:_files -/'
+            ;;
+        analyze|calibrate)
+            _arguments '--json[machine-readable output]' '*:path:_files'
+            ;;
+        update)
+            _arguments '--check[report only]' '--json[machine-readable output]'
+            ;;
+        deploy)
+            _arguments '--stop[stop the deployed app]' '--web[deploy the web console]' '--token[console access token]:token:'
+            ;;
+        web)
+            _arguments '--port[port on 127.0.0.1]:port:' '--stub[fake backend]' '--passthrough[file returned for every job]:file:_files'
+            ;;
+        quick-action)
+            _values 'action' install uninstall
+            ;;
+        completion)
+            _values 'shell' bash zsh fish
+            ;;
+    esac
+}
+_reuse "$@"
+'''
+
+_COMPLETION_FISH = r'''# fish completion for reuse
+complete -c reuse -f
+complete -c reuse -n "__fish_use_subcommand" -a enhance -d "enhance audio files on Modal GPUs"
+complete -c reuse -n "__fish_use_subcommand" -a analyze -d "inspect files and suggest settings (local)"
+complete -c reuse -n "__fish_use_subcommand" -a calibrate -d "compare recorded GPU-seconds with the cost model"
+complete -c reuse -n "__fish_use_subcommand" -a update -d "update a git checkout to the latest main"
+complete -c reuse -n "__fish_use_subcommand" -a doctor -d "check the local setup"
+complete -c reuse -n "__fish_use_subcommand" -a deploy -d "deploy or stop the Modal app"
+complete -c reuse -n "__fish_use_subcommand" -a web -d "serve the local web console"
+complete -c reuse -n "__fish_use_subcommand" -a watch -d "watch a folder and enhance new files"
+complete -c reuse -n "__fish_use_subcommand" -a quick-action -d "install or remove the macOS Finder Quick Action"
+complete -c reuse -n "__fish_use_subcommand" -a completion -d "print a shell completion script"
+
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preset -xa "quality fast" -d "preset"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l sr -x -d "processing rate in Hz"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l window -x -d "window in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l hop -x -d "hop in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l amp -xa "bf16 none" -d "compute precision"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l gpu -xa "L40S H100" -d "GPU type"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l mono -d "mix down to mono"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l no-silence-skip -d "disable silence skipping"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l force -d "overwrite existing output"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l out-dir -r -F -d "batch output folder"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l out-ext -xa "flac wav mp3 m4a mp4" -d "batch output format"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preserve-tree -d "mirror input folders"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l skip-existing -d "skip finished files"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l trust-existing -d "trust outputs without a manifest entry"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l parallel -x -d "run up to N files at once"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l dry-run -d "print the plan without launching"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l start -x -d "crop start in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l end -x -d "crop end in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l progress -d "keep the live progress bar"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l deployed -d "run on the deployed app"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l loudness -x -d "target integrated loudness in LUFS"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l true-peak -x -d "true-peak ceiling in dBTP"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -F
+
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l out-dir -r -F -d "output folder"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l once -d "scan once and exit"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l interval -x -d "poll interval in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l settle -x -d "settle time in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l preset -xa "quality fast" -d "preset"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l sr -x -d "processing rate in Hz"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l window -x -d "window in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l hop -x -d "hop in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l amp -xa "bf16 none" -d "compute precision"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l gpu -xa "L40S H100" -d "GPU type"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l mono -d "mix down to mono"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l no-silence-skip -d "disable silence skipping"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l out-ext -xa "flac wav mp3 m4a mp4" -d "output format"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l parallel -x -d "run up to N files at once"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l progress -d "keep the live progress bar"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l deployed -d "run on the deployed app"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l loudness -x -d "target integrated loudness in LUFS"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l true-peak -x -d "true-peak ceiling in dBTP"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -F
+
+complete -c reuse -n "__fish_seen_subcommand_from analyze" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from analyze" -F
+complete -c reuse -n "__fish_seen_subcommand_from calibrate" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from calibrate" -F
+complete -c reuse -n "__fish_seen_subcommand_from update" -l check -d "report only"
+complete -c reuse -n "__fish_seen_subcommand_from update" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from deploy" -l stop -d "stop the deployed app"
+complete -c reuse -n "__fish_seen_subcommand_from deploy" -l web -d "deploy the web console"
+complete -c reuse -n "__fish_seen_subcommand_from deploy" -l token -x -d "console access token"
+complete -c reuse -n "__fish_seen_subcommand_from web" -l port -x -d "port on 127.0.0.1"
+complete -c reuse -n "__fish_seen_subcommand_from web" -l stub -d "fake backend"
+complete -c reuse -n "__fish_seen_subcommand_from web" -l passthrough -r -F -d "file returned for every job"
+complete -c reuse -n "__fish_seen_subcommand_from quick-action" -a "install uninstall" -d "action"
+complete -c reuse -n "__fish_seen_subcommand_from completion" -a "bash zsh fish" -d "shell"
+'''
+
+_COMPLETION_SCRIPTS = {"bash": _COMPLETION_BASH, "zsh": _COMPLETION_ZSH,
+                       "fish": _COMPLETION_FISH}
+
+
+def cmd_completion(args) -> int:
+    script = _COMPLETION_SCRIPTS.get(args.shell)
+    if script is None:
+        print(f"error: unsupported shell {args.shell!r} (choose bash, zsh or fish)",
+              file=sys.stderr)
+        return 2
+    print(script, end="" if script.endswith("\n") else "\n")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="reuse", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3595,8 +4546,9 @@ def main(argv=None) -> int:
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
     e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
-    e.add_argument("--amp", choices=["bf16", "none"], default="bf16", help="compute precision (default bf16)")
-    e.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
+    e.add_argument("--amp", choices=["bf16", "none"], default=None,
+                   help="compute precision (default bf16)")
+    e.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
     e.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     e.add_argument("--no-silence-skip", action="store_true")
     e.add_argument("--force", action="store_true",
@@ -3627,6 +4579,11 @@ def main(argv=None) -> int:
                    help="run on the deployed app (reuse deploy) so GPU memory snapshots apply; "
                         "falls back to ephemeral modal run when it is not deployed "
                         "(also: REUSE_DEPLOYED=1)")
+    e.add_argument("--loudness", type=float, default=None, metavar="LUFS",
+                   help="normalize the enhanced output to this integrated loudness "
+                        "(e.g. -16; off by default)")
+    e.add_argument("--true-peak", type=float, default=None, metavar="DBTP",
+                   help="true-peak ceiling for --loudness (default -1.0 dBTP)")
     e.set_defaults(func=cmd_enhance, _parser=e)
 
     a = sub.add_parser("analyze", help="inspect file(s) or a folder and suggest settings (local, no GPU)")
@@ -3681,9 +4638,9 @@ def main(argv=None) -> int:
     wa.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content)")
     wa.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
     wa.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
-    wa.add_argument("--amp", choices=["bf16", "none"], default="bf16",
+    wa.add_argument("--amp", choices=["bf16", "none"], default=None,
                     help="compute precision (default bf16)")
-    wa.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
+    wa.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
     wa.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
     wa.add_argument("--no-silence-skip", action="store_true")
     wa.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a", "mp4"], default=None,
@@ -3695,6 +4652,10 @@ def main(argv=None) -> int:
                     help="keep the live progress bar even when stderr is not a terminal")
     wa.add_argument("--deployed", action="store_true",
                     help="run on the deployed app (reuse deploy) so GPU memory snapshots apply")
+    wa.add_argument("--loudness", type=float, default=None, metavar="LUFS",
+                    help="normalize the enhanced output to this integrated loudness (e.g. -16)")
+    wa.add_argument("--true-peak", type=float, default=None, metavar="DBTP",
+                    help="true-peak ceiling for --loudness (default -1.0 dBTP)")
     wa.set_defaults(func=cmd_watch)
 
     qa = sub.add_parser("quick-action",
@@ -3702,6 +4663,11 @@ def main(argv=None) -> int:
     qa.add_argument("action", choices=["install", "uninstall"],
                     help="install or remove the Finder Quick Action")
     qa.set_defaults(func=cmd_quick_action)
+
+    comp = sub.add_parser("completion", help="print a shell completion script (bash, zsh or fish)")
+    comp.add_argument("shell", choices=["bash", "zsh", "fish"],
+                      help="shell to print completions for")
+    comp.set_defaults(func=cmd_completion)
 
     args = ap.parse_args(argv)
     return args.func(args)

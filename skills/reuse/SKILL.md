@@ -39,8 +39,21 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    ```bash
    reuse analyze in.wav          # files or whole folders; --json for scripting
    ```
-   It prints duration, rate, channels, bandwidth, noise floor and a suggested
-   processing rate per file. Cheap and local - no GPU.
+   It prints duration, rate, channels, bandwidth, noise floor, a suggested
+   processing rate and a `content:` line (speech % and seconds vs non-speech)
+   per file. Cheap and local - no GPU. A `warning:` line flags files with no
+   detectable speech, mostly non-speech content (under 25 % speech-like - music,
+   rain, noise) or an audible non-speech intro/outro of 1 s or more, and
+   suggests a `--start`/`--end` crop when one is available. `--json` adds
+   `speech_ratio`, `speech_seconds`, `non_speech_seconds`, `speech_start_s`,
+   `speech_end_s`, `speech_segments`, `analyzed_seconds`, `content_warning` and
+   `suggested_crop`. The heuristic is advisory: RE-USE is a speech enhancer and
+   may silence music or noise, so check flagged files before spending GPU time.
+   `reuse enhance ... --dry-run` runs the same check (up to 30 s per file,
+   sampled above 50 files); without `--json` it prints `warning: <name>:
+   <message>` lines plus a `content: N file(s) checked, M flagged` summary,
+   and `--json` adds `content_checked`, `content_sampled` and
+   `content_warnings`.
 
 2. **Pick settings.** Defaults are good for most speech:
    - `reuse enhance in.wav out.wav` - adaptive rate (the file's own rate; 32 kHz
@@ -125,6 +138,33 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      (picture copied, sound replaced; needs a video input). In a batch,
      `--out-ext` picks the format (including `mp4`; video inputs with an
      audio-only format get a note that only the enhanced audio is kept).
+   - **Loudness / true peak (opt-in)**: `--loudness -16` normalizes the
+     enhanced output to an integrated target (-70 to -5 LUFS; -16 is common for
+     podcasts, -14 for streaming) and `--true-peak -1.0` sets the ceiling (-9 to
+     0 dBTP, default -1.0 when `--loudness` is on; `--true-peak` without
+     `--loudness` is a usage error). It runs locally after the GPU pass with
+     ffmpeg `ebur128` + gain + a 4x-oversampled limiter, retries up to 3 times
+     to land within 0.3 LU and under the ceiling, keeps lossless outputs
+     lossless (flac/wav f32), re-encodes lossy outputs in the same format at the
+     probed bitrate (mp4 copies the video stream), and skips silent or sub-400 ms
+     outputs (`loudness_skipped: "silent"`). Works in single-file, batch, watch
+     and YouTube runs; the settings hash includes both values, so changing them
+     re-runs `--skip-existing` files. The model is not gain-invariant, so
+     normalize *after* enhancement (this flag), never before.
+   - **Config file**: defaults can live in `~/.config/reuse/config.toml` (or
+     `REUSE_CONFIG=/path/to/config.toml`). Keys are the long option names in
+     snake_case: `preset`, `sr`, `window`, `hop`, `amp`, `gpu`, `mono`,
+     `no_silence_skip`, `out_ext`, `out_dir`, `preserve_tree`, `skip_existing`,
+     `trust_existing`, `parallel`, `deployed`, `loudness`, `true_peak`,
+     `progress`. Explicit CLI flags win over the config file, which wins over
+     built-in defaults. Batch-only keys (`out_ext`, `out_dir`, `preserve_tree`,
+     `skip_existing`, `trust_existing`, `parallel`) are ignored in single-file
+     mode; `force`, `start`, `end`, `dry_run` and `json` are not configurable.
+     A missing default file is silent, a missing explicit `REUSE_CONFIG` warns,
+     unknown keys warn and are ignored, and invalid TOML or out-of-range values
+     exit 2. `reuse enhance` and `reuse watch` both read it.
+   - **Shell completions**: `reuse completion bash|zsh|fish` prints a completion
+     script for the subcommands and flags (e.g. `reuse completion zsh > ~/.zfunc/_reuse`).
 
 3. **Enhance**:
    ```bash
@@ -137,10 +177,24 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    batch mode `--json` emits one summary object with `out_dir`, `done`,
    `failed` (excludes cancelled files), `seconds`, `gpu`, `cost_usd`,
    `audio_seconds`, `gpu_seconds`, `container_seconds`, `throughput`, `rtf`
-   (GPU seconds per audio second), `estimated_gpu_seconds`, `estimate_ratio`,
+   (GPU seconds per audio second), `gpu_only_seconds`, `cpu_seconds`, `rtf_gpu`,
+   `estimated_gpu_seconds`, `estimate_ratio`, `estimated_model_gpu_seconds`,
+   `estimated_cpu_seconds`, `loudness_target`, `true_peak_target`, `input_lufs`,
+   `output_lufs`, `input_tp_dbtp`, `output_tp_dbtp`, `loudness_files`,
    `failed_files`, `skipped`, `retried`, `containers`, `distinct_containers`,
    `deployed`, `cancelled`, `cancelled_files`, `youtube`, plus `error` on an
-   early failure.
+   early failure. `gpu_seconds` is the measured server GPU time (including
+   per-file CPU/encode work); `gpu_only_seconds` is that minus `cpu_seconds`,
+   and `rtf_gpu` is `gpu_only_seconds` / `audio_seconds`. `estimated_gpu_seconds`
+   is the model's GPU + CPU/encode seconds (matching measured `gpu_seconds`),
+   with `estimated_model_gpu_seconds` and `estimated_cpu_seconds` as its parts;
+   `estimate_ratio` is measured `gpu_seconds` / `estimated_gpu_seconds`. The
+   loudness fields are null/0 when `--loudness` was not used.
+
+   Single-file `--json` adds the loudness report fields (`input_lufs`,
+   `input_tp_dbtp`, `output_lufs`, `output_tp_dbtp`, `loudness_target`,
+   `true_peak_target`, `loudness_gain_db`, `loudness_limited`,
+   `loudness_attempts`, `loudness_skipped`) when `--loudness` is on.
 
    The `youtube` field lists each link passed to `reuse enhance` with `url`,
    `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
@@ -186,7 +240,12 @@ constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.
 After a real run, `reuse calibrate [DIR] [--json]` compares the recorded
 GPU-seconds in `.reuse-batch.json` with the model offline and suggests updated
-RTF constants (it never edits `batch_cost.py`).
+RTF constants (it never edits `batch_cost.py`). The batch summary separates
+GPU-only time from per-file CPU/encode time (`gpu_only_seconds`, `cpu_seconds`,
+`rtf_gpu`) and reports `estimated_gpu_seconds` as model GPU + CPU/encode
+seconds (with `estimated_model_gpu_seconds` and `estimated_cpu_seconds` as its
+parts), so `estimate_ratio` stays meaningful for short clips where startup and
+CPU work dominate.
 
 ## Drop folder and Finder Quick Action
 
@@ -197,8 +256,8 @@ RTF constants (it never edits `batch_cost.py`).
   skips partial files (`*.part`, `*.tmp`, `*.crdownload`, ...), hidden files,
   previous outputs and files whose `<stem>.enhanced.<ext>` already exists, and
   forwards `--preset`, `--sr`, `--window`, `--hop`, `--amp`, `--gpu`, `--mono`,
-  `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress` and `--deployed`
-  to the batch. `--once` does a single pass and exits with the batch status;
+  `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress`, `--deployed`,
+  `--loudness` and `--true-peak` to the batch. `--once` does a single pass and exits with the batch status;
   without it, Ctrl-C stops cleanly with exit 130. A failed file is not retried
   until it is replaced or changed.
 - **Finder Quick Action (macOS)**: `reuse quick-action install` creates the
@@ -336,7 +395,15 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
   `--hop` over 30 s or over a file's automatic window is rejected (exit 2).
 - The model is not gain-invariant: enhance at the original level. Don't
   normalize, limit or compress first, and don't power-normalize a downmix
-  (the tool mean-mixes on purpose).
+  (the tool mean-mixes on purpose). If the user wants a loudness target, use
+  `--loudness` / `--true-peak` (post-processing on the enhanced output), not
+  pre-processing.
+- `--loudness` is local post-processing and is not in the GPU cost estimate;
+  it adds a few seconds of local ffmpeg work per file. `--true-peak` without
+  `--loudness` exits 2.
+- Config file values are defaults only: an explicit CLI flag always wins, and
+  batch-only config keys are ignored in single-file mode. `REUSE_CONFIG` points
+  at an alternate file; invalid TOML or out-of-range values exit 2.
 - Output keeps the source sample rate and channel count; there is no realtime
   microphone API - this is offline/batched only.
 - First run downloads ~38 MB of weights from Hugging Face (needs network).

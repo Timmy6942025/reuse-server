@@ -110,25 +110,184 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
                      channels=channels), env, n_frames
 
 
-def analyze(path: str | Path, max_seconds: float = 120.0) -> dict:
+SPEECH_FRAME_S = 0.025
+SPEECH_HOP_S = 0.010
+SPEECH_MOD_WINDOW_S = 1.0
+SPEECH_MERGE_GAP_S = 0.5
+SPEECH_ACTIVE_MARGIN_DB = 3.0
+SPEECH_ACTIVE_FLOOR_DB = -60.0
+SPEECH_BAND_RATIO_MIN = 0.45
+SPEECH_FLATNESS_MAX = 0.6
+SPEECH_HARMONICITY_MIN = 0.2
+SPEECH_MOD_SYL_MIN = 0.45
+SPEECH_MIN_SEGMENT_S = 0.5
+SPEECH_MIN_SEGMENT_DENSITY = 0.2
+SPEECH_MIN_RAW_SEGMENT_S = 0.3
+
+
+def _empty_speech_metrics(analyzed_seconds: float = 0.0) -> dict:
+    return {
+        "speech_ratio": 0.0, "speech_seconds": 0.0,
+        "non_speech_seconds": round(analyzed_seconds, 3),
+        "speech_start_s": None, "speech_end_s": None,
+        "speech_segments": [], "best_speech_segment": None,
+        "intro_dbfs": None, "outro_dbfs": None,
+        "analyzed_seconds": round(analyzed_seconds, 3),
+    }
+
+
+def speech_metrics(x: np.ndarray, sr: int) -> dict:
+    """Estimate speech vs non-speech from energy/spectral/modulation heuristics.
+
+    RE-USE is a speech enhancer: it silences rain/music and suppresses noisy
+    intros/outros. This cheap frame-level estimate flags files where most of
+    the content is not speech-like, and locates the speech span so the CLI can
+    suggest a crop. It is a heuristic, not a speech detector: voiced frames
+    need speech-band energy, low spectral flatness, periodicity and a local
+    2-8 Hz syllable-rate envelope modulation; steady noise, rain and sustained
+    music fail those tests. Returns a dict with speech_ratio (0..1 of the
+    analyzed duration), speech_seconds, non_speech_seconds, speech_start_s,
+    speech_end_s, speech_segments (merged [start, end] pairs),
+    best_speech_segment ([start, end] or None), intro_dbfs/outro_dbfs (mean
+    level of the non-speech edges) and analyzed_seconds.
+    """
+    x = np.asarray(x, dtype=np.float32).reshape(-1)
+    if x.size == 0 or sr <= 0:
+        return _empty_speech_metrics(0.0)
+    analyzed = float(x.size) / float(sr)
+    frame = max(1, int(round(SPEECH_FRAME_S * sr)))
+    hop = max(1, int(round(SPEECH_HOP_S * sr)))
+    if x.size < frame:
+        x = np.pad(x, (0, frame - x.size))
+    n_frames = max(1, 1 + (x.size - frame) // hop)
+    idx = np.arange(frame)[None, :] + hop * np.arange(n_frames)[:, None]
+    frames = x[idx]
+    win = np.hanning(frame).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
+    freqs = np.fft.rfftfreq(frame, 1.0 / sr)
+    rms = np.sqrt((frames.astype(np.float64) ** 2).mean(axis=1) + 1e-12)
+    rms_db = 20.0 * np.log10(rms + 1e-12)
+    total = spec.sum(axis=1) + 1e-20
+    band = (freqs >= 100.0) & (freqs <= 4000.0)
+    band_ratio = spec[:, band].sum(axis=1) / total
+    fb = (freqs >= 100.0) & (freqs <= 8000.0)
+    s = spec[:, fb] + 1e-20
+    flat = np.exp(np.mean(np.log(s), axis=1)) / (np.mean(s, axis=1) + 1e-20)
+    centered = frames - frames.mean(axis=1, keepdims=True)
+    ac = np.fft.irfft(np.abs(np.fft.rfft(centered, n=2 * frame, axis=1)) ** 2, axis=1)[:, :frame]
+    ac0 = ac[:, 0] + 1e-12
+    ac = ac / ac0[:, None]
+    lo = max(1, int(sr / 400.0))
+    hi = min(frame - 1, int(sr / 70.0))
+    harm = ac[:, lo:hi].max(axis=1) if hi > lo else np.zeros(n_frames, dtype=np.float32)
+    # local syllable-rate modulation: 2-8 Hz envelope power vs 0.5-20 Hz in a
+    # 1 s sliding window; steady music/rain has little 2-8 Hz modulation
+    w = max(8, min(n_frames, int(round(SPEECH_MOD_WINDOW_S / SPEECH_HOP_S))))
+    if n_frames >= 16:
+        pad = w // 2
+        padded = np.pad(rms_db, (pad, pad), mode="edge")
+        widx = np.arange(w)[None, :] + np.arange(n_frames)[:, None]
+        env = padded[widx]
+        env = env - env.mean(axis=1, keepdims=True)
+        ewin = np.hanning(w)
+        E = np.abs(np.fft.rfft(env * ewin, axis=1)) ** 2
+        ef = np.fft.rfftfreq(w, SPEECH_HOP_S)
+        mod_tot = E[:, (ef >= 0.5) & (ef <= 20.0)].sum(axis=1) + 1e-20
+        mod_syl = E[:, (ef >= 2.0) & (ef <= 8.0)].sum(axis=1) / mod_tot
+        mod_low = E[:, (ef >= 0.5) & (ef <= 2.0)].sum(axis=1) / mod_tot
+        mod_ok = (mod_syl >= SPEECH_MOD_SYL_MIN) & (mod_syl > mod_low)
+    else:
+        mod_ok = np.ones(n_frames, dtype=bool)
+    noise_floor = float(np.percentile(rms_db, 10))
+    active = rms_db > max(noise_floor + SPEECH_ACTIVE_MARGIN_DB, SPEECH_ACTIVE_FLOOR_DB)
+    fs = (active & (band_ratio > SPEECH_BAND_RATIO_MIN)
+          & (flat < SPEECH_FLATNESS_MAX) & (harm > SPEECH_HARMONICITY_MIN) & mod_ok)
+    hop_s = hop / float(sr)
+    frame_s = frame / float(sr)
+    raw: list[tuple[float, float, float]] = []
+    i = 0
+    while i < n_frames:
+        if fs[i]:
+            j = i
+            while j < n_frames and fs[j]:
+                j += 1
+            start = i * hop_s
+            end = min(analyzed, (j - 1) * hop_s + frame_s)
+            if end > start:
+                raw.append((start, end, (j - i) * hop_s))
+            i = j
+        else:
+            i += 1
+    merged: list[list] = []  # [start, end, speech_seconds]
+    for start, end, dur in raw:
+        if merged and start - merged[-1][1] <= SPEECH_MERGE_GAP_S:
+            merged[-1][1] = max(merged[-1][1], end)
+            merged[-1][2] += dur
+        else:
+            merged.append([start, end, dur])
+    # drop isolated transients (music note attacks, clicks) that are too short
+    # to be speech; the floor scales down for very short clips
+    min_seg = min(SPEECH_MIN_RAW_SEGMENT_S, max(0.05, analyzed * 0.05))
+    kept = [seg for seg in merged if seg[2] >= min_seg]
+    speech_s = min(sum(seg[2] for seg in kept), analyzed)
+    best = None
+    for start, end, dur in kept:
+        span = end - start
+        if dur >= SPEECH_MIN_SEGMENT_S and span > 0 and dur / span >= SPEECH_MIN_SEGMENT_DENSITY:
+            if best is None or dur > best[2]:
+                best = [start, end, dur]
+    first = kept[0][0] if kept else None
+    last = kept[-1][1] if kept else None
+    intro_db = outro_db = None
+    if kept:
+        first_i = max(0, int(round(first / hop_s)))
+        last_i = min(n_frames, int(round(last / hop_s)) + 1)
+        if first_i > 0:
+            intro_db = float(np.median(rms_db[:first_i]))
+        if last_i < n_frames:
+            outro_db = float(np.median(rms_db[last_i:]))
+    return {
+        "speech_ratio": round(speech_s / analyzed, 4) if analyzed > 0 else 0.0,
+        "speech_seconds": round(speech_s, 3),
+        "non_speech_seconds": round(max(0.0, analyzed - speech_s), 3),
+        "speech_start_s": round(first, 3) if first is not None else None,
+        "speech_end_s": round(last, 3) if last is not None else None,
+        "speech_segments": [[round(a, 3), round(b, 3)] for a, b, _ in kept],
+        "best_speech_segment": [round(best[0], 3), round(best[1], 3)] if best else None,
+        "intro_dbfs": round(intro_db, 2) if intro_db is not None else None,
+        "outro_dbfs": round(outro_db, 2) if outro_db is not None else None,
+        "analyzed_seconds": round(analyzed, 3),
+    }
+
+
+def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
+            speech: bool = True) -> dict:
     """Cheap content analysis used to pick a processing configuration.
 
     Returns duration/native sr plus:
     - bandwidth_hz: 99.5% energy bandwidth (band-limited inputs < ~6 kHz)
     - noise_floor_dbfs: 10th percentile of 100 ms RMS
     - clipped_frac: fraction of samples at |x| > 0.99
+    - speech_* / intro_dbfs / outro_dbfs / analyzed_seconds: the
+      speech-vs-non-speech estimate from `speech_metrics` (additive; pass
+      `speech=False` to skip it when only the rate is needed). `start` seeks
+      into the file first, so a crop can be analyzed.
     """
     info = probe(path)
     sr = min(info.sample_rate, 48000)
-    cmd = ["ffmpeg", "-v", "error", "-t", str(max_seconds), "-i", str(path), "-map", "0:a:0",
-           "-f", "f32le", "-ac", str(info.channels), "-ar", str(sr), "-"]
+    seek = ["-ss", f"{start:g}"] if start > 0 else []
+    cmd = ["ffmpeg", "-v", "error", *seek, "-t", str(max_seconds), "-i", str(path),
+           "-map", "0:a:0", "-f", "f32le", "-ac", str(info.channels), "-ar", str(sr), "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
     # mean mixdown, same convention as decode_to_raw (ffmpeg's -ac 1 is power-normalized)
     x = np.frombuffer(raw, dtype=np.float32).reshape(-1, info.channels).mean(axis=1) \
         if info.channels > 1 else np.frombuffer(raw, dtype=np.float32)
     if x.size == 0:
-        return {"duration_s": info.duration_s, "sample_rate": info.sample_rate,
-                "bandwidth_hz": sr / 2, "noise_floor_dbfs": -120.0, "clipped_frac": 0.0}
+        out = {"duration_s": info.duration_s, "sample_rate": info.sample_rate,
+               "bandwidth_hz": sr / 2, "noise_floor_dbfs": -120.0, "clipped_frac": 0.0}
+        if speech:
+            out.update(_empty_speech_metrics(0.0))
+        return out
     X = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
     f = np.fft.rfftfreq(len(x), 1 / sr)
     # content edge: highest 1/12-octave band above (peak - 55 dB) of smoothed
@@ -146,9 +305,12 @@ def analyze(path: str | Path, max_seconds: float = 120.0) -> dict:
         floor_db = float(20 * np.log10(max(np.percentile(rms, 10), 1e-9)))
     else:
         floor_db = -120.0
-    return {"duration_s": info.duration_s, "sample_rate": info.sample_rate,
-            "bandwidth_hz": bandwidth, "noise_floor_dbfs": floor_db,
-            "clipped_frac": float((np.abs(x) > 0.99).mean())}
+    out = {"duration_s": info.duration_s, "sample_rate": info.sample_rate,
+           "bandwidth_hz": bandwidth, "noise_floor_dbfs": floor_db,
+           "clipped_frac": float((np.abs(x) > 0.99).mean())}
+    if speech:
+        out.update(speech_metrics(x, sr))
+    return out
 
 
 def recommend_sr(a: dict) -> tuple[int, str]:
