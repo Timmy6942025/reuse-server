@@ -3946,9 +3946,11 @@ def test_callback_failure_retries_on_terminal_get_dev_server(http_server, monkey
         job = json.loads(body)["job"]
         _wait_job(http_server, job)
         assert _wait_for(lambda: len(srv.requests) >= 2)
+        assert _wait_for(lambda: ds.JOBS.get(job, {}).get("callback_ok") is not None)
         with ds.LOCK:
             assert ds.JOBS[job].get("callback_sent") is not True
             assert ds.JOBS[job].get("callback_ok") is False
+            assert ds.JOBS[job].get("callback_attempts") == 2
         code, body, _ = _request(f"{http_server}/jobs/{job}")
         assert code == 200 and json.loads(body)["callback_sent"] is True
         assert len(srv.requests) == 3
