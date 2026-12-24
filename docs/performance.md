@@ -32,7 +32,9 @@ Starter plan includes **$30/month free credits** (Team: $100).
 
 **Full sermon (616 s), L40S, 30 s windows / 25 % overlap, bf16: 93.3 s wall
 (RTF 0.151) ≈ $0.05.** This is the practical number: short-clip measurements
-below overstate cost because model load and kernel JIT dominate them.
+below overstate cost because model load and kernel JIT dominate them. It
+predates the patched scan kernel, which cuts one 30 s window from 2.30 s to
+1.98 s (-14 %, see the hill-climb log).
 
 | GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
 |---|---|---|---|---|
@@ -82,6 +84,11 @@ one model pass (highest quality, no chunk seams).
 | Triton channel-blocked scan | correct (3.8e-06) but **slower**: 17.4/17.7 ms vs mamba_ssm ~13.5 ms per scan at both real shapes (same memory traffic; the CUDA kernel is already bandwidth-limited) |
 | exact padding of the scan inputs (`pad_mode=1`, freq scan to 512) | **-4 %** per 30 s window (2.40 -> 2.31 s, median of 3 interleaved runs); padding the time scan too: no gain (2.35 s). PESQ 4.64 vs the unpadded output. A first single-run probe claimed -33 % - that was warmup noise |
 | retuned time-scan chunk (1536 slots instead of 2048, kernel rebuilt from source) | **no measurable gain**: same-container A/B of the rebuilt extension vs the stock one, -2.4 % (79.4 vs 81.4 s median), inside the stock kernel's own ±3.5 % run-to-run spread. Not shipped |
+| patched `mamba_ssm` scan kernel (warp-per-row, rebuilt from source) | **-14 %** per 30 s window: 1.98 s vs 2.30 s stock wheel (median of 2 interleaved runs, L40S, bf16, `pad_mode=3`). One block = 4 warps, one dim row per warp, 16 items/thread; the warps share B/C through L1 instead of every dim block reloading them. Scan-only: time 481x1501 7.30 -> 6.34 ms, freq 1501x512 3.88 -> 3.08 ms. SI-SDR 43.2 dB vs the fp32 reference (stock bf16 43.8 dB; 44.9 dB vs the stock bf16 output). Shipped: `experiments/kernel_speedup` builds `selective_scan_cuda_patched.so` into the `reuse-kernel-builds` volume (mounted at `/kernel/ship`); `CudaEnhancer` swaps it in on sm_89 (L40S) and falls back to the stock wheel kernel + `pad_mode=1` otherwise |
+| `pad_mode=3` (pad both scans to the patched kernel's 512-slot chunks: freq 481->512, time 1501->1536) | **-7 %** on top of the patched kernel (2.15 -> 1.98 s): the warp kernel's vectorized load path needs an even length. With the stock kernel, padding the time scan to 1536 is a wash (2.32 vs 2.30 s) |
+| stock kernel with `kNRows` > 1 (2/4/8 dim rows per block, with the 2.3.2 shared-memory fix) | **slower**: time scan 6.75 vs 7.70 ms but freq scan 5.96 vs 3.76 ms, end-to-end 2.39 vs 2.32 s. Not shipped |
+| grid-order swap (dim on x, batch on y) | **no gain**: 2.36 vs 2.32 s; padded freq scan 5.02 vs 3.76 ms. Not shipped |
+| bf16 `LayerNorm` (`F.layer_norm` on bf16, fp32 accumulation) | **-13 %** (2.30 -> 2.00 s; 1.66 s with the patched kernel) but **~4 dB below stock bf16** (40.1 vs 44.3 dB SI-SDR against the same fp32 reference): `nn.LayerNorm` under autocast returns fp32, so the residual add uses the unrounded norm output; rounding it to bf16 costs ~4 dB. Rounding the affine weight/bias is not the cause (fp32 norm with bf16-rounded weight/bias: 43.6 dB). Not shipped |
 
 Fresh profile of one 30 s window at 48 kHz, bf16 (`probe_stages`, Dec 2026):
 2.43 s end to end - encoder 333 ms, 30 blocks 1800 ms (time scan 28 ms +

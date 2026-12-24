@@ -41,6 +41,8 @@ jobs = modal.Dict.from_name("reuse-jobs", create_if_missing=True)
 batches = modal.Dict.from_name("reuse-batches", create_if_missing=True)
 ingests = modal.Dict.from_name("reuse-ingests", create_if_missing=True)
 results = modal.Volume.from_name("reuse-results", create_if_missing=True)
+# patched mamba_ssm scan extension built by experiments/kernel_speedup
+kernels = modal.Volume.from_name("reuse-kernel-builds", create_if_missing=True)
 
 WEB_TOKEN_ENV = "REUSE_WEB_TOKEN"  # required by the deployed console
 RESULTS_ROOT = "/results"  # the mounted reuse-results volume
@@ -1522,7 +1524,8 @@ def _run_job(enh, job_id: str, audio: bytes, suffix: str, sr: int, window: float
         raise
 
 
-@app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900, volumes={"/results": results},
+@app.cls(image=image, gpu="L40S", timeout=4 * 3600, startup_timeout=900,
+         volumes={"/results": results, "/kernel": kernels},
          cpu=2.0, scaledown_window=10, enable_memory_snapshot=True,
          experimental_options={"enable_gpu_snapshot": "true"},  # alpha: captures CUDA state (modal stringifies values)
          max_containers=1)  # caps each GPU config; the web endpoint is the only door
@@ -1537,13 +1540,16 @@ class Enhance:
     @modal.enter(snap=True)
     def load(self):
         from server_cuda import CudaEnhancer
-        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=1)
-        # pad_mode 1: exact padding of the freq scan to the kernel's chunk bucket.
-        # Measured: 2.31 s vs 2.40 s per 30 s window (median of 3 interleaved
-        # runs - a first single-run probe said -33 %, which was warmup noise);
-        # padding the time scan too added nothing (2.35 s). The padding is exact
-        # in the math (a causal scan; the backward direction sees the zeros
-        # first); the fp reassociation is inaudible (PESQ 4.64 vs unpadded).
+        self.enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+        # pad_mode 3: exact padding of both scans to the patched warp kernel's
+        # 512-slot chunks (freq 481->512, time 1501->1536). Measured on L40S:
+        # 1.98 s vs 2.30 s per 30 s window with the stock wheel kernel, SI-SDR
+        # 43.2 dB vs the fp32 reference (stock bf16: 43.8 dB). The patched
+        # extension is mounted at /kernel/ship; if it is missing or the GPU is
+        # not sm_89, CudaEnhancer falls back to the stock kernel and pad_mode 1.
+        # The padding is exact in the math (a causal scan; the backward
+        # direction sees the zeros first); the fp reassociation is inaudible
+        # (PESQ 4.64 vs unpadded).
         # warm up so the snapshot captures the CUDA context and compiled kernels
         import numpy as np
         self.enh(np.zeros(48000, np.float32), 48000)

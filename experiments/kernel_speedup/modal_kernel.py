@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Modal app for building and benchmarking patched mamba_ssm scan kernels.
+
+    modal run experiments/kernel_speedup/modal_kernel.py::build_main --variants stock,grid
+    modal run experiments/kernel_speedup/modal_kernel.py::bench_main --variants stock,grid --wav speech30.wav
+
+`build` runs on a CPU container in a CUDA devel image (nvcc) and writes each
+variant's extension to the `reuse-kernel-builds` volume; `bench` runs on an
+L40S with the same image as the production app (prebuilt wheels) and loads the
+patched extensions side by side with the stock one.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import modal
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1] if len(HERE.parents) >= 2 else HERE
+
+app = modal.App("reuse-kernel-bench")
+builds = modal.Volume.from_name("reuse-kernel-builds", create_if_missing=True)
+
+CUDA_VERSION = "12.4.1"
+TORCH_VERSION = "2.5.1"
+
+
+def _weights() -> Path:
+    cache = Path(os.environ.get("REUSE_CACHE") or Path.home() / ".cache" / "reuse") / "weights"
+    for wd in (ROOT / "weights", cache):
+        if (wd / "model.safetensors").exists() and (wd / "config.json").exists():
+            return wd
+    return Path("/root/weights")
+
+
+_WEIGHTS = _weights()
+
+BUILD_IMAGE = (
+    # the prebuilt wheel was compiled with CUDA 12.9; match it so the rebuilt
+    # stock kernel is a fair baseline (12.4.1 was ~20% slower on the freq scan)
+    modal.Image.from_registry("nvidia/cuda:12.9.1-devel-ubuntu22.04", add_python="3.11")
+    .apt_install("git", "ninja-build")
+    .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
+    .pip_install("ninja", "packaging", "setuptools", "wheel")
+    .add_local_file(HERE / "patch_mamba.py", remote_path="/root/patch_mamba.py")
+    .add_local_file(HERE / "selective_scan_fwd_warp.cuh", remote_path="/root/selective_scan_fwd_warp.cuh")
+    .add_local_file(HERE / "build_ext.py", remote_path="/root/build_ext.py")
+)
+
+# same base as modal_app.py's production image (prebuilt wheels, torch cu124)
+GPU_IMAGE = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "ffmpeg")
+    .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
+    .pip_install("numpy<2", "safetensors", "huggingface_hub", "packaging", "setuptools")
+    .pip_install(
+        "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.0/causal_conv1d-1.6.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
+        "https://github.com/state-spaces/mamba/releases/download/v2.3.0/mamba_ssm-2.3.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
+    )
+    .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
+    .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
+    .pip_install("yt-dlp")
+    .add_local_file(_WEIGHTS / "model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
+    .add_local_file(_WEIGHTS / "config.json", remote_path="/root/weights/config.json", copy=True)
+    .add_local_python_source("reuse_core")
+    .add_local_file(ROOT / "pipeline.py", remote_path="/root/pipeline.py")
+    .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
+    .add_local_file(HERE / "bench_kernel.py", remote_path="/root/bench_kernel.py")
+)
+
+
+@app.function(image=BUILD_IMAGE, cpu=8, timeout=3600, volumes={"/builds": builds})
+def build(variants: list[str], full: bool = False, name: str = "") -> str:
+    import subprocess
+
+    out = []
+    for v in variants:
+        cmd = [sys.executable, "/root/build_ext.py", v, "/builds"]
+        if full:
+            cmd.append("--full")
+        if name:
+            cmd += ["--name", name]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        log = r.stdout + r.stderr
+        keep = [ln for ln in log.splitlines()
+                if "registers" in ln or "spill" in ln or "Compiling entry function" in ln
+                or ln.startswith("[build]")]
+        out.append(f"=== {v} rc={r.returncode} ===\n" + "\n".join(keep[-120:]))
+        if r.returncode != 0:
+            out.append(log[-5000:])
+            break
+    builds.commit()
+    return "\n".join(out)
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=1800, volumes={"/builds": builds})
+def bench(variants: list[str], wav_raw: bytes, repeats: int = 3, scan_iters: int = 8) -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    res = bench_kernel.run(variants, wav_raw, repeats=repeats, scan_iters=scan_iters)
+    return json.dumps(res)
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=180, volumes={"/builds": builds})
+def smoke(variants: list[str]) -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    return json.dumps(bench_kernel.smoke(variants))
+
+
+@app.local_entrypoint()
+def smoke_main(variants: str = "stock"):
+    print(smoke.remote(variants.split(",")))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=180, volumes={"/builds": builds})
+def debug(variant: str = "w4i16") -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    return json.dumps(bench_kernel.debug_warp(variant))
+
+
+@app.local_entrypoint()
+def debug_main(variant: str = "w4i16"):
+    print(debug.remote(variant))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/builds": builds})
+def scan_bench(variants: list[str], repeats: int = 3, scan_iters: int = 8) -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    return json.dumps(bench_kernel.scan_only(variants, repeats=repeats, scan_iters=scan_iters))
+
+
+@app.local_entrypoint()
+def scan_main(variants: str = "stock", repeats: int = 3, scan_iters: int = 8):
+    print(scan_bench.remote(variants.split(","), repeats=repeats, scan_iters=scan_iters))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def verify_ship(wav_raw: bytes) -> str:
+    """End-to-end check of the shipped path: patched .so + pad_mode=3.
+
+    Builds the baseline with REUSE_SCAN_SO pointed at a missing file, so it
+    exercises the fallback (stock kernel, pad_mode 3 -> 1) and gives the
+    current-production timing; then builds the shipped enhancer from the
+    mounted volume and compares time and SI-SDR against the fp32 reference.
+    """
+    sys.path.insert(0, "/root")
+    import statistics
+    import time
+
+    import numpy as np
+    import torch
+
+    import bench_kernel
+    from server_cuda import CudaEnhancer
+
+    wav = bench_kernel.decode_wav(wav_raw)
+    out: dict = {}
+
+    def timed(enh, n=2):
+        enh(wav[:48000], 48000)
+        torch.cuda.synchronize()
+        ts, y = [], None
+        for _ in range(n):
+            torch.cuda.synchronize()
+            t0 = time.time()
+            y = enh(wav, 48000)
+            torch.cuda.synchronize()
+            ts.append(round(time.time() - t0, 3))
+        return ts, y
+
+    os.environ["REUSE_SCAN_SO"] = "/nonexistent/selective_scan_cuda.so"
+    base = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    out["fallback_patched"] = base.patched_scan
+    out["fallback_pad_mode"] = base.pad_mode
+    t_stock, y_stock = timed(base)
+    del base
+    torch.cuda.empty_cache()
+
+    fp32 = CudaEnhancer(weights_dir="/root/weights", amp="none", pad_mode=0)
+    y_fp32 = fp32(wav, 48000)
+    del fp32
+    torch.cuda.empty_cache()
+
+    del os.environ["REUSE_SCAN_SO"]
+    ship = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    out["ship_patched"] = ship.patched_scan
+    out["ship_pad_mode"] = ship.pad_mode
+    t_ship, y_ship = timed(ship)
+    del ship
+    torch.cuda.empty_cache()
+
+    out["stock_s"] = t_stock
+    out["ship_s"] = t_ship
+    out["speedup"] = round(statistics.median(t_stock) / statistics.median(t_ship), 3)
+    out["si_sdr_stock_vs_fp32"] = round(bench_kernel.si_sdr(y_stock, y_fp32), 2)
+    out["si_sdr_ship_vs_fp32"] = round(bench_kernel.si_sdr(y_ship, y_fp32), 2)
+    out["si_sdr_ship_vs_stock"] = round(bench_kernel.si_sdr(y_ship, y_stock), 2)
+    out["max_abs_ship_vs_stock"] = float(np.abs(y_ship - y_stock).max())
+    return json.dumps(out)
+
+
+@app.local_entrypoint()
+def ship_main(wav: str = ""):
+    raw = Path(wav).read_bytes()
+    print(verify_ship.remote(raw))
+
+
+@app.local_entrypoint()
+def build_main(variants: str = "stock", full: bool = False, name: str = ""):
+    print(build.remote(variants.split(","), full=full, name=name))
+
+
+@app.local_entrypoint()
+def build_ship():
+    """Build the shipped extension: /builds/ship/selective_scan_cuda_patched.so."""
+    print(build.remote(["ship"], full=True, name="selective_scan_cuda_patched"))
+
+
+@app.local_entrypoint()
+def bench_main(variants: str = "stock", wav: str = "", repeats: int = 3, scan_iters: int = 8):
+    raw = Path(wav).read_bytes()
+    print(bench.remote(variants.split(","), raw, repeats=repeats, scan_iters=scan_iters))

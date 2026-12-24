@@ -102,3 +102,25 @@ def test_temp_prefixes_are_neutral(tmp_path, monkeypatch):
     out = np.memmap(tmp_path / "out.raw", dtype=np.float32, mode="w+", shape=16)
     chunking.run_ola_engine(inp, out, 8000, [chunking.Window(0, 16)], lambda x, sr: x)
     assert seen == ["reuse_wsum_"]
+
+
+def test_pad_mode_3_uses_512_slot_chunks():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    blk = pm.TFMambaBlock({"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2}})
+    # stock buckets: 481 -> 512, 1501 -> 2048
+    assert blk._chunk_for(481) == 512
+    assert blk._chunk_for(1501) == 2048
+    # patched kernel scans long sequences in 512-slot chunks: 1501 -> 1536
+    assert blk._chunk_for(1501, 3) == 512
+    assert blk._chunk_for(481, 3) == 512
+    assert blk._chunk_for(100, 3) == 128
+    assert blk._chunk_for(1024, 3) == 1024
+    blk.pad_mode = 3
+    x = torch.zeros(1, 1501, 8)
+    xp, n = blk._pad(x)
+    assert n == 1501 and xp.shape[1] == 1536
+    x = torch.zeros(1, 481, 8)
+    xp, n = blk._pad(x)
+    assert n == 481 and xp.shape[1] == 512
