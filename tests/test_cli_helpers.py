@@ -248,6 +248,28 @@ def test_update_checkout_json(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------- doctor
+def test_doctor_checks_bundled_engine(monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    class R:
+        returncode, stdout, stderr = 0, "Workspace: ws1 (ac-1)\n", ""
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: R())
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "engine" in out
+    assert "reuse_core" in out
+
+
+def test_require_engine_failure_reads_as_a_fix(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "reuse_core", None)
+    assert cli._require_engine() is False
+    err = capsys.readouterr().err
+    assert "reuse_core" in err
+    assert "pip install -e ." in err
+
+
 def test_doctor_reports_failures_with_a_fix(monkeypatch, capsys):
     monkeypatch.setattr(cli.shutil, "which",
                         lambda name: None if name == "ffmpeg" else f"/usr/bin/{name}")
@@ -871,7 +893,7 @@ def fake_ytdlp(tmp_path, monkeypatch):
 @pytest.fixture
 def fake_audio(monkeypatch):
     """No ffmpeg/ffprobe needed: probe, analysis and video checks are faked."""
-    import reusemac.audio as ra
+    import reuse_core.audio as ra
 
     monkeypatch.setattr(ra, "probe", lambda p: types.SimpleNamespace(
         duration_s=1.0, channels=1, sample_rate=8000, codec="pcm_s16le"))

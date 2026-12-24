@@ -187,7 +187,7 @@ def test_watch_once_uses_the_existing_batch_path(tmp_path, monkeypatch, capsys):
                       "args": args, "names": names, "skipped": skipped})
         return 0
 
-    monkeypatch.setattr(cli, "_require_reusemac", lambda: True)
+    monkeypatch.setattr(cli, "_require_engine", lambda: True)
     monkeypatch.setattr(cli, "_require_modal", lambda: True)
     monkeypatch.setattr(cli, "_run_batch", fake_run_batch)
 

@@ -296,6 +296,18 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   quiet first chunks are padded with 0.5 s of their own start to remove the
   start transient.
 
+## Self-contained audio core
+
+- **Bundled engine.** The external audio package dependency was removed:
+  ffmpeg IO, window planning/overlap-add, STFT and the pure-PyTorch SEMamba
+  model are vendored under `reuse_core/` (MIT, same author), the Modal image
+  ships `reuse_core` (`.add_local_python_source("reuse_core")`), and the built
+  wheel and editable install include the package. `REUSE_WEIGHTS` replaces the
+  old weights env var, temp files use `reuse_*` prefixes, and `reuse doctor`
+  checks the bundled engine instead of an external package. No separate
+  checkout is needed to run the CLI, tests or the Modal app; a guard test keeps
+  the old package name out of code, packaging and docs.
+
 ## Account linking
 
 - `web/dev_server.py --modal` turns the local UI into a real client.

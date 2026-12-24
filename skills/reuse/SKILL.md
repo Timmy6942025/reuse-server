@@ -23,7 +23,7 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 - An audio file - anything ffmpeg reads (wav/mp3/m4a/flac/ogg/... even a
   video's audio track).
 - Stuck on setup rather than audio? `reuse doctor` checks ffmpeg, the Modal
-  sign-in and reusemac, and prints the exact fix for whatever is missing
+  sign-in and the bundled engine, and prints the exact fix for whatever is missing
   (all local and free).
 - Keep a checkout current before trusting its behaviour: `reuse update --check`
   (exit 0 current, 1 behind, 2 error; add `--json` for a machine-readable

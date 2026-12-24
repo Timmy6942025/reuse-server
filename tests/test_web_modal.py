@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("modal")
-pytest.importorskip("reusemac")
+pytest.importorskip("reuse_core")
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 

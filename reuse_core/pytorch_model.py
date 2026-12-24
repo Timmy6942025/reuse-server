@@ -1,0 +1,441 @@
+"""Pure-PyTorch port of NVIDIA's SEMamba (upstream `models/`), no CUDA deps.
+
+The only upstream piece that needs a compiled CUDA kernel is `mamba_ssm.Mamba`
+(a fused CUDA selective-scan kernel). It is replaced here by `PureMamba`, a
+drop-in module with *identical* parameter names/shapes, implementing the same
+discretized selective SSM:
+
+    dt  = softplus(dt_proj(x_proj(x)) + bias)
+    h_t = exp(dt_t * A) * h_{t-1} + dt_t * B_t * x_t
+    y_t = sum_n h_t[n] * C_t[n] + D * x_t ,  gated by silu(z), then out_proj
+
+The recurrence is evaluated with a **chunked associative (parallel-prefix)
+scan**: within a chunk of the sequence all positions are combined with
+log2(chunk) rounds of batched tensor ops (exact same math as the sequential
+recurrence), and the state is carried between chunks. Peak memory is bounded
+by the scan chunk length, not the sequence length — essential for the
+frequency-direction scan, whose batch is (time_frames) sequences.
+
+State-dict keys match the Hugging Face checkpoint 1:1, so weights load with
+strict=True. Verified against a naive loop scan in tests.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ----------------------------------------------------------------- Mamba core
+def _scan_doubling(a: torch.Tensor, b: torch.Tensor):
+    """Parallel prefix for h_t = a_t h_{t-1} + b_t over last dim (one chunk).
+
+    Returns (a_prefix, h) where h_t = a_prefix_t * h_{-1} + h_scan_t.
+    """
+    L = a.shape[-1]
+    offset = 1
+    while offset < L:
+        a_prev = a[..., :-offset]
+        b_prev = b[..., :-offset]
+        a_cur = a[..., offset:]
+        b_cur = b[..., offset:]
+        a = torch.cat([a[..., :offset], a_cur * a_prev], dim=-1)
+        b = torch.cat([b[..., :offset], a_cur * b_prev + b_cur], dim=-1)
+        offset *= 2
+    return a, b
+
+
+def associative_scan(a: torch.Tensor, b: torch.Tensor, chunk: int = 64, h0: torch.Tensor | None = None):
+    """Chunked associative scan. a, b: [..., L]. Returns h: [..., L] (h_{-1}=h0 or 0)."""
+    L = a.shape[-1]
+    if h0 is None:
+        h0 = torch.zeros(a.shape[:-1], device=a.device, dtype=a.dtype)
+    outs = []
+    h = h0
+    for s in range(0, L, chunk):
+        a_c = a[..., s:s + chunk]
+        b_c = b[..., s:s + chunk]
+        a_pre, b_pre = _scan_doubling(a_c, b_c)
+        h_out = b_pre + a_pre * h.unsqueeze(-1)
+        outs.append(h_out)
+        h = h_out[..., -1]
+    return torch.cat(outs, dim=-1) if len(outs) > 1 else outs[0]
+
+
+def loop_scan(a: torch.Tensor, b: torch.Tensor, h0: torch.Tensor | None = None):
+    """Naive sequential scan (reference / tests only). a,b: [..., L]."""
+    L = a.shape[-1]
+    h = torch.zeros(a.shape[:-1], device=a.device, dtype=a.dtype) if h0 is None else h0
+    ys = []
+    for t in range(L):
+        h = a[..., t] * h + b[..., t]
+        ys.append(h)
+    return torch.stack(ys, dim=-1)
+
+
+def loop_scan_bln(a: torch.Tensor, b: torch.Tensor):
+    """Sequential scan with sequence-major layout a,b: [B, L, D, N] -> h [B, L, D, N].
+
+    This layout is faster on GPU than [B, D, N, L]: each step reads a
+    contiguous [B, D, N] block (coalesced), whereas a[..., t] in the other layout
+    strides by L between adjacent threads. Exact same math as `loop_scan`.
+    """
+    Bsz, L, D, N = a.shape
+    h = torch.zeros(Bsz, D, N, device=a.device, dtype=a.dtype)
+    out = torch.empty_like(a)
+    for t in range(L):
+        h = torch.addcmul(b[:, t], a[:, t], h)
+        out[:, t] = h
+    return out
+
+
+def cumsum_scan(loga: torch.Tensor, b: torch.Tensor, chunk: int = 16, h0: torch.Tensor | None = None):
+    """Chunked log-space cumsum scan: h_t = A_t*h_in + A_t * cumsum(b_i / A_i),
+    A_t = exp(cumsum(log a)). O(N) traffic, ~6 kernels per chunk.
+
+    Within a short chunk, exp(-decay) stays well inside fp32 range; terms that
+    underflow relative precision are exactly those whose true contribution has
+    decayed to negligible. `loga` is passed pre-exp (dt*A) to avoid 0*log issues.
+    """
+    L = loga.shape[-1]
+    h = torch.zeros(loga.shape[:-1], device=loga.device, dtype=loga.dtype) if h0 is None else h0
+    outs = []
+    for s in range(0, L, chunk):
+        la = loga[..., s:s + chunk]
+        bc = b[..., s:s + chunk]
+        A = torch.exp(torch.cumsum(la, dim=-1)).clamp_min(torch.finfo(la.dtype).tiny)
+        h_out = A * (torch.cumsum(bc / A, dim=-1) + h.unsqueeze(-1))
+        outs.append(h_out)
+        h = h_out[..., -1]
+    return torch.cat(outs, dim=-1) if len(outs) > 1 else outs[0]
+
+
+class PureMamba(nn.Module):
+    """mamba_ssm.Mamba (v1) semantics in pure torch. Same param names/shapes."""
+
+    def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 4,
+                 scan_chunk: int = 64, scan_mode: str = "loop", scan_dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.d_model = d_model
+        self.d_state = d_state
+        self.d_conv = d_conv
+        self.d_inner = int(expand * d_model)
+        self.dt_rank = math.ceil(d_model / 16)
+        self.scan_chunk = scan_chunk
+        self.scan_mode = scan_mode
+        self.scan_dtype = scan_dtype
+
+        self.in_proj = nn.Linear(d_model, self.d_inner * 2, bias=False)
+        self.conv1d = nn.Conv1d(self.d_inner, self.d_inner, d_conv,
+                                padding=d_conv - 1, groups=self.d_inner, bias=True)
+        self.x_proj = nn.Linear(self.d_inner, self.dt_rank + 2 * d_state, bias=False)
+        self.dt_proj = nn.Linear(self.dt_rank, self.d_inner, bias=True)
+        # init like mamba_ssm (only matters if loading from scratch)
+        A = torch.arange(1, d_state + 1).float().repeat(self.d_inner, 1)
+        self.A_log = nn.Parameter(torch.log(A))
+        self.D = nn.Parameter(torch.ones(self.d_inner))
+        self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
+
+    def prep(self, u: torch.Tensor):
+        """Projections up to the scan. Returns dict with a, b ([B,L,D,N] fp32),
+        loga (for assoc/cumsum modes), C, x_t ([B,L,D]), z ([B,L,D]), dtype."""
+        Bsz, L, _ = u.shape
+        xz = self.in_proj(u)
+        x, z = xz[..., :self.d_inner], xz[..., self.d_inner:]
+        x = x.transpose(1, 2)  # [B, D, L]
+        x = self.conv1d(x)[..., :L]  # causal (left padding only matters)
+        x = F.silu(x)
+
+        proj = self.x_proj(x.transpose(1, 2))  # [B, L, dt_rank+2N]
+        dt = F.softplus(self.dt_proj(proj[..., :self.dt_rank]))  # [B, L, D]
+        Bm = proj[..., self.dt_rank:self.dt_rank + self.d_state]       # [B, L, N]
+        Cm = proj[..., self.dt_rank + self.d_state:]                   # [B, L, N]
+
+        A = -torch.exp(self.A_log.float())                    # [D, N]
+        # scan tensors in scan_dtype (fp32 default; fp16 halves scan traffic)
+        sd = self.scan_dtype
+        dt_s = dt.to(sd)
+        x_s = x.to(sd)
+        loga = dt_s.unsqueeze(-1) * A.to(sd)                   # [B, L, D, N]
+        b = dt_s.unsqueeze(-1) * Bm.to(sd).unsqueeze(2)        # [B, L, D, N]
+        b.mul_(x_s.transpose(1, 2).unsqueeze(-1))
+        p = {"b": b, "C": Cm.float(), "x_t": x.float().transpose(1, 2),
+             "z": z.float(), "dtype": u.dtype}
+        if self.scan_mode == "loop":
+            p["a"] = torch.exp(loga, out=loga)
+        else:
+            p["loga"] = loga
+        return p
+
+    def finish(self, p: dict, h: torch.Tensor) -> torch.Tensor:
+        """h: [B,L,D,N] scan states (same layout as prep) -> [B,L,d_model]."""
+        if h.dtype != p["C"].dtype:
+            h = h.float()
+        if self.scan_mode == "loop":
+            y = torch.einsum("bldn,bln->bld", h, p["C"])
+        else:
+            y = (h * p["C"].unsqueeze(2)).sum(dim=-1)
+        y = y + self.D.float() * p["x_t"]
+        y = y * F.silu(p["z"])
+        return self.out_proj(y.to(p["dtype"]))
+
+    def scan(self, p: dict) -> torch.Tensor:
+        """Loop-layout scan -> h [B,L,D,N] (used for batched fwd/bwd in MambaBlock)."""
+        return loop_scan_bln(p["a"], p["b"])
+
+    def forward(self, u: torch.Tensor) -> torch.Tensor:
+        """u: [B, L, d_model] -> [B, L, d_model]"""
+        if self.scan_mode == "loop" and u.shape[0] > 64:
+            # bound scan memory for very large batches (e.g. freq scan at 48 kHz)
+            Bsz, L = u.shape[0], u.shape[1]
+            per_seq = max(1, L * self.d_inner * self.d_state)
+            bs = max(8, min(Bsz, 64_000_000 // per_seq))
+            parts = []
+            for s0 in range(0, Bsz, bs):
+                p = self.prep(u[s0:s0 + bs])
+                parts.append(self.finish(p, self.scan(p)))
+            return torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
+        p = self.prep(u)
+        if self.scan_mode == "loop":
+            h = self.scan(p)
+        else:
+            loga = p["loga"].permute(0, 2, 3, 1)               # [B, D, N, L]
+            b = p["b"].permute(0, 2, 3, 1)
+            if self.scan_mode == "cumsum":
+                h = cumsum_scan(loga, b, chunk=self.scan_chunk)
+            else:  # "assoc"
+                a = torch.exp(loga)
+                per_pos = max(1, a.shape[0] * a.shape[1] * a.shape[2])
+                chunk = max(8, min(self.scan_chunk, 16_000_000 // per_pos))
+                h = associative_scan(a, b, chunk=chunk)        # [B, D, N, L]
+            h = h.permute(0, 3, 1, 2)                          # [B, L, D, N]
+        return self.finish(p, h)
+
+
+class MambaBlock(nn.Module):
+    """Bidirectional Mamba block (upstream `mamba_block2_SEMamba.MambaBlock`)."""
+
+    def __init__(self, d_model: int, cfg: dict, scan_chunk: int = 64, scan_mode: str = "loop", scan_dtype: torch.dtype = torch.float32):
+        super().__init__()
+        kw = dict(d_state=cfg["model_cfg"]["d_state"], d_conv=cfg["model_cfg"]["d_conv"],
+                  expand=cfg["model_cfg"]["expand"], scan_chunk=scan_chunk, scan_mode=scan_mode, scan_dtype=scan_dtype)
+        self.forward_blocks = PureMamba(d_model, **kw)
+        self.backward_blocks = PureMamba(d_model, **kw)
+        self.output_proj = nn.Linear(2 * d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # getattr: on CUDA these may be mamba_ssm.Mamba modules (no scan_mode)
+        if getattr(self.forward_blocks, "scan_mode", None) == "loop":
+            # Batch fwd+bwd scans into one loop, sliced over the batch so scan
+            # tensors stay bounded (~64M elements) at any sr/window — this is
+            # what makes 48 kHz processing fit in 8 GB.
+            Bsz, L = x.shape[0], x.shape[1]
+            per_seq = max(1, 2 * L * self.forward_blocks.d_inner * self.forward_blocks.d_state)
+            bs = max(8, min(Bsz, 64_000_000 // per_seq))
+            fw_parts, bw_parts = [], []
+            for s0 in range(0, Bsz, bs):
+                xs = x[s0:s0 + bs]
+                nb = xs.shape[0]
+                pf = self.forward_blocks.prep(xs)
+                xb = torch.flip(xs, dims=[1])
+                pb = self.backward_blocks.prep(xb)
+                a = torch.cat([pf["a"], pb["a"]], dim=0)
+                b = torch.cat([pf["b"], pb["b"]], dim=0)
+                h = loop_scan_bln(a, b)
+                fw_parts.append(self.forward_blocks.finish(pf, h[:nb]) + xs)
+                bw_parts.append(torch.flip(self.backward_blocks.finish(pb, h[nb:]) + xb, dims=[1]))
+            out_fw = torch.cat(fw_parts, dim=0) if len(fw_parts) > 1 else fw_parts[0]
+            out_bw = torch.cat(bw_parts, dim=0) if len(bw_parts) > 1 else bw_parts[0]
+        else:
+            out_fw = self.forward_blocks(x) + x
+            xb = torch.flip(x, dims=[1])
+            out_bw = torch.flip(self.backward_blocks(xb) + xb, dims=[1])
+        out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
+        return self.norm(out)
+
+
+class TFMambaBlock(nn.Module):
+    def __init__(self, cfg: dict, scan_chunk: int = 64, scan_mode: str = "loop", scan_dtype: torch.dtype = torch.float32):
+        super().__init__()
+        hid = cfg["model_cfg"]["hid_feature"]
+        self.time_mamba = MambaBlock(hid, cfg, scan_chunk, scan_mode, scan_dtype)
+        self.freq_mamba = MambaBlock(hid, cfg, scan_chunk, scan_mode, scan_dtype)
+        # 0 = off; 1 = pad freq scan; 2 = pad freq + time scan (CUDA-only knob).
+        # mamba_ssm picks chunk sizes from seqlen at compile time and uses a
+        # masked, non-vectorized load path when seqlen % chunk != 0. Padding the
+        # sequence to a multiple is exact: the scan is causal, and the reverse
+        # direction processes the zeros first, leaving its state at zero.
+        self.pad_mode = 0
+
+    @staticmethod
+    def _chunk_for(L: int) -> int:
+        for lim, ch in ((128, 128), (256, 256), (512, 512), (1024, 1024)):
+            if L <= lim:
+                return ch
+        return 2048
+
+    def _pad(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
+        L = x.shape[1]
+        ch = self._chunk_for(L)
+        Lp = -(-L // ch) * ch
+        if Lp == L:
+            return x, L
+        return torch.nn.functional.pad(x, (0, 0, 0, Lp - L)), L
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, t, f = x.size()
+        xt = x.permute(0, 3, 2, 1).contiguous().view(b * f, t, c)
+        if self.pad_mode >= 2:
+            xp, tl_ = self._pad(xt)
+            xt = self.time_mamba(xp)[:, :tl_] + xt
+        else:
+            xt = self.time_mamba(xt) + xt
+        xf = xt.view(b, f, t, c).permute(0, 2, 1, 3).contiguous().view(b * t, f, c)
+        if self.pad_mode >= 1:
+            xp, fl = self._pad(xf)
+            xf = self.freq_mamba(xp)[:, :fl] + xf
+        else:
+            xf = self.freq_mamba(xf) + xf
+        return xf.view(b, t, f, c).permute(0, 3, 1, 2)
+
+
+# --------------------------------------------------------------------- codec
+def _pad2d(k: tuple[int, int], dil: tuple[int, int] = (1, 1)):
+    return (int((k[0] * dil[0] - dil[0]) / 2), int((k[1] * dil[1] - dil[1]) / 2))
+
+
+class SPConvTranspose2d(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, kernel_size, r: int = 1):
+        super().__init__()
+        self.pad1 = nn.ConstantPad2d((1, 1, 0, 0), value=0.0)
+        self.out_channels = out_ch
+        self.conv = nn.Conv2d(in_ch, out_ch * r, kernel_size=kernel_size, stride=(1, 1))
+        self.r = r
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.pad1(x)
+        out = self.conv(x)
+        bs, nch, H, W = out.shape
+        # reshape (not view): works with channels_last tensors too
+        out = out.reshape(bs, self.r, nch // self.r, H, W)
+        out = out.permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // self.r, H, -1)
+        return out
+
+
+class DenseBlock(nn.Module):
+    def __init__(self, cfg: dict, kernel_size=(3, 3), depth: int = 4):
+        super().__init__()
+        hid = cfg["model_cfg"]["hid_feature"]
+        self.depth = depth
+        self.dense_block = nn.ModuleList()
+        for i in range(depth):
+            dil = 2 ** i
+            self.dense_block.append(nn.Sequential(
+                nn.Conv2d(hid * (i + 1), hid, kernel_size, dilation=(dil, 1),
+                          padding=_pad2d(kernel_size, (dil, 1))),
+                nn.InstanceNorm2d(hid, affine=True),
+                nn.PReLU(hid),
+            ))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        skip = x
+        for i in range(self.depth):
+            x = self.dense_block[i](skip)
+            skip = torch.cat([x, skip], dim=1)
+        return x
+
+
+class DenseEncoder(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        hid = cfg["model_cfg"]["hid_feature"]
+        self.dense_conv_1 = nn.Sequential(
+            nn.Conv2d(cfg["model_cfg"]["input_channel"], hid, (1, 1)),
+            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+        self.dense_block = DenseBlock(cfg, depth=4)
+        self.dense_conv_2 = nn.Sequential(
+            nn.Conv2d(hid, hid, (1, 3), stride=(4, 2)),
+            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+
+    def forward(self, x):
+        x = self.dense_conv_1(x)
+        x = self.dense_block(x)
+        return self.dense_conv_2(x)
+
+
+class _DecoderBase(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        hid = cfg["model_cfg"]["hid_feature"]
+        self.dense_block = DenseBlock(cfg, depth=4)
+        self.up_conv1 = nn.Sequential(
+            SPConvTranspose2d(hid, hid, (1, 3), 2),
+            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+        self.up_conv2 = nn.Sequential(
+            SPConvTranspose2d(hid, hid, (1, 3), 4),
+            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+
+    def _up(self, x):
+        x = self.dense_block(x)
+        x = self.up_conv1(x)
+        return self.up_conv2(x.permute(0, 1, 3, 2)).permute(0, 1, 3, 2)
+
+
+class MagDecoder(_DecoderBase):
+    def __init__(self, cfg: dict):
+        super().__init__(cfg)
+        hid = cfg["model_cfg"]["hid_feature"]
+        self.final_conv = nn.Conv2d(hid, cfg["model_cfg"]["output_channel"], (1, 1))
+
+    def forward(self, x):
+        return self.final_conv(self._up(x))
+
+
+class PhaseDecoder(_DecoderBase):
+    def __init__(self, cfg: dict):
+        super().__init__(cfg)
+        hid = cfg["model_cfg"]["hid_feature"]
+        oc = cfg["model_cfg"]["output_channel"]
+        self.phase_conv_r = nn.Conv2d(hid, oc, (1, 1))
+        self.phase_conv_i = nn.Conv2d(hid, oc, (1, 1))
+
+    def forward(self, x):
+        x = self._up(x)
+        return torch.atan2(self.phase_conv_i(x), self.phase_conv_r(x))
+
+
+class SEMamba(nn.Module):
+    """Upstream SEMamba.forward signature: (mag [B,F,T], pha [B,F,T]) ->
+    (denoised_mag, denoised_pha, denoised_com) in compressed-mag domain."""
+
+    def __init__(self, cfg: dict, scan_chunk: int = 64, scan_mode: str = "loop", scan_dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.cfg = cfg
+        n = cfg["model_cfg"]["num_tfmamba"]
+        self.dense_encoder = DenseEncoder(cfg)
+        self.TSMamba = nn.ModuleList([TFMambaBlock(cfg, scan_chunk, scan_mode, scan_dtype) for _ in range(n)])
+        self.mask_decoder = MagDecoder(cfg)
+        self.phase_decoder = PhaseDecoder(cfg)
+
+    def forward(self, noisy_mag: torch.Tensor, noisy_pha: torch.Tensor):
+        x = torch.stack([noisy_mag, noisy_pha], dim=1)  # [B,2,F,T]
+        x = x.permute(0, 1, 3, 2)                       # [B,2,T,F]
+        B, C, T, F = x.shape
+        zeros = torch.zeros(B, C, T, 2, device=x.device, dtype=x.dtype)
+        x = torch.cat([x, zeros], dim=-1)
+        zeros = torch.zeros(B, C, 2, F + 2, device=x.device, dtype=x.dtype)
+        x = torch.cat([x, zeros], dim=-2)
+        if x.is_cuda:
+            x = x.to(memory_format=torch.channels_last)  # cuDNN faster for the conv stages
+        x = self.dense_encoder(x)
+        for block in self.TSMamba:
+            x = block(x)
+        mag = self.mask_decoder(x).squeeze(1)           # [B,T,Fout]
+        pha = self.phase_decoder(x).squeeze(1)
+        mag = mag[:, :T, :F].permute(0, 2, 1)           # [B,F,T]
+        pha = pha[:, :T, :F].permute(0, 2, 1)
+        com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
+        return mag, pha, com

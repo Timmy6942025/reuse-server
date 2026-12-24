@@ -1,6 +1,6 @@
 """Audio pipeline shared by the Modal CLI and web paths (no `modal` import).
 
-Mirrors the offline `reusemac` engine so the same settings produce the same
+Uses the shared `reuse_core` engine so the same settings produce the same
 kind of output:
 
 - multichannel input is processed per channel (upstream behaviour) and stays
@@ -26,14 +26,14 @@ from pathlib import Path
 
 import numpy as np
 
-from reusemac.audio import (
+from reuse_core.audio import (
     analyze,
     decode_to_raw,
     encode_from_raw,
     probe,
     recommend_sr,
 )
-from reusemac.chunking import plan_windows, run_ola_engine
+from reuse_core.chunking import plan_windows, run_ola_engine
 
 
 def auto_window(duration_s: float) -> tuple[float, float]:
@@ -235,7 +235,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                   out_path: str | None = None, cancel=None):
     """Compressed audio in, enhanced audio out (shared by the CLI and web paths).
 
-    sr <= 0 picks the rate from the content (reusemac.audio.recommend_sr). window/hop <= 0 select
+    sr <= 0 picks the rate from the content (reuse_core.audio.recommend_sr). window/hop <= 0 select
     automatically. start/end (seconds, end=0 = to the end of the file) crop the
     input: only that range is enhanced and returned, like the upstream demo's
     trim. `report(stage, **info)` receives real progress events (used by the
@@ -254,7 +254,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
         if cancel is not None and cancel.is_set():
             raise RuntimeError("cancelled")
 
-    d = tempfile.mkdtemp(prefix="reusemac_")
+    d = tempfile.mkdtemp(prefix="reuse_")
     try:
         src = os.path.join(d, "input" + suffix)
         Path(src).write_bytes(audio)

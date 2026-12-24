@@ -2,7 +2,7 @@
 
 Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
 `mamba_ssm` kernel. Local side: send the compressed audio; GPU side: decode,
-run the model, encode (the `reusemac` engine handles decode/encode).
+run the model, encode (the bundled `reuse_core` engine handles decode/encode).
 
 ```bash
 modal run modal_app.py --input in.wav --output out.wav                  # L40S, 48 kHz, stereo, bf16
@@ -320,7 +320,7 @@ periods) versus $0.0049 for one ephemeral startup call.
 
 - Whole-file single pass when it fits in VRAM → exactly the HF Space behaviour.
 - Same STFT scaling, mean downmix, sweep-artifact fix, and overlap-add engine
-  as the offline engine (shared `reusemac` package).
+  as the offline engine (shared `reuse_core` package).
 - The port is numerically verified against NVIDIA's ONNX export
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
 - Defaults: per-channel stereo (`mono=False`), bf16 compute, 50 % overlap,

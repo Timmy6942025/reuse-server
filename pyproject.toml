@@ -17,7 +17,6 @@ classifiers = [
 ]
 dependencies = [
     "modal>=1.0",
-    "reusemac @ git+https://github.com/Timmy6942025/reusemac",
     "numpy>=1.26",
     "safetensors>=0.4",
     "huggingface_hub>=0.24",
@@ -35,4 +34,5 @@ Issues = "https://github.com/Timmy6942025/reuse-server/issues"
 reuse = "cli:main"
 
 [tool.setuptools]
+packages = ["reuse_core"]
 py-modules = ["batch_cost", "cli", "modal_app", "pipeline", "server_cuda", "youtube"]

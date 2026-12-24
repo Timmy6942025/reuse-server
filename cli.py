@@ -241,7 +241,7 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
     `probed` supplies metadata for files that are not on disk yet (a YouTube
     dry run): duration_s, channels, rate, has_video and identical.
     """
-    from reusemac.audio import analyze, probe, recommend_sr
+    from reuse_core.audio import analyze, probe, recommend_sr
 
     known = probed or {}
     if single is None:
@@ -532,23 +532,24 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     return 0
 
 
-def _require_reusemac() -> bool:
-    """A missing dependency should read as a fix, not a traceback."""
+def _require_engine() -> bool:
+    """A missing bundled engine should read as a fix, not a traceback."""
     try:
-        import reusemac  # noqa: F401
+        import reuse_core  # noqa: F401
         return True
-    except ImportError:
-        print("error: the 'reusemac' package is not installed.\n"
+    except Exception:
+        print("error: the bundled audio engine (reuse_core) could not be imported.\n"
               "  From a reuse-server checkout:  pip install -e .\n"
-              "  Or anywhere:                   pip install \"reusemac @ git+https://github.com/Timmy6942025/reusemac\"",
+              "  Or reinstall from git:         pip install --force-reinstall "
+              "git+https://github.com/Timmy6942025/reuse-server",
               file=sys.stderr)
         return False
 
 
 def cmd_analyze(args) -> int:
-    if not _require_reusemac():
+    if not _require_engine():
         return 2
-    from reusemac.audio import analyze, probe, recommend_sr
+    from reuse_core.audio import analyze, probe, recommend_sr
 
     files = _collect(args.input)
     if not files:
@@ -973,10 +974,7 @@ def cmd_deploy(args) -> int:
 
 
 def cmd_doctor(args) -> int:
-    """Check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it."""
-    import importlib.metadata
-    import importlib.util
-
+    """Check the local setup (ffmpeg, Modal sign-in, bundled engine) and how to fix it."""
     checks: list[tuple[str, bool, str]] = []  # (name, ok, detail or the exact fix)
 
     for tool in ("ffmpeg", "ffprobe"):
@@ -1002,15 +1000,12 @@ def cmd_doctor(args) -> int:
     else:
         checks.append(("modal", False, "not signed in -> modal setup (or modal token new)"))
 
-    spec = importlib.util.find_spec("reusemac")
     try:
-        ver = importlib.metadata.version("reusemac")
-    except importlib.metadata.PackageNotFoundError:
-        ver = ""
-    if spec is not None:
-        checks.append(("reusemac", True, ver or "importable"))
-    else:
-        checks.append(("reusemac", False, "not importable -> pip install -e ."))
+        import reuse_core
+        ver = getattr(reuse_core, "__version__", "")
+        checks.append(("engine", True, f"reuse_core {ver}".strip()))
+    except Exception:
+        checks.append(("engine", False, "reuse_core not importable -> pip install -e ."))
 
     width = max(len(name) for name, _, _ in checks)
     for name, ok, detail in checks:
@@ -2018,7 +2013,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     def preflight() -> list[Path]:
         """Probe once, locally: a bad crop or an impossible path never costs a container."""
-        from reusemac.audio import probe
+        from reuse_core.audio import probe
 
         runnable = []
         for f in files:
@@ -2697,10 +2692,10 @@ def cmd_enhance(args) -> int:
     ext = args.out_ext
     yt_sources: list[dict] = []  # YouTube source summaries for --json
 
-    if not _require_reusemac():
+    if not _require_engine():
         if getattr(args, "json", False) and batch:
             print(json.dumps(_summary_json(Path(args.out_dir or "enhanced"), args,
-                                           error="the 'reusemac' package is not installed")))
+                                           error="the bundled audio engine (reuse_core) is not importable")))
         return 2
     cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
     if args.preset:
@@ -3042,7 +3037,7 @@ def cmd_enhance(args) -> int:
     except OSError as e:
         print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
         return 2
-    from reusemac.audio import probe
+    from reuse_core.audio import probe
     try:
         info = probe(src)
         dur = info.duration_s
@@ -3653,7 +3648,7 @@ def main(argv=None) -> int:
     u.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     u.set_defaults(func=cmd_update)
 
-    d = sub.add_parser("doctor", help="check the local setup (ffmpeg, Modal sign-in, reusemac) and how to fix it")
+    d = sub.add_parser("doctor", help="check the local setup (ffmpeg, Modal sign-in, bundled engine) and how to fix it")
     d.set_defaults(func=cmd_doctor)
 
     dp = sub.add_parser("deploy",
