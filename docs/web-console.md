@@ -124,9 +124,10 @@ to disable expiry). Cleanup runs on every new job or batch, on
 before a job starts; it removes finished jobs, batches and YouTube downloads
 (ingest records) older than the TTL along with their result files, batch
 directories and `/results/yt/{ingest_id}` staging directories, plus
-unreferenced files/dirs on `/results` (including under `/results/yt`) older
-than the TTL. Live jobs, batches and downloads are never removed. The
-existing 7-day `_gc()` pass remains as a backstop.
+unreferenced files and stray directories at the root of `/results` older than
+the TTL (`batches/` and `yt/` entries are swept individually, including
+unreferenced entries under `/results/yt`). Live jobs, batches and downloads
+are never removed. The existing 7-day `_gc()` pass remains as a backstop.
 
 The console's history drawer uses `GET /results` when connected to the
 deployed console (the page sees `mode: "deployed"` from `GET /modal/status`),
@@ -166,8 +167,16 @@ All limits are configurable through environment variables on the deployed
 - **Upload caps:** oversized uploads return `413` with a JSON `detail` naming
   the configured MB limit; a full result volume returns `507`. Batch uploads,
   batch ingests and YouTube downloads are checked against both the per-batch
-  total and the store budget, and the check-and-reserve is atomic so
-  concurrent uploads cannot overshoot the cap.
+  total and the store budget, and the check-and-reserve is atomic within a
+  container (one shared lock), so concurrent uploads in that container cannot
+  overshoot the cap. Modal Dicts have no compare-and-set and the lock is
+  per-container, so cross-container races are not strictly atomic; the
+  deployed console is intended to run as a single web container.
+- **State consistency:** record writes and deletes share one in-process lock,
+  and deleting a job, batch or download leaves a `deleted:` tombstone so late
+  writers (callback claim/finish, batch settle, download progress) cannot
+  resurrect it. Tombstones are per-record and expire with the TTL; they do not
+  provide cross-container compare-and-set.
 - **CORS:** requests with an `Origin` that is neither same-origin nor in
   `REUSE_CORS_ORIGINS` are refused with `403` (CSRF/DNS-rebinding guard).
   Allowlisted origins get `Access-Control-Allow-Origin` (echoed),
@@ -187,9 +196,11 @@ parameter (alias `callback`). It must be an `http` or `https` URL without
 credentials; anything else is rejected with `400`. The host is resolved and
 must target a public address: loopback, private, link-local, multicast,
 reserved, unspecified and IPv4-mapped IPv6 targets are rejected with `400`.
-Redirects are not followed, and the URL is re-validated before every delivery
-attempt. Local tests can opt in to loopback callbacks with
-`REUSE_ALLOW_LOOPBACK_CALLBACKS=1`. When the job or batch reaches a terminal
+Redirects are not followed. Before every delivery attempt the host is
+re-resolved and validated, and the connection is pinned to the validated IP
+with the original `Host` header and TLS SNI, so DNS rebinding cannot redirect
+the POST to an internal address. Local tests can opt in to loopback callbacks
+with `REUSE_ALLOW_LOOPBACK_CALLBACKS=1`. When the job or batch reaches a terminal
 state (`done`, `error` or `cancelled`), the server POSTs a JSON body once with
 a bounded timeout and at most one retry:
 

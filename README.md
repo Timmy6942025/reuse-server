@@ -168,8 +168,9 @@ has no detectable speech (clips of at least 1 s; shorter clips are not flagged
 as "no speech"), or has an audible non-speech intro/outro at least 1 s long
 (median edge level above -55 dBFS and the edge is not speech-like; silent
 edges are not flagged). Warnings suggest a `--start`/`--end` crop when one is
-available; a suggested crop always covers every detected speech segment and
-never cuts detected speech (spread-out speech is warned about without a crop).
+available; a suggested crop always covers every detected speech segment
+(bounds are rounded outward to 0.1 s) and never cuts detected speech
+(spread-out speech is warned about without a crop).
 `analyze --json` adds `speech_ratio`, `speech_seconds`, `non_speech_seconds`,
 `speech_start_s`, `speech_end_s`, `speech_segments`, `analyzed_seconds`,
 `content_warning` and `suggested_crop` to each row. Without `--json`,
@@ -640,7 +641,9 @@ bucket (`REUSE_RATE_LIMIT_RPM` default `120`, `REUSE_RATE_LIMIT_BURST` default
 `REUSE_TRUSTED_PROXY_HOPS` is set), caps uploads per file and per batch
 (`REUSE_MAX_FILE_MB` default `512`, `REUSE_MAX_TOTAL_MB` default `1024`,
 `REUSE_MAX_STORE_MB` default `1024`, `REUSE_MAX_BATCH_FILES` default `500`,
-enforced atomically for uploads, batch ingests and YouTube downloads),
+enforced atomically within a container for uploads, batch ingests and YouTube
+downloads; Modal Dicts have no compare-and-set and the lock is per-container,
+so the deployed console is intended to run as a single web container),
 refuses cross-origin requests unless listed in `REUSE_CORS_ORIGINS`
 (comma-separated or `*`; same-origin by default), and bounds uploads and
 handlers with `REUSE_UPLOAD_TIMEOUT_S` / `REUSE_REQUEST_TIMEOUT_S` (default
@@ -651,13 +654,17 @@ is off by default there).
 https, no credentials). The host must resolve to a public address (loopback,
 private, link-local, multicast, reserved and IPv4-mapped IPv6 targets are
 rejected; local tests can opt in with `REUSE_ALLOW_LOOPBACK_CALLBACKS=1`),
-redirects are not followed, and the URL is re-validated before each delivery
-attempt. On completion, failure or cancellation the server POSTs JSON with the
+redirects are not followed, and before each delivery attempt the host is
+re-resolved and validated and the connection is pinned to the validated IP
+(original `Host` header and TLS SNI), so DNS rebinding cannot bypass the
+check. On completion, failure or cancellation the server POSTs JSON with the
 job/batch id, status, result URL(s), size and error, with a bounded timeout
 (`REUSE_CALLBACK_TIMEOUT_S`, default `5` s) and at most one retry
 (`REUSE_CALLBACK_RETRY_S`, default `0.5` s); a failed delivery is retried by a
-later terminal `GET`. See [`docs/web-console.md`](docs/web-console.md) for the
-payload shape.
+later terminal `GET`. Record writes share one in-process lock and deletes
+leave tombstones so late writers cannot resurrect deleted jobs, batches or
+downloads. See [`docs/web-console.md`](docs/web-console.md) for the payload
+shape.
 
 The console offers **Sign in with Modal** - one browser authorization, no token
 copying - and runs jobs through the local `reuse` CLI on this repo. Signing in

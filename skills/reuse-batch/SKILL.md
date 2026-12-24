@@ -46,7 +46,8 @@ of at least 1 s; shorter clips are not flagged as "no speech"), mostly
 non-speech content (under 25 % speech-like - music, rain, noise) or an audible
 non-speech intro/outro of 1 s or more that is not speech-like, with a suggested
 `--start`/`--end` crop when one is available; a suggested crop covers every
-detected speech segment and never cuts detected speech. `--json` adds
+detected speech segment (bounds are rounded outward to 0.1 s) and never cuts
+detected speech. `--json` adds
 `speech_ratio`, `speech_seconds`, `non_speech_seconds`, `speech_start_s`,
 `speech_end_s`, `speech_segments`, `analyzed_seconds`, `content_warning` and
 `suggested_crop`. The heuristic is advisory: RE-USE is a speech enhancer and
@@ -388,13 +389,17 @@ records and their `/results/yt/{id}` staging dirs). Batches accept
 `callback_url` (http/https): the host must resolve to a public address
 (loopback/private/link-local/multicast/reserved and IPv4-mapped IPv6 targets
 are rejected; local tests can opt in with `REUSE_ALLOW_LOOPBACK_CALLBACKS=1`),
-redirects are not followed, and the URL is re-validated before each delivery
-attempt. The server POSTs JSON with the batch id, status, result URLs, size
+redirects are not followed, and before each delivery attempt the host is
+re-resolved and validated and the connection is pinned to the validated IP
+(original `Host` header and TLS SNI), so DNS rebinding cannot bypass the
+check. The server POSTs JSON with the batch id, status, result URLs, size
 and error on completion/failure/cancellation, with a bounded timeout and at
 most one retry; a failed delivery is retried by a later terminal `GET`.
-Uploads, batch ingests and YouTube downloads are capped atomically
-(`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
-`REUSE_MAX_STORE_MB` default 1024), requests are rate-limited per token/IP
+Uploads, batch ingests and YouTube downloads are capped atomically within a
+container (`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
+`REUSE_MAX_STORE_MB` default 1024; Modal Dicts have no compare-and-set and the
+lock is per-container, so the deployed console is intended to run as a single
+web container), requests are rate-limited per token/IP
 (`REUSE_RATE_LIMIT_RPM` default 120, `REUSE_RATE_LIMIT_BURST` default 40;
 `X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS` is set), and
 cross-origin requests are refused unless listed in `REUSE_CORS_ORIGINS`

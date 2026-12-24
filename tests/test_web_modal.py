@@ -1730,3 +1730,293 @@ def test_batch_callback_failure_retries_on_terminal_get(ma, monkeypatch):
         assert len(srv.requests) == 3
     finally:
         srv.close()
+
+
+# ---------------------------------------------------------------- re-audit regressions
+def test_callback_delivery_refuses_dns_rebinding_to_loopback(ma, monkeypatch):
+    import socket
+
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    srv = _CallbackServer()
+    real = socket.getaddrinfo
+    calls = []
+
+    def rebind(host, port, *args, **kwargs):
+        if host == "rebind.example":
+            calls.append((host, port))
+            if len(calls) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                         ("93.184.216.34", port or 80))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("127.0.0.1", port or 80))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebind)
+    try:
+        port = srv.srv.server_address[1]
+        res = ma._deliver_callback(f"http://rebind.example:{port}/hook", {"x": 1},
+                                   timeout=0.5, retries=0)
+        assert res["ok"] is False and res["attempts"] == 1
+        assert srv.requests == []
+        assert len(calls) == 1  # validation resolved once; the connection used that IP
+    finally:
+        srv.close()
+
+
+def test_callback_delivery_pins_validated_ip_and_preserves_host(ma, monkeypatch):
+    import socket
+
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+    srv = _CallbackServer()
+    real = socket.getaddrinfo
+    calls = []
+
+    def fake(host, port, *args, **kwargs):
+        if host == "public.example":
+            calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("127.0.0.1", port or 80))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    try:
+        port = srv.srv.server_address[1]
+        res = ma._deliver_callback(f"http://public.example:{port}/hook?x=1", {"x": 1},
+                                   timeout=2.0, retries=0)
+        assert res == {"ok": True, "status": 200, "attempts": 1, "error": ""}
+        assert len(calls) == 1
+        assert len(srv.requests) == 1
+        assert srv.requests[0]["path"] == "/hook?x=1"
+        assert srv.requests[0]["headers"]["Host"] == f"public.example:{port}"
+    finally:
+        srv.close()
+
+
+def test_callback_delivery_supports_ipv6_loopback(ma, monkeypatch):
+    import socket
+
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 unavailable")
+    monkeypatch.setenv("REUSE_ALLOW_LOOPBACK_CALLBACKS", "1")
+
+    class V6Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    requests = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    try:
+        srv = V6Server(("::1", 0), H)
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        res = ma._deliver_callback(f"http://[::1]:{port}/hook", {"x": 1},
+                                   timeout=2.0, retries=0)
+        assert res["ok"] is True and res["status"] == 200
+        assert requests == ["/hook"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+class _SlowGetDict(dict):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.got = threading.Event()
+        self.release = threading.Event()
+        self.armed_key = None
+
+    def get(self, key, default=None):
+        value = super().get(key, default)
+        if self.armed_key is not None and key == self.armed_key:
+            self.armed_key = None
+            self.got.set()
+            self.release.wait(5)
+        return value
+
+
+def test_callback_claim_does_not_resurrect_deleted_job(ma, monkeypatch):
+    store = _SlowGetDict()
+    job_id = "a" * 16
+    store[job_id] = {"stage": "done", "fmt": "flac", "size": 1,
+                     "created": time.time(), "updated_at": time.time(),
+                     "finished": time.time(), "callback_url": "http://example.com/hook"}
+    store.armed_key = job_id
+    monkeypatch.setattr(ma, "jobs", store)
+    delivered = []
+    monkeypatch.setattr(ma, "_deliver_callback",
+                        lambda *a, **k: delivered.append(a) or {
+                            "ok": True, "status": 200, "attempts": 1, "error": ""})
+    result = {}
+
+    def run():
+        result["value"] = ma._maybe_callback_job(job_id)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert store.got.wait(5)
+    # simulate a delete from another container while the get is in flight
+    store["deleted:" + job_id] = {"updated_at": round(time.time())}
+    store.pop(job_id, None)
+    store.release.set()
+    thread.join(10)
+    assert result["value"] is None
+    assert job_id not in store
+    assert delivered == []
+
+
+def test_callback_finish_does_not_resurrect_deleted_job(ma):
+    store = _SlowGetDict()
+    job_id = "b" * 16
+    store[job_id] = {"stage": "done", "fmt": "flac", "size": 1,
+                     "created": time.time(), "updated_at": time.time(),
+                     "finished": time.time(), "callback_url": "http://example.com/hook"}
+    store.armed_key = job_id
+    thread = threading.Thread(
+        target=ma._finish_callback,
+        args=(store, job_id, {"ok": True, "status": 200, "attempts": 1, "error": ""},
+              time.time()))
+    thread.start()
+    assert store.got.wait(5)
+    store["deleted:" + job_id] = {"updated_at": round(time.time())}
+    store.pop(job_id, None)
+    store.release.set()
+    thread.join(10)
+    assert job_id not in store
+    assert "callback_sent" not in store["deleted:" + job_id]
+
+
+def test_batch_settle_does_not_resurrect_deleted_batch(ma, monkeypatch):
+    store = _SlowGetDict()
+    batch_id = "c" * 12
+    store[batch_id] = {"stage": "running", "created": time.time(),
+                       "started": time.time(),
+                       "files": [{"name": "a.wav", "status": "running"}]}
+    store.armed_key = batch_id
+    monkeypatch.setattr(ma, "batches", store)
+    result = {}
+
+    def run():
+        result["value"] = ma._settle_web_batch(batch_id, False)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert store.got.wait(5)
+    store["deleted:" + batch_id] = {"updated_at": round(time.time())}
+    store.pop(batch_id, None)
+    store.release.set()
+    thread.join(10)
+    assert result["value"] is None
+    assert batch_id not in store
+
+
+def test_yt_progress_does_not_resurrect_deleted_ingest(ma, monkeypatch):
+    class FakeYtFetch:
+        def spawn(self, **kw):
+            pass
+
+    monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
+
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        ma.ingests["deleted:" + ingest_id] = {"updated_at": round(time.time())}
+        ma.ingests.pop(ingest_id, None)
+        on_progress(0.5)
+        path = Path(dest) / "clip.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 10)
+        return path
+
+    _fake_yt(monkeypatch, ma, download=fake_download)
+    client = _client(ma)
+    ingest_id = client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                            headers=AUTH).json()["ingest"]
+    ma._run_yt_fetch(ingest_id, "https://youtu.be/abc", root=str(ma._test_root))
+    assert ingest_id not in ma.ingests
+    assert "deleted:" + ingest_id in ma.ingests
+
+
+def test_delete_terminal_job_batch_and_ingest_leave_tombstones(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    _fake_yt(monkeypatch, ma)
+
+    class FakeYtFetch:
+        def spawn(self, **kw):
+            pass
+
+    monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
+    client = _client(ma)
+    job_id = "d" * 16
+    ma.jobs[job_id] = {"stage": "done", "fmt": "flac", "size": 1,
+                       "updated_at": time.time()}
+    assert client.delete(f"/jobs/{job_id}", headers=AUTH).json() == {"deleted": True}
+    assert "deleted:" + job_id in ma.jobs
+    batch_id = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    assert client.delete(f"/batch/{batch_id}", headers=AUTH).json() == {"deleted": True}
+    assert "deleted:" + batch_id in ma.batches
+    ingest_id = client.post("/youtube/download", json={"url": "https://youtu.be/abc"},
+                            headers=AUTH).json()["ingest"]
+    assert client.delete(f"/youtube/download/{ingest_id}", headers=AUTH).json() == {
+        "cancelled": True}
+    assert "deleted:" + ingest_id in ma.ingests
+
+
+def test_run_web_batch_deleted_mid_run_is_not_resurrected(ma):
+    client = _client(ma)
+    b = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b}/upload?index=0", content=b"audio", headers=AUTH)
+    client.post(f"/batch/{b}/start", headers=AUTH)
+
+    def process(enh, audio, suffix, sr, window, hop, silence_skip, report=None,
+                out_fmt="flac", mono=False, start=0.0, end=0.0, out_path=None, cancel=None):
+        report("enhancing", progress=0.5)
+        _client(ma).delete(f"/batch/{b}", headers=AUTH)
+        report("enhancing", progress=0.6)
+        Path(out_path).write_bytes(b"OUT")
+        return out_path
+
+    ma._run_web_batch(lambda amp: amp, b, process=process, root=str(ma._test_root))
+    assert b not in ma.batches
+    assert "deleted:" + b in ma.batches
+
+
+def test_mb_label_never_rounds_small_caps_to_zero(ma):
+    assert ma._mb_label(1024) == "0.001"
+    assert ma._mb_label(1048) == "0.001"
+    assert ma._mb_label(10485) == "0.01"
+    assert ma._mb_label(20971) == "0.02"
+    assert ma._mb_label(1048576) == "1"
+    assert ma._mb_label(1024 * 1048576) == "1024"
+
+
+def test_result_ttl_cleanup_sweeps_stray_root_dirs(ma, monkeypatch):
+    import os
+
+    now = time.time()
+    old = now - 2 * 3600
+    stray = ma._test_root / "stray-dir"
+    stray.mkdir()
+    (stray / "x.bin").write_bytes(b"x")
+    os.utime(stray, (old, old))
+    recent = ma._test_root / "recent-dir"
+    recent.mkdir()
+    (recent / "y.bin").write_bytes(b"y")
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "1")
+    removed = ma._cleanup_expired(now=now)
+    assert not stray.exists()
+    assert recent.exists()
+    assert removed["files"] >= 1

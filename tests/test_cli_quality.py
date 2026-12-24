@@ -987,3 +987,24 @@ def test_completion_rejects_unknown_shell(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["completion", "powershell"])
     assert exc.value.code == 2
+
+
+def test_content_report_rounds_crop_outward_never_cuts_speech():
+    base = {"speech_ratio": 0.2, "speech_seconds": 0.99, "non_speech_seconds": 4.0,
+            "speech_start_s": 1.05, "speech_end_s": 2.04,
+            "speech_segments": [[1.05, 2.04]], "analyzed_seconds": 5.0,
+            "intro_dbfs": -20.0, "outro_dbfs": -20.0,
+            "intro_speech_ratio": 0.0, "outro_speech_ratio": 0.0}
+    rep = cli._content_report(base, 5.0)
+    crop = rep["suggested_crop"]
+    assert crop is not None
+    assert crop["start"] <= 1.05 and crop["end"] >= 2.04
+    assert crop == {"start": 1.0, "end": 2.1}
+
+    noisy = {"speech_ratio": 0.6, "speech_seconds": 3.0, "non_speech_seconds": 2.0,
+             "speech_start_s": 1.1, "speech_end_s": 4.1,
+             "speech_segments": [[1.1, 4.1]], "analyzed_seconds": 5.1,
+             "intro_dbfs": -20.0, "outro_dbfs": -80.0,
+             "intro_speech_ratio": 0.0, "outro_speech_ratio": 0.0}
+    rep = cli._content_report(noisy, 5.1)
+    assert rep["suggested_crop"] == {"start": 1.1, "end": 4.1}

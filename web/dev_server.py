@@ -130,9 +130,15 @@ def _max_batch_files() -> int:
 
 def _mb_label(limit: int) -> str:
     mb = limit / 1048576
-    if abs(mb - round(mb)) < 1e-6:
-        return f"{int(round(mb))}"
-    return f"{mb:.2f}".rstrip("0").rstrip(".")
+    if mb >= 1:
+        if abs(mb - round(mb)) < 1e-6:
+            return f"{int(round(mb))}"
+        return f"{mb:.2f}".rstrip("0").rstrip(".")
+    if mb >= 0.01:
+        return f"{mb:.2f}".rstrip("0").rstrip(".")
+    if mb >= 0.0005:
+        return f"{mb:.3f}".rstrip("0").rstrip(".")
+    return f"{mb:.6f}".rstrip("0").rstrip(".") or "0"
 
 
 def _upload_timeout_s() -> float:
@@ -183,10 +189,10 @@ def _resolve_callback_host(host: str, port: int) -> list[str]:
     return ips
 
 
-def _validate_callback_url(url: str | None) -> str:
-    """Return a validated http/https callback URL, or '' when unset.
+def _callback_target(url: str | None):
+    """Validate a callback URL and return (raw, parts, host, port, ips) or None.
 
-    Resolves the host and rejects non-public targets (loopback, private,
+    Resolves the host once and rejects non-public targets (loopback, private,
     link-local, multicast, reserved, unspecified and IPv4-mapped IPv6) so a
     callback cannot be pointed at internal services. Local tests can opt in
     to loopback with REUSE_ALLOW_LOOPBACK_CALLBACKS=1.
@@ -194,10 +200,10 @@ def _validate_callback_url(url: str | None) -> str:
     from urllib.parse import urlsplit
 
     if url is None:
-        return ""
+        return None
     raw = str(url).strip()
     if not raw:
-        return ""
+        return None
     if len(raw) > 2048:
         raise ValueError("callback_url is too long")
     if any(c.isspace() for c in raw):
@@ -214,22 +220,102 @@ def _validate_callback_url(url: str | None) -> str:
         port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     except ValueError:
         raise ValueError("callback_url has an invalid port") from None
-    for ip in _resolve_callback_host(host, port):
+    ips = _resolve_callback_host(host, port)
+    for ip in ips:
         if not _callback_ip_allowed(ip):
             raise ValueError("callback_url must target a public address")
-    return raw
+    return raw, parts, host, port, ips
+
+
+def _validate_callback_url(url: str | None) -> str:
+    """Return a validated http/https callback URL, or '' when unset.
+
+    Resolves the host and rejects non-public targets (loopback, private,
+    link-local, multicast, reserved, unspecified and IPv4-mapped IPv6) so a
+    callback cannot be pointed at internal services. Local tests can opt in
+    to loopback with REUSE_ALLOW_LOOPBACK_CALLBACKS=1.
+    """
+    target = _callback_target(url)
+    return target[0] if target is not None else ""
+
+
+def _same_ip(a: str, b: str) -> bool:
+    import ipaddress
+
+    try:
+        return (ipaddress.ip_address(str(a).split("%", 1)[0])
+                == ipaddress.ip_address(str(b).split("%", 1)[0]))
+    except ValueError:
+        return False
+
+
+def _post_pinned(scheme: str, host: str, port: int, ips: list[str], path: str,
+                 body: bytes, timeout: float) -> int:
+    """POST to one of the validated IPs, keeping the original Host/SNI.
+
+    Connecting to the already-validated address (instead of letting the HTTP
+    client resolve the hostname again) closes the DNS-rebinding window between
+    validation and connection.
+    """
+    import http.client
+    import socket
+    import ssl
+
+    last_exc: Exception | None = None
+    for ip in ips:
+        sock = None
+        try:
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect((ip, port))
+            peer = sock.getpeername()[0]
+            if not _same_ip(peer, ip):
+                raise OSError("callback connection peer does not match the validated address")
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            conn_cls = (http.client.HTTPSConnection if scheme == "https"
+                        else http.client.HTTPConnection)
+            conn = conn_cls(host, port, timeout=timeout)
+            conn.sock = sock
+            try:
+                conn.request("POST", path, body=body, headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "reuse-server-callback/1",
+                })
+                resp = conn.getresponse()
+                try:
+                    resp.read(1024)
+                except Exception:
+                    pass
+                return int(resp.status)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            last_exc = e
+            try:
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
+    if last_exc is not None:
+        raise last_exc
+    raise OSError("no validated callback address")
 
 
 def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
                       retries: int = 1, retry_delay: float | None = None) -> dict:
     """POST a JSON callback with a bounded timeout and at most one retry.
 
-    Redirects are refused and the URL is re-validated before every attempt so
-    DNS changes cannot bypass the SSRF check made when the job was submitted.
+    Redirects are refused (no following to a different target). Before every
+    attempt the host is re-resolved and validated, and the connection is
+    pinned to the validated IP with the original Host header and TLS SNI, so
+    DNS rebinding cannot redirect the POST to an internal address.
     """
-    import urllib.error
-    import urllib.request
-
     timeout = _env_number("REUSE_CALLBACK_TIMEOUT_S", DEFAULT_CALLBACK_TIMEOUT_S,
                           minimum=0.001) if timeout is None else float(timeout)
     retry_delay = _env_number("REUSE_CALLBACK_RETRY_S", DEFAULT_CALLBACK_RETRY_S,
@@ -238,39 +324,25 @@ def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
     attempts = max(1, min(2, int(retries) + 1))
     last_error = ""
     status = 0
-
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    opener = urllib.request.build_opener(_NoRedirect())
     for attempt in range(attempts):
         try:
-            _validate_callback_url(url)
+            target = _callback_target(url)
         except ValueError as e:
             return {"ok": False, "status": 0, "attempts": attempt,
                     "error": str(e)[:300]}
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "User-Agent": "reuse-server-callback/1"})
+        if target is None:
+            return {"ok": False, "status": 0, "attempts": attempt,
+                    "error": "callback_url is empty"}
+        _raw, parts, host, port, ips = target
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        status = 0
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                status = int(getattr(resp, "status", 200) or 200)
-                try:
-                    resp.read(1024)
-                except Exception:
-                    pass
+            status = _post_pinned(parts.scheme.lower(), host, port, ips, path, body, timeout)
             if 200 <= status < 300:
                 return {"ok": True, "status": status, "attempts": attempt + 1, "error": ""}
             last_error = f"HTTP {status}"
-        except urllib.error.HTTPError as e:
-            status = int(e.code)
-            last_error = f"HTTP {status}"
-            try:
-                e.read(1024)
-            except Exception:
-                pass
         except Exception as e:
             last_error = f"{type(e).__name__}: {e}"[:300]
         if attempt + 1 < attempts and retry_delay > 0:
@@ -514,9 +586,15 @@ def _cors_origins() -> list[str]:
 
 
 def _store_bytes() -> int:
-    """Bytes currently parked in memory: single jobs plus inputs still uploading."""
-    return sum(len(v) for v in FILES.values()) + sum(
-        len(f["data"]) for b in BATCHES.values() for f in b["files"] if f.get("data"))
+    """Bytes parked in memory or reserved by live batches."""
+    total = sum(len(v) for v in FILES.values())
+    for b in BATCHES.values():
+        if b.get("stage") in TERMINAL:
+            continue
+        for f in b["files"]:
+            data = f.get("data")
+            total += len(data) if data is not None else int(f.get("size") or 0)
+    return total
 
 
 def _recently_finished(rec: dict) -> bool:
@@ -1021,14 +1099,20 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
             return {"detail": "server storage is full - clear results and retry"}, 507
         suffix = src.suffix.lower() or ".wav"
         dest = Path(b["dir"]) / "src" / f"{index + 1:04d}{suffix}"
-        entry["staging"] = True  # reserve the slot before the move leaves LOCK
+        # reserve the slot and its bytes before the move leaves LOCK
+        entry["staging"] = True
+        entry["size"] = size
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))  # the batch owns it now: one copy, cleaned with the batch
         moved_size = dest.stat().st_size
     except OSError as e:
         with LOCK:
-            entry.pop("staging", None)
+            cur = BATCHES.get(batch_id)
+            if cur is not None and 0 <= index < len(cur["files"]):
+                cur_entry = cur["files"][index]
+                cur_entry.pop("staging", None)
+                cur_entry["size"] = 0
         return {"detail": f"could not stage that download: {e}"[:300]}, 409
     if moved_size <= 0:
         try:
@@ -1036,7 +1120,11 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
         except OSError:
             pass
         with LOCK:
-            entry.pop("staging", None)
+            cur = BATCHES.get(batch_id)
+            if cur is not None and 0 <= index < len(cur["files"]):
+                cur_entry = cur["files"][index]
+                cur_entry.pop("staging", None)
+                cur_entry["size"] = 0
             _drop_ingest(ingest_id)
         return {"detail": "that download is empty"}, 409
     with LOCK:

@@ -764,6 +764,16 @@ CONTENT_MIN_ANALYZE_S = 1.0      # shorter clips are too short to call "no speec
 CONTENT_EDGE_SPEECH_MAX = 0.25   # an edge with this much speech-like audio is not a noisy intro/outro
 
 
+def _floor_tenth(value: float) -> float:
+    """Round a crop start down to 0.1 s so it never cuts detected speech."""
+    return math.floor(float(value) * 10.0 + 1e-9) / 10.0
+
+
+def _ceil_tenth(value: float) -> float:
+    """Round a crop end up to 0.1 s so it never cuts detected speech."""
+    return math.ceil(float(value) * 10.0 - 1e-9) / 10.0
+
+
 def _content_report(a: dict, duration_s: float) -> dict:
     """Turn `analyze()` speech metrics into JSON fields, a warning and a crop hint.
 
@@ -772,8 +782,8 @@ def _content_report(a: dict, duration_s: float) -> dict:
     is detected (clips of at least CONTENT_MIN_ANALYZE_S; shorter clips are not
     flagged), or when an audible non-speech intro/outro is at least
     CONTENT_EDGE_MIN_S long and not speech-like. Silent edges are not flagged as
-    noisy, and a suggested crop always covers every detected speech segment so
-    it never cuts detected speech.
+    noisy, and a suggested crop always covers every detected speech segment
+    (bounds are rounded outward to 0.1 s) so it never cuts detected speech.
     """
     analyzed = float(a.get("analyzed_seconds") or 0.0)
     ratio = float(a.get("speech_ratio") or 0.0)
@@ -803,7 +813,7 @@ def _content_report(a: dict, duration_s: float) -> dict:
             last_end = float(segments[-1][1])
             span = last_end - first_start
             if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
-                crop = {"start": round(first_start, 1), "end": round(last_end, 1)}
+                crop = {"start": _floor_tenth(first_start), "end": _ceil_tenth(last_end)}
         if crop:
             warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
                        "RE-USE is a speech enhancer and may silence music, rain or noise; "
@@ -823,8 +833,8 @@ def _content_report(a: dict, duration_s: float) -> dict:
                        and float(outro_db) > CONTENT_EDGE_NOISY_DBFS
                        and (outro_speech is None or float(outro_speech) < CONTENT_EDGE_SPEECH_MAX))
         if noisy_intro or noisy_outro:
-            crop_start = round(float(start), 1) if start is not None else None
-            crop_end = round(float(end), 1) if (whole and end is not None) else None
+            crop_start = _floor_tenth(start) if start is not None else None
+            crop_end = _ceil_tenth(end) if (whole and end is not None) else None
             if (speech_span >= CONTENT_EDGE_MIN_S and crop_start is not None
                     and (crop_end is None or crop_end > crop_start + 0.5)):
                 crop = {"start": crop_start, "end": crop_end}

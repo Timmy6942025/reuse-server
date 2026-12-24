@@ -46,8 +46,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    "no speech"), mostly non-speech content (under 25 % speech-like - music,
    rain, noise) or an audible non-speech intro/outro of 1 s or more that is not
    speech-like, and suggests a `--start`/`--end` crop when one is available; a
-   suggested crop covers every detected speech segment and never cuts detected
-   speech. `--json` adds `speech_ratio`, `speech_seconds`,
+   suggested crop covers every detected speech segment (bounds are rounded
+   outward to 0.1 s) and never cuts detected speech. `--json` adds
+   `speech_ratio`, `speech_seconds`,
    `non_speech_seconds`, `speech_start_s`, `speech_end_s`, `speech_segments`,
    `analyzed_seconds`, `content_warning` and `suggested_crop`. The heuristic is
    advisory: RE-USE is a speech enhancer and may silence music or noise, so
@@ -358,14 +359,20 @@ Ops hardening is configurable: per-token/IP rate limiting
 `X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS` is set), upload
 caps (`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
 `REUSE_MAX_STORE_MB` default 1024, `REUSE_MAX_BATCH_FILES` default 500,
-enforced atomically for uploads, batch ingests and YouTube downloads), CORS
+enforced atomically within a container for uploads, batch ingests and YouTube
+downloads; Modal Dicts have no compare-and-set and the lock is per-container,
+so the deployed console is intended to run as a single web container), CORS
 (same-origin by default; `REUSE_CORS_ORIGINS` comma-separated or `*`) and
 timeouts (`REUSE_UPLOAD_TIMEOUT_S`, `REUSE_REQUEST_TIMEOUT_S` default 300 s).
 Single jobs and batches accept `callback_url` (http/https): the host must
 resolve to a public address (loopback/private/link-local/multicast/reserved
 and IPv4-mapped IPv6 targets are rejected; local tests can opt in with
-`REUSE_ALLOW_LOOPBACK_CALLBACKS=1`), redirects are not followed, and the URL
-is re-validated before each delivery attempt. The server POSTs JSON on
+`REUSE_ALLOW_LOOPBACK_CALLBACKS=1`), redirects are not followed, and before
+each delivery attempt the host is re-resolved and validated and the connection
+is pinned to the validated IP (original `Host` header and TLS SNI), so DNS
+rebinding cannot bypass the check. Record writes share one in-process lock and
+deletes leave tombstones so late writers cannot resurrect deleted jobs,
+batches or downloads. The server POSTs JSON on
 completion/failure/cancellation with id, status, result URL(s), size and
 error, with a bounded timeout (`REUSE_CALLBACK_TIMEOUT_S` default 5 s) and at
 most one retry (`REUSE_CALLBACK_RETRY_S` default 0.5 s); a failed delivery is
