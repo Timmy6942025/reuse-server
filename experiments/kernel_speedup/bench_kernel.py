@@ -127,6 +127,38 @@ def time_scan(mod, inp, iters: int = 8, warmup: int = 3) -> float:
     return s.elapsed_time(e) / iters
 
 
+def make_dt_inputs(B: int, L: int, dtype=torch.bfloat16, seed: int = 0):
+    """Inputs for fwd_dt: x_dbl [B, 4 + 2*N, L] with dt_x/B/C as views."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    D, N = D_MODEL, D_STATE
+    u = torch.randn(B, D, L, device="cuda", dtype=dtype, generator=g)
+    x_dbl = torch.randn(B, 4 + 2 * N, L, device="cuda", dtype=dtype, generator=g)
+    dt_x = x_dbl[:, :4]
+    Bm = x_dbl[:, 4:4 + N].unsqueeze(1)
+    Cm = x_dbl[:, 4 + N:].unsqueeze(1)
+    dt_w = torch.randn(D, 4, device="cuda", dtype=dtype, generator=g)
+    A = -torch.exp(torch.randn(D, N, device="cuda", generator=g) * 0.1)
+    Dv = torch.randn(D, device="cuda", generator=g)
+    z = torch.randn(B, 2 * D, L, device="cuda", dtype=dtype, generator=g)[:, :D, :]
+    db = torch.randn(D, device="cuda", generator=g) * 0.1
+    return u, dt_x, dt_w, A, Bm, Cm, Dv, z, db
+
+
+def time_scan_dt(mod, inp, iters: int = 8, warmup: int = 3) -> float:
+    u, dt_x, dt_w, A, Bm, Cm, Dv, z, db = inp
+    for _ in range(warmup):
+        mod.fwd_dt(u, dt_x, dt_w, A, Bm, Cm, Dv, z, db, True)
+    torch.cuda.synchronize()
+    s = torch.cuda.Event(enable_timing=True)
+    e = torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(iters):
+        mod.fwd_dt(u, dt_x, dt_w, A, Bm, Cm, Dv, z, db, True)
+    e.record()
+    torch.cuda.synchronize()
+    return s.elapsed_time(e) / iters
+
+
 def debug_warp(variant: str = "w4i16", build_root: str = "/builds") -> dict:
     """Tiny-shape numeric comparison of a warp variant vs stock and the reference."""
     from mamba_ssm.ops import selective_scan_interface as ssi
@@ -434,6 +466,203 @@ def run(variants: list[str], wav_raw: bytes, repeats: int = 3, scan_iters: int =
     result["e2e_fp32norm_bf16w_s"] = e2e_res5
     result["quality_fp32norm_bf16w"] = qual5
     return result
+
+
+def run_variants(variants: list[str], wav_raw: bytes, repeats: int = 3, scan_iters: int = 8,
+                 build_root: str = "/builds", base: str = "w4i16") -> dict:
+    """Compare scan variants on the shipped padded path (pad_mode=3).
+
+    Scan-only at the padded shapes (time 481x1536, freq 1501x512) and the
+    unpadded shapes, then the full 30 s window through CudaEnhancer with
+    pad_mode=3, interleaved across variants; SI-SDR vs the fp32 reference and
+    vs the base variant's bf16 output.
+    """
+    import os
+    from mamba_ssm.ops import selective_scan_interface as ssi
+    from server_cuda import CudaEnhancer
+
+    stock = ssi.selective_scan_cuda
+    mods = {}
+    for v in variants:
+        mods[v] = stock if v == "wheel" else load_ext(
+            f"sscan_{v}", str(Path(build_root) / v / f"sscan_{v}.so"))
+    names = list(variants)
+    result: dict = {"variants": names}
+
+    scan_shapes = {
+        "time_481x1536": (481, 1536),
+        "freq_1501x512": (1501, 512),
+        "time_481x1501": (481, 1501),
+        "freq_1501x481": (1501, 481),
+    }
+    scan_times: dict[str, dict[str, list[float]]] = {k: {v: [] for v in names} for k in scan_shapes}
+    for key, (B, L) in scan_shapes.items():
+        inp = make_inputs(B, L, dtype=torch.bfloat16, seed=11)
+        for _ in range(repeats):
+            for v in names:
+                scan_times[key][v].append(time_scan(mods[v], inp, iters=scan_iters))
+        del inp
+        torch.cuda.empty_cache()
+    result["scan_ms"] = {
+        k: {v: {"median": round(statistics.median(ts), 3), "runs": [round(t, 3) for t in ts]}
+            for v, ts in d.items()}
+        for k, d in scan_times.items()
+    }
+    for k, d in result["scan_ms"].items():
+        b = d[base]["median"] if base in d else d[names[0]]["median"]
+        print(f"[scan] {k}: " + "  ".join(
+            f"{v} {x['median']:.2f}ms ({b / x['median']:.2f}x)" for v, x in d.items()), flush=True)
+
+    dt_mods = [v for v in names if hasattr(mods[v], "fwd_dt")]
+    if dt_mods:
+        dt_times: dict[str, dict[str, list[float]]] = {k: {v: [] for v in dt_mods} for k in ("time_481x1536", "freq_1501x512")}
+        for key, (B, L) in (("time_481x1536", (481, 1536)), ("freq_1501x512", (1501, 512))):
+            inp = make_inputs(B, L, dtype=torch.bfloat16, seed=11)
+            dinp = make_dt_inputs(B, L, dtype=torch.bfloat16, seed=11)
+            for _ in range(repeats):
+                for v in dt_mods:
+                    dt_times[key][v].append(time_scan_dt(mods[v], dinp, iters=scan_iters))
+            del inp, dinp
+            torch.cuda.empty_cache()
+        result["dt_scan_ms"] = {
+            k: {v: {"median": round(statistics.median(ts), 3), "runs": [round(t, 3) for t in ts]}
+                for v, ts in d.items()}
+            for k, d in dt_times.items()
+        }
+        for k, d in result["dt_scan_ms"].items():
+            print(f"[scan_dt] {k}: " + "  ".join(f"{v} {x['median']:.2f}ms" for v, x in d.items()), flush=True)
+
+    wav = decode_wav(wav_raw)
+    # build the enhancer with the stock extension, then swap in the variants and
+    # force pad_mode=3 (the shipped padded path) on every block
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=1)
+    enh.pad_mode = 3
+    for blk in enh.model.TSMamba:
+        blk.pad_mode = 3
+    result["pad_mode"] = enh.pad_mode
+    result["block_pad_modes"] = [blk.pad_mode for blk in enh.model.TSMamba[:3]]
+    enh(wav, 48000)
+    torch.cuda.synchronize()
+    enh.amp = "none"
+    ref_out = enh(wav, 48000)
+    enh.amp = "bf16"
+    torch.cuda.synchronize()
+
+    from reuse_core.fused_scan import install_fused_mamba_inner, uninstall_fused_mamba_inner
+    e2e: dict[str, list[float]] = {v: [] for v in names}
+    outs: dict[str, np.ndarray] = {}
+    for _ in range(repeats):
+        for v in names:
+            ssi.selective_scan_cuda = mods[v]
+            uninstall_fused_mamba_inner()
+            if hasattr(mods[v], "fwd_dt"):
+                install_fused_mamba_inner(mods[v])
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            out = enh(wav, 48000)
+            torch.cuda.synchronize()
+            e2e[v].append(time.perf_counter() - t0)
+            outs[v] = out
+    uninstall_fused_mamba_inner()
+    res = {v: {"median": round(statistics.median(ts), 3), "runs": [round(t, 3) for t in ts]}
+           for v, ts in e2e.items()}
+    b = res[base]["median"] if base in res else min(x["median"] for x in res.values())
+    print(f"[e2e] " + "  ".join(
+        f"{v} {x['median']:.3f}s ({b / x['median']:.3f}x)" for v, x in res.items()), flush=True)
+    qual = {}
+    for v in names:
+        d = np.abs(outs[v] - outs[base]) if base in outs else np.abs(outs[v])
+        qual[v] = {
+            "si_sdr_vs_fp32": round(si_sdr(outs[v], ref_out), 2),
+            "si_sdr_vs_base": round(si_sdr(outs[v], outs[base]), 2) if base in outs else None,
+            "max_abs_vs_base": float(d.max()),
+        }
+    print(f"[quality] " + json.dumps(qual), flush=True)
+    result["e2e_s"] = res
+    result["quality"] = qual
+    return result
+
+
+def glue_probe(wav_raw: bytes, build_root: str = "/builds") -> dict:
+    """Time the MambaBlock glue ops (flip/cat/output_proj/norm/add) with the shipped kernel."""
+    import os
+    from reuse_core.stft import mag_phase_stft
+    from server_cuda import CudaEnhancer
+
+    wav = decode_wav(wav_raw)
+    os.environ["REUSE_SCAN_SO"] = str(Path(build_root) / "ship" / "selective_scan_cuda_patched.so")
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    props = torch.cuda.get_device_properties(0)
+    out: dict = {"patched": enh.patched_scan, "pad_mode": enh.pad_mode,
+                 "device": torch.cuda.get_device_name(0),
+                 "sm_count": props.multi_processor_count,
+                 "mem_clock_mhz": getattr(props, "memory_clock_rate", None),
+                 "mem_bus_width": getattr(props, "memory_bus_width", None)}
+    enh(wav, 48000)
+    torch.cuda.synchronize()
+    m = enh.model
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        t = torch.tensor(wav[None, :], device="cuda")
+        mag, pha = mag_phase_stft(t, 48000)
+        x = torch.stack([mag, pha], dim=1).permute(0, 1, 3, 2)
+        B, C, T, F = x.shape
+        x = torch.cat([x, torch.zeros(B, C, T, 2, device="cuda")], dim=-1)
+        x = torch.cat([x, torch.zeros(B, C, 2, F + 2, device="cuda")], dim=-2)
+        xe = m.dense_encoder(x)
+        b, c, tt, ff = xe.size()
+        xt = xe.permute(0, 3, 2, 1).contiguous().view(b * ff, tt, c)
+        xf = xe.permute(0, 2, 1, 3).reshape(b * tt, ff, c)
+        xfp = torch.nn.functional.pad(xf, (0, 0, 0, 512 - ff))
+        blk = m.TSMamba[0]
+        mb = blk.time_mamba
+
+        def tm(fn, n=5):
+            fn()
+            torch.cuda.synchronize()
+            s = torch.cuda.Event(enable_timing=True)
+            e = torch.cuda.Event(enable_timing=True)
+            s.record()
+            for _ in range(n):
+                fn()
+            e.record()
+            torch.cuda.synchronize()
+            return round(s.elapsed_time(e) / n, 2)
+
+        big = torch.empty(256 * 1024 * 1024, dtype=torch.bfloat16, device="cuda")  # 512 MB
+        big2 = torch.empty_like(big)
+        out["copy_512mb_ms"] = tm(lambda: big2.copy_(big), n=10)
+        out["copy_gbps"] = round(2 * big.numel() * 2 / (out["copy_512mb_ms"] * 1e-3) / 1e9, 1)
+        del big, big2
+        out["time_block_ms"] = tm(lambda: blk.time_mamba(xt))
+        out["freq_block_ms"] = tm(lambda: blk.freq_mamba(xfp))
+        xp = torch.nn.functional.pad(xt, (0, 0, 0, 1536 - tt))
+        out["time_block_pad_ms"] = tm(lambda: blk.time_mamba(xp))
+        out_fw = mb.forward_blocks(xp)[:, :tt] + xt
+        xb = torch.flip(xt, dims=[1])
+        out_bw = torch.flip(mb.backward_blocks(xb)[:, :tt], dims=[1]) + xt
+        out["flip_ms"] = tm(lambda: torch.flip(xt, dims=[1]))
+        out["cat_ms"] = tm(lambda: torch.cat([out_fw, out_bw], dim=-1))
+        cat = torch.cat([out_fw, out_bw], dim=-1)
+        out["output_proj_ms"] = tm(lambda: mb.output_proj(cat))
+        out["norm_ms"] = tm(lambda: mb.norm(out_fw))
+        out["add_ms"] = tm(lambda: out_fw + xt)
+        W = mb.output_proj.weight
+        bias = mb.output_proj.bias
+        W1, W2 = W[:, :c].to(torch.bfloat16), W[:, c:].to(torch.bfloat16)
+        b16 = bias.to(torch.bfloat16)
+        c_out = W.shape[0]
+
+        def fused():
+            y = torch.nn.functional.linear(out_fw, W1, b16)
+            y.view(-1, c_out).addmm_(out_bw.view(-1, c), W2.t())
+            return y
+
+        out["fused_proj_ms"] = tm(fused)
+        y_ref = mb.output_proj(cat)
+        y_fus = fused()
+        out["fused_max_abs"] = float((y_ref.float() - y_fus.float()).abs().max())
+        out["fused_si_sdr"] = round(si_sdr(y_fus.float().cpu().numpy(), y_ref.float().cpu().numpy()), 2)
+    return out
 
 
 def profile_block(enh, xt, xf, xfp, stock_mod) -> dict:

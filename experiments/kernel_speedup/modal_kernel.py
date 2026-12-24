@@ -89,8 +89,8 @@ def build(variants: list[str], full: bool = False, name: str = "") -> str:
         log = r.stdout + r.stderr
         keep = [ln for ln in log.splitlines()
                 if "registers" in ln or "spill" in ln or "Compiling entry function" in ln
-                or ln.startswith("[build]")]
-        out.append(f"=== {v} rc={r.returncode} ===\n" + "\n".join(keep[-120:]))
+                or ln.startswith("[build]") or "error" in ln.lower()]
+        out.append(f"=== {v} rc={r.returncode} ===\n" + "\n".join(keep[-400:]))
         if r.returncode != 0:
             out.append(log[-5000:])
             break
@@ -458,3 +458,117 @@ def build_ship():
 def bench_main(variants: str = "stock", wav: str = "", repeats: int = 3, scan_iters: int = 8):
     raw = Path(wav).read_bytes()
     print(bench.remote(variants.split(","), raw, repeats=repeats, scan_iters=scan_iters))
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def bench_variants(variants: list[str], wav_raw: bytes, repeats: int = 3, scan_iters: int = 8,
+                   base: str = "w4i16") -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    return json.dumps(bench_kernel.run_variants(variants, wav_raw, repeats=repeats,
+                                                scan_iters=scan_iters, build_root="/kernel", base=base))
+
+
+@app.local_entrypoint()
+def variants_main(variants: str = "w4i16", wav: str = "", repeats: int = 3, scan_iters: int = 8,
+                  base: str = "w4i16"):
+    raw = Path(wav).read_bytes()
+    print(bench_variants.remote(variants.split(","), raw, repeats=repeats, scan_iters=scan_iters, base=base))
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def glue_probe(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_kernel
+
+    return json.dumps(bench_kernel.glue_probe(wav_raw, build_root="/kernel"))
+
+
+@app.local_entrypoint()
+def glue_main(wav: str = ""):
+    raw = Path(wav).read_bytes()
+    print(glue_probe.remote(raw))
+
+@app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
+def res_usage(variants: list[str]) -> str:
+    import re
+    import subprocess
+
+    out = []
+    for v in variants:
+        so = f"/kernel/{v}/sscan_{v}.so"
+        r = subprocess.run(["cuobjdump", "-res-usage", so], capture_output=True, text=True)
+        lines = r.stdout.splitlines()
+        keep = []
+        for i, ln in enumerate(lines):
+            if "warp_kernel" in ln and "Li4ELi16ELb1ELb1ELb1ELb1EN3c108BFloat16Ef" in ln:
+                reg = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                keep.append(f"norm: {reg}")
+        out.append(f"=== {v} ===\n" + "\n".join(keep))
+    return "\n".join(out)
+
+
+@app.local_entrypoint()
+def res_main(variants: str = "w4i16"):
+    print(res_usage.remote(variants.split(",")))
+
+@app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
+def sass_stats(variant: str = "w4i16") -> str:
+    import collections
+    import re
+    import subprocess
+
+    so = f"/kernel/{variant}/sscan_{variant}.so"
+    r = subprocess.run(["cuobjdump", "-sass", so], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    start = None
+    for i, ln in enumerate(lines):
+        if "warp_kernel" in ln and "Li4ELi16ELb1ELb1ELb1ELb1EN3c108BFloat16Ef" in ln:
+            start = i
+            break
+    if start is None:
+        return "kernel not found"
+    body = []
+    for ln in lines[start + 1:]:
+        if ln.strip().startswith("Function :"):
+            break
+        body.append(ln)
+    ops = collections.Counter()
+    for ln in body:
+        m = re.search(r"/\*[0-9a-f]+\*/\s+@?!?P?\d?\s*([A-Z0-9_.]+)", ln)
+        if m:
+            ops[m.group(1).split(".")[0]] += 1
+    total = sum(ops.values())
+    top = ", ".join(f"{k}:{v}" for k, v in ops.most_common(25))
+    return f"{variant}: {total} instructions; {top}"
+
+
+@app.local_entrypoint()
+def sass_main(variant: str = "w4i16"):
+    print(sass_stats.remote(variant))
+
+@app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
+def sass_dump(variant: str = "w4i16", lo: int = 0, hi: int = 200) -> str:
+    import subprocess
+
+    so = f"/kernel/{variant}/sscan_{variant}.so"
+    r = subprocess.run(["cuobjdump", "-sass", so], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    start = None
+    for i, ln in enumerate(lines):
+        if "warp_kernel" in ln and "Li4ELi16ELb1ELb1ELb1ELb1EN3c108BFloat16Ef" in ln:
+            start = i
+            break
+    if start is None:
+        return "kernel not found"
+    body = []
+    for ln in lines[start + 1:]:
+        if ln.strip().startswith("Function :"):
+            break
+        if "/*" in ln:
+            body.append(ln.strip())
+    return "\n".join(body[lo:hi])
+
+
+@app.local_entrypoint()
+def sass_dump_main(variant: str = "w4i16", lo: int = 0, hi: int = 200):
+    print(sass_dump.remote(variant, lo, hi))

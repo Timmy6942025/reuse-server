@@ -189,7 +189,27 @@ def _make_mamba_tree(tmp_path: Path, n_chunks_lines: int = 2) -> Path:
     )
     if n_chunks_lines == 1:
         cpp = cpp.replace(patch_mamba.N_CHUNKS_STOCK, "", 1)
+    cpp = (
+        "template<typename input_t, typename weight_t>\n"
+        "void selective_scan_fwd_cuda(SSMParamsBase &params, cudaStream_t stream);\n\n"
+        "template <typename input_t, typename weight_t>\n"
+        "void selective_scan_bwd_cuda(SSMParamsBwd &params, cudaStream_t stream);\n"
+        + cpp
+        + "PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n"
+        "    m.def(\"fwd\", &selective_scan_fwd, \"Selective scan forward\");\n"
+        "    m.def(\"bwd\", &selective_scan_bwd, \"Selective scan backward\");\n"
+        "}\n"
+    )
     (cs / "selective_scan.cpp").write_text(cpp)
+    (cs / "selective_scan.h").write_text(
+        "struct SSMParamsBase {\n"
+        "    void *__restrict__ out_z_ptr;\n"
+        "};\n"
+    )
+    for name in ("bf16", "fp16", "fp32"):
+        (cs / f"selective_scan_fwd_{name}.cu").write_text(
+            '#include "selective_scan_fwd_kernel.cuh"\n'
+        )
     return tmp_path
 
 
@@ -343,7 +363,7 @@ def test_warp_patch_updates_fwd_and_bwd_chunks(tmp_path):
     assert "(seqlen + 2048 - 1) / 2048" in formula
 
     fwd = (cs / "selective_scan_fwd_kernel.cuh").read_text()
-    assert "selective_scan_fwd_warp_launch<4, 16, input_t, weight_t>" in fwd
+    assert "selective_scan_fwd_warp_launch<4, 16, false, input_t, weight_t>" in fwd
     assert "selective_scan_fwd_warp.cuh" in fwd
 
     bwd = (cs / "selective_scan_bwd_kernel.cuh").read_text()
@@ -375,6 +395,34 @@ def test_warp_patch_requires_both_n_chunks_anchors(tmp_path):
         assert "patch anchor not found" in str(e)
     else:
         raise AssertionError("expected SystemExit when the backward n_chunks anchor is missing")
+
+
+def test_warp_patch_fused_dt_adds_entry_point(tmp_path):
+    tree = _make_mamba_tree(tmp_path)
+    patch_mamba.apply_patch(tree, patch_mamba.VARIANTS["ship"])
+    cs = tree / "csrc" / "selective_scan"
+    h = (cs / "selective_scan.h").read_text()
+    assert "dt_x_ptr" in h and "dt_w_ptr" in h and "dt_x_rank_stride" in h
+    cpp = (cs / "selective_scan.cpp").read_text()
+    assert "selective_scan_fwd_dt_cuda" in cpp
+    assert "selective_scan_fwd_dt(" in cpp
+    assert 'm.def("fwd_dt"' in cpp
+    assert cpp.count("PYBIND11_MODULE") == 1
+    fwd = (cs / "selective_scan_fwd_kernel.cuh").read_text()
+    assert "selective_scan_fwd_dt_cuda" in fwd
+    assert "selective_scan_fwd_warp_dt_launch<4, 16, input_t, weight_t>" in fwd
+    for name, itype in (("bf16", "at::BFloat16"), ("fp16", "at::Half"), ("fp32", "float")):
+        cu = (cs / f"selective_scan_fwd_{name}.cu").read_text()
+        assert f"selective_scan_fwd_dt_cuda<{itype}, float>" in cu
+
+
+def test_warp_patch_without_fused_dt_skips_entry_point(tmp_path):
+    tree = _make_mamba_tree(tmp_path)
+    patch_mamba.apply_patch(tree, patch_mamba.VARIANTS["w4i16"])
+    cs = tree / "csrc" / "selective_scan"
+    assert "dt_x_ptr" not in (cs / "selective_scan.h").read_text()
+    assert "fwd_dt" not in (cs / "selective_scan.cpp").read_text()
+    assert "selective_scan_fwd_dt_cuda" not in (cs / "selective_scan_fwd_kernel.cuh").read_text()
 
 
 def test_non_warp_time_chunk_patches_bwd(tmp_path):
@@ -440,3 +488,109 @@ def test_cpu_device_fused_ln_returns_none(tmp_path, monkeypatch):
     ext.write_text("def norm_residual(*args):\n    return args\n")
     monkeypatch.setenv("REUSE_FUSED_LN_SO", str(ext))
     assert mod._load_fused_ln(torch.device("cpu")) is None
+
+
+# ------------------------------------------------------- fused dt_proj wrapper
+def _load_fused_scan(monkeypatch, grad_enabled=False):
+    """Import reuse_core.fused_scan against stub torch/mamba_ssm modules."""
+    torch = types.ModuleType("torch")
+    torch.is_grad_enabled = lambda: grad_enabled
+    torch.bfloat16 = "bfloat16"
+    torch.float32 = "float32"
+    nn = types.ModuleType("torch.nn")
+    fn = types.ModuleType("torch.nn.functional")
+    nn.functional = fn
+    torch.nn = nn
+    ms = types.ModuleType("mamba_ssm.modules.mamba_simple")
+    ssi = types.ModuleType("mamba_ssm.ops.selective_scan_interface")
+    stock = lambda *a, **k: ("stock", a, k)
+    ms.mamba_inner_fn = stock
+    ssi.mamba_inner_fn = stock
+    mamba = types.ModuleType("mamba_ssm")
+    modules = types.ModuleType("mamba_ssm.modules")
+    ops = types.ModuleType("mamba_ssm.ops")
+    mamba.modules = modules
+    mamba.ops = ops
+    modules.mamba_simple = ms
+    ops.selective_scan_interface = ssi
+    for name, mod in {
+        "torch": torch,
+        "torch.nn": nn,
+        "torch.nn.functional": fn,
+        "mamba_ssm": mamba,
+        "mamba_ssm.modules": modules,
+        "mamba_ssm.modules.mamba_simple": ms,
+        "mamba_ssm.ops": ops,
+        "mamba_ssm.ops.selective_scan_interface": ssi,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    spec = importlib.util.spec_from_file_location("fused_scan_under_test", ROOT / "reuse_core" / "fused_scan.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, ms, ssi, torch, stock
+
+
+def test_fused_scan_install_and_uninstall(monkeypatch):
+    mod, ms, ssi, torch, stock = _load_fused_scan(monkeypatch)
+    ext = types.SimpleNamespace(fwd_dt=lambda *a: None)
+    assert mod.install_fused_mamba_inner(ext) is True
+    assert ms.mamba_inner_fn is not stock
+    assert ssi.mamba_inner_fn is ms.mamba_inner_fn
+    mod.uninstall_fused_mamba_inner()
+    assert ms.mamba_inner_fn is stock
+    assert ssi.mamba_inner_fn is stock
+
+
+def test_fused_scan_requires_fwd_dt(monkeypatch):
+    mod, ms, ssi, torch, stock = _load_fused_scan(monkeypatch)
+    assert mod.install_fused_mamba_inner(types.SimpleNamespace(fwd=lambda *a: None)) is False
+    assert ms.mamba_inner_fn is stock
+
+
+def test_fused_scan_falls_back_when_grad_enabled(monkeypatch):
+    mod, ms, ssi, torch, stock = _load_fused_scan(monkeypatch, grad_enabled=True)
+    ext = types.SimpleNamespace(fwd_dt=lambda *a: None)
+    assert mod.install_fused_mamba_inner(ext) is True
+    out = ms.mamba_inner_fn("xz", "cw", "cb", "xp", "dp", "op", "ob", "A", delta_bias="db")
+    assert out[0] == "stock"
+    assert out[1][0] == "xz" and out[1][11] == "db"
+    out = ms.mamba_inner_fn("xz", "cw", "cb", "xp", "dp", "op", "ob", "A", delta_bias="db",
+                            b_rms_weight="w")
+    assert out[0] == "stock" and out[2]["b_rms_weight"] == "w"
+
+
+def test_fused_scan_can_fuse_conditions(monkeypatch):
+    mod, ms, ssi, torch, stock = _load_fused_scan(monkeypatch)
+
+    class T:
+        def __init__(self, shape, dtype="bfloat16", cuda=True, complex_=False):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_cuda = cuda
+            self._complex = complex_
+
+        def dim(self):
+            return len(self.shape)
+
+        def is_complex(self):
+            return self._complex
+
+    ext = types.SimpleNamespace(fwd_dt=lambda *a: None)
+    xz = T((2, 512, 1536))
+    xp = T((36, 256))
+    dp = T((256, 4))
+    op = T((64, 256))
+    A = T((256, 16), dtype="float32")
+    D = T((256,), dtype="float32")
+    db = T((256,), dtype="float32")
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, db) is True
+    # unsupported: grad enabled, B/C given, fp32 xz, dt_rank != 4, seqlen bucket, dim % 4
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, "B", None, D, db) is False
+    assert mod._can_fuse(ext, T((2, 512, 1536), dtype="float32"), xp, dp, op, A, None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, T((256, 8)), op, A, None, None, D, db) is False
+    assert mod._can_fuse(ext, T((2, 512, 768)), xp, dp, op, A, None, None, D, db) is False
+    assert mod._can_fuse(ext, T((2, 510, 1536)), xp, dp, op, A, None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, None) is False
+    assert mod._can_fuse(types.SimpleNamespace(), xz, xp, dp, op, A, None, None, D, db) is False
+    torch.is_grad_enabled = lambda: True
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, db) is False
