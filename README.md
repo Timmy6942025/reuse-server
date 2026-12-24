@@ -473,6 +473,13 @@ run finishes and stays hidden (even if the tab that started it was closed
 while the server batch kept going), and an Enhance pressed in the meantime
 starts the queue then.
 
+Keyboard shortcuts: `⌘/Ctrl + Enter` enhances or stops the run, `Space`
+plays/pauses the monitor and `A` switches Input/Enhanced (both when no
+control is focused), and `Esc` closes the runs drawer, the YouTube panel or
+the shortcuts dialog. The `⌘ ↵` button in the Run dock opens the full list.
+The console has a skip link, visible focus rings, screen-reader status and
+progress announcements, and light/dark themes that meet WCAG AA contrast.
+
 ```bash
 reuse web                         # local console, real GPU jobs through your account
 reuse web --stub                  # UI preview, fake backend (free, instant)

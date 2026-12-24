@@ -1045,3 +1045,129 @@ def test_closed_tab_stale_record_retires_without_notice_flicker(console):
     assert samples == [True] * 6, samples
     assert other.eval("window.__staleGets") == 0
     assert other.eval("localStorage.getItem('reuseActiveTab')") is None
+
+
+# ---------------------------------------------------------------- a11y / UX polish
+def test_shortcuts_dialog_escape_and_focus_restore(console):
+    assert console.eval("document.querySelector('#keysHelp').getAttribute('aria-label')") == "Keyboard shortcuts"
+    assert "Meta+Enter" in console.eval("document.querySelector('#run').getAttribute('aria-keyshortcuts')")
+    assert console.eval("document.querySelector('#play').getAttribute('aria-keyshortcuts')") == "Space"
+    console.eval("document.querySelector('#keysHelp').focus()")
+    console.click("#keysHelp")
+    console.wait("document.querySelector('#keysDlg').open === true")
+    text = console.eval("document.querySelector('#keysDlg').innerText").lower()
+    assert "keyboard shortcuts" in text and "space" in text and "esc" in text
+    press_key(console.cdp, "Escape")
+    console.wait("document.querySelector('#keysDlg').open === false")
+    assert console.eval("document.activeElement && document.activeElement.id") == "keysHelp"
+
+    console.click("#historyToggle")
+    console.wait("document.querySelector('#drawerHistory').classList.contains('open')")
+    assert console.eval("document.querySelector('#runEmpty').hidden") is False
+    assert console.eval("document.activeElement && document.activeElement.id") == "newRun"
+    press_key(console.cdp, "Escape")
+    console.wait("document.querySelector('#drawerHistory').classList.contains('open') === false")
+    assert console.eval("document.activeElement && document.activeElement.id") == "historyToggle"
+
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    assert console.eval("document.activeElement && document.activeElement.id") == "ytUrl"
+    console.eval("document.querySelector('#ytToggle').focus()")
+    press_key(console.cdp, "Escape")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'false'")
+    assert console.eval("document.activeElement && document.activeElement.id") == "ytToggle"
+
+
+def test_queue_row_focus_falls_back_and_survives_batch_poll(console):
+    files = [console.wav("focus-a.wav"), console.wav("focus-b.wav"), console.wav("focus-c.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.eval("document.querySelector('.q-x[data-q=\"2\"]').focus()")
+    assert console.eval("document.activeElement.getAttribute('aria-label')") == "Remove focus-c.wav from queue"
+    console.start()
+    console.wait("document.querySelector('#batchStrip').hidden === false")
+    console.wait("document.querySelectorAll('#queueList .q-item.running').length === 3", timeout=10)
+    assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length >= 1", timeout=20)
+    assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
+    console.click("#run")  # Stop
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+
+
+def test_clear_and_queue_clear_restore_focus(console):
+    console.upload(console.wav("clear-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelector('#run').disabled === false", timeout=10)
+    console.eval("document.querySelector('#clear').focus()")
+    console.click("#clear")
+    console.wait("document.querySelector('#fileslot').classList.contains('show') === false")
+    assert console.eval("document.activeElement && document.activeElement.id") == "file"
+
+    files = [console.wav("qc-a.wav"), console.wav("qc-b.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.eval("document.querySelector('#queueClear').focus()")
+    console.click("#queueClear")
+    console.wait("document.querySelector('#queuePanel').hidden === true")
+    assert console.eval("document.activeElement && document.activeElement.id") == "run"
+
+
+def test_theme_toggle_persists_and_updates_meta(console):
+    def state():
+        return console.eval("""(() => {
+          const root = document.documentElement;
+          const dark = root.dataset.theme === 'dark';
+          const meta = document.querySelector('meta[name="theme-color"]').getAttribute('content');
+          const btn = document.querySelector('#theme');
+          return { dark, meta, pressed: btn.getAttribute('aria-pressed'), label: btn.getAttribute('aria-label') };
+        })()""")
+
+    before = state()
+    console.click("#theme")
+    after = state()
+    assert after["dark"] is (not before["dark"])
+    assert after["pressed"] == str(after["dark"]).lower()
+    assert after["label"] == ("Switch to light mode" if after["dark"] else "Switch to dark mode")
+    assert after["meta"] == ("#0b0b0c" if after["dark"] else "#faf9f6")
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    persisted = state()
+    assert persisted["dark"] is after["dark"]
+    console.click("#theme")
+    reverted = state()
+    assert reverted["dark"] is before["dark"]
+
+
+def test_narrow_viewport_long_names_and_many_queue_items(console):
+    console.cdp.call("Emulation.setDeviceMetricsOverride", {
+        "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelector('#ytUrl').disabled === false", timeout=10)
+    names = [f"a-very-long-recording-name-that-keeps-going-and-going-{i:02d}.wav" for i in range(10)]
+    console.upload(*[console.wav(n) for n in names])
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 10")
+    assert console.eval("window.innerWidth") == 390
+    assert console.eval("document.documentElement.scrollWidth <= window.innerWidth + 1") is True
+    assert console.eval("document.querySelector('.panel').getBoundingClientRect().right <= window.innerWidth + 1") is True
+    assert console.eval("(() => { const l = document.querySelector('#queueList'); return l.scrollHeight > l.clientHeight; })()") is True
+    assert console.eval("(() => { const n = document.querySelector('#queueList .q-name'); return n.scrollWidth > n.clientWidth && n.title === " + json.dumps(names[0]) + "; })()") is True
+    assert console.eval("document.querySelector('#fname').title") == names[0]
+    assert console.eval("(() => { const b = document.querySelector('#queueList .q-x'); const r = b.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; })()") is True
+    assert console.eval("document.querySelector('#jobMeter').getAttribute('role')") == "progressbar"
+
+
+def test_server_down_error_state(console):
+    console.upload(console.wav("offline.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelector('#run').disabled === false", timeout=10)
+    console.eval("window.fetch = () => Promise.reject(new TypeError('Failed to fetch'))")
+    console.click("#run")
+    console.wait("document.querySelector('#toast').textContent.includes('Could not reach the server')", timeout=10)
+    assert console.eval("document.querySelector('#apiState').textContent") == "error"
+    assert console.eval("document.querySelector('#apiState').classList.contains('err')") is True
+    assert console.eval("document.querySelectorAll('#queueList .q-item.error').length") == 1
+    assert console.eval("document.querySelector('#run').classList.contains('stop')") is False
+    assert console.eval("document.querySelector('#run').disabled") is False
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=8)
+    assert console.eval("document.querySelector('#apiState').classList.contains('err')") is False
