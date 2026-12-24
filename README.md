@@ -87,6 +87,8 @@ reuse watch ~/Dropbox/recordings                   # watch a folder; new files -
 reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
+reuse enhance "https://youtu.be/dQw4w9WgXcQ"       # YouTube video/playlist/channel -> enhanced audio
+reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 ```
 
 | option | default | |
@@ -108,8 +110,9 @@ The output format follows the output extension: `flac` (lossless default),
 input and replaces its sound with the enhanced audio (it errors if the input
 has no video). Encoder ceilings are checked before the GPU pass: `mp3` takes at
 most 2 channels / 48 kHz, `m4a` and `mp4` at most 8 channels / 96 kHz. Two
-paths mean INPUT OUTPUT; a folder, more than two paths, or `--out-dir` mean a
-batch (in a batch, `--out-ext` picks the format, including `mp4`).
+paths mean INPUT OUTPUT; a folder, more than two paths, `--out-dir` or a
+YouTube link mean a batch (in a batch, `--out-ext` picks the format, including
+`mp4`).
 
 ### Batches
 
@@ -238,11 +241,18 @@ matching `batch_cost.rtf_at`; the human `x realtime` is its reciprocal),
 `failed_files`, `skipped`, `retried`, `containers` (container calls),
 `distinct_containers` (containers started, i.e. cold starts, matching the
 dry-run's `containers`), `deployed` (true when the run used the deployed
-snapshot app), `cancelled`, `cancelled_files`, `estimated_gpu_seconds`
+snapshot app), `cancelled`, `cancelled_files`, `youtube` (one object per
+YouTube link, empty for local batches), `estimated_gpu_seconds`
 (the model's GPU-seconds for the files in this run) and `estimate_ratio`
 (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
 unknown), plus `error` on an early failure. Early exits in batch mode still
 emit the JSON object (including a missing `reusemac` or Modal client).
+
+The `youtube` field lists each link passed to `reuse enhance` with `url`,
+`title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
+`failed` (objects with `url`, `title`, `error`); it is `[]` for local batches.
+Download failures also appear in `failed_files` keyed by the video URL and
+count in `failed`.
 
 `--dry-run` prints the plan and cost estimate without launching anything:
 per-bucket `(1 pass or N ch, rate)` breakdown with share of GPU, audio hours,
@@ -293,6 +303,55 @@ exist). `reuse quick-action uninstall` removes it. On non-macOS systems both
 print a clear "macOS-only" error and exit 2. If Finder does not list it
 immediately, enable it in System Settings > Keyboard > Keyboard Shortcuts >
 Services (or relaunch Finder).
+
+### YouTube links in the CLI
+
+`reuse enhance` also takes YouTube links - a single video, a playlist or a
+channel - and runs them through the same batch pipeline (one container per
+group, `[i/N]` progress, manifest, `--out-dir`, `--skip-existing`,
+`--parallel`, `--deployed`, `--json`):
+
+```bash
+reuse enhance "https://www.youtube.com/watch?v=dQw4w9WgXcQ"          # audio only -> ./enhanced
+reuse enhance "https://www.youtube.com/playlist?list=PL..." --out-dir enhanced/
+reuse enhance "https://www.youtube.com/@SomeChurch" --out-dir enhanced/ --parallel 4
+reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4           # keep the picture
+reuse enhance "https://youtu.be/dQw4w9WgXcQ" --dry-run               # metadata estimate, no download
+```
+
+A link (or a bare 11-character video id) switches to batch mode; outputs are
+named from the sanitized video title (`<title>.enhanced.<ext>`, falling back to
+the video id when the title has no usable characters), de-duplicated with
+`-1`, `-2` when titles collide. Audio is downloaded by default (WAV from
+yt-dlp, m4a from the Blood backend); `--out-ext mp4` downloads the video
+instead and keeps the picture. Playlists and channels resolve first (the same
+`--flat-playlist` listing the web console uses, up to 200 entries with a note
+when truncated); local files and links can be mixed in one batch. Downloads go
+to a temporary folder that is removed when the command exits, including on
+failure or Ctrl-C.
+
+The adapter is the shared `youtube.py` module (the web console imports it
+through `web/youtube.py`), so the same `REUSE_YT_COOKIES` /
+`REUSE_YT_COOKIES_FROM_BROWSER` session, bounded retry (bot-check, HTTP 429,
+5xx, network; one retry after 1.5 s) and readable errors apply in the CLI.
+`REUSE_YT_BACKEND=blood` opts into the native prototype with automatic
+fallback to yt-dlp. yt-dlp is an optional extra:
+
+```bash
+pip install "reuse-server[youtube]"   # or: pip install yt-dlp
+```
+
+Without it the command exits 2 with that install hint (and `--json` carries it
+in `error`). A failed download inside a playlist is reported and counted in
+`failed` / `failed_files` (keyed by the video URL) while the rest of the batch
+continues; if every download fails the command exits 2 without launching a
+container. `--skip-existing` checks the manifest by the video's canonical URL
+before downloading, so a finished video is neither downloaded nor enhanced
+again; changing settings or deleting the output re-runs it. `--dry-run`
+resolves metadata only (no download) and estimates from the reported durations
+(assuming stereo 48 kHz until downloaded). `--json` adds a `youtube` list (one
+object per link: `url`, `title`, `kind`, `id`, `videos`, `downloaded`,
+`skipped`, `truncated`, `failed`) alongside the existing batch fields.
 
 ### Cost model
 
@@ -449,13 +508,15 @@ box splits into **Video · MP4** (keeps the picture) and **Audio only**
 to its entries first - title, duration, thumbnail - with select-all and
 per-item checkboxes; the chosen ones join the queue as items with their own
 download progress, and a single video is added directly. Downloads run
-server-side through `web/youtube.py` and land in the same one-container batch
+server-side through the shared `youtube.py` adapter (`web/youtube.py` is a
+compatibility shim for the console) and land in the same one-container batch
 as uploaded files: audio downloads are handed off as WAV (m4a from the Blood
 backend); yt-dlp video downloads are remuxed to MP4, while the Blood backend's
 video download can be mp4, webm or mkv depending on the selected codecs; video
 items batch together as MP4 when the CLI supports `--out-ext mp4` (this
 checkout does; older CLIs run them one at a time). A failed download can be
-retried from its row; one in progress can be cancelled.
+retried from its row; one in progress can be cancelled. The CLI takes the same
+links with `reuse enhance <url>` (see YouTube links in the CLI above).
 
 Resolution and downloading use [yt-dlp](https://github.com/yt-dlp/yt-dlp), an
 optional extra:
@@ -641,7 +702,8 @@ batch_cost.py     shared batch cost model (estimate, batch summary, audit script
 modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
-web/              console frontend + local dev server + YouTube adapter
+youtube.py        shared YouTube adapter (yt-dlp; CLI and web console)
+web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 experiments/      kernel/serving research and measurements

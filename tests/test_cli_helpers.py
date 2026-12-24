@@ -5,11 +5,13 @@ Nothing here may reach Modal: the validation paths return exit code 2 before
 _run_batch.
 """
 import argparse
+import contextlib
 import json
 import subprocess
 import shutil
 import sys
 import threading
+import types
 import wave
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cli  # noqa: E402
+import youtube as yt  # noqa: E402  (web/ is on sys.path via conftest)
 
 
 def _wav(path: Path, seconds: float = 1.0, sr: int = 8000) -> Path:
@@ -738,3 +741,702 @@ def test_calibrate_normalizes_short_file_overlap_and_cpu(tmp_path, capsys):
     assert b["ratio"] == pytest.approx(1.0, abs=1e-3)
     assert b["suggested_rtf"] == pytest.approx(0.31, abs=1e-4)
     assert data["suggested_rtf_48k"] == {"48000": 0.31}
+
+
+# ---------------------------------------------------------------- YouTube in the CLI
+_FAKE_YTDLP = r'''
+import json, os, shutil, sys, wave
+from pathlib import Path
+
+args = sys.argv[1:]
+cfg_path = Path(os.environ["FAKE_YTDLP_CFG"])
+log_path = Path(os.environ["FAKE_YTDLP_LOG"])
+cfg = json.loads(cfg_path.read_text())
+with log_path.open("a") as fh:
+    fh.write(json.dumps(args) + "\n")
+
+
+def opt(name):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else ""
+    return None
+
+
+def next_step(key):
+    steps = cfg.get(key) or []
+    if not steps:
+        return {}
+    state_path = cfg_path.with_suffix(".state")
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    idx = state.get(key, 0)
+    state[key] = idx + 1
+    state_path.write_text(json.dumps(state))
+    return steps[min(idx, len(steps) - 1)]
+
+
+def video_id(url):
+    if "v=" in url:
+        return url.split("v=", 1)[1].split("&", 1)[0]
+    if "youtu.be/" in url:
+        return url.rsplit("youtu.be/", 1)[1].split("?", 1)[0]
+    return "dQw4w9WgXcQ"
+
+
+if "--version" in args:
+    print(cfg.get("version", "2026.10.26"))
+    sys.exit(0)
+if "--dump-single-json" in args:
+    step = next_step("resolve")
+    if step.get("error"):
+        print("ERROR: " + step["error"], file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(step.get("info", cfg.get("info", {}))))
+    sys.exit(0)
+if opt("-o"):
+    step = next_step("download")
+    if step.get("error"):
+        print("ERROR: " + step["error"], file=sys.stderr)
+        sys.exit(1)
+    for pct in step.get("progress", cfg.get("progress", [50.0, 100.0])):
+        print("[download] %5.1f%% of 4096 bytes at 1.00MiB/s ETA 00:01" % pct, flush=True)
+    ext = "mp4" if "--merge-output-format" in args else "wav"
+    out = opt("-o").replace("%(id)s", video_id(args[-1])).replace("%(ext)s", ext)
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if ext == "mp4":
+        src = cfg.get("video_src")
+        if src:
+            shutil.copyfile(src, p)
+        else:
+            p.write_bytes(b"fake-mp4")
+    else:
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * 8000)
+    print("[ExtractAudio] Destination: " + str(p), flush=True)
+    sys.exit(0)
+sys.exit(0)
+'''
+
+_VIDEO_INFO = {
+    "_type": "video", "id": "dQw4w9WgXcQ", "title": "A single sermon",
+    "duration": 212.0, "channel": "Some Church",
+    "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+}
+
+_PLAYLIST_INFO = {
+    "_type": "playlist", "id": "PL123", "title": "Sunday series",
+    "entries": [
+        {"id": "aaaaaaaaaaa", "title": "Part 1", "duration": 600.0},
+        {"id": "bbbbbbbbbbb", "title": "Part 2", "duration": 660.0},
+        None,
+        {"id": "ccccccccccc", "title": "Part 3", "duration": 60.0},
+    ],
+}
+
+
+@pytest.fixture
+def fake_ytdlp(tmp_path, monkeypatch):
+    """A stand-in yt-dlp: canned resolve/download steps, argv log, no network."""
+    script = tmp_path / "yt-dlp-fake.py"
+    script.write_text(_FAKE_YTDLP)
+    cfg = tmp_path / "cfg.json"
+    log = tmp_path / "argv.log"
+    log.write_text("")
+    cfg.write_text(json.dumps({"info": _VIDEO_INFO}))
+    monkeypatch.setenv("FAKE_YTDLP_CFG", str(cfg))
+    monkeypatch.setenv("FAKE_YTDLP_LOG", str(log))
+    monkeypatch.delenv(yt.COOKIES_ENV, raising=False)
+    monkeypatch.delenv(yt.COOKIES_FROM_BROWSER_ENV, raising=False)
+    monkeypatch.delenv(yt.BACKEND_ENV, raising=False)
+    monkeypatch.delenv(yt.BLOOD_ENV, raising=False)
+    monkeypatch.setattr(yt, "command", lambda: [sys.executable, str(script)])
+    monkeypatch.setattr(yt, "_VERSION", None)
+    monkeypatch.setattr(yt, "RETRY_BACKOFF_S", 0.05)
+
+    class Fake:
+        def configure(self, **kw):
+            cfg.write_text(json.dumps({**{"info": _VIDEO_INFO}, **kw}))
+            state = cfg.with_suffix(".state")
+            if state.exists():
+                state.unlink()
+
+        def calls(self):
+            return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+    return Fake()
+
+
+@pytest.fixture
+def fake_audio(monkeypatch):
+    """No ffmpeg/ffprobe needed: probe, analysis and video checks are faked."""
+    import reusemac.audio as ra
+
+    monkeypatch.setattr(ra, "probe", lambda p: types.SimpleNamespace(
+        duration_s=1.0, channels=1, sample_rate=8000, codec="pcm_s16le"))
+    monkeypatch.setattr(ra, "analyze", lambda p, max_seconds=30.0: {})
+    monkeypatch.setattr(ra, "recommend_sr", lambda info: (48000, "test"))
+    monkeypatch.setattr(cli, "_dual_mono", lambda *a, **k: False)
+    monkeypatch.setattr(cli, "_has_video", lambda p: p.suffix.lower() in cli.VIDEO_EXT)
+    monkeypatch.setattr(cli, "_audio_duration", lambda p: None)
+
+
+def _fake_modal(monkeypatch, payload: bytes = b"RIFF-fake-wav"):
+    """A scriptable modal_app stand-in for the YouTube batch tests."""
+    class FakeEnhance:
+        @classmethod
+        def with_options(cls, **k):
+            backend.options.append(k)
+            return cls
+
+        def __call__(self):
+            return self
+
+        @property
+        def run_batch(self):
+            return self
+
+        @property
+        def run_stream(self):
+            return self
+
+        def remote_gen(self, *a, **kw):
+            if "items" in kw:
+                backend.batch_calls.append(kw)
+                return iter(backend.batch(kw))
+            backend.stream_calls.append((a, kw))
+            return iter([("chunk", 0, 1, payload)])
+
+    backend = types.SimpleNamespace(batch_calls=[], stream_calls=[], options=[])
+
+    def default_batch(kw):
+        for name, _suffix, _data in kw["items"]:
+            yield json.dumps({"stage": "enhancing", "file": name, "index": 0,
+                              "files": len(kw["items"]), "progress": 0.5,
+                              "processed": 0.5, "duration": 1.0})
+            yield ("chunk", name, 0, 1, payload)
+
+    backend.batch = default_batch
+    fake = types.ModuleType("modal_app")
+    fake.Enhance = FakeEnhance
+    fake.app = types.SimpleNamespace(run=lambda: contextlib.nullcontext())
+    monkeypatch.setitem(sys.modules, "modal_app", fake)
+    return backend
+
+
+def test_youtube_name_sanitizes_and_falls_back():
+    assert cli._youtube_name('AC/DC: Live? "Best" <of> | 2024*', "vid") == \
+        "AC DC Live Best of 2024"
+    assert cli._youtube_name("", "dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert cli._youtube_name("...", "vid") == "vid"
+    assert cli._youtube_name("  ..  ", "vid") == "vid"
+    assert cli._youtube_name("CON", "vid") == "CON_"
+    assert cli._youtube_name("caf\u0065\u0301", "vid") == "caf\u00e9"
+    assert len(cli._youtube_name("x" * 400, "vid").encode("utf-8")) <= 180
+    assert len(cli._youtube_name("\u65e5\u672c\u8a9e" * 100, "vid").encode("utf-8")) <= 180
+
+
+def test_youtube_input_detection(tmp_path):
+    assert cli._youtube_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert cli._youtube_input("https://youtu.be/dQw4w9WgXcQ")
+    assert cli._youtube_input("https://vimeo.com/123")  # normalize explains why not
+    assert cli._youtube_input("youtube.com/watch?v=dQw4w9WgXcQ")
+    assert cli._youtube_input("dQw4w9WgXcQ")  # bare id when no such file exists
+    local = tmp_path / "dQw4w9WgXcQ"
+    local.write_bytes(b"x")
+    assert not cli._youtube_input(str(local))
+    assert not cli._youtube_input(str(tmp_path / "song.wav"))
+
+
+def test_enhance_youtube_single_video_uses_batch_pipeline(tmp_path, fake_ytdlp, monkeypatch,
+                                                          capsys):
+    out = tmp_path / "out"
+    calls = []
+
+    def fake_run_batch(files, out_dir, cfg, args, names=None, **kw):
+        calls.append({"files": list(files), "out_dir": out_dir, "names": dict(names or {}),
+                      "kwargs": kw, "exists": [f.exists() for f in files]})
+        return 0
+
+    monkeypatch.setattr(cli, "_run_batch", fake_run_batch)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)])
+    assert rc == 0
+    assert len(calls) == 1
+    c = calls[0]
+    assert len(c["files"]) == 1
+    f = c["files"][0]
+    assert f.name == "A single sermon.wav"
+    assert c["names"][f] == "A single sermon.enhanced.flac"
+    assert c["exists"] == [True]
+    assert not f.exists()  # the temp download is cleaned up after the batch
+    key = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert c["kwargs"]["sources"][f] == {
+        "key": key, "source": "youtube", "source_url": key, "title": "A single sermon"}
+    assert c["kwargs"]["youtube"][0]["url"] == "https://youtu.be/dQw4w9WgXcQ"
+    assert c["kwargs"]["youtube"][0]["kind"] == "video"
+    assert c["kwargs"]["youtube"][0]["downloaded"] == 1
+    argv = fake_ytdlp.calls()
+    resolve = [a for a in argv if "--dump-single-json" in a]
+    download = [a for a in argv if "-o" in a]
+    assert len(resolve) == 1 and len(download) == 1
+    assert "--no-playlist" in download[0]
+    assert "bestaudio/best" in download[0]
+    assert "-x" in download[0] and "wav" in download[0]
+    assert download[0][-1] == key
+    err = capsys.readouterr().err
+    assert "[1/1] downloading A single sermon" in err
+    assert "[1/1] downloaded A single sermon" in err
+
+
+def test_enhance_youtube_playlist_downloads_each_entry(tmp_path, fake_ytdlp, monkeypatch,
+                                                       capsys):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), dict(names or {}), kw)) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://www.youtube.com/playlist?list=PL123",
+                   "--out-dir", str(out)])
+    assert rc == 0
+    files, names, kw = calls[0]
+    assert [f.name for f in files] == ["Part 1.wav", "Part 2.wav", "Part 3.wav"]
+    assert [names[f] for f in files] == [
+        "Part 1.enhanced.flac", "Part 2.enhanced.flac", "Part 3.enhanced.flac"]
+    assert [kw["positions"][f] for f in files] == [1, 2, 3]
+    assert kw["total_files"] == 3
+    assert [kw["sources"][f]["key"] for f in files] == [
+        "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+        "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+        "https://www.youtube.com/watch?v=ccccccccccc",
+    ]
+    assert kw["youtube"][0]["kind"] == "playlist"
+    assert kw["youtube"][0]["videos"] == 3 and kw["youtube"][0]["downloaded"] == 3
+    argv = fake_ytdlp.calls()
+    assert len([a for a in argv if "--dump-single-json" in a]) == 1
+    downloads = [a for a in argv if "-o" in a]
+    assert len(downloads) == 3
+    assert all("--no-playlist" in a for a in downloads)
+    assert [a[-1].rsplit("=", 1)[-1] for a in downloads] == [
+        "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
+    assert all(not f.exists() for f in files)
+    assert "[3/3] downloaded Part 3" in capsys.readouterr().err
+
+
+def test_enhance_youtube_channel_url_resolves_entries(tmp_path, fake_ytdlp, monkeypatch):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), kw)) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://www.youtube.com/@SomeChurch", "--out-dir", str(out)])
+    assert rc == 0
+    files, kw = calls[0]
+    assert len(files) == 3
+    assert kw["youtube"][0]["url"] == "https://www.youtube.com/@SomeChurch"
+
+
+def test_enhance_youtube_duplicate_titles_are_numbered(tmp_path, fake_ytdlp, monkeypatch):
+    info = {"_type": "playlist", "id": "PL1", "title": "Dup",
+            "entries": [{"id": "aaaaaaaaaaa", "title": "Same", "duration": 10.0},
+                        {"id": "bbbbbbbbbbb", "title": "Same", "duration": 10.0}]}
+    fake_ytdlp.configure(info=info)
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), dict(names or {}))) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    assert cli.main(["enhance", "https://www.youtube.com/playlist?list=PL1",
+                     "--out-dir", str(out)]) == 0
+    files, names = calls[0]
+    assert [f.name for f in files] == ["Same.wav", "Same.wav"]
+    assert [names[f] for f in files] == ["Same.enhanced.flac", "Same.enhanced-1.flac"]
+
+
+def test_enhance_youtube_out_ext_mp4_downloads_video(tmp_path, fake_ytdlp, monkeypatch):
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), dict(names or {}))) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out),
+                   "--out-ext", "mp4"])
+    assert rc == 0
+    files, names = calls[0]
+    assert files[0].name == "A single sermon.mp4"
+    assert names[files[0]] == "A single sermon.enhanced.mp4"
+    download = [a for a in fake_ytdlp.calls() if "-o" in a][0]
+    assert "--merge-output-format" in download and "mp4" in download
+    assert "--remux-video" in download
+    assert "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b" in download
+    assert "-x" not in download
+
+
+def test_enhance_youtube_missing_ytdlp_gives_install_hint(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "out"
+
+    def missing():
+        raise yt.YouTubeError(f"yt-dlp is not installed - {yt.INSTALL_HINT}", "missing")
+
+    monkeypatch.setattr(yt, "command", missing)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "yt-dlp is not installed" in captured.err
+    assert 'pip install "reuse-server[youtube]"' in captured.err
+    data = json.loads(captured.out)
+    assert "yt-dlp is not installed" in data["error"]
+    assert data["youtube"] == []
+    assert not out.exists()
+
+
+def test_enhance_youtube_rejects_non_youtube_url(tmp_path, fake_ytdlp, capsys):
+    out = tmp_path / "out"
+    rc = cli.main(["enhance", "https://vimeo.com/123", "--out-dir", str(out)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "not YouTube" in captured.err
+    assert fake_ytdlp.calls() == []
+    assert not out.exists()
+
+
+def test_enhance_youtube_two_paths_hint(tmp_path, fake_ytdlp, capsys):
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", str(tmp_path / "out.flac")])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "--out-dir" in captured.err and "batch" in captured.err
+    assert fake_ytdlp.calls() == []
+
+
+def test_enhance_youtube_resolve_error_is_clear(tmp_path, fake_ytdlp, capsys):
+    fake_ytdlp.configure(resolve=[
+        {"error": "Private video. Sign in if you've been granted access"}])
+    out = tmp_path / "out"
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "This video is private" in captured.err
+    data = json.loads(captured.out)
+    assert "private" in data["error"].lower()
+    assert not out.exists()
+
+
+def test_enhance_youtube_cookies_env_passed(tmp_path, fake_ytdlp, monkeypatch):
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n"
+                       ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tSECRET\n")
+    monkeypatch.setenv(yt.COOKIES_ENV, str(cookies))
+    out = tmp_path / "out"
+    monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    assert cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)]) == 0
+    calls = fake_ytdlp.calls()
+    assert len(calls) == 2
+    for args in calls:
+        assert args[args.index("--cookies") + 1] == str(cookies)
+    assert "SECRET" not in json.dumps(calls)
+
+
+def test_enhance_youtube_retries_transient_download(tmp_path, fake_ytdlp, monkeypatch):
+    fake_ytdlp.configure(download=[{"error": "HTTP Error 429: Too Many Requests"},
+                                   {"progress": [50.0, 100.0]}])
+    out = tmp_path / "out"
+    monkeypatch.setattr(cli, "_run_batch", lambda *a, **k: 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    assert cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)]) == 0
+    assert len([a for a in fake_ytdlp.calls() if "-o" in a]) == 2
+
+
+def test_enhance_youtube_partial_download_failure_continues(tmp_path, fake_ytdlp, fake_audio,
+                                                            monkeypatch, capsys):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO, download=[
+        {"error": "Private video. Sign in if you've been granted access"},
+        {"progress": [100.0]}, {"progress": [100.0]}])
+    out = tmp_path / "out"
+    backend = _fake_modal(monkeypatch)
+    rc = cli.main(["enhance", "https://www.youtube.com/playlist?list=PL123",
+                   "--out-dir", str(out), "--json", "--progress"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    data = json.loads(captured.out)
+    assert data["done"] == 2 and data["failed"] == 1
+    failed_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    assert data["failed_files"] == {
+        failed_url: "This video is private - only its owner can play it."}
+    assert data["youtube"][0]["videos"] == 3 and data["youtube"][0]["downloaded"] == 2
+    assert len(data["youtube"][0]["failed"]) == 1
+    assert data["youtube"][0]["failed"][0]["url"] == failed_url
+    assert "[2/3]" in captured.err and "[3/3]" in captured.err
+    assert len(backend.batch_calls) == 1
+    sent = [Path(name).name for name, _s, _d in backend.batch_calls[0]["items"]]
+    assert sent == ["Part 2.wav", "Part 3.wav"]
+    assert not Path(backend.batch_calls[0]["items"][0][0]).exists()
+
+
+def test_enhance_youtube_all_downloads_failed_exits_2(tmp_path, fake_ytdlp, fake_audio,
+                                                      monkeypatch, capsys):
+    fake_ytdlp.configure(download=[
+        {"error": "Private video. Sign in if you've been granted access"}])
+    out = tmp_path / "out"
+    backend = _fake_modal(monkeypatch)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    data = json.loads(captured.out)
+    assert data["failed"] == 1 and data["done"] == 0
+    assert "every YouTube download failed" in data["error"]
+    assert data["failed_files"] == {
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ":
+            "This video is private - only its owner can play it."}
+    assert backend.batch_calls == []
+    assert "every YouTube download failed" in captured.err
+
+
+def test_enhance_youtube_skip_existing_skips_download_and_enhance(tmp_path, fake_ytdlp,
+                                                                  fake_audio, monkeypatch,
+                                                                  capsys):
+    out = tmp_path / "out"
+    backend = _fake_modal(monkeypatch, payload=b"enhanced-bytes")
+    url = "https://youtu.be/dQw4w9WgXcQ"
+    assert cli.main(["enhance", url, "--out-dir", str(out), "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["done"] == 1 and first["failed"] == 0
+    assert first["youtube"][0]["downloaded"] == 1 and first["youtube"][0]["skipped"] == 0
+    assert len(backend.batch_calls) == 1
+    output = out / "A single sermon.enhanced.flac"
+    assert output.read_bytes() == b"enhanced-bytes"
+    man = cli._load_manifest(out)
+    key = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ent = man["files"][key]
+    assert ent["input"] == key and ent["source"] == "youtube" and ent["source_url"] == key
+    assert ent["title"] == "A single sermon"
+    assert ent["output"] == "A single sermon.enhanced.flac"
+    assert ent["status"] == "done" and ent["out_size"] == len(b"enhanced-bytes")
+    assert not any("reuse_yt_" in k for k in man["files"])
+    before = len([a for a in fake_ytdlp.calls() if "-o" in a])
+
+    assert cli.main(["enhance", url, "--out-dir", str(out), "--skip-existing", "--json"]) == 0
+    captured = capsys.readouterr()
+    second = json.loads(captured.out)
+    assert second["done"] == 0 and second["skipped"] == 1
+    assert second["youtube"][0]["skipped"] == 1 and second["youtube"][0]["downloaded"] == 0
+    assert len(backend.batch_calls) == 1
+    assert len([a for a in fake_ytdlp.calls() if "-o" in a]) == before
+    assert "skipping 1 finished YouTube video(s)" in captured.err
+
+    assert cli.main(["enhance", url, "--out-dir", str(out), "--skip-existing", "--mono",
+                     "--json"]) == 0
+    third = json.loads(capsys.readouterr().out)
+    assert third["done"] == 1 and third["youtube"][0]["downloaded"] == 1
+    assert len(backend.batch_calls) == 2
+
+    output.unlink()
+    assert cli.main(["enhance", url, "--out-dir", str(out), "--skip-existing", "--mono",
+                     "--json"]) == 0
+    fourth = json.loads(capsys.readouterr().out)
+    assert fourth["done"] == 1 and fourth["youtube"][0]["downloaded"] == 1
+    assert len(backend.batch_calls) == 3
+
+
+def test_enhance_youtube_dry_run_resolves_without_downloading(tmp_path, fake_ytdlp, capsys):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    out = tmp_path / "out"
+    rc = cli.main(["enhance", "https://www.youtube.com/playlist?list=PL123",
+                   "--out-dir", str(out), "--dry-run", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(captured.out)
+    assert data["dry_run"] is True and data["files"] == 3
+    assert data["audio_seconds"] == 1320.0  # 600 + 660 + 60
+    assert "nothing downloaded" in captured.err
+    assert not out.exists()
+    calls = fake_ytdlp.calls()
+    assert len([a for a in calls if "--dump-single-json" in a]) == 1
+    assert not [a for a in calls if "-o" in a]
+
+
+def test_enhance_youtube_dry_run_mp4_accepts_video_metadata(tmp_path, fake_ytdlp, capsys):
+    out = tmp_path / "out"
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out),
+                   "--out-ext", "mp4", "--dry-run", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(captured.out)
+    assert data["settings"]["out_ext"] == "mp4" and data["files"] == 1
+
+
+def test_enhance_youtube_temp_downloads_cleaned_on_interrupt(tmp_path, fake_ytdlp, monkeypatch,
+                                                             capsys):
+    out = tmp_path / "out"
+    seen = []
+
+    def interrupted(files, out_dir, cfg, args, names=None, **kw):
+        seen.extend(files)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run_batch", interrupted)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 130
+    assert seen and not seen[0].exists()
+    data = json.loads(captured.out)
+    assert data["cancelled"] is True and data["error"] == "cancelled"
+    assert "cancelled" in captured.err
+
+
+def test_enhance_youtube_mixed_local_and_url(tmp_path, fake_ytdlp, monkeypatch):
+    local = _wav(tmp_path / "local.wav")
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), dict(names or {}), kw)) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", str(local), "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)])
+    assert rc == 0
+    files, names, kw = calls[0]
+    assert files[0] == local and files[1].name == "A single sermon.wav"
+    assert names[local] == "local.enhanced.flac"
+    assert names[files[1]] == "A single sermon.enhanced.flac"
+    assert kw["positions"][local] == 1 and kw["positions"][files[1]] == 2
+    assert kw["total_files"] == 2
+    assert kw["youtube"][0]["downloaded"] == 1
+
+
+def test_enhance_youtube_title_falls_back_to_video_id(tmp_path, fake_ytdlp, monkeypatch):
+    fake_ytdlp.configure(info={"_type": "video", "id": "dQw4w9WgXcQ", "title": "///",
+                               "duration": 10.0})
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), dict(names or {}))) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    assert cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)]) == 0
+    files, names = calls[0]
+    assert files[0].name == "dQw4w9WgXcQ.wav"
+    assert names[files[0]] == "dQw4w9WgXcQ.enhanced.flac"
+
+
+def test_enhance_youtube_playlist_truncation_note(tmp_path, fake_ytdlp, monkeypatch, capsys):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    monkeypatch.setattr(yt, "MAX_ENTRIES", 2)
+    out = tmp_path / "out"
+    calls = []
+    monkeypatch.setattr(
+        cli, "_run_batch",
+        lambda files, out_dir, cfg, args, names=None, **kw:
+            calls.append((list(files), kw)) or 0)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    assert cli.main(["enhance", "https://www.youtube.com/playlist?list=PL123",
+                     "--out-dir", str(out)]) == 0
+    files, kw = calls[0]
+    assert len(files) == 2
+    assert kw["youtube"][0]["truncated"] is True and kw["youtube"][0]["videos"] == 2
+    assert "lists 3 videos; processing the first 2" in capsys.readouterr().err
+
+
+def test_enhance_youtube_parallel_and_deployed_flags_reach_batch(tmp_path, fake_ytdlp,
+                                                                 monkeypatch):
+    out = tmp_path / "out"
+    seen = {}
+
+    def fake_run_batch(files, out_dir, cfg, args, names=None, **kw):
+        seen.update(parallel=args.parallel, deployed=args.deployed, out_ext=args.out_ext)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_batch", fake_run_batch)
+    monkeypatch.setattr(cli, "_require_modal", lambda: True)
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out),
+                   "--parallel", "3", "--deployed", "--out-ext", "wav"])
+    assert rc == 0
+    assert seen == {"parallel": 3, "deployed": True, "out_ext": "wav"}
+
+
+def test_youtube_manifest_entry_is_not_pruned_by_flush(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    f = tmp_path / "temp" / "Title.wav"
+    f.parent.mkdir()
+    f.write_bytes(b"x")
+    key = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    writer = cli._ManifestWriter(
+        out, {f: "Title.enhanced.flac"}, "sh",
+        sources={f: {"key": key, "source": "youtube", "source_url": key, "title": "Title"}})
+    writer.done(f, out_size=5)
+    writer.flush()
+    man = cli._load_manifest(out)
+    assert key in man["files"]
+    ent = man["files"][key]
+    assert ent["input"] == key and ent["source"] == "youtube"
+    assert ent["source_url"] == key and ent["title"] == "Title"
+    assert ent["output"] == "Title.enhanced.flac"
+    assert str(f.resolve()) not in man["files"]
+
+
+def test_youtube_finished_checks_manifest_output_and_claims(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    item = {"stable": "https://www.youtube.com/watch?v=abc", "output": "T.enhanced.flac"}
+    (out / item["output"]).write_bytes(b"12345")
+    man = {"files": {item["stable"]: {
+        "status": "done", "settings": "sh", "source": "youtube",
+        "source_url": item["stable"], "output": item["output"], "out_size": 5}}}
+    assert cli._youtube_finished(man, out, item, "sh")
+    assert not cli._youtube_finished(man, out, item, "other")
+    (out / item["output"]).write_bytes(b"123")
+    assert not cli._youtube_finished(man, out, item, "sh")  # short output
+    (out / item["output"]).write_bytes(b"12345")
+    man["files"]["other"] = {"output": item["output"]}
+    assert not cli._youtube_finished(man, out, item, "sh")  # another input claims it
+
+
+def test_enhance_youtube_parallel_batch_records_manifest(tmp_path, fake_ytdlp, fake_audio,
+                                                         monkeypatch, capsys):
+    fake_ytdlp.configure(info=_PLAYLIST_INFO)
+    out = tmp_path / "out"
+    backend = _fake_modal(monkeypatch, payload=b"parallel-bytes")
+    rc = cli.main(["enhance", "https://www.youtube.com/playlist?list=PL123",
+                   "--out-dir", str(out), "--parallel", "2", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["done"] == 3 and data["failed"] == 0
+    assert data["youtube"][0]["downloaded"] == 3
+    assert len(backend.stream_calls) == 3 and backend.batch_calls == []
+    man = cli._load_manifest(out)
+    for vid in ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"):
+        key = f"https://www.youtube.com/watch?v={vid}"
+        assert man["files"][key]["source"] == "youtube"
+        assert man["files"][key]["status"] == "done"
+    assert (out / "Part 1.enhanced.flac").read_bytes() == b"parallel-bytes"
+
+
+def test_enhance_youtube_skip_existing_without_manifest_downloads(tmp_path, fake_ytdlp,
+                                                                  fake_audio, monkeypatch,
+                                                                  capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "A single sermon.enhanced.flac").write_bytes(b"old")
+    backend = _fake_modal(monkeypatch, payload=b"new")
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out),
+                   "--skip-existing", "--trust-existing", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["done"] == 1 and data["skipped"] == 0
+    assert data["youtube"][0]["downloaded"] == 1
+    assert (out / "A single sermon.enhanced.flac").read_bytes() == b"new"
+    assert len(backend.batch_calls) == 1

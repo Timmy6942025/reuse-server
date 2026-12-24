@@ -285,12 +285,45 @@ Non-macOS systems get a clear "macOS-only" error (exit 2).
   `estimated_gpu_seconds`, 0 when the estimate is unknown), `failed_files`,
   `skipped`, `retried`, `containers` (container calls), `distinct_containers`
   (containers started, matching the dry-run's `containers`), `deployed`,
-  `cancelled`, `cancelled_files`, plus `error` on an early failure. Early exits
-  still emit the JSON object.
+  `cancelled`, `cancelled_files`, `youtube`, plus `error` on an early failure.
+  Early exits still emit the JSON object.
+
+The `youtube` field lists each link passed to `reuse enhance` with `url`,
+`title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
+`failed` (objects with `url`, `title`, `error`); it is `[]` for local batches.
+Download failures also appear in `failed_files` keyed by the video URL and
+count in `failed`.
 - `ffprobe` a couple of outputs: duration, rate and channels should match the
   inputs (cropped length when `--start/--end` was used).
 - A/B at least the canary file again. Enhancement is not gain-invariant, so
   also make sure the level matches the input.
+
+## YouTube links in a batch
+
+`reuse enhance <url>` takes a single video, playlist or channel link (or a bare
+11-character video id) and runs it through the same batch pipeline: one
+container per group, `[i/N]` progress, manifest, `--out-dir`, `--skip-existing`,
+`--parallel`, `--deployed` and `--json`. Outputs are named from the sanitized
+video title (`<title>.enhanced.<ext>`, falling back to the video id),
+de-duplicated with `-1`/`-2` when titles collide. Audio is downloaded by
+default; `--out-ext mp4` downloads the video and keeps the picture. Playlists
+and channels resolve first (up to 200 entries, with a note when truncated);
+local files and links can mix in one batch. Downloads go to a temp folder that
+is cleaned up on exit, failure or Ctrl-C.
+
+`--skip-existing` checks the manifest by the video's canonical URL before
+downloading, so a finished video is neither downloaded nor enhanced again;
+changing settings or deleting the output re-runs it. `--dry-run` resolves
+metadata only (no download) and estimates from the reported durations
+(assuming stereo 48 kHz until downloaded). A failed download in a playlist is
+reported and counted in `failed`/`failed_files` (keyed by the video URL) while
+the rest continues; if every download fails the command exits 2 without
+launching a container. yt-dlp is an optional extra:
+`pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); without it the
+command exits 2 with that install hint. The shared `youtube.py` adapter gives
+the CLI the same `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` session,
+bounded retry, readable errors and `REUSE_YT_BACKEND=blood` fallback as the
+console.
 
 ## Web console batch and YouTube
 
@@ -315,9 +348,11 @@ download can be mp4, webm or mkv depending on the selected codecs;
 playlists/channels resolve through yt-dlp with select-all/per-item checkboxes;
 downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
 `GET/DELETE /youtube/download/{id}`, `POST /batch/{id}/ingest`,
-`GET /youtube/status`) and join the same batch. yt-dlp is an optional extra:
-`pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); without it the
-console shows the install hint. `REUSE_YT_BACKEND=blood` opts into the native
+`GET /youtube/status`) and join the same batch. The CLI takes the same links
+with `reuse enhance <url>` through the shared `youtube.py` adapter. yt-dlp is
+an optional extra: `pip install "reuse-server[youtube]"` (or `pip install
+yt-dlp`); without it the console and CLI show the install hint.
+`REUSE_YT_BACKEND=blood` opts into the native
 `blood-yt` prototype (`REUSE_BLOOD_YT` or `blood-yt` on PATH; build from
 `blood/yt/` with `blood build -o blood-yt`); links still resolve through
 yt-dlp, and any blood-yt failure falls back to yt-dlp, which stays the default.

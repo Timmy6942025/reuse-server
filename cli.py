@@ -42,6 +42,7 @@ from batch_cost import (AMP_FACTOR_NONE, DEPLOYED_STARTUP_S, MONO_FACTOR,  # noq
                         OUTPUT_WARN_GB, RTF_48K, SCALEDOWN_S, STARTUP_S, GPU_PRICE,
                         cpu_seconds, file_gpu_seconds, model_rtf, output_gb,
                         overlap_factor, price_seconds, rtf_at, window_hop)
+import youtube as yt  # noqa: E402  (shared YouTube adapter: links in, media files out)
 
 
 def _version_string() -> str:
@@ -219,15 +220,18 @@ def _has_video(path: Path) -> bool:
 
 
 def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = None,
-                   single: bool | None = None) -> dict:
+                   single: bool | None = None, probed: dict[Path, dict] | None = None) -> dict:
     """Price a batch with the shared model: probe, pick buckets, sum GPU/CPU/output.
 
     Shared by `_estimate` (the dry run) and `_run_batch` (the summary's
     `estimated_gpu_seconds`), so the quote and the recorded actuals use the
     same arithmetic. Raises ValueError when REUSE_BATCH_MB is invalid.
+    `probed` supplies metadata for files that are not on disk yet (a YouTube
+    dry run): duration_s, channels, rate, has_video and identical.
     """
     from reusemac.audio import analyze, probe, recommend_sr
 
+    known = probed or {}
     if single is None:
         single = durations is not None  # the single-file path always passes them
     ext = (getattr(args, "out_ext", None) or "flac").lower()
@@ -241,18 +245,22 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
     secs: dict[Path, float] = {}
     chans: dict[Path, int] = {}
     for f in files:
-        try:
-            info = probe(f)
-        except Exception:
-            bad.append(f)
-            continue
-        dur = max(0.0, float(info.duration_s))
-        if f.suffix.lower() in _VIDEO_CONTAINERS:
-            dur = _audio_duration(f) or dur  # keep the audio track, not the picture
+        if f in known:
+            dur = max(0.0, float(known[f].get("duration_s") or 0.0))
+            chans[f] = max(1, int(known[f].get("channels") or 2))
+        else:
+            try:
+                info = probe(f)
+            except Exception:
+                bad.append(f)
+                continue
+            dur = max(0.0, float(info.duration_s))
+            if f.suffix.lower() in _VIDEO_CONTAINERS:
+                dur = _audio_duration(f) or dur  # keep the audio track, not the picture
+            chans[f] = max(1, int(info.channels))
         expect = durations.get(f) if durations is not None else None
         secs[f] = max(0.0, float(expect)) if expect is not None else \
             max(0.0, min(args.end or dur, dur) - args.start)
-        chans[f] = max(1, int(info.channels))
 
     # predicted processing rate: explicit --sr, else the recommend_sr rule
     rates: dict[Path, int] = {}
@@ -269,6 +277,9 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
             sampled = True
         decided: dict[Path, int] = {}
         for f in sample:
+            if f in known and known[f].get("rate"):
+                decided[f] = int(known[f]["rate"])
+                continue
             try:
                 decided[f] = int(recommend_sr(analyze(f, max_seconds=30.0))[0])
             except Exception:
@@ -284,6 +295,9 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
     identical: dict[Path, bool | None] = {}
     for f, c in chans.items():
         if c < 2 or args.mono:
+            continue
+        if f in known:
+            identical[f] = bool(known[f].get("identical", False))
             continue
         identical[f] = _dual_mono(f, seconds=30.0, channels=c)
     one_pass = {f: bool(args.mono) or chans[f] == 1 or bool(identical.get(f)) for f in secs}
@@ -323,7 +337,7 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
 
 
 def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
-              single: bool | None = None) -> int:
+              single: bool | None = None, probed: dict[Path, dict] | None = None) -> int:
     """Dry run: what a batch would cost, without launching anything.
 
     Prices each file in its own bucket - `(one pass?, predicted rate)` - using
@@ -335,11 +349,13 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     `_ANALYZE_LIMIT` files the content checks run on an evenly spaced sample
     and the unsampled files are priced at the sample's most common rate.
     With `--deployed` / `REUSE_DEPLOYED=1` the startup is the deployed
-    snapshot constant instead of the ephemeral `modal run` one.
+    snapshot constant instead of the ephemeral `modal run` one. `probed`
+    prices files that are not on disk yet (a YouTube dry run).
     """
     as_json = getattr(args, "json", False)
     try:
-        plan = _estimate_plan(files, cfg, args, durations=durations, single=single)
+        plan = _estimate_plan(files, cfg, args, durations=durations, single=single,
+                              probed=probed)
     except ValueError as e:
         msg = str(e)
         print(f"error: {msg}", file=sys.stderr)
@@ -385,7 +401,14 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
                 return 2
 
     if ext == "mp4":
-        audio_only = [f for f in secs if not _has_video(f)]
+        audio_only = []
+        for f in secs:
+            if probed and f in probed:
+                has_video = bool(probed[f].get("has_video"))
+            else:
+                has_video = _has_video(f)
+            if not has_video:
+                audio_only.append(f)
         if audio_only:
             names = ", ".join(f.name for f in audio_only[:3])
             if len(audio_only) > 3:
@@ -1041,15 +1064,18 @@ class _ManifestWriter:
 
     Each flush re-reads the file so entries another run wrote are merged instead
     of dropped; every key is the input's resolved path, so resume works from any
-    working directory.
+    working directory. `sources` maps a downloaded temp file to its stable
+    manifest key and extra fields (a YouTube video's canonical URL, title).
     """
 
     FLUSH_EVERY = 25
 
-    def __init__(self, out_dir: Path, names: dict[Path, str], settings: str):
+    def __init__(self, out_dir: Path, names: dict[Path, str], settings: str,
+                 sources: dict[Path, dict] | None = None):
         self.out_dir = out_dir
         self.names = names
         self.settings = settings
+        self.sources = sources or {}
         self.man = _load_manifest(out_dir)
         self._dirty = 0
         self.pending = False  # records not on disk yet
@@ -1077,16 +1103,21 @@ class _ManifestWriter:
             st = f.stat()
         except OSError:
             st = None
-        key = str(f.resolve())
+        src = self.sources.get(f) or {}
+        key = str(src.get("key") or f.resolve())
         legacy = str(f)
         if legacy != key:
             self.man["files"].pop(legacy, None)  # the same file, recorded twice by an old run
         entry = {
-            "input": str(f), "output": self.names.get(f, ""), "settings": self.settings,
+            "input": str(src.get("key") or f), "output": self.names.get(f, ""),
+            "settings": self.settings,
             "status": status, "size": st.st_size if st else 0,
             "mtime": int(st.st_mtime) if st else 0, "out_size": int(out_size),
             "error": error, "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        for extra_key, extra_val in src.items():
+            if extra_key != "key":
+                entry[extra_key] = extra_val
         if gpu_s is not None:
             entry["gpu_s"] = round(float(gpu_s), 3)
         if audio_s is not None:
@@ -1115,11 +1146,21 @@ class _ManifestWriter:
         files = {k: v for k, v in files.items()
                  if isinstance(v, dict) and not _input_gone(k, v)}
         for f, name in self.names.items():  # a renamed output makes its entry stale
-            for key in {str(f.resolve()), str(f)}:
+            keys = {str(f.resolve()), str(f)}
+            src = self.sources.get(f) or {}
+            if src.get("key"):
+                keys.add(str(src["key"]))
+            for key in keys:
                 ent = files.get(key)
                 if isinstance(ent, dict) and ent.get("output") and ent.get("output") != name:
                     files.pop(key, None)
-        claimed = {name: {str(f.resolve()), str(f)} for f, name in self.names.items()}
+        claimed: dict[str, set[str]] = {}
+        for f, name in self.names.items():
+            keys = {str(f.resolve()), str(f)}
+            src = self.sources.get(f) or {}
+            if src.get("key"):
+                keys.add(str(src["key"]))
+            claimed[name] = keys
         for key, ent in list(files.items()):  # another input's claim on the same output
             out = ent.get("output") if isinstance(ent, dict) else None
             if out and out in claimed and key not in claimed[out]:
@@ -1164,9 +1205,91 @@ def _collect(inputs: list[str]) -> list[Path]:
     return uniq
 
 
+_HTTP_URL = re.compile(r"^https?://", re.I)
+_YT_HOST_RE = re.compile(r"(?:^|\.)youtu(?:be\.com|\.be)/", re.I)
+
+
+def _is_http_url(value: str) -> bool:
+    return bool(_HTTP_URL.match(value or ""))
+
+
+def _youtube_input(value: str) -> bool:
+    """A YouTube link (or bare video id) among the enhance inputs."""
+    if _is_http_url(value):
+        return True
+    if Path(value).exists():
+        return False
+    if _YT_HOST_RE.search(value or ""):
+        return True
+    return bool(yt.VIDEO_ID_RE.fullmatch(value or ""))
+
+
 def _name_key(name: str) -> str:
     """Collision key for an output name: macOS/Windows also fold case and Unicode."""
     return unicodedata.normalize("NFC", name).casefold().rstrip(". ")
+
+
+_YT_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_YT_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def _youtube_name(title: str, video_id: str = "") -> str:
+    """A safe output stem from a video title, falling back to the video id."""
+    text = unicodedata.normalize("NFC", str(title or ""))
+    text = _YT_BAD_CHARS.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    while len(text.encode("utf-8")) > 180:  # leave room for .enhanced.<ext>
+        text = text[:-1]
+    text = text.rstrip(" .")
+    if not text or text in (".", ".."):
+        text = str(video_id or "video")
+    if text.upper() in _YT_RESERVED:
+        text += "_"
+    return text
+
+
+def _youtube_outputs(stems: list[str], used: set[str] | None = None,
+                     ext: str = "flac") -> list[str]:
+    """Dedupe YouTube output names the way _batch_names does."""
+    taken = set(used or ())
+    out: list[str] = []
+    for stem in stems:
+        base = f"{stem}.enhanced"
+        name, i = f"{base}.{ext}", 1
+        while _name_key(name) in taken:
+            name, i = f"{base}-{i}.{ext}", i + 1
+        taken.add(_name_key(name))
+        out.append(name)
+    return out
+
+
+def _youtube_finished(man: dict, out_dir: Path, item: dict, settings: str) -> bool:
+    """Whether the manifest says this video's output is already current."""
+    key = item.get("stable") or item.get("url") or ""
+    ent = (man.get("files") or {}).get(key)
+    if not isinstance(ent, dict):
+        return False
+    if (ent.get("status") != "done" or ent.get("settings") != settings
+            or ent.get("source") != "youtube" or ent.get("source_url") != key
+            or ent.get("output") != item.get("output")):
+        return False
+    dst = out_dir / item["output"]
+    try:
+        size = dst.stat().st_size
+    except OSError:
+        return False
+    if size <= 0:
+        return False
+    out_size = ent.get("out_size")
+    if out_size not in (None, size):
+        return False
+    for other_key, other in (man.get("files") or {}).items():
+        if other_key == key or not isinstance(other, dict):
+            continue
+        if other.get("output") == item["output"]:
+            return False  # another input claims this output: not provably ours
+    return True
 
 
 def _batch_names(files: list[Path], ext: str, rel: dict[Path, Path] | None = None) -> dict[Path, str]:
@@ -1640,13 +1763,21 @@ def _summary_json(out_dir: Path, args, **fields) -> dict:
                "estimated_gpu_seconds": 0.0, "estimate_ratio": 0.0,
                "failed_files": {}, "skipped": 0, "retried": 0, "containers": 0,
                "distinct_containers": 0, "deployed": False,
-               "cancelled": False, "cancelled_files": 0}
+               "cancelled": False, "cancelled_files": 0, "youtube": []}
     payload.update(fields)
     return payload
 
 
+def _failure_label(path: str) -> str:
+    """A failed file's name, or the URL itself for a failed YouTube download."""
+    return path if "://" in path else Path(path).name
+
+
 def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | None = None,
-               *, skipped: int = 0) -> int:
+               *, skipped: int = 0, sources: dict[Path, dict] | None = None,
+               pre_failed: dict[str, str] | None = None,
+               positions: dict[Path, int] | None = None,
+               total_files: int | None = None, youtube: list[dict] | None = None) -> int:
     """Enhance a whole list on Modal, streaming results back from the GPU.
 
     Serial mode streams a group through one warm container; `--parallel` runs
@@ -1654,6 +1785,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     file never blocks the others and memory stays bounded by `parallel` files.
     A group that dies costs only its own files, and the summary always prints.
     The out_dir lock makes this run the folder's only writer.
+    `sources` gives downloaded YouTube files a stable manifest key; `pre_failed`
+    records downloads that failed before the batch (counted in `failed`), and
+    `positions`/`total_files` keep `[i/N]` numbering over the original videos.
     """
     from modal_app import Enhance, app
 
@@ -1666,7 +1800,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     ext = getattr(args, "out_ext", None) or "flac"
     names = names or _batch_names(files, ext)
-    man = _ManifestWriter(out_dir, names, _settings_hash(cfg, args, ext))
+    man = _ManifestWriter(out_dir, names, _settings_hash(cfg, args, ext), sources=sources)
     as_json = bool(getattr(args, "json", False))
     gpu = getattr(args, "gpu", "L40S")
     silence = not args.no_silence_skip
@@ -1675,13 +1809,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     live = sys.stderr.isatty() or bool(getattr(args, "progress", False))
     state_lock = threading.RLock()  # serializes stderr and shared counters across workers
 
-    failed_paths: dict[str, str] = {}  # path -> message: counted once, a retry can clear it
+    failed_paths: dict[str, str] = dict(pre_failed or {})  # path/url -> message
     retryable: list[Path] = []         # transport/container failures only: worth one more try
     parts: set[Path] = set()           # .part files this run must not leave behind
     completed: set[Path] = set()       # saved by this run (a stale manifest entry is not enough)
     durations: dict[Path, float] = {}  # probed locally, used for progress and throughput
-    pos = {f: i + 1 for i, f in enumerate(files)}
-    total = len(files)
+    pos = dict(positions) if positions else {f: i + 1 for i, f in enumerate(files)}
+    total = total_files if total_files is not None else max(
+        len(files) + len(failed_paths), max(pos.values(), default=0))
     done = retried = containers = distinct_containers = 0
     audio_s = gpu_s = container_s = 0.0
     estimated_gpu_s = 0.0
@@ -2284,11 +2419,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                 deployed=deployed,
                 cancelled=cancelled,
                 cancelled_files=cancelled_files,
+                youtube=list(youtube or []),
                 **({"error": error} if error else {}))))
         if failed_paths:
             print("failed files:", file=sys.stderr)
             for path, err in failed_paths.items():
-                print(f"  {Path(path).name}: {err[:160]}", file=sys.stderr)
+                print(f"  {_failure_label(path)}: {err[:160]}", file=sys.stderr)
         return rc
 
     try:
@@ -2393,9 +2529,12 @@ def cmd_enhance(args) -> int:
     args.skip_existing = bool(getattr(args, "skip_existing", False))
     args.preserve_tree = bool(getattr(args, "preserve_tree", False))
     paths = list(args.input)
+    url_inputs = list(dict.fromkeys(p for p in paths if _youtube_input(p)))
     # Grammar: two paths = IN OUT (the classic single-file form); a folder,
-    # more than two paths or --out-dir = batch (two files need --out-dir).
-    batch = bool(args.out_dir) or len(paths) > 2 or any(Path(i).is_dir() for i in paths)
+    # more than two paths, --out-dir or any YouTube link = batch (two files
+    # need --out-dir; YouTube links download into one batch).
+    batch = (bool(args.out_dir) or len(paths) > 2 or bool(url_inputs)
+             or any(Path(i).is_dir() for i in paths))
     out_ext = getattr(args, "out_ext", None)
     parallel_given = getattr(args, "parallel", None)
     trust_existing = bool(getattr(args, "trust_existing", False))
@@ -2418,6 +2557,7 @@ def cmd_enhance(args) -> int:
     args.parallel = parallel_given or 1
     args.deployed = _deployed_mode(args)
     ext = args.out_ext
+    yt_sources: list[dict] = []  # YouTube source summaries for --json
 
     if not _require_reusemac():
         if getattr(args, "json", False) and batch:
@@ -2438,7 +2578,9 @@ def cmd_enhance(args) -> int:
         """A local refusal: exit 2, and never a prose-only answer to --json."""
         print(f"error: {msg}", file=sys.stderr)
         if getattr(args, "json", False) and batch:
-            print(json.dumps(_summary_json(Path(args.out_dir or "enhanced"), args, error=msg)))
+            extra = {"youtube": yt_sources} if yt_sources else {}
+            print(json.dumps(_summary_json(Path(args.out_dir or "enhanced"), args,
+                                           error=msg, **extra)))
         return 2
 
     # validate locally: a bad config must not cost a GPU startup first
@@ -2456,38 +2598,89 @@ def cmd_enhance(args) -> int:
         out_dir = Path(args.out_dir or "enhanced")
         if out_dir.exists() and not out_dir.is_dir():
             return bad(f"{out_dir} is not a folder")
+        local_inputs = [p for p in paths if not _youtube_input(p)]
+        youtube_mode = bool(url_inputs)
+        yt_plan: list[dict] = []
+        if youtube_mode:
+            if (len(paths) == 2 and len(url_inputs) == 1
+                    and not _is_http_url(local_inputs[0])
+                    and not Path(local_inputs[0]).exists()):
+                return bad("two paths mean INPUT OUTPUT for local files; YouTube links run as a "
+                           "batch - pass --out-dir DIR (outputs are named by the video title)")
+            if not yt.available():
+                try:
+                    yt.command()
+                except yt.YouTubeError as e:
+                    return bad(str(e))
+            try:
+                for raw in url_inputs:
+                    view = yt.resolve(raw)
+                    entries = view.get("entries") or []
+                    if view.get("truncated"):
+                        print(f"note: {view.get('title') or raw} lists {view.get('count')} "
+                              f"videos; processing the first {len(entries)}", file=sys.stderr)
+                    source = {"url": raw, "title": view.get("title") or "",
+                              "kind": view.get("kind") or "video", "id": view.get("id") or "",
+                              "videos": 0, "downloaded": 0, "skipped": 0, "failed": [],
+                              "truncated": bool(view.get("truncated"))}
+                    for e in entries:
+                        vid = str(e.get("id") or "")
+                        if vid and any(item["id"] == vid for item in yt_plan):
+                            continue  # the same video twice in one run is one output
+                        url = str(e.get("url") or (f"https://www.youtube.com/watch?v={vid}"
+                                                   if vid else ""))
+                        yt_plan.append({
+                            "id": vid, "url": url,
+                            "title": str(e.get("title") or vid or "video"),
+                            "duration": float(e.get("duration") or 0.0),
+                            "channel": str(e.get("channel") or ""),
+                            "source_index": len(yt_sources),
+                            "stable": (f"https://www.youtube.com/watch?v={vid}"
+                                       if vid else url),
+                        })
+                        source["videos"] += 1
+                    yt_sources.append(source)
+            except yt.YouTubeError as e:
+                return bad(str(e))
+        collected = _collect(local_inputs) if local_inputs else []
+        root = out_dir.resolve()
+        local_files = [f for f in collected if not f.resolve().is_relative_to(root)]
+        if collected and not local_files and not yt_plan:
+            return bad(f"all {len(collected)} input file(s) are inside the output folder {out_dir} "
+                       "- pick an --out-dir outside it")
+        local_files, previous = _previous_outputs(local_files, local_inputs)
+        if previous:
+            print(f"skipping {len(previous)} previous output(s) (*.enhanced.* or in an output folder)",
+                  file=sys.stderr)
+        if not local_files and not yt_plan:
+            return bad("no audio files found"
+                       + (f" ({len(previous)} previous output(s) were skipped)" if previous else ""))
+        video = [f for f in local_files if f.suffix.lower() in VIDEO_EXT]
+        if video and ext not in VIDEO_EXT:
+            print(f"note: {len(video)} input(s) are video - --out-ext {ext} keeps the enhanced "
+                  "audio only (use --out-ext mp4 to keep the picture)", file=sys.stderr)
+        rel = _rel_paths(local_inputs, local_files) if args.preserve_tree else None
+        local_names = _batch_names(local_files, ext, rel) if local_files else {}
+        if yt_plan:
+            used = {_name_key(n) for n in local_names.values()}
+            stems = [_youtube_name(item["title"], item["id"]) for item in yt_plan]
+            outputs = _youtube_outputs(stems, used=used, ext=ext)
+            for item, stem, output in zip(yt_plan, stems, outputs):
+                item["stem"] = stem
+                item["output"] = output
         if not args.dry_run:  # a dry run creates nothing
             try:
                 out_dir.mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 return bad(f"cannot use {out_dir} as the output folder: {e}")
-        collected = _collect(paths)
-        root = out_dir.resolve()
-        files = [f for f in collected if not f.resolve().is_relative_to(root)]
-        if collected and not files:
-            return bad(f"all {len(collected)} input file(s) are inside the output folder {out_dir} "
-                       "- pick an --out-dir outside it")
-        files, previous = _previous_outputs(files, paths)
-        if previous:
-            print(f"skipping {len(previous)} previous output(s) (*.enhanced.* or in an output folder)",
-                  file=sys.stderr)
-        if not files:
-            return bad("no audio files found"
-                       + (f" ({len(previous)} previous output(s) were skipped)" if previous else ""))
-        video = [f for f in files if f.suffix.lower() in VIDEO_EXT]
-        if video and ext not in VIDEO_EXT:
-            print(f"note: {len(video)} input(s) are video - --out-ext {ext} keeps the enhanced "
-                  "audio only (use --out-ext mp4 to keep the picture)", file=sys.stderr)
-        rel = _rel_paths(paths, files) if args.preserve_tree else None
-        names = _batch_names(files, ext, rel)  # once: a resumed run must not renumber
-        skipped = 0
+        skipped_local = skipped_yt = 0
         if args.skip_existing:
             man = _load_manifest(out_dir)
             sh = _settings_hash(cfg, args, ext)
             have_manifest = (out_dir / MANIFEST).exists()
 
             def finished(f: Path) -> bool:
-                dst = out_dir / names[f]
+                dst = out_dir / local_names[f]
                 try:
                     size = dst.stat().st_size
                 except OSError:
@@ -2505,45 +2698,179 @@ def cmd_enhance(args) -> int:
                 if not (ent.get("status") == "done" and ent.get("settings") == sh
                         and ent.get("size") == st.st_size
                         and ent.get("mtime") == int(st.st_mtime)
-                        and ent.get("output") == names[f]):
+                        and ent.get("output") == local_names[f]):
                     return False
                 mine = {str(f.resolve()), str(f)}
                 for key, other in (man.get("files") or {}).items():
                     if key in mine or not isinstance(other, dict):
                         continue
-                    if other.get("output") == names[f]:
+                    if other.get("output") == local_names[f]:
                         return False  # another input claims this output: not provably ours
                 out_size = ent.get("out_size")
                 return out_size in (None, size)  # a short result is never "finished"
 
-            keep = [f for f in files if not finished(f)]
-            skipped = len(files) - len(keep)
-            if skipped:
-                print(f"skipping {skipped} finished files in {out_dir}", file=sys.stderr)
-            if skipped and not have_manifest:  # now a manifest-backed batch output folder
-                for f in files if trust_existing else []:
-                    dst = out_dir / names[f]
+            keep = [f for f in local_files if not finished(f)]
+            skipped_local = len(local_files) - len(keep)
+            if skipped_local:
+                print(f"skipping {skipped_local} finished files in {out_dir}", file=sys.stderr)
+            if skipped_local and not have_manifest:  # now a manifest-backed batch output folder
+                for f in local_files if trust_existing else []:
+                    dst = out_dir / local_names[f]
                     try:
                         st, size = f.stat(), dst.stat().st_size
                     except OSError:
                         continue
                     man["files"][str(f.resolve())] = {
-                        "input": str(f), "output": names[f], "settings": sh, "status": "done",
-                        "size": st.st_size, "mtime": int(st.st_mtime), "out_size": size}
+                        "input": str(f), "output": local_names[f], "settings": sh,
+                        "status": "done", "size": st.st_size, "mtime": int(st.st_mtime),
+                        "out_size": size}
                 _save_manifest(out_dir, man)
-            files = keep
-            if not files:
+            local_files = keep
+            if yt_plan:
+                keep_yt = []
+                for item in yt_plan:
+                    if _youtube_finished(man, out_dir, item, sh):
+                        skipped_yt += 1
+                        yt_sources[item["source_index"]]["skipped"] += 1
+                    else:
+                        keep_yt.append(item)
+                if skipped_yt:
+                    print(f"skipping {skipped_yt} finished YouTube video(s) in {out_dir}",
+                          file=sys.stderr)
+                yt_plan = keep_yt
+        skipped = skipped_local + skipped_yt
+        yt_json = {"youtube": yt_sources} if yt_sources else {}
+        if not local_files and not yt_plan:
+            if skipped:
                 if args.json:
-                    print(json.dumps(_summary_json(out_dir, args, skipped=skipped)))
+                    print(json.dumps(_summary_json(out_dir, args, skipped=skipped, **yt_json)))
                 return 0
+            return bad("no audio files found"
+                       + (f" ({len(previous)} previous output(s) were skipped)" if previous else ""))
         if getattr(args, "dry_run", False):
-            return _estimate(files, cfg, args)
+            placeholders: dict[Path, dict] = {}
+            files = list(local_files)
+            for i, item in enumerate(yt_plan):
+                ph = Path(f"_youtube_{item['id'] or i}.wav")
+                while ph in placeholders or ph in files:
+                    ph = Path(f"_youtube_{item['id'] or i}_{len(placeholders)}.wav")
+                placeholders[ph] = {"duration_s": item["duration"], "channels": 2,
+                                    "rate": 48000, "has_video": ext == "mp4",
+                                    "identical": False}
+                files.append(ph)
+            if placeholders:
+                print(f"note: YouTube dry run resolves metadata only ({len(placeholders)} video(s), "
+                      "nothing downloaded); channels and content rate are estimated",
+                      file=sys.stderr)
+                missing_dur = sum(1 for item in yt_plan if item["duration"] <= 0)
+                if missing_dur:
+                    print(f"note: {missing_dur} YouTube video(s) reported no duration - "
+                          "priced at 0 s", file=sys.stderr)
+            return _estimate(files, cfg, args, probed=placeholders or None)
         if not _require_modal():
             if args.json:
                 print(json.dumps(_summary_json(out_dir, args,
-                                               error="the Modal client is not available")))
+                                               error="the Modal client is not available",
+                                               **yt_json)))
             return 2
-        return _run_batch(files, out_dir, cfg, args, names, skipped=skipped)
+        if not yt_plan:
+            return _run_batch(local_files, out_dir, cfg, args, local_names, skipped=skipped,
+                              **({"youtube": yt_sources} if yt_sources else {}))
+        quality = "video" if ext == "mp4" else "audio"
+        pre_failed: dict[str, str] = {}
+        downloaded: dict[int, Path] = {}
+        try:
+            with tempfile.TemporaryDirectory(prefix="reuse_yt_") as tmp_name:
+                tmp_root = Path(tmp_name)
+                live = sys.stderr.isatty() or bool(getattr(args, "progress", False))
+                total_yt = len(yt_plan)
+                for idx, item in enumerate(yt_plan):
+                    i = idx + 1
+                    dest = tmp_root / f"{i:04d}"
+                    dest.mkdir(parents=True, exist_ok=True)
+                    label = item["stem"]
+                    if live:
+                        sys.stderr.write(f"\r  [{i}/{total_yt}] downloading {label[:60]}   ")
+                        sys.stderr.flush()
+                    else:
+                        print(f"  [{i}/{total_yt}] downloading {label}", file=sys.stderr)
+
+                    def on_progress(frac, i=i, label=label):
+                        if live:
+                            sys.stderr.write(f"\r  [{i}/{total_yt}] {_bar(frac, 16)} "
+                                             f"{frac * 100:5.1f}%  {label[:60]}   ")
+                            sys.stderr.flush()
+
+                    try:
+                        path = yt.download(item["url"], dest, quality,
+                                           on_progress=on_progress)
+                    except (yt.YouTubeError, OSError) as e:
+                        if live:
+                            sys.stderr.write("\n")
+                        msg = str(e) or type(e).__name__
+                        print(f"  [{i}/{total_yt}] failed: {label}: {msg}", file=sys.stderr)
+                        pre_failed[item["url"]] = msg
+                        yt_sources[item["source_index"]]["failed"].append(
+                            {"url": item["url"], "title": label, "error": msg})
+                        continue
+                    suffix = path.suffix.lower() or (".mp4" if quality == "video" else ".wav")
+                    target = dest / f"{item['stem']}{suffix}"
+                    try:
+                        path.replace(target)
+                    except OSError as e:
+                        if live:
+                            sys.stderr.write("\n")
+                        msg = f"cannot stage the download: {e}"
+                        print(f"  [{i}/{total_yt}] failed: {label}: {msg}", file=sys.stderr)
+                        pre_failed[item["url"]] = msg
+                        yt_sources[item["source_index"]]["failed"].append(
+                            {"url": item["url"], "title": label, "error": msg})
+                        continue
+                    downloaded[idx] = target
+                    yt_sources[item["source_index"]]["downloaded"] += 1
+                    size_mb = target.stat().st_size / 1e6
+                    if live:
+                        sys.stderr.write(f"\r  [{i}/{total_yt}] downloaded {label[:60]} "
+                                         f"({size_mb:.1f} MB)   \n")
+                        sys.stderr.flush()
+                    else:
+                        print(f"  [{i}/{total_yt}] downloaded {label} ({size_mb:.1f} MB)",
+                              file=sys.stderr)
+                files = list(local_files) + [downloaded[i] for i in sorted(downloaded)]
+                names = dict(local_names)
+                sources: dict[Path, dict] = {}
+                positions: dict[Path, int] = {}
+                p = 0
+                for f in local_files:
+                    p += 1
+                    positions[f] = p
+                for i, item in enumerate(yt_plan):
+                    p += 1
+                    if i in downloaded:
+                        path = downloaded[i]
+                        names[path] = item["output"]
+                        positions[path] = p
+                        sources[path] = {"key": item["stable"], "source": "youtube",
+                                         "source_url": item["stable"], "title": item["title"]}
+                total_files = p
+                if not downloaded and not local_files:
+                    msg = "every YouTube download failed"
+                    print(f"\nerror: {msg}", file=sys.stderr)
+                    if args.json:
+                        print(json.dumps(_summary_json(
+                            out_dir, args, failed=len(pre_failed),
+                            failed_files=dict(pre_failed), youtube=yt_sources, error=msg)))
+                    return 2
+                return _run_batch(files, out_dir, cfg, args, names, skipped=skipped,
+                                  sources=sources or None, pre_failed=pre_failed or None,
+                                  positions=positions or None, total_files=total_files,
+                                  youtube=yt_sources)
+        except KeyboardInterrupt:
+            print("\ncancelled", file=sys.stderr)
+            if args.json:
+                print(json.dumps(_summary_json(out_dir, args, cancelled=True,
+                                               error="cancelled", youtube=yt_sources)))
+            return 130
 
     if len(paths) != 2:
         print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",

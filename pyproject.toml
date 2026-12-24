@@ -25,7 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "soundfile", "scipy", "fastapi", "httpx"]
-youtube = ["yt-dlp"]  # the web console's YouTube input (web/youtube.py)
+youtube = ["yt-dlp"]  # YouTube links in the CLI and web console (youtube.py)
 
 [project.urls]
 Homepage = "https://github.com/Timmy6942025/reuse-server"
@@ -35,4 +35,4 @@ Issues = "https://github.com/Timmy6942025/reuse-server/issues"
 reuse = "cli:main"
 
 [tool.setuptools]
-py-modules = ["batch_cost", "cli", "modal_app", "pipeline", "server_cuda"]
+py-modules = ["batch_cost", "cli", "modal_app", "pipeline", "server_cuda", "youtube"]
