@@ -674,7 +674,10 @@ def _batch_note(batch_id: str, line: str) -> None:
             if f["status"] == "done":
                 return
         try:
-            size = Path(dst).stat().st_size
+            out = Path(dst)
+            if not out.is_file():
+                return  # a folder squatting on the name is not a finished output
+            size = out.stat().st_size
         except OSError:
             return  # not on disk yet: _settle_outputs will catch it at the end
         if size <= 0:

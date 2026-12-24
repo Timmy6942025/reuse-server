@@ -1701,3 +1701,219 @@ def test_batch_json_estimate_ratio_is_zero_when_estimate_unknown(tmp_path, monke
     assert rc == 0
     data = _json(capsys)
     assert data["estimated_gpu_seconds"] == 0.0 and data["estimate_ratio"] == 0.0
+
+
+# ---------------------------------------------------------------- robustness sweep
+def _multi_wav(path: Path, channels: int = 6, seconds: float = 0.5) -> Path:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"sine=duration={seconds}:sample_rate=48000", "-ac", str(channels), str(path)],
+                   check=True)
+    return path
+
+
+def test_mp4_output_does_not_warn_about_dropping_the_picture(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _video(folder / "clip.mp4", video_s=2.0, audio_s=2.0)
+    out = tmp_path / "out"
+    _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp4"])
+
+    assert rc == 0
+    assert "keeps the enhanced audio only" not in capsys.readouterr().err
+
+
+def test_single_file_read_only_output_dir_is_refused_before_launch(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    out_dir = tmp_path / "ro"
+    out_dir.mkdir()
+    backend = _backend(monkeypatch, b"RIFF-fake-wav")
+
+    def deny(*a, **k):
+        raise PermissionError(13, "Permission denied", str(out_dir))
+
+    monkeypatch.setattr(cli.tempfile, "NamedTemporaryFile", deny)
+    rc = cli.main(["enhance", str(src), str(out_dir / "out.flac")])
+
+    assert rc == 2
+    assert "cannot write to" in capsys.readouterr().err
+    assert backend.stream_calls == []
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs POSIX directory permissions")
+def test_single_file_read_only_output_dir_reports_not_writable(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    out_dir = tmp_path / "ro"
+    out_dir.mkdir()
+    out_dir.chmod(0o555)
+    backend = _backend(monkeypatch, b"RIFF-fake-wav")
+    try:
+        rc = cli.main(["enhance", str(src), str(out_dir / "out.flac")])
+    finally:
+        out_dir.chmod(0o755)
+
+    assert rc == 2
+    assert "not writable" in capsys.readouterr().err
+    assert backend.stream_calls == []
+
+
+def test_single_file_failed_conversion_keeps_existing_output_and_cleans_up(
+        tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    dst = tmp_path / "out.ogg"
+    dst.write_bytes(b"ORIGINAL")
+    _backend(monkeypatch, b"not audio data")
+
+    rc = cli.main(["enhance", str(src), str(dst), "--force"])
+
+    assert rc == 1
+    assert dst.read_bytes() == b"ORIGINAL"
+    assert not list(tmp_path.glob(".reuse-*"))
+    assert "ffmpeg could not write" in capsys.readouterr().err
+
+    fresh = tmp_path / "fresh.ogg"
+    rc = cli.main(["enhance", str(src), str(fresh)])
+    assert rc == 1
+    assert not fresh.exists()
+    assert not list(tmp_path.glob(".reuse-*"))
+
+
+def test_single_file_final_write_error_is_reported_without_a_traceback(
+        tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav")
+    dst = tmp_path / "out.flac"
+    dst.write_bytes(b"ORIGINAL")
+    _backend(monkeypatch, b"RIFF-fake-wav")
+
+    def deny(a, b):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli.shutil, "copyfile", deny)
+    rc = cli.main(["enhance", str(src), str(dst), "--force"])
+
+    assert rc == 1
+    assert dst.read_bytes() == b"ORIGINAL"
+    assert "cannot write" in capsys.readouterr().err
+    assert not list(tmp_path.glob(".reuse-*"))
+
+
+def test_mp3_output_rejects_multichannel_input_before_launch(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    wav = _multi_wav(folder / "six.wav")
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp3", "--json"])
+    assert rc == 2
+    assert backend.batch_calls == []
+    data = _json(capsys)
+    assert "mp3 supports at most 2 channels" in data["failed_files"][str(wav)]
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp3",
+                   "--dry-run", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "mp3 supports at most 2 channels" in json.loads(captured.out)["error"]
+
+    rc = cli.main(["enhance", str(wav), str(tmp_path / "o.mp3")])
+    assert rc == 2
+    assert "mp3 supports at most 2 channels" in capsys.readouterr().err
+    assert backend.stream_calls == []
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp3", "--mono"])
+    assert rc == 0
+    assert len(backend.batch_calls) == 1
+
+
+def test_skip_existing_does_not_trust_a_directory_output(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    dst = out / "a.enhanced.flac"
+    dst.mkdir()
+    src = folder / "a.wav"
+    st = src.stat()
+    sh = cli._settings_hash({"sr": 0, "window": 0.0, "hop": 0.0}, _args(), "flac")
+    man = {"version": 1, "files": {str(src.resolve()): {
+        "input": str(src), "output": "a.enhanced.flac", "settings": sh, "status": "done",
+        "size": st.st_size, "mtime": int(st.st_mtime), "out_size": dst.stat().st_size}}}
+    (out / ".reuse-batch.json").write_text(json.dumps(man))
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing", "--json"])
+
+    assert rc == 1
+    assert len(backend.batch_calls) == 1
+    data = _json(capsys)
+    assert "cannot write output" in data["failed_files"][str(src)]
+
+
+def test_stale_parts_and_manifest_temps_from_a_killed_run_are_cleaned(
+        tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    stale = out / f"a.enhanced.flac.part.{dead.pid}"
+    stale.write_bytes(b"partial")
+    legacy = out / "a.enhanced.flac.part"
+    legacy.write_bytes(b"old")
+    tmp_man = out / f".reuse-batch.json.{dead.pid}.tmp"
+    tmp_man.write_text("{}")
+    user = out / "notes.part"
+    user.write_bytes(b"mine")
+    huge = out / "a.enhanced.flac.part.999999999999999999999"
+    huge.write_bytes(b"huge")
+    odd = out / "a.enhanced.flac.part.\u00b2"
+    odd.write_bytes(b"odd")
+    _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out)])
+
+    assert rc == 0
+    assert not stale.exists() and not legacy.exists() and not tmp_man.exists()
+    assert not huge.exists()
+    assert odd.exists() and user.exists()  # not a pid part file: never touched
+
+
+def test_a_lock_with_an_impossible_pid_is_broken(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    lock = out / cli.LOCK
+    lock.write_text(json.dumps({"pid": 10 ** 20, "host": socket.gethostname()}))
+    assert cli._break_stale_lock(lock) is True
+    assert cli._pid_alive(10 ** 20) is False
+
+
+def test_a_lock_with_a_non_integer_pid_waits_for_the_corrupt_grace(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    lock = out / cli.LOCK
+    lock.write_text(json.dumps({"pid": 1.5, "host": socket.gethostname()}))
+    assert cli._break_stale_lock(lock) is False  # fresh: not stolen mid-write
+    old = time.time() - cli._LOCK_CORRUPT_GRACE_S - 5
+    os.utime(lock, (old, old))
+    assert cli._break_stale_lock(lock) is True
+
+
+def test_skip_existing_manifest_write_error_warns_without_a_traceback(
+        tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.enhanced.flac").write_bytes(b"done")
+
+    def deny(*a, **k):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(cli, "_save_manifest", deny)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out),
+                   "--skip-existing", "--trust-existing"])
+
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "cannot write the manifest" in err and "Traceback" not in err

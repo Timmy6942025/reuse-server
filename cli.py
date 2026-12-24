@@ -1496,7 +1496,10 @@ def _clean_stale_parts(out_dir: Path) -> None:
             stem, _, pid_s = name.rpartition(".part.")
             if not pid_s.isdigit() or not _OUTPUT_NAME.search(stem):
                 continue
-            pid = int(pid_s)
+            try:
+                pid = int(pid_s)
+            except ValueError:
+                continue
             if pid == os.getpid() or _pid_alive(pid):
                 continue
         else:
@@ -1514,7 +1517,10 @@ def _clean_stale_parts(out_dir: Path) -> None:
         pid_s = p.name[len(MANIFEST) + 1:-4]
         if not pid_s.isdigit():
             continue
-        pid = int(pid_s)
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            continue
         if pid == os.getpid() or not _pid_alive(pid):
             _unlink(p)
 
@@ -1670,11 +1676,16 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return True
     if os.name == "nt":
-        return _pid_alive_windows(pid)
+        try:
+            return _pid_alive_windows(pid)
+        except (OverflowError, ValueError, OSError):
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    except (OverflowError, ValueError):
+        return False  # not a pid any OS could hand out
     except OSError:  # EPERM: the process exists but belongs to someone else
         return True
     return True
@@ -1715,9 +1726,17 @@ def _break_stale_lock(path: Path) -> bool:
         age = time.time() - path.stat().st_mtime
     except OSError:
         return False
-    try:
-        pid = int(info.get("pid") or 0)
-    except (TypeError, ValueError):  # a handwritten or truncated lock file
+    raw_pid = info.get("pid")
+    if isinstance(raw_pid, bool):
+        pid = 0
+    elif isinstance(raw_pid, int):
+        pid = raw_pid
+    elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+        try:
+            pid = int(raw_pid.strip())
+        except ValueError:
+            pid = 0
+    else:  # a handwritten or truncated lock file
         pid = 0
     if pid <= 0:  # empty, truncated or corrupt: only stale after a short grace
         if age < _LOCK_CORRUPT_GRACE_S:
@@ -2004,10 +2023,6 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             dst = out_of(f)
             if _too_long(dst):
                 fail(f, f"output path is too long ({len(os.fsencode(dst))} bytes)")
-                continue
-            blocked = _output_blocked(dst)
-            if blocked:
-                fail(f, blocked)
                 continue
             try:
                 info = probe(f)
@@ -2847,7 +2862,10 @@ def cmd_enhance(args) -> int:
                         "input": str(f), "output": local_names[f], "settings": sh,
                         "status": "done", "size": st.st_size, "mtime": int(st.st_mtime),
                         "out_size": size}
-                _save_manifest(out_dir, man)
+                try:
+                    _save_manifest(out_dir, man)
+                except OSError as e:
+                    print(f"warning: cannot write the manifest: {e}", file=sys.stderr)
             local_files = keep
             if yt_plan:
                 keep_yt = []
@@ -3419,8 +3437,10 @@ reuse_enhance() {{
 status=0
 for f in "$@"; do
   [ -f "$f" ] || continue
-  dir=$(dirname "$f")
-  name=$(basename "$f")
+  dir=${{f%/*}}
+  [ "$dir" = "$f" ] && dir=.
+  [ -n "$dir" ] || dir=/
+  name=${{f##*/}}
   case "$name" in
     *.enhanced.*|*.enhanced-*.*)
       echo "reuse: skipping $name (already enhanced)"
@@ -3438,7 +3458,7 @@ for f in "$@"; do
     echo "reuse: skipping $name ($out already exists)"
     continue
   fi
-  if ! reuse_enhance -- "$f" "$out"; then
+  if ! reuse_enhance "$f" "$out"; then
     status=1
   fi
 done
