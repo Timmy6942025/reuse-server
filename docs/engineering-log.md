@@ -242,6 +242,26 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   `web/index.html` against `web/dev_server.py --stub` in headless Chrome;
   queue reorder, pause/resume, multi-tab guard and live batch status.
 
+## Batch mode follow-ups (PRs #20-#22)
+
+- **Pause e2e flake (PR #20).** `STUB_TICK` raised to 0.06 s (1.44 s per stub
+  file) so the pause click lands mid-file on loaded CI runners; the pause test
+  checks the row state and clicks pause in one page evaluation.
+- **Deployed parallel fallback race and guardrails (PR #21).** Parallel
+  `--deployed` runs only fall back to ephemeral when no task has succeeded and
+  none is still in flight, so a transient connection error no longer discards
+  a successful deployed task; `scripts/check_docs.py` adds subcommand and
+  `--deployed`/JSON-field checks.
+- **Web console pause/reload, multi-tab close and single-resume download
+  (PR #22).** Paused batches restore their remaining items after a reload
+  instead of retiring the queue; closing the running tab keeps the multi-tab
+  guard until the server batch finishes; a single job resumed from a paused
+  batch joins the batch results and zip.
+- **Web console follow-ups.** A detached multi-tab record is retired once the
+  server run finishes (no notice flicker or repeated status GETs), and a
+  single job resumed after a paused reload still joins the batch download and
+  zip.
+
 ## Account linking
 
 - `web/dev_server.py --modal` turns the local UI into a real client.
