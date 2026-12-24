@@ -2095,7 +2095,7 @@
           }
         }
         queue = rows;
-        queuePaused = false;
+        queuePaused = savedPaused;
         renderQueue();
         if (!queue.length) return false;
         resume.forEach((q) => downloadYouTube(q));
@@ -2123,13 +2123,18 @@
           queuePaused = false;
         }
       }
-      queuePaused = false;
-      lsDel(QUEUE_KEY);  // finished or gone: retire it and fall through to the last run
-      return false;
+      if (!savedPaused) {
+        queuePaused = false;
+        lsDel(QUEUE_KEY);  // finished or gone: retire it and fall through to the last run
+        return false;
+      }
+      // paused: the server batch was cancelled when pause took effect; fall through
+      // and restore the remaining items paused instead of retiring the queue
     }
     const rows = [];
     const resume = [];
     for (const e of items.slice(0, 50)) {
+      if (savedPaused && e.status === 'done') continue;  // finished results live in history, not this queue
       const f = await idbGet(`q:${e.id}`).catch(() => null);
       if (f) {
         rows.push({ id: e.id, file: f, status: e.status === 'running' ? 'queued' : e.status, progress: 0,
@@ -2145,6 +2150,7 @@
     queuePaused = savedPaused;
     renderQueue();
     if (!queue.length) { queuePaused = false; return false; }
+    saveQueue();
     resume.forEach((q) => downloadYouTube(q));
     const first = queue.find((q) => q.file);
     return first ? (await pick(first.file)) ? true : false : false;
@@ -2416,12 +2422,12 @@
       lastApiBase = apiBase;
       const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0', filename: f.name, fmt: outfmtSel.value, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono', start: crop.cs, end: crop.ce });
       resetResult();  // the old receipt must not look like this run's result
+      activeRunId = null;               // nothing to cancel until the server names this job
       setBusy(true, 'job');
       starting = false;
       lastKey = '';
       document.title = document.title.replace(/^✓ done · /, '');  // a new run is not done
       runAbort = new AbortController();  // Stop aborts it; the next run needs a fresh one
-      activeRunId = null;               // nothing to cancel until the server names this job
       try {
         const res = await fetch(`${endpoint}?${qs}`, { method: 'POST', body: f, signal: runAbort.signal });
         if (!res.ok) throw new Error(await serverError(res));
@@ -2433,6 +2439,7 @@
         }
         // survive a refresh: the job keeps running server-side, the UI can reattach
         activeRunId = job;
+        tabAnnounceBusy('job');
         upsertRun({ id: job, job, apiBase, endpoint, filename: f.name, savedAt: Date.now(), state: null });
         idbPut(`in:${job}`, f);
         const res2 = await trackJob(job, apiBase, gen);
@@ -2440,6 +2447,11 @@
         const { state, blob } = res2;
         if (file !== f) return;
         await applyResult(job, state, blob, f.name);
+        const item = queue.find((q) => q.status === 'running');
+        if (item && batch) {  // a single job resumed from a paused batch still joins the batch download
+          batch.results.set(item.id, { blob, fmt: state.fmt || outfmtSel.value });
+          if (batch.summary) batch.summary = '';
+        }
         finishQueueItem('done');
         if (state.gpu === 'stub' && !stubNoticeShown) {
           stubNoticeShown = true;
@@ -2589,6 +2601,7 @@
         if (res.status === 404 || res.status === 405) throw new Error('__no_batch__');
         if (!res.ok) throw new Error(await serverError(res));
         batch.id = (await res.json()).batch;
+        tabAnnounceBusy('batch');
         saveQueue();
         await uploadBatch(items);
         const started = await fetch(`${base}/batch/${batch.id}/start`, { method: 'POST', signal: runAbort.signal });
@@ -2857,6 +2870,7 @@
     const gen = ++runGen;
     batch = { id: live.id, apiBase: live.apiBase, gen, items: queue.slice(), results: new Map(),
               fetching: new Set(), started: Date.now() - (st.elapsed || 0) * 1000, summary: '' };
+    if (queuePaused) batch.pauseAt = st.files.findIndex((f) => f.status === 'running');
     st.files.forEach((f, i) => {
       const q = batch.items[i];
       if (!q) return;
@@ -3495,14 +3509,36 @@
   try { tabChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('reuse-console') : null; } catch { tabChannel = null; }
   let tabHeartbeat = null;
   let tabBusyLabel = '';
+  let tabVerifying = false;
 
+  function tabRunRef() {
+    if (tabBusyLabel === 'batch') {
+      return batch && batch.id ? { kind: 'batch', id: batch.id, apiBase: batch.apiBase || '' } : null;
+    }
+    if (tabBusyLabel === 'job') {
+      return activeRunId ? { kind: 'job', id: activeRunId, apiBase: lastApiBase || '' } : null;
+    }
+    if (batch && batch.id) return { kind: 'batch', id: batch.id, apiBase: batch.apiBase || '' };
+    if (activeRunId) return { kind: 'job', id: activeRunId, apiBase: lastApiBase || '' };
+    return null;
+  }
+  function tabBusyRecord(label) {
+    const rec = { tab: tabId, label: label || tabBusyLabel || 'job', at: Date.now() };
+    const run = tabRunRef();
+    if (run) rec.run = run;
+    return rec;
+  }
+  function tabPublish(rec) {
+    lsSet(TAB_KEY, JSON.stringify(rec));
+    try { tabChannel && tabChannel.postMessage({ type: 'busy', ...rec }); } catch { /* closed */ }
+  }
   function tabReadActive() {
     try {
       const raw = lsGet(TAB_KEY);
       if (!raw) return null;
       const rec = JSON.parse(raw);
       if (!rec || !rec.tab || rec.tab === tabId) return null;
-      if (Date.now() - (rec.at || 0) > TAB_TTL_MS) return null;
+      if (Date.now() - (rec.at || 0) > TAB_TTL_MS && !rec.run) return null;
       return rec;
     } catch { return null; }
   }
@@ -3524,17 +3560,39 @@
       if (!busy && !starting && !queuePaused) driveQueue();
     }
   }
+  async function verifyOtherTabRun(rec) {
+    if (tabVerifying || !rec || !rec.run || !rec.run.id) return;
+    tabVerifying = true;
+    try {
+      const run = rec.run;
+      const base = run.apiBase || '';
+      let live = false, collecting = false;
+      if (run.kind === 'batch') {
+        const st = await fetchBatch(base, run.id).catch(() => null);
+        collecting = !!(st && st.stage === 'collecting');
+        live = !!(st && (['queued', 'running'].includes(st.stage) || (collecting && !rec.detached)));
+      } else {
+        const r = await fetch(`${base}/jobs/${run.id}`).catch(() => null);
+        const st = r && r.ok ? await r.json().catch(() => null) : null;
+        live = !!(st && !['done', 'error', 'cancelled', 'unknown'].includes(st.stage));
+      }
+      if (!otherTabBusy || otherTabBusy.tab !== rec.tab) return;  // superseded while fetching
+      if (!live) { setOtherTabBusy(null); return; }
+      const next = { ...otherTabBusy, at: Date.now() };
+      if (collecting) {  // an upload that never starts (crashed tab) must not block forever
+        next.collectingSince = otherTabBusy.collectingSince || Date.now();
+        if (Date.now() - next.collectingSince > 30000) { setOtherTabBusy(null); return; }
+      }
+      otherTabBusy = next;
+    } finally { tabVerifying = false; }
+  }
   function tabAnnounceBusy(label) {
     tabBusyLabel = label || 'job';
-    const rec = { tab: tabId, label: tabBusyLabel, at: Date.now() };
-    lsSet(TAB_KEY, JSON.stringify(rec));
-    try { tabChannel && tabChannel.postMessage({ type: 'busy', ...rec }); } catch { /* closed */ }
+    tabPublish(tabBusyRecord(tabBusyLabel));
     if (!tabHeartbeat) {
       tabHeartbeat = setInterval(() => {
         if (!busy) { tabAnnounceIdle(); return; }
-        const beat = { tab: tabId, label: tabBusyLabel, at: Date.now() };
-        lsSet(TAB_KEY, JSON.stringify(beat));
-        try { tabChannel && tabChannel.postMessage({ type: 'busy', ...beat }); } catch { /* closed */ }
+        tabPublish(tabBusyRecord(tabBusyLabel));
       }, 1000);
     }
   }
@@ -3550,7 +3608,8 @@
   function tabOnMessage(msg) {
     if (!msg || msg.tab === tabId) return;
     if (msg.type === 'busy') {
-      setOtherTabBusy({ tab: msg.tab, label: msg.label || 'job', at: msg.at || Date.now() });
+      setOtherTabBusy({ tab: msg.tab, label: msg.label || 'job', at: msg.at || Date.now(),
+                        ...(msg.run ? { run: msg.run } : {}), ...(msg.detached ? { detached: true } : {}) });
     } else if (msg.type === 'idle') {
       if (otherTabBusy && otherTabBusy.tab === msg.tab) setOtherTabBusy(null);
     } else if (msg.type === 'ping') {
@@ -3566,17 +3625,34 @@
       if (rec && rec.tab !== tabId) setOtherTabBusy(rec);
     } catch { /* ignore */ }
   });
-  window.addEventListener('pagehide', () => { if (busy) tabAnnounceIdle(); });
+  window.addEventListener('pagehide', () => {
+    if (!busy) return;
+    const run = tabRunRef();
+    if (run) {
+      // the server run outlives this tab: leave a detached record so other tabs
+      // keep the guard until the run actually finishes
+      if (tabHeartbeat) { clearInterval(tabHeartbeat); tabHeartbeat = null; }
+      tabPublish({ ...tabBusyRecord(tabBusyLabel || (run.kind === 'batch' ? 'batch' : 'job')), detached: true });
+      return;
+    }
+    tabAnnounceIdle();
+  });
   setInterval(() => {
-    if (otherTabBusy && Date.now() - (otherTabBusy.at || 0) > TAB_TTL_MS) setOtherTabBusy(null);
-    else if (!otherTabBusy) {
+    if (otherTabBusy) {
+      const stale = Date.now() - (otherTabBusy.at || 0) > TAB_TTL_MS;
+      if (otherTabBusy.run && (otherTabBusy.detached || stale)) verifyOtherTabRun(otherTabBusy);
+      else if (stale) setOtherTabBusy(null);
+    } else {
       const rec = tabReadActive();
       if (rec) setOtherTabBusy(rec);
     }
   }, 1000);
   (function tabInit() {
     const rec = tabReadActive();
-    if (rec) setOtherTabBusy(rec);
+    if (rec) {
+      setOtherTabBusy(rec);
+      if (rec.run && (rec.detached || Date.now() - (rec.at || 0) > TAB_TTL_MS)) verifyOtherTabRun(rec);
+    }
     try { tabChannel && tabChannel.postMessage({ type: 'ping', tab: tabId }); } catch { /* closed */ }
   })();
 
