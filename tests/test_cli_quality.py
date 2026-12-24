@@ -579,7 +579,7 @@ def test_config_batch_only_keys_ignored_in_single_file_mode(tmp_path, monkeypatc
     payload = _payload(tmp_path, "wav", _speech_like(1.0))
     backend = _fake_backend(monkeypatch, payload)
     cfg_path = _write_config(tmp_path, (
-        f'out_dir = "{tmp_path / "cfg_out"}"\nout_ext = "mp3"\nparallel = 4\n'
+        f'out_dir = {json.dumps(str(tmp_path / "cfg_out"))}\nout_ext = "mp3"\nparallel = 4\n'
         'skip_existing = true\npreserve_tree = true\ntrust_existing = true\n'
     ))
     monkeypatch.setenv("REUSE_CONFIG", str(cfg_path))
@@ -613,7 +613,7 @@ def test_config_applies_to_watch_and_cli_wins(tmp_path, monkeypatch, capsys):
     _write_wav(folder / "a.wav", _speech_like(1.0))
     cfg_out = tmp_path / "cfg_out"
     cfg_path = _write_config(tmp_path, (
-        f'out_dir = "{cfg_out}"\nout_ext = "mp3"\nparallel = 3\ndeployed = true\n'
+        f'out_dir = {json.dumps(str(cfg_out))}\nout_ext = "mp3"\nparallel = 3\ndeployed = true\n'
         'preset = "fast"\nloudness = -16.0\ntrue_peak = -2.0\nprogress = true\n'
     ))
     monkeypatch.setenv("REUSE_CONFIG", str(cfg_path))
