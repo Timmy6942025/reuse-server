@@ -227,6 +227,60 @@ def test_silence_skip_never_calls_the_enhancer(tmp_path):
     assert out.stat().st_size > 0
 
 
+def _write_mono(path: Path, x: np.ndarray, sr=SR) -> Path:
+    pcm = np.clip(np.round(x * 32767), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return path
+
+
+def test_quiet_intro_is_enhanced_not_passed_through(tmp_path):
+    """A quiet head window must not pass the original intro through: the OLA
+    crossfade would otherwise make the first ~1 s sound unenhanced."""
+    t = np.arange(int(2.0 * SR)) / SR
+    x = np.where(t < 0.5, 0.001 * np.sin(2 * np.pi * 440 * t),
+                 0.3 * np.sin(2 * np.pi * 880 * t)).astype(np.float32)
+    src = _write_mono(tmp_path / "quiet_intro.wav", x)
+
+    class Doubler:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, wav, sr):
+            self.calls.append(len(wav))
+            return wav * 2.0
+
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, silence_skip=True, window=1.0, hop=0.5)
+    _, _, frames = read_wav(out)
+    y = frames[:, 0]
+    head_in = float(np.sqrt(np.mean(x[int(0.05 * SR):int(0.1 * SR)] ** 2)))
+    head_out = float(np.sqrt(np.mean(y[int(0.05 * SR):int(0.1 * SR)] ** 2)))
+    assert head_out == pytest.approx(2.0 * head_in, rel=0.1)  # enhanced, not original
+    assert enh.calls[0] == int(1.0 * SR)  # the quiet head half-window is skipped
+    assert len(enh.calls) == 4  # dropped, not processed (5 windows without the fix)
+
+    # The body is identical to processing every window (silence_skip off).
+    out2 = tmp_path / "out_noskip.wav"
+    _process(src, out2, enh=Doubler(), silence_skip=False, window=1.0, hop=0.5)
+    _, _, frames2 = read_wav(out2)
+    body = slice(int(0.05 * SR), None)
+    assert np.allclose(y[body], frames2[body, 0], atol=1e-5)
+
+
+def test_all_quiet_file_still_skips_every_window(tmp_path):
+    t = np.arange(int(2.0 * SR)) / SR
+    x = (0.001 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    src = _write_mono(tmp_path / "all_quiet.wav", x)
+    enh = StubEnhancer()
+    _process(src, tmp_path / "out.wav", enh=enh, silence_skip=True, window=1.0, hop=0.5)
+    assert enh.calls == []
+
+
 # ---------------------------------------------------------------- progress
 def test_progress_events_are_monotonic_0_to_1(tmp_path):
     src = make_wav(tmp_path / "tone.wav", seconds=1.0, channels=2)
