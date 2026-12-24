@@ -458,7 +458,11 @@ cost). Three consecutive failed files stop the batch with a banner and
 `Retry failed`; cancelled files show as cancelled, not as failures. A reload
 mid-run reattaches to the live batch. A single file keeps the streaming
 single-job path. Finished runs are kept in the browser (last 8) in a drawer
-behind the logo button, protected while a batch is in flight.
+behind the logo button, protected while a batch is in flight. On the deployed
+console the same drawer switches to the server-side results library
+(`GET /results`), so past jobs and batches are listed from `/results` with
+their download links and deleted through `DELETE /results/{id}`; the local
+dev server keeps the browser-local history.
 
 Queued rows can be reordered before starting with the `↑`/`↓` buttons on each
 row (keyboard accessible; the order is saved across reloads). **pause** in the
@@ -490,12 +494,37 @@ reuse deploy --stop               # stop the deployed app (GPU + console)
 ```
 
 The deployed console serves the same page and the full console API (single
-jobs, batch queue, server-side YouTube, `/store`) from Modal, with token auth
-and results persisted on the `reuse-results` Volume at `/results`. Open the
-printed console URL once with `?token=TOKEN` (it sets a cookie for the browser
-UI), or send `X-Reuse-Token` / `Authorization: Bearer`. Without a token the
-server refuses every request (`503`); wrong or missing tokens get `401`. See
-[`docs/web-console.md`](docs/web-console.md).
+jobs, batch queue, server-side YouTube, `/store`, `/results`) from Modal, with
+token auth and results persisted on the `reuse-results` Volume at `/results`.
+Open the printed console URL once with `?token=TOKEN` (it sets a cookie for the
+browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`. Without a token
+the server refuses every request (`503`); wrong or missing tokens get `401`.
+See [`docs/web-console.md`](docs/web-console.md).
+
+**Results library and TTL:** `GET /results` lists past jobs and batches (id,
+created, files, status, size, download links) and `DELETE /results/{id}`
+removes one; the deployed console's history drawer uses it automatically.
+Finished results expire after `REUSE_RESULT_TTL_HOURS` (default `24`; `0`
+disables expiry); cleanup runs on new jobs/batches, `POST /store/clear`,
+`GET /results` and in the GPU container's `run()`.
+
+**Ops hardening:** the deployed API rate-limits per token/IP with a token
+bucket (`REUSE_RATE_LIMIT_RPM` default `120`, `REUSE_RATE_LIMIT_BURST` default
+`40`; `429` + `Retry-After`), caps uploads per file and per batch
+(`REUSE_MAX_FILE_MB` default `512`, `REUSE_MAX_TOTAL_MB` default `1024`,
+`REUSE_MAX_STORE_MB` default `1024`, `REUSE_MAX_BATCH_FILES` default `500`),
+refuses cross-origin requests unless listed in `REUSE_CORS_ORIGINS`
+(comma-separated or `*`; same-origin by default), and bounds uploads and
+handlers with `REUSE_UPLOAD_TIMEOUT_S` / `REUSE_REQUEST_TIMEOUT_S` (default
+`300` s each). The local dev server supports the same env vars (rate limiting
+is off by default there).
+
+**Webhooks:** `POST /enhance` and `POST /batch` accept `callback_url` (http or
+https, no credentials). On completion, failure or cancellation the server
+POSTs JSON with the job/batch id, status, result URL(s), size and error, with
+a bounded timeout (`REUSE_CALLBACK_TIMEOUT_S`, default `5` s) and at most one
+retry (`REUSE_CALLBACK_RETRY_S`, default `0.5` s). See
+[`docs/web-console.md`](docs/web-console.md) for the payload shape.
 
 The console offers **Sign in with Modal** - one browser authorization, no token
 copying - and runs jobs through the local `reuse` CLI on this repo. Signing in
@@ -603,11 +632,13 @@ with token auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the
 |---|---|
 | `GET /health` | `{ok, service, auth_required}` (public; `503` when no token is configured) |
 | `GET /` | the console page (`?token=` sets the cookie and redirects to `/`) |
-| `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=` | body = audio bytes, returns `{job, gpu}` |
+| `POST /enhance?sr=&window=&hop=&amp=&mono=&start=&end=&filename=&fmt=&gpu=&callback_url=` | body = audio bytes, returns `{job, gpu}`; optional webhook on completion/failure |
 | `GET /jobs/{id}` | live stage, progress and final metadata |
 | `GET /jobs/{id}/result` | the enhanced file (409 until done) |
 | `POST /jobs/{id}/cancel` | ask a running job to stop |
 | `DELETE /jobs/{id}` | drop a job and its result |
+| `GET /results` | past jobs and batches with status, size and download links |
+| `DELETE /results/{id}` | drop a job or batch and its files |
 | `GET /modal/status` | `mode: "deployed"` (hides the local Modal sign-in flow) |
 
 The deployed console also serves the batch, YouTube and store API below
@@ -617,7 +648,7 @@ The deployed console also serves the batch, YouTube and store API below
 
 | | |
 |---|---|
-| `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=` | create a batch (up to 500 files; `fmt=mp4` needs a CLI with `--out-ext mp4`) |
+| `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=&callback_url=` | create a batch (up to 500 files; `fmt=mp4` needs a CLI with `--out-ext mp4`; optional webhook) |
 | `POST /batch/{id}/upload?index=N` | raw bytes for slot N |
 | `POST /batch/{id}/ingest?index=N` | body `{"ingest": "<id>"}` - move a finished YouTube download into slot N |
 | `POST /batch/{id}/start` | run one CLI batch invocation (`reuse enhance ... --out-dir ... --out-ext ... --progress`) |
@@ -631,6 +662,7 @@ The deployed console also serves the batch, YouTube and store API below
 | `GET /youtube/download/{id}` (and `/source`), `DELETE /youtube/download/{id}` | poll, fetch, cancel a download |
 | `POST /enhance`, `GET /jobs/{id}`, `GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}` | single-file jobs |
 | `GET /store`, `POST /store/clear` | store usage and clearing finished results |
+| `GET /results`, `DELETE /results/{id}` | server-side results library (jobs + batches) and per-result deletion |
 
 ## How it works
 

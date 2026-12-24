@@ -16,6 +16,7 @@ FILES = [
     "batch_cost.py",
     "modal_app.py",
     "web/dev_server.py",
+    "web/index.html",
     "README.md",
     "skills/reuse/SKILL.md",
     "skills/reuse-batch/SKILL.md",

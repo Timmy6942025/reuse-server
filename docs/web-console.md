@@ -87,15 +87,135 @@ concurrent commit). `GET /jobs/{id}/result` and
 `GET /batch/{id}/file/{i}/result` reload the volume before serving, so a fresh
 web container sees results written by a GPU container. `GET /store` reports
 the volume usage and `POST /store/clear` removes finished jobs/batches and
-their files while keeping live work. Single-job files older than 7 days are
-expired by the existing `_gc()` pass.
+their files while keeping live work.
+
+### Results library and TTL
+
+`GET /results` lists past jobs and batches from the Modal Dicts with their
+download links:
+
+```json
+{
+  "jobs": [{"id": "...", "kind": "job", "status": "done", "created": 1766...,
+            "filename": "clip.wav", "fmt": "flac", "size": 8456,
+            "files": [{"name": "clip.wav", "size": 8456, "status": "done",
+                       "fmt": "flac", "url": "/jobs/<id>/result"}],
+            "download_url": "/jobs/<id>/result", "error": ""}],
+  "batches": [{"id": "...", "kind": "batch", "status": "done", "created": 1766...,
+               "filename": "batch ...", "fmt": "flac", "size": 16912,
+               "files": [{"index": 0, "name": "a.wav", "size": 8456,
+                          "status": "done", "fmt": "flac",
+                          "url": "/batch/<id>/file/0/result"}],
+               "download_url": "/batch/<id>/file/0/result",
+               "done": 1, "failed": 0, "total": 1, "error": ""}],
+  "ttl_hours": 24, "now": 1766...
+}
+```
+
+`DELETE /results/{id}` deletes a job or batch by id (same effect as
+`DELETE /jobs/{id}` / `DELETE /batch/{id}`) and returns
+`{"deleted": true, "kind": "job"|"batch"}` (or `{"deleted": false}`). The
+local console (`web/dev_server.py`) serves the same `GET /results` and
+`DELETE /results/{id}` endpoints.
+
+Finished results expire after `REUSE_RESULT_TTL_HOURS` (default `24`; set `0`
+to disable expiry). Cleanup runs on every new job or batch, on
+`POST /store/clear`, on `GET /results`, and in the GPU container's `run()`
+before a job starts; it removes finished jobs/batches older than the TTL along
+with their result files and batch directories, plus unreferenced files/dirs on
+`/results` older than the TTL. Live jobs and batches are never removed. The
+existing 7-day `_gc()` pass remains as a backstop.
+
+The console's history drawer uses `GET /results` when connected to the
+deployed console (the page sees `mode: "deployed"` from `GET /modal/status`),
+shows the server's jobs and batches with their status/size, opens a result
+from its download link and deletes through `DELETE /results/{id}`. The local
+dev server keeps the browser-local history (last 8 runs in `localStorage` +
+IndexedDB) unchanged.
+
+### Ops hardening
+
+All limits are configurable through environment variables on the deployed
+`web` function (and the matching variables work on the local dev server):
+
+| variable | default | effect |
+|---|---|---|
+| `REUSE_RATE_LIMIT_RPM` | `120` | token-bucket refill rate (requests/minute); `0` disables rate limiting (local dev server default is `0`) |
+| `REUSE_RATE_LIMIT_BURST` | `40` | token-bucket capacity |
+| `REUSE_MAX_FILE_MB` | `512` | per-file upload cap (`POST /enhance`, `POST /batch/{id}/upload`) |
+| `REUSE_MAX_TOTAL_MB` | `1024` | total upload cap for one batch |
+| `REUSE_MAX_STORE_MB` | `1024` | result-volume budget reported by `/store` and enforced before uploads |
+| `REUSE_MAX_BATCH_FILES` | `500` | maximum files in one batch |
+| `REUSE_CORS_ORIGINS` | empty | comma-separated cross-origin allowlist, or `*`; empty means same-origin only |
+| `REUSE_UPLOAD_TIMEOUT_S` | `300` | overall timeout for reading an upload body |
+| `REUSE_REQUEST_TIMEOUT_S` | `300` | per-request timeout for API handlers (`0` disables) |
+| `REUSE_CALLBACK_TIMEOUT_S` | `5` | timeout for one webhook POST |
+| `REUSE_CALLBACK_RETRY_S` | `0.5` | delay before the single webhook retry |
+
+- **Rate limiting:** a thread-safe token bucket keyed by the authenticated
+  token (or by client IP when the token is missing/wrong, so bad-token
+  attempts are limited per IP). Exceeding it returns `429` with
+  `Retry-After`, `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers.
+- **Upload caps:** oversized uploads return `413` with a JSON `detail` naming
+  the configured MB limit; a full result volume returns `507`. Batch uploads
+  are checked against both the per-batch total and the store budget.
+- **CORS:** requests with an `Origin` that is neither same-origin nor in
+  `REUSE_CORS_ORIGINS` are refused with `403` (CSRF/DNS-rebinding guard).
+  Allowlisted origins get `Access-Control-Allow-Origin` (echoed),
+  `Access-Control-Allow-Credentials: true`, `Vary: Origin` and a `204`
+  preflight response for `OPTIONS`.
+- **Timeouts:** upload bodies are read with an overall deadline (`408` on
+  timeout), API handlers are bounded by `REUSE_REQUEST_TIMEOUT_S` (`504` on
+  timeout), and webhook POSTs use `REUSE_CALLBACK_TIMEOUT_S`.
+
+### Webhooks (`callback_url`)
+
+`POST /enhance` and `POST /batch` accept an optional `callback_url` query
+parameter (alias `callback`). It must be an `http` or `https` URL without
+credentials; anything else is rejected with `400`. When the job or batch
+reaches a terminal state (`done`, `error` or `cancelled`), the server POSTs a
+JSON body once with a bounded timeout and at most one retry:
+
+```json
+{
+  "kind": "job",
+  "id": "<job_id>",
+  "status": "done",
+  "result_url": "https://<endpoint>/jobs/<job_id>/result",
+  "download_url": "https://<endpoint>/jobs/<job_id>/result",
+  "size": 8456,
+  "error": "",
+  "fmt": "flac",
+  "created": 1766...,
+  "finished": 1766...,
+  "files": [{"name": "clip.wav", "size": 8456, "status": "done",
+             "fmt": "flac", "url": "https://<endpoint>/jobs/<job_id>/result"}]
+}
+```
+
+Batch callbacks use `"kind": "batch"`, include `status_url`, `total`, `done`,
+`failed`, `size` (sum of output sizes), `error` and a `files` list with each
+file's index, name, status, size, format and result URL. `result_url` /
+`download_url` is the first finished file's URL (empty when nothing
+succeeded). The absolute URL is built from the request base URL at submission
+time; the local dev server uses `http://<Host>`. Delivery state is recorded on
+the job/batch record (`callback_sent`, `callback_ok`, `callback_status`,
+`callback_error`, `callback_attempts`) and a terminal `GET` also triggers a
+pending callback as a fallback if the container vanished before delivering.
+
+```bash
+curl -X POST "https://<endpoint>/enhance?filename=clip.wav&callback_url=https://example.com/hook" \
+  -H "X-Reuse-Token: $REUSE_WEB_TOKEN" --data-binary @clip.wav
+curl -X POST "https://<endpoint>/batch?filename=a.wav&filename=b.wav&callback_url=https://example.com/hook" \
+  -H "X-Reuse-Token: $REUSE_WEB_TOKEN"
+```
 
 ## Batch queue
 
 The deployed console exposes the same batch API as the local console, so the
 page's queue works unchanged from any device:
 
-- `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=`
+- `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=&callback_url=`
 - `POST /batch/{id}/upload?index=N` (raw bytes)
 - `POST /batch/{id}/ingest?index=N` (`{"ingest": "<id>"}`)
 - `POST /batch/{id}/start` -> spawns one `Enhance.run_web_batch` call
@@ -123,22 +243,26 @@ default session.
 ## API summary
 
 All routes except `/health` require the token. The deployed console serves the
-single-file API (`POST /enhance`, `GET /jobs/{id}`, `GET /jobs/{id}/result`,
-`POST /jobs/{id}/cancel`, `DELETE /jobs/{id}`), the batch API above, the
-YouTube API above, `GET /store`, `POST /store/clear`, `GET /modal/status`
-(reports `mode: "deployed"` so the page hides the local Modal sign-in flow),
+single-file API (`POST /enhance` with optional `callback_url`, `GET /jobs/{id}`,
+`GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}`), the
+batch API above, the YouTube API above, `GET /store`, `POST /store/clear`,
+`GET /results`, `DELETE /results/{id}`, `GET /modal/status` (reports
+`mode: "deployed"` so the page hides the local Modal sign-in flow),
 `GET /health` and `GET /` (the console page).
 
 ## Console UI
 
-The console is one self-contained page (`web/index.html`, no build step or
-external JS libraries) served unchanged by `reuse web` and the deployed
-endpoint. It keeps light/dark themes, keyboard shortcuts and ARIA live
-regions, and uses a shared motion system (`--dur-*` / `--ease-*` tokens) for
-micro-interactions, panel/dialog/drawer entrances, queue row
+The console is one page (`web/index.html`, no build step) served unchanged by
+`reuse web` and the deployed endpoint. It loads Google Fonts for its
+typography and the MIT-licensed `fft.js` module from jsDelivr for the
+spectrogram; without the FFT module the page still works and the spectrogram
+shows a network hint. It keeps light/dark themes, keyboard shortcuts and ARIA
+live regions, and uses a shared motion system (`--dur-*` / `--ease-*` tokens)
+for micro-interactions, panel/dialog/drawer entrances, queue row
 enter/exit/reorder, progress shimmer and the A/B scope crossfade.
-`prefers-reduced-motion: reduce` turns off all motion while preserving the
-static state cues (color, text, icons).
+`prefers-reduced-motion: reduce` turns off all motion (including the
+`::details-content` expand/collapse transition) while preserving the static
+state cues (color, text, icons).
 
 ## Cost and verification
 
@@ -149,8 +273,13 @@ with `reuse deploy --stop` when finished.
 `tests/test_web_modal.py` covers token accept/reject, missing-token refusal,
 cookie/query/header auth, single-job and batch result persistence paths,
 batch upload/start/cancel/error isolation, YouTube resolve/download/ingest,
-store clearing, volume commit retry and the `reuse deploy --web` CLI flags
-using fakes (no Modal calls, no GPU spend).
+store clearing, volume commit retry, the results library and TTL cleanup,
+rate limiting, configurable upload caps, CORS, request/upload timeouts,
+webhook validation/delivery/retry (against a local HTTP server) and the
+`reuse deploy --web` CLI flags using fakes (no Modal calls, no GPU spend).
+`tests/test_dev_server.py` covers the same results/TTL/caps/CORS/rate-limit
+and callback behavior on the local server plus the history drawer's
+server-history mode under node.
 
 ### Real deploy check (Dec 2026)
 

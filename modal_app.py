@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 
 import modal
@@ -49,6 +50,522 @@ MAX_BATCH_FILES = 500
 TERMINAL = ("done", "error", "cancelled", "unknown")
 BATCH_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+DEFAULT_RESULT_TTL_HOURS = 24.0
+DEFAULT_RATE_LIMIT_RPM = 120.0
+DEFAULT_RATE_LIMIT_BURST = 40.0
+DEFAULT_CALLBACK_TIMEOUT_S = 5.0
+DEFAULT_CALLBACK_RETRY_S = 0.5
+DEFAULT_UPLOAD_TIMEOUT_S = 300.0
+DEFAULT_REQUEST_TIMEOUT_S = 300.0
+
+
+def _env_number(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
+
+
+def _result_ttl_hours() -> float:
+    """How long finished results stay on /results (0 disables expiry)."""
+    return _env_number("REUSE_RESULT_TTL_HOURS", DEFAULT_RESULT_TTL_HOURS, minimum=0.0)
+
+
+def _max_file_bytes() -> int:
+    """Per-file upload cap (REUSE_MAX_FILE_MB, default 512 MB)."""
+    mb = _env_number("REUSE_MAX_FILE_MB", MAX_BODY / 1048576, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_total_bytes() -> int:
+    """Total upload cap per batch (REUSE_MAX_TOTAL_MB, default 1024 MB)."""
+    mb = _env_number("REUSE_MAX_TOTAL_MB", 1024.0, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_store_bytes() -> int:
+    """Result-volume budget (REUSE_MAX_STORE_MB, default 1024 MB)."""
+    mb = _env_number("REUSE_MAX_STORE_MB", MAX_STORE / 1048576, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_batch_files() -> int:
+    return max(1, int(_env_number("REUSE_MAX_BATCH_FILES", MAX_BATCH_FILES, minimum=1.0)))
+
+
+def _rate_limit_settings() -> tuple[float, float]:
+    """(requests per minute, burst capacity); rpm <= 0 disables rate limiting."""
+    rpm = _env_number("REUSE_RATE_LIMIT_RPM", DEFAULT_RATE_LIMIT_RPM, minimum=0.0)
+    burst = _env_number("REUSE_RATE_LIMIT_BURST", DEFAULT_RATE_LIMIT_BURST, minimum=0.0)
+    if rpm <= 0:
+        return 0.0, 0.0
+    if burst <= 0:
+        burst = max(1.0, min(rpm, DEFAULT_RATE_LIMIT_BURST))
+    return rpm, burst
+
+
+def _cors_origins() -> list[str]:
+    """Configured cross-origin allowlist (REUSE_CORS_ORIGINS, comma-separated)."""
+    raw = os.environ.get("REUSE_CORS_ORIGINS") or ""
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+
+
+def _upload_timeout_s() -> float:
+    return _env_number("REUSE_UPLOAD_TIMEOUT_S", DEFAULT_UPLOAD_TIMEOUT_S, minimum=0.001)
+
+
+def _request_timeout_s() -> float:
+    return _env_number("REUSE_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, minimum=0.0)
+
+
+def _callback_timeout_s() -> float:
+    return _env_number("REUSE_CALLBACK_TIMEOUT_S", DEFAULT_CALLBACK_TIMEOUT_S, minimum=0.001)
+
+
+def _callback_retry_s() -> float:
+    return _env_number("REUSE_CALLBACK_RETRY_S", DEFAULT_CALLBACK_RETRY_S, minimum=0.0)
+
+
+def _mb_label(limit: int) -> str:
+    mb = limit / 1048576
+    if abs(mb - round(mb)) < 1e-6:
+        return f"{int(round(mb))}"
+    return f"{mb:.2f}".rstrip("0").rstrip(".")
+
+
+class _TokenBucket:
+    """Thread-safe token bucket keyed by client identity (token or IP)."""
+
+    def __init__(self, rpm: float, burst: float):
+        self.rpm = float(rpm)
+        self.burst = float(burst)
+        self.rate = self.rpm / 60.0
+        self._buckets: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def take(self, key: str, now: float | None = None) -> tuple[bool, float, float]:
+        """Consume one token: (allowed, remaining, retry_after_seconds)."""
+        import time
+
+        if self.rpm <= 0:
+            return True, self.burst, 0.0
+        now = time.monotonic() if now is None else float(now)
+        with self._lock:
+            tokens, last = self._buckets.get(key, (self.burst, now))
+            tokens = min(self.burst, tokens + max(0.0, now - last) * self.rate)
+            if tokens >= 1.0:
+                tokens -= 1.0
+                self._buckets[key] = (tokens, now)
+                return True, tokens, 0.0
+            self._buckets[key] = (tokens, now)
+            wait = (1.0 - tokens) / self.rate if self.rate > 0 else 0.0
+            return False, tokens, wait
+
+
+def _client_ip(request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    client = getattr(request, "client", None)
+    return getattr(client, "host", "") or "unknown"
+
+
+def _request_base_url(request) -> str:
+    """Public base URL for callback links, honoring a TLS-terminating proxy."""
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    host = (request.headers.get("host") or "").strip()
+    if proto in ("http", "https") and host:
+        return f"{proto}://{host}"
+    return str(request.base_url).rstrip("/")
+
+
+def _origin_allowed(origin: str, request) -> tuple[bool, bool]:
+    """Whether a request Origin is allowed; returns (allowed, is_cross_origin)."""
+    from urllib.parse import urlsplit
+
+    origin = (origin or "").strip()
+    if not origin:
+        return True, False
+    allowed = _cors_origins()
+    if "*" in allowed:
+        return True, True
+    if origin.rstrip("/") in allowed:
+        return True, True
+    try:
+        u = urlsplit(origin)
+    except Exception:
+        return False, True
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return False, True
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host or u.netloc.lower() != host:
+        return False, True
+    return True, False
+
+
+async def _read_stream_limited(stream, limit: int, timeout: float = 0.0) -> bytes:
+    """Read an async body stream up to `limit` bytes with an optional overall timeout."""
+    import asyncio
+
+    chunks: list[bytes] = []
+    total = 0
+    it = stream.__aiter__()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout if timeout and timeout > 0 else None
+    while True:
+        try:
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError("upload timed out")
+                chunk = await asyncio.wait_for(it.__anext__(), remaining)
+            else:
+                chunk = await it.__anext__()
+        except StopAsyncIteration:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise OverflowError(total)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _validate_callback_url(url: str | None) -> str:
+    """Return a validated http/https callback URL, or '' when unset."""
+    from urllib.parse import urlsplit
+
+    if url is None:
+        return ""
+    raw = str(url).strip()
+    if not raw:
+        return ""
+    if len(raw) > 2048:
+        raise ValueError("callback_url is too long")
+    if any(c.isspace() for c in raw):
+        raise ValueError("callback_url must not contain whitespace")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("callback_url must be an http or https URL")
+    if parts.username or parts.password:
+        raise ValueError("callback_url must not include credentials")
+    return raw
+
+
+def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
+                      retries: int = 1, retry_delay: float | None = None) -> dict:
+    """POST a JSON callback with a bounded timeout and at most one retry."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    timeout = _callback_timeout_s() if timeout is None else float(timeout)
+    retry_delay = _callback_retry_s() if retry_delay is None else float(retry_delay)
+    body = json.dumps(payload).encode("utf-8")
+    attempts = max(1, min(2, int(retries) + 1))
+    last_error = ""
+    status = 0
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "reuse-server-callback/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                try:
+                    resp.read(1024)
+                except Exception:
+                    pass
+            if 200 <= status < 300:
+                return {"ok": True, "status": status, "attempts": attempt + 1, "error": ""}
+            last_error = f"HTTP {status}"
+        except urllib.error.HTTPError as e:
+            status = int(e.code)
+            last_error = f"HTTP {status}"
+            try:
+                e.read(1024)
+            except Exception:
+                pass
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"[:300]
+        if attempt + 1 < attempts and retry_delay > 0:
+            time.sleep(retry_delay)
+    return {"ok": False, "status": status, "attempts": attempts, "error": last_error[:300]}
+
+
+def _callback_job_payload(job_id: str, rec: dict, base_url: str = "") -> dict:
+    stage = rec.get("stage", "unknown")
+    ext = rec.get("fmt", "flac")
+    size = int(rec.get("size") or 0)
+    base = (base_url or rec.get("base_url") or "").rstrip("/")
+    path = f"/jobs/{job_id}/result"
+    url = f"{base}{path}" if base else path
+    error = rec.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "cancelled" and not error:
+        error = "cancelled"
+    name = rec.get("filename") or f"{job_id}.{ext}"
+    return {
+        "kind": "job",
+        "id": job_id,
+        "status": stage,
+        "result_url": url if stage == "done" else "",
+        "download_url": url if stage == "done" else "",
+        "size": size,
+        "error": error[:500],
+        "fmt": ext,
+        "created": rec.get("created") or rec.get("updated_at") or 0,
+        "finished": rec.get("finished") or rec.get("updated_at") or 0,
+        "files": [{"name": name, "size": size, "status": stage, "fmt": ext,
+                   "url": url if stage == "done" else ""}],
+    }
+
+
+def _callback_batch_payload(batch_id: str, rec: dict, base_url: str = "") -> dict:
+    stage = rec.get("stage", "unknown")
+    fmt = rec.get("fmt", "flac")
+    base = (base_url or rec.get("base_url") or "").rstrip("/")
+    files = []
+    total = 0
+    for i, f in enumerate(rec.get("files") or []):
+        status = f.get("status", "pending")
+        size = int(f.get("out_size") or 0)
+        total += size
+        path = f"/batch/{batch_id}/file/{i}/result"
+        url = f"{base}{path}" if base else path
+        files.append({"index": i, "name": f.get("name", ""), "status": status,
+                      "size": size, "fmt": f.get("fmt") or fmt,
+                      "url": url if status == "done" else "",
+                      "error": f.get("error", "")})
+    first = next((f["url"] for f in files if f["url"]), "")
+    error = rec.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "cancelled" and not error:
+        error = "cancelled"
+    if stage == "error" and not error:
+        error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    status_path = f"/batch/{batch_id}"
+    return {
+        "kind": "batch",
+        "id": batch_id,
+        "status": stage,
+        "result_url": first,
+        "download_url": first,
+        "status_url": f"{base}{status_path}" if base else status_path,
+        "size": total,
+        "error": error[:500],
+        "fmt": fmt,
+        "created": rec.get("created") or 0,
+        "finished": rec.get("finished") or rec.get("updated_at") or 0,
+        "total": len(files),
+        "done": sum(1 for f in files if f["status"] == "done"),
+        "failed": sum(1 for f in files if f["status"] == "error"),
+        "files": files,
+    }
+
+
+def _maybe_callback_job(job_id: str) -> dict | None:
+    """Deliver a single job's callback once it reaches a terminal stage."""
+    import time
+
+    try:
+        rec = jobs.get(job_id)
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    url = rec.get("callback_url") or ""
+    if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+        return None
+    try:
+        cur = jobs.get(job_id)
+        if not isinstance(cur, dict) or cur.get("callback_sent"):
+            return None
+        jobs[job_id] = {**cur, "callback_sent": True, "callback_at": round(time.time())}
+    except Exception:
+        return None
+    result = _deliver_callback(url, _callback_job_payload(job_id, rec))
+    try:
+        cur = jobs.get(job_id)
+        if isinstance(cur, dict):
+            jobs[job_id] = {**cur, "callback_ok": bool(result.get("ok")),
+                            "callback_status": result.get("status", 0),
+                            "callback_error": result.get("error", ""),
+                            "callback_attempts": result.get("attempts", 0)}
+    except Exception:
+        pass
+    return result
+
+
+def _maybe_callback_batch(batch_id: str) -> dict | None:
+    """Deliver a batch's callback once it reaches a terminal stage."""
+    import time
+
+    try:
+        rec = batches.get(batch_id)
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    url = rec.get("callback_url") or ""
+    if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+        return None
+    try:
+        cur = batches.get(batch_id)
+        if not isinstance(cur, dict) or cur.get("callback_sent"):
+            return None
+        batches[batch_id] = {**cur, "callback_sent": True, "callback_at": round(time.time())}
+    except Exception:
+        return None
+    result = _deliver_callback(url, _callback_batch_payload(batch_id, rec))
+    try:
+        cur = batches.get(batch_id)
+        if isinstance(cur, dict):
+            batches[batch_id] = {**cur, "callback_ok": bool(result.get("ok")),
+                                 "callback_status": result.get("status", 0),
+                                 "callback_error": result.get("error", ""),
+                                 "callback_attempts": result.get("attempts", 0)}
+    except Exception:
+        pass
+    return result
+
+
+def _result_job_view(job_id: str, rec: dict) -> dict:
+    stage = rec.get("stage", "unknown")
+    ext = rec.get("fmt", "flac")
+    size = int(rec.get("size") or 0)
+    created = rec.get("created") or rec.get("updated_at") or 0
+    finished = rec.get("finished") or rec.get("updated_at") or 0
+    name = rec.get("filename") or f"{job_id}.{ext}"
+    url = f"/jobs/{job_id}/result" if stage == "done" else ""
+    return {
+        "id": job_id, "kind": "job", "status": stage,
+        "created": created, "finished": finished,
+        "filename": name, "fmt": ext, "size": size,
+        "files": [{"name": name, "size": size, "status": stage, "fmt": ext, "url": url}],
+        "download_url": url,
+        "error": rec.get("message", "") if stage in ("error", "cancelled") else "",
+        "callback_sent": bool(rec.get("callback_sent")),
+    }
+
+
+def _result_batch_view(batch_id: str, rec: dict) -> dict:
+    stage = rec.get("stage", "unknown")
+    fmt = rec.get("fmt", "flac")
+    files = []
+    total = 0
+    for i, f in enumerate(rec.get("files") or []):
+        status = f.get("status", "pending")
+        size = int(f.get("out_size") or 0)
+        total += size
+        url = f"/batch/{batch_id}/file/{i}/result" if status == "done" else ""
+        files.append({"index": i, "name": f.get("name", ""), "size": size,
+                      "status": status, "fmt": f.get("fmt") or fmt,
+                      "url": url, "error": f.get("error", "")})
+    first = next((f["url"] for f in files if f["url"]), "")
+    error = rec.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "error" and not error:
+        error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    return {
+        "id": batch_id, "kind": "batch", "status": stage,
+        "created": rec.get("created") or 0,
+        "finished": rec.get("finished") or rec.get("updated_at") or 0,
+        "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
+        "fmt": fmt, "size": total, "files": files,
+        "download_url": first, "error": error,
+        "done": sum(1 for f in files if f["status"] == "done"),
+        "failed": sum(1 for f in files if f["status"] == "error"),
+        "total": len(files),
+        "callback_sent": bool(rec.get("callback_sent")),
+    }
+
+
+def _cleanup_expired(ttl_hours: float | None = None, now: float | None = None,
+                     root: str | None = None) -> dict:
+    """Remove finished jobs/batches (and their files) older than the result TTL."""
+    import time
+
+    ttl = _result_ttl_hours() if ttl_hours is None else float(ttl_hours)
+    if ttl <= 0:
+        return {"jobs": 0, "batches": 0, "files": 0, "disabled": True}
+    now = time.time() if now is None else float(now)
+    cutoff = now - ttl * 3600
+    base = Path(root or RESULTS_ROOT)
+    removed = {"jobs": 0, "batches": 0, "files": 0}
+    for k, v in list(jobs.items()):
+        if not isinstance(v, dict) or str(k).startswith("cancel:"):
+            continue
+        if v.get("stage") not in ("done", "error", "cancelled"):
+            continue
+        ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
+        if not ts or ts >= cutoff:
+            continue
+        jobs.pop(k, None)
+        removed["jobs"] += 1
+        if JOB_ID_RE.fullmatch(str(k)):
+            ext = v.get("fmt", "flac")
+            try:
+                p = base / f"{k}.{ext}"
+                if p.is_file():
+                    p.unlink()
+                    removed["files"] += 1
+            except OSError:
+                pass
+    for k, v in list(batches.items()):
+        if not isinstance(v, dict) or str(k).startswith("cancel:"):
+            continue
+        if v.get("stage") not in ("done", "error", "cancelled"):
+            continue
+        ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
+        if not ts or ts >= cutoff:
+            continue
+        batches.pop(k, None)
+        removed["batches"] += 1
+        target = _batch_dir(str(k), str(base))
+        if target is not None and target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+            removed["files"] += 1
+    try:
+        results.reload()
+    except Exception:
+        pass
+    try:
+        for f in base.iterdir():
+            if not f.is_file():
+                continue
+            stem = f.stem
+            if stem in jobs:
+                continue  # a live job's result file is not an orphan
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    removed["files"] += 1
+            except OSError:
+                pass
+        bdir = base / "batches"
+        if bdir.is_dir():
+            for d in bdir.iterdir():
+                if not d.is_dir() or str(d.name) in batches:
+                    continue
+                try:
+                    if d.stat().st_mtime < cutoff:
+                        shutil.rmtree(d, ignore_errors=True)
+                        removed["files"] += 1
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    if removed["jobs"] or removed["batches"] or removed["files"]:
+        try:
+            results.commit()
+        except Exception:
+            pass
+    return removed
 
 
 def _batch_dir(batch_id: str, root: str | None = None) -> Path | None:
@@ -439,6 +956,7 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
                 _volume_commit()
             except Exception:
                 pass
+            _maybe_callback_batch(batch_id)
         return
     _volume_reload()
     params = rec.get("params") or {}
@@ -580,6 +1098,7 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
             _volume_commit()
         except Exception:
             pass
+        _maybe_callback_batch(batch_id)
 
 
 def _run_yt_fetch(ingest_id: str, url: str, quality: str = "audio",
@@ -770,14 +1289,24 @@ class Enhance:
     @modal.method()
     def run(self, job_id: str, audio: bytes, suffix: str, sr: int, window: float, hop: float,
             silence_skip: bool = True, out_fmt: str = "flac", mono: bool = False,
-            amp: str = "bf16", start: float = 0.0, end: float = 0.0) -> None:
+            amp: str = "bf16", start: float = 0.0, end: float = 0.0,
+            callback_url: str = "") -> None:
         import time
 
         import torch
         t0 = time.time()
         dev_name = torch.cuda.get_device_name(0)
         gpu_name = "H100" if "H100" in dev_name else "L40S" if "L40S" in dev_name else dev_name
-        base = {"gpu": gpu_name, "deadline": round(time.time() + 4 * 3600)}
+        try:
+            prev = jobs.get(job_id) or {}
+        except Exception:
+            prev = {}
+        base = {"gpu": gpu_name, "deadline": round(time.time() + 4 * 3600),
+                "created": prev.get("created") or round(t0),
+                "filename": prev.get("filename") or "",
+                "fmt": out_fmt if out_fmt in OUTPUT_FORMATS else "flac",
+                "callback_url": prev.get("callback_url") or callback_url or "",
+                "base_url": prev.get("base_url") or ""}
 
         def report(stage: str, **info):
             for k in ("window", "hop", "duration", "sample_rate", "channels"):
@@ -802,6 +1331,7 @@ class Enhance:
         meta: dict = {}
         ext = out_fmt if out_fmt in OUTPUT_FORMATS else "flac"
         target = f"/results/{job_id}.{ext}"
+        _cleanup_expired()
         _gc()
         report("queued")
         try:
@@ -820,6 +1350,7 @@ class Enhance:
                     time.sleep(1)
                     results.reload()  # another container committed first
             report("done", size=os.path.getsize(target), fmt=ext)
+            _maybe_callback_job(job_id)
         except Exception as e:  # surface real errors to the UI
             try:
                 os.unlink(target)  # never leave a half-written result behind
@@ -828,6 +1359,7 @@ class Enhance:
             jobs[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
                             "message": f"{type(e).__name__}: {e}"[:500], **base,
                             "updated_at": round(time.time())}
+            _maybe_callback_job(job_id)
             raise
 
     @modal.method()
@@ -845,6 +1377,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
     cookie; a valid `?token=` on the page sets the cookie and redirects to `/`
     so the browser UI works without putting the token in every request.
     """
+    import asyncio
     import hashlib
     import hmac
     import shutil
@@ -853,11 +1386,14 @@ def _web_api(token: str | None = None, index_path: str | None = None):
 
     from fastapi import FastAPI, HTTPException, Request
     from fastapi.concurrency import run_in_threadpool
-    from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+    from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
     expected = (token if token is not None else _web_token()).strip()
     index_file = Path(index_path) if index_path else Path("/root/web/index.html")
     api = FastAPI(title="RE-USE")
+    rpm, burst = _rate_limit_settings()
+    limiter = _TokenBucket(rpm, burst) if rpm > 0 else None
+    request_timeout = _request_timeout_s()
 
     def _root() -> Path:
         return Path(RESULTS_ROOT)
@@ -889,38 +1425,88 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         if not expected:
             return JSONResponse({"detail": "web console disabled: REUSE_WEB_TOKEN is not set"},
                                 status_code=503)
+        origin = (request.headers.get("origin") or "").strip()
+        cors_headers: dict[str, str] = {}
+        if origin:
+            allowed, cross_origin = _origin_allowed(origin, request)
+            if not allowed:
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+            if cross_origin:
+                cors_headers = {
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Credentials": "true",
+                    "Vary": "Origin",
+                    "Access-Control-Expose-Headers":
+                        "Content-Disposition, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining",
+                }
+                if request.method == "OPTIONS":
+                    return Response(status_code=204, headers={
+                        **cors_headers,
+                        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                        "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Reuse-Token",
+                        "Access-Control-Max-Age": "600",
+                    })
         if request.url.path == "/health":
-            return await call_next(request)
+            response = await call_next(request)
+            for k, v in cors_headers.items():
+                response.headers[k] = v
+            return response
         provided, source = _provided(request)
+        remaining = None
+        if limiter is not None:
+            if _token_ok(provided):
+                key = "tok:" + hashlib.sha256(provided.encode()).hexdigest()[:16]
+            else:
+                key = "ip:" + _client_ip(request)
+            allowed, remaining, retry_after = limiter.take(key)
+            if not allowed:
+                headers = {**cors_headers,
+                           "Retry-After": str(max(1, int(retry_after + 0.999))),
+                           "X-RateLimit-Limit": str(int(limiter.rpm)),
+                           "X-RateLimit-Remaining": "0"}
+                return JSONResponse({"detail": "rate limit exceeded"}, status_code=429,
+                                    headers=headers)
         if not _token_ok(provided):
             return JSONResponse({"detail": "unauthorized"}, status_code=401,
-                                headers={"WWW-Authenticate": "Bearer"})
+                                headers={**cors_headers, "WWW-Authenticate": "Bearer"})
         if request.method == "GET" and request.url.path in ("/", "/index.html") and source == "query":
             response = RedirectResponse("/", status_code=303)
         else:
-            response = await call_next(request)
+            try:
+                if request_timeout > 0:
+                    response = await asyncio.wait_for(call_next(request), timeout=request_timeout)
+                else:
+                    response = await call_next(request)
+            except TimeoutError:
+                return JSONResponse({"detail": "request timed out"}, status_code=504,
+                                    headers=cors_headers)
         if source in ("query", "header"):
             secure = (request.url.scheme == "https"
                       or (request.headers.get("x-forwarded-proto") or "").lower() == "https")
             response.set_cookie("reuse_token", expected, max_age=30 * 24 * 3600, path="/",
                                 httponly=True, samesite="lax", secure=secure)
+        for k, v in cors_headers.items():
+            response.headers[k] = v
+        if limiter is not None and remaining is not None:
+            response.headers["X-RateLimit-Limit"] = str(int(limiter.rpm))
+            response.headers["X-RateLimit-Remaining"] = str(int(remaining))
         return response
 
-    async def _read_body(request: Request, limit: int = MAX_BODY) -> bytes:
+    async def _read_body(request: Request, limit: int | None = None) -> bytes:
+        limit = _max_file_bytes() if limit is None else limit
         cl = request.headers.get("content-length")
         try:
             declared = int(cl) if cl else None
         except ValueError:
             raise HTTPException(400, "bad Content-Length") from None
         if declared is not None and declared > limit:
-            raise HTTPException(413, "audio too large (512 MB max)")
-        chunks, total = [], 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > limit:
-                raise HTTPException(413, "audio too large (512 MB max)")
-            chunks.append(chunk)
-        return b"".join(chunks)
+            raise HTTPException(413, f"audio too large ({_mb_label(limit)} MB max)")
+        try:
+            return await _read_stream_limited(request.stream(), limit, _upload_timeout_s())
+        except OverflowError:
+            raise HTTPException(413, f"audio too large ({_mb_label(limit)} MB max)") from None
+        except TimeoutError:
+            raise HTTPException(408, "upload timed out") from None
 
     def _store_bytes() -> int:
         total = 0
@@ -941,7 +1527,8 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                      if isinstance(v, dict) and not str(k).startswith("cancel:"))
         n_batches = sum(1 for k, v in batches.items()
                         if isinstance(v, dict) and not str(k).startswith("cancel:"))
-        return {"bytes": _store_bytes(), "max": MAX_STORE, "jobs": n_jobs, "batches": n_batches}
+        return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": n_jobs,
+                "batches": n_batches}
 
     def _batch_view(rec: dict) -> dict:
         files = [{"name": f.get("name", ""), "size": f.get("size", 0),
@@ -994,19 +1581,32 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                 "workspace": "deployed", "link": {"state": "idle", "url": "", "error": ""}}
 
     def _queue_job(data: bytes, suffix: str, sr: int, window: float, hop: float,
-                   fmt: str, gpu: str, mono: bool, amp: str, start: float, end: float):
+                   fmt: str, gpu: str, mono: bool, amp: str, start: float, end: float,
+                   filename: str = "input.wav", callback_url: str = "", base_url: str = ""):
+        _cleanup_expired()
+        if len(data) > _max_total_bytes():
+            raise HTTPException(413, f"audio too large ({_mb_label(_max_total_bytes())} MB max)")
+        if _store_bytes() + len(data) > _max_store_bytes():
+            raise HTTPException(507, "server storage is full - clear results and retry")
         job_id = uuid.uuid4().hex[:16]
+        now = time.time()
         # the deadline lets /jobs/{id} mark a job dead if its container vanishes
         jobs[job_id] = {"stage": "submitted", "elapsed": 0.0, "gpu": gpu,
-                        "deadline": round(time.time() + 4 * 3600 + 900),
-                        "updated_at": round(time.time())}
+                        "deadline": round(now + 4 * 3600 + 900),
+                        "created": round(now), "updated_at": round(now),
+                        "filename": filename, "fmt": fmt, "size": 0,
+                        "callback_url": callback_url, "base_url": base_url}
         try:
             Enhance.with_options(gpu=gpu)().run.spawn(
                 job_id=job_id, audio=data, suffix=suffix, sr=sr, window=window, hop=hop,
-                silence_skip=True, out_fmt=fmt, mono=mono, amp=amp, start=start, end=end)
+                silence_skip=True, out_fmt=fmt, mono=mono, amp=amp, start=start, end=end,
+                callback_url=callback_url)
         except Exception as e:
             jobs[job_id] = {"stage": "error", "message": f"{type(e).__name__}: {e}"[:300],
-                            "gpu": gpu, "updated_at": round(time.time())}
+                            "gpu": gpu, "updated_at": round(time.time()),
+                            "created": round(now), "filename": filename, "fmt": fmt,
+                            "callback_url": callback_url, "base_url": base_url}
+            _maybe_callback_job(job_id)
             raise
         return {"job": job_id, "gpu": gpu}
 
@@ -1016,13 +1616,21 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                       gpu: str = "L40S", mono: bool = False, amp: str = "bf16",
                       start: float = 0.0, end: float = 0.0):
         """Queue a job (raw audio bytes as the body); progress via /jobs/{id}."""
+        try:
+            callback_url = _validate_callback_url(
+                request.query_params.get("callback_url") or request.query_params.get("callback"))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
         data = await _read_body(request)
         suffix = Path(filename).suffix.lower() or ".wav"
         gpu = gpu if gpu in ("L40S", "H100") else "L40S"
         amp = amp if amp in AMP_CHOICES else "none"
+        base_url = _request_base_url(request)
         return await run_in_threadpool(_queue_job, data, suffix, sr, window, hop,
                                        fmt if fmt in OUTPUT_FORMATS else "flac",
-                                       gpu, mono, amp, start, end)
+                                       gpu, mono, amp, start, end,
+                                       Path(filename).name or "input.wav",
+                                       callback_url, base_url)
 
     @api.post("/jobs/{job_id}/cancel")
     def cancel(job_id: str):
@@ -1041,9 +1649,12 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         if st.get("stage") not in ("done", "error", "cancelled") and \
                 time.time() > float(st.get("deadline") or "inf"):
             # the container died without reporting: say so instead of "running" forever
-            st = {**st, "stage": "error",
+            st = {**st, "stage": "error", "finished": round(time.time()),
                   "message": "job expired - its container stopped without reporting (see the Modal app logs)"}
             jobs[job_id] = {**st, "updated_at": round(time.time())}
+        if st.get("stage") in ("done", "error", "cancelled"):
+            _maybe_callback_job(job_id)
+            st = jobs.get(job_id) or st
         return st
 
     @api.get("/jobs/{job_id}/result")
@@ -1061,8 +1672,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         return FileResponse(str(path), media_type=_media_type(ext),
                             filename=f"enhanced-{job_id}.{ext}")
 
-    @api.delete("/jobs/{job_id}")
-    def delete_job(job_id: str):
+    def _delete_job(job_id: str) -> dict:
         st = jobs.get(job_id)
         if not st:
             return {"deleted": False}
@@ -1082,15 +1692,26 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             pass
         return {"deleted": True}
 
+    @api.delete("/jobs/{job_id}")
+    def delete_job(job_id: str):
+        return _delete_job(job_id)
+
     # ------------------------------------------------------------ batch API
     @api.post("/batch")
     def create_batch(request: Request):
+        _cleanup_expired()
         names = [n for n in request.query_params.getlist("filename") if n.strip()]
         if not names:
             raise HTTPException(400, "a batch needs at least one filename")
-        if len(names) > MAX_BATCH_FILES:
-            raise HTTPException(400, f"at most {MAX_BATCH_FILES} files per batch")
+        max_files = _max_batch_files()
+        if len(names) > max_files:
+            raise HTTPException(400, f"at most {max_files} files per batch")
         q = request.query_params
+        try:
+            callback_url = _validate_callback_url(
+                q.get("callback_url") or q.get("callback"))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
 
         def _num(key, default, cast):
             try:
@@ -1117,6 +1738,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             "stage": "collecting", "params": params, "fmt": fmt, "gpu": gpu,
             "created": time.time(), "started": None, "elapsed": 0.0, "index": 0,
             "message": "", "log": [], "deadline": None,
+            "callback_url": callback_url, "base_url": _request_base_url(request),
             "files": [{"name": Path(n).name or f"file{i + 1}",
                        "suffix": Path(n).suffix.lower() or ".wav",
                        "size": 0, "status": "pending", "progress": 0.0, "error": "",
@@ -1140,7 +1762,11 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             raise HTTPException(409, "file already uploaded")
         if not data:
             raise HTTPException(400, "empty upload")
-        if _store_bytes() + len(data) > MAX_STORE:
+        total_cap = _max_total_bytes()
+        batch_bytes = sum(int(f.get("size") or 0) for f in files)
+        if batch_bytes + len(data) > total_cap:
+            raise HTTPException(413, f"batch upload too large ({_mb_label(total_cap)} MB max)")
+        if _store_bytes() + len(data) > _max_store_bytes():
             raise HTTPException(507, "server storage is full - clear results and retry")
         suffix = entry.get("suffix") or ".wav"
         dest = _root() / "batches" / batch_id / "in" / f"{index + 1:04d}{suffix}"
@@ -1239,6 +1865,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             rec.update(stage="error", message=f"{type(e).__name__}: {e}"[:300],
                        finished=time.time())
             batches[batch_id] = rec
+            _maybe_callback_batch(batch_id)
             raise HTTPException(500, f"could not start the batch: {e}"[:300]) from None
         return {"batch": batch_id, "stage": "queued", "gpu": gpu}
 
@@ -1256,6 +1883,9 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                     f["status"] = "error"
                     f["error"] = f.get("error") or msg
             batches[batch_id] = rec
+        if rec.get("stage") in ("done", "error", "cancelled"):
+            _maybe_callback_batch(batch_id)
+            rec = batches.get(batch_id) or rec
         return _batch_view(rec)
 
     @api.get("/batch/{batch_id}/file/{index}/result")
@@ -1307,12 +1937,12 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                     f["error"] = ""
             batches[batch_id] = rec
             batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
+            _maybe_callback_batch(batch_id)
             return {"cancelled": True}
         batches["cancel:" + batch_id] = {"updated_at": round(time.time())}
         return {"cancelled": True}
 
-    @api.delete("/batch/{batch_id}")
-    def delete_batch(batch_id: str):
+    def _delete_batch(batch_id: str) -> dict:
         rec = batches.get(batch_id)
         if rec is None:
             return {"deleted": False}
@@ -1329,6 +1959,10 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             pass
         return {"deleted": True}
 
+    @api.delete("/batch/{batch_id}")
+    def delete_batch(batch_id: str):
+        return _delete_batch(batch_id)
+
     @api.get("/store")
     def store():
         return _store_view()
@@ -1336,6 +1970,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
     @api.post("/store/clear")
     def store_clear():
         freed = 0
+        _cleanup_expired()
         try:
             _volume_reload()
         except Exception:
@@ -1371,6 +2006,34 @@ def _web_api(token: str | None = None, index_path: str | None = None):
         except Exception:
             pass
         return {"freed": freed, **_store_view()}
+
+    # ------------------------------------------------------ results library
+    @api.get("/results")
+    def results_library():
+        """List past jobs and batches with sizes, status and download links."""
+        _cleanup_expired()
+        jobs_out = []
+        for k, v in jobs.items():
+            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                jobs_out.append(_result_job_view(str(k), v))
+        batches_out = []
+        for k, v in batches.items():
+            if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                batches_out.append(_result_batch_view(str(k), v))
+        jobs_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+        batches_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+        return {"jobs": jobs_out, "batches": batches_out,
+                "ttl_hours": _result_ttl_hours(), "now": round(time.time())}
+
+    @api.delete("/results/{result_id}")
+    def delete_result(result_id: str):
+        if result_id in jobs:
+            out = _delete_job(result_id)
+            return {"deleted": bool(out.get("deleted")), "kind": "job"}
+        if result_id in batches:
+            out = _delete_batch(result_id)
+            return {"deleted": bool(out.get("deleted")), "kind": "batch"}
+        return {"deleted": False}
 
     # ---------------------------------------------------------- YouTube API
     @api.get("/youtube/status")

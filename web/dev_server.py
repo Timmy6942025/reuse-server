@@ -84,6 +84,327 @@ INGEST_TTL_S = 6 * 3600  # an unclaimed download is scratch, not a library
 EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
 TERMINAL = ("done", "error", "unknown", "cancelled")
 
+DEFAULT_RESULT_TTL_HOURS = 24.0
+DEFAULT_CALLBACK_TIMEOUT_S = 5.0
+DEFAULT_CALLBACK_RETRY_S = 0.5
+
+
+def _env_number(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
+
+
+def _result_ttl_hours() -> float:
+    return _env_number("REUSE_RESULT_TTL_HOURS", DEFAULT_RESULT_TTL_HOURS, minimum=0.0)
+
+
+def _max_file_bytes() -> int:
+    mb = _env_number("REUSE_MAX_FILE_MB", MAX_BODY / 1048576, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_total_bytes() -> int:
+    mb = _env_number("REUSE_MAX_TOTAL_MB", 1024.0, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_store_bytes() -> int:
+    mb = _env_number("REUSE_MAX_STORE_MB", MAX_STORE / 1048576, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_batch_files() -> int:
+    return max(1, int(_env_number("REUSE_MAX_BATCH_FILES", MAX_BATCH_FILES, minimum=1.0)))
+
+
+def _mb_label(limit: int) -> str:
+    mb = limit / 1048576
+    if abs(mb - round(mb)) < 1e-6:
+        return f"{int(round(mb))}"
+    return f"{mb:.2f}".rstrip("0").rstrip(".")
+
+
+def _validate_callback_url(url: str | None) -> str:
+    from urllib.parse import urlsplit
+
+    if url is None:
+        return ""
+    raw = str(url).strip()
+    if not raw:
+        return ""
+    if len(raw) > 2048:
+        raise ValueError("callback_url is too long")
+    if any(c.isspace() for c in raw):
+        raise ValueError("callback_url must not contain whitespace")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("callback_url must be an http or https URL")
+    if parts.username or parts.password:
+        raise ValueError("callback_url must not include credentials")
+    return raw
+
+
+def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
+                      retries: int = 1, retry_delay: float | None = None) -> dict:
+    import urllib.error
+    import urllib.request
+
+    timeout = _env_number("REUSE_CALLBACK_TIMEOUT_S", DEFAULT_CALLBACK_TIMEOUT_S,
+                          minimum=0.001) if timeout is None else float(timeout)
+    retry_delay = _env_number("REUSE_CALLBACK_RETRY_S", DEFAULT_CALLBACK_RETRY_S,
+                              minimum=0.0) if retry_delay is None else float(retry_delay)
+    body = json.dumps(payload).encode("utf-8")
+    attempts = max(1, min(2, int(retries) + 1))
+    last_error = ""
+    status = 0
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "reuse-server-callback/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                try:
+                    resp.read(1024)
+                except Exception:
+                    pass
+            if 200 <= status < 300:
+                return {"ok": True, "status": status, "attempts": attempt + 1, "error": ""}
+            last_error = f"HTTP {status}"
+        except urllib.error.HTTPError as e:
+            status = int(e.code)
+            last_error = f"HTTP {status}"
+            try:
+                e.read(1024)
+            except Exception:
+                pass
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"[:300]
+        if attempt + 1 < attempts and retry_delay > 0:
+            time.sleep(retry_delay)
+    return {"ok": False, "status": status, "attempts": attempts, "error": last_error[:300]}
+
+
+def _callback_job_payload(job_id: str, rec: dict) -> dict:
+    stage = rec.get("stage", "unknown")
+    ext = rec.get("fmt", "flac")
+    size = int(rec.get("size") or len(FILES.get(job_id, b"")))
+    base = (rec.get("base_url") or "").rstrip("/")
+    path = f"/jobs/{job_id}/result"
+    url = f"{base}{path}" if base else path
+    error = rec.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "cancelled" and not error:
+        error = "cancelled"
+    name = rec.get("filename") or f"{job_id}.{ext}"
+    return {
+        "kind": "job", "id": job_id, "status": stage,
+        "result_url": url if stage == "done" else "",
+        "download_url": url if stage == "done" else "",
+        "size": size, "error": error[:500], "fmt": ext,
+        "created": rec.get("created") or 0,
+        "finished": rec.get("finished") or 0,
+        "files": [{"name": name, "size": size, "status": stage, "fmt": ext,
+                   "url": url if stage == "done" else ""}],
+    }
+
+
+def _callback_batch_payload(batch_id: str, rec: dict) -> dict:
+    stage = rec.get("stage", "unknown")
+    fmt = rec.get("fmt", "flac")
+    base = (rec.get("base_url") or "").rstrip("/")
+    files = []
+    total = 0
+    for i, f in enumerate(rec.get("files") or []):
+        status = f.get("status", "pending")
+        size = int(f.get("out_size") or 0)
+        total += size
+        path = f"/batch/{batch_id}/file/{i}/result"
+        url = f"{base}{path}" if base else path
+        files.append({"index": i, "name": f.get("name", ""), "status": status,
+                      "size": size, "fmt": f.get("fmt") or fmt,
+                      "url": url if status == "done" else "",
+                      "error": f.get("error", "")})
+    first = next((f["url"] for f in files if f["url"]), "")
+    error = rec.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "cancelled" and not error:
+        error = "cancelled"
+    if stage == "error" and not error:
+        error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    status_path = f"/batch/{batch_id}"
+    return {
+        "kind": "batch", "id": batch_id, "status": stage,
+        "result_url": first, "download_url": first,
+        "status_url": f"{base}{status_path}" if base else status_path,
+        "size": total, "error": error[:500], "fmt": fmt,
+        "created": rec.get("created") or 0,
+        "finished": rec.get("finished") or 0,
+        "total": len(files),
+        "done": sum(1 for f in files if f["status"] == "done"),
+        "failed": sum(1 for f in files if f["status"] == "error"),
+        "files": files,
+    }
+
+
+def _maybe_callback_job(job_id: str) -> dict | None:
+    with LOCK:
+        rec = JOBS.get(job_id)
+        if not isinstance(rec, dict):
+            return None
+        url = rec.get("callback_url") or ""
+        if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+            return None
+        JOBS[job_id] = {**rec, "callback_sent": True, "callback_at": round(time.time())}
+    result = _deliver_callback(url, _callback_job_payload(job_id, rec))
+    with LOCK:
+        cur = JOBS.get(job_id)
+        if isinstance(cur, dict):
+            JOBS[job_id] = {**cur, "callback_ok": bool(result.get("ok")),
+                            "callback_status": result.get("status", 0),
+                            "callback_error": result.get("error", ""),
+                            "callback_attempts": result.get("attempts", 0)}
+    return result
+
+
+def _maybe_callback_batch(batch_id: str) -> dict | None:
+    with LOCK:
+        rec = BATCHES.get(batch_id)
+        if not isinstance(rec, dict):
+            return None
+        url = rec.get("callback_url") or ""
+        if not url or rec.get("callback_sent") or rec.get("stage") not in ("done", "error", "cancelled"):
+            return None
+        BATCHES[batch_id] = {**rec, "callback_sent": True, "callback_at": round(time.time())}
+    result = _deliver_callback(url, _callback_batch_payload(batch_id, rec))
+    with LOCK:
+        cur = BATCHES.get(batch_id)
+        if isinstance(cur, dict):
+            BATCHES[batch_id] = {**cur, "callback_ok": bool(result.get("ok")),
+                                 "callback_status": result.get("status", 0),
+                                 "callback_error": result.get("error", ""),
+                                 "callback_attempts": result.get("attempts", 0)}
+    return result
+
+
+def _result_job_view(job_id: str, st: dict) -> dict:
+    stage = st.get("stage", "unknown")
+    fmt = st.get("fmt", "flac")
+    size = int(st.get("size") or len(FILES.get(job_id, b"")))
+    created = st.get("created") or st.get("updated_at") or 0
+    finished = st.get("finished") or st.get("updated_at") or 0
+    name = st.get("filename") or f"{job_id}.{fmt}"
+    url = f"/jobs/{job_id}/result" if stage == "done" else ""
+    return {
+        "id": job_id, "kind": "job", "status": stage,
+        "created": created, "finished": finished,
+        "filename": name, "fmt": fmt, "size": size,
+        "files": [{"name": name, "size": size, "status": stage, "fmt": fmt, "url": url}],
+        "download_url": url,
+        "error": st.get("message", "") if stage in ("error", "cancelled") else "",
+        "callback_sent": bool(st.get("callback_sent")),
+    }
+
+
+def _result_batch_view(batch_id: str, b: dict) -> dict:
+    stage = b.get("stage", "unknown")
+    fmt = b.get("fmt", "flac")
+    files = []
+    total = 0
+    for i, f in enumerate(b.get("files") or []):
+        status = f.get("status", "pending")
+        size = int(f.get("out_size") or 0)
+        total += size
+        url = f"/batch/{batch_id}/file/{i}/result" if status == "done" else ""
+        files.append({"index": i, "name": f.get("name", ""), "size": size,
+                      "status": status, "fmt": f.get("fmt") or fmt,
+                      "url": url, "error": f.get("error", "")})
+    first = next((f["url"] for f in files if f["url"]), "")
+    error = b.get("message", "") if stage in ("error", "cancelled") else ""
+    if stage == "error" and not error:
+        error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    return {
+        "id": batch_id, "kind": "batch", "status": stage,
+        "created": b.get("created") or 0,
+        "finished": b.get("finished") or b.get("updated_at") or 0,
+        "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
+        "fmt": fmt, "size": total, "files": files,
+        "download_url": first, "error": error,
+        "done": sum(1 for f in files if f["status"] == "done"),
+        "failed": sum(1 for f in files if f["status"] == "error"),
+        "total": len(files),
+        "callback_sent": bool(b.get("callback_sent")),
+    }
+
+
+def _cleanup_expired(now: float | None = None) -> dict:
+    ttl = _result_ttl_hours()
+    if ttl <= 0:
+        return {"jobs": 0, "batches": 0, "disabled": True}
+    now = time.time() if now is None else float(now)
+    cutoff = now - ttl * 3600
+    removed = {"jobs": 0, "batches": 0}
+    with LOCK:
+        for k, st in list(JOBS.items()):
+            if not isinstance(st, dict) or st.get("stage") not in TERMINAL:
+                continue
+            ts = st.get("finished") or st.get("updated_at") or st.get("created") or 0
+            if ts and ts < cutoff:
+                JOBS.pop(k, None)
+                FILES.pop(k, None)
+                removed["jobs"] += 1
+        for k, b in list(BATCHES.items()):
+            if not isinstance(b, dict) or b.get("stage") not in TERMINAL:
+                continue
+            ts = b.get("finished") or b.get("updated_at") or b.get("created") or 0
+            if ts and ts < cutoff:
+                _drop_batch(k)
+                removed["batches"] += 1
+    return removed
+
+
+_RATE_BUCKETS: dict[str, tuple[float, float]] = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _rate_limit_settings() -> tuple[float, float]:
+    """Local rate limiting is opt-in (REUSE_RATE_LIMIT_RPM, default 0 = off)."""
+    rpm = _env_number("REUSE_RATE_LIMIT_RPM", 0.0, minimum=0.0)
+    burst = _env_number("REUSE_RATE_LIMIT_BURST", 40.0, minimum=0.0)
+    if rpm <= 0:
+        return 0.0, 0.0
+    if burst <= 0:
+        burst = max(1.0, min(rpm, 40.0))
+    return rpm, burst
+
+
+def _rate_take(key: str) -> tuple[bool, float]:
+    rpm, burst = _rate_limit_settings()
+    if rpm <= 0:
+        return True, 0.0
+    now = time.monotonic()
+    rate = rpm / 60.0
+    with _RATE_LOCK:
+        tokens, last = _RATE_BUCKETS.get(key, (burst, now))
+        tokens = min(burst, tokens + max(0.0, now - last) * rate)
+        if tokens >= 1.0:
+            _RATE_BUCKETS[key] = (tokens - 1.0, now)
+            return True, 0.0
+        _RATE_BUCKETS[key] = (tokens, now)
+        return False, (1.0 - tokens) / rate if rate > 0 else 0.0
+
+
+def _cors_origins() -> list[str]:
+    raw = os.environ.get("REUSE_CORS_ORIGINS") or ""
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+
 
 def _store_bytes() -> int:
     """Bytes currently parked in memory: single jobs plus inputs still uploading."""
@@ -116,8 +437,9 @@ def _batch_cleanup_deleted(batch_id: str) -> None:
 def _evict_locked() -> None:
     """Drop finished jobs and batches (oldest first) until count and bytes are in budget."""
     total = _store_bytes()
+    budget = _max_store_bytes()
     for k in list(JOBS):
-        if len(JOBS) <= MAX_JOBS and total <= MAX_STORE:
+        if len(JOBS) <= MAX_JOBS and total <= budget:
             break
         st = JOBS.get(k) or {}
         if st.get("stage") not in TERMINAL or _recently_finished(st):
@@ -126,7 +448,7 @@ def _evict_locked() -> None:
         JOBS.pop(k, None)
     # finished batches keep their results in temp dirs: cap the count, not just memory
     for k in list(BATCHES):
-        if len(BATCHES) <= MAX_BATCHES and total <= MAX_STORE:
+        if len(BATCHES) <= MAX_BATCHES and total <= budget:
             break
         b = BATCHES[k]
         if b.get("stage") not in TERMINAL or _recently_finished(b):
@@ -136,7 +458,8 @@ def _evict_locked() -> None:
 
 
 def _store_view() -> dict:
-    return {"bytes": _store_bytes(), "max": MAX_STORE, "jobs": len(JOBS), "batches": len(BATCHES)}
+    return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": len(JOBS),
+            "batches": len(BATCHES)}
 
 
 def _probe_duration(payload: bytes) -> float:
@@ -164,6 +487,12 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
     stub's passthrough - the receipt says so.
     """
     RTF, OVERHEAD = 0.5, 2.0
+    with LOCK:
+        prev = dict(JOBS.get(job_id) or {})
+    created = prev.get("created") or time.time()
+    filename = prev.get("filename") or ""
+    callback_url = prev.get("callback_url") or ""
+    base_url = prev.get("base_url") or ""
 
     def cancelled() -> bool:
         with LOCK:
@@ -172,7 +501,11 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             CANCELED.discard(job_id)
             if job_id not in DELETED:
                 JOBS[job_id] = {"stage": "error", "message": "cancelled",
-                                "elapsed": round(OVERHEAD + RTF * duration, 1)}
+                                "elapsed": round(OVERHEAD + RTF * duration, 1),
+                                "created": created, "finished": time.time(),
+                                "filename": filename, "callback_url": callback_url,
+                                "base_url": base_url}
+        _maybe_callback_job(job_id)
         return True
 
     def gone() -> bool:
@@ -215,8 +548,12 @@ def _walk_job(job_id: str, duration: float, fmt: str = "flac") -> None:
             st = dict(JOBS[job_id])
             st.update({"stage": "done", "elapsed": round(OVERHEAD + RTF * duration, 1),
                        "duration": round(duration, 1), "window": 30.0, "hop": 15.0,
-                       "fmt": fmt, "gpu": "stub", "size": len(FILES.get(job_id, b""))})
+                       "fmt": fmt, "gpu": "stub", "size": len(FILES.get(job_id, b"")),
+                       "created": created, "finished": time.time(),
+                       "filename": filename, "callback_url": callback_url,
+                       "base_url": base_url})
             JOBS[job_id] = st
+        _maybe_callback_job(job_id)
     finally:
         with LOCK:
             DELETED.discard(job_id)
@@ -611,6 +948,7 @@ def _batch_finish(batch_id: str, cancelled: bool, message: str = "") -> None:
             if b["stage"] == "error" and message:
                 b["message"] = message
         b["index"] = max(0, len(b["files"]) - 1)
+    _maybe_callback_batch(batch_id)
 
 
 def _settle_outputs(batch_id: str, out_dir: Path, cancelled: bool, message: str = "") -> None:
@@ -1082,6 +1420,12 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
     d = tempfile.mkdtemp(prefix="reuse_web_")
     t0 = time.time()
     gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
+    with LOCK:
+        prev = dict(JOBS.get(job_id) or {})
+    created = prev.get("created") or t0
+    filename = prev.get("filename") or ""
+    callback_url = prev.get("callback_url") or ""
+    base_url = prev.get("base_url") or ""
     try:
         with LOCK:
             if job_id in DELETED:
@@ -1188,17 +1532,23 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
         with LOCK:
             if job_id not in DELETED:
                 JOBS[job_id] = {"stage": "done", "elapsed": round(time.time() - t0, 1), "gpu": gpu,
-                                "finished": time.time(),
+                                "finished": time.time(), "created": created,
+                                "filename": filename, "callback_url": callback_url,
+                                "base_url": base_url,
                                 "duration": round(dur, 1), "window": round(window, 1), "hop": round(hop, 1),
                                 "sample_rate": out_sr, "channels": ch,
                                 "size": len(data), "fmt": fmt}
+        _maybe_callback_job(job_id)
     except Exception as e:
         with LOCK:
             cancelled = job_id in CANCELED
             if job_id not in DELETED:
                 JOBS[job_id] = {"stage": "error", "elapsed": round(time.time() - t0, 1),
-                                "finished": time.time(),
+                                "finished": time.time(), "created": created,
+                                "filename": filename, "callback_url": callback_url,
+                                "base_url": base_url,
                                 "message": "cancelled" if cancelled else f"{type(e).__name__}: {e}"[:300]}
+        _maybe_callback_job(job_id)
     finally:
         with LOCK:
             PROCS.pop(job_id, None)
@@ -1233,7 +1583,8 @@ class Handler(BaseHTTPRequestHandler):
 
         Browsers send Host always and Origin on cross-origin requests (and
         POSTs), so an attacker page or a rebound domain is refused even though
-        the server listens on 127.0.0.1.
+        the server listens on 127.0.0.1. REUSE_CORS_ORIGINS can allowlist
+        additional origins (comma-separated, or *).
         """
         host = (self.headers.get("Host") or "").strip().lower()
         name = host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
@@ -1241,17 +1592,41 @@ class Handler(BaseHTTPRequestHandler):
             return False
         origin = self.headers.get("Origin")
         if origin:
+            allowed = _cors_origins()
+            if "*" in allowed or origin.rstrip("/") in allowed:
+                return True
             from urllib.parse import urlsplit
             u = urlsplit(origin)
             if u.scheme not in ("http", "https") or u.hostname not in ("127.0.0.1", "localhost", "::1"):
                 return False
         return True
 
-    def _json(self, obj, code=200):
+    def _cors_headers(self) -> dict:
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return {}
+        allowed = _cors_origins()
+        if "*" in allowed or origin.rstrip("/") in allowed:
+            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin",
+                    "Access-Control-Allow-Credentials": "true"}
+        return {}
+
+    def _rate_limited(self) -> bool:
+        key = self.client_address[0] if self.client_address else "unknown"
+        ok, wait = _rate_take(key)
+        if ok:
+            return False
+        self._json({"detail": "rate limit exceeded"}, 429,
+                   headers={"Retry-After": str(max(1, int(wait + 0.999)))})
+        return True
+
+    def _json(self, obj, code=200, headers=None):
         data = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        for k, v in {**self._cors_headers(), **(headers or {})}.items():
+            self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -1283,6 +1658,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{n}")
+        for k, v in self._cors_headers().items():
+            self.send_header(k, v)
         self.end_headers()
         if not head:
             try:
@@ -1321,8 +1698,12 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400, "bad Content-Length")
             return None
-        if n < 0 or n > MAX_BODY:
-            self.send_error(413 if n > MAX_BODY else 400, "bad Content-Length")
+        limit = _max_file_bytes()
+        if n < 0:
+            self.send_error(400, "bad Content-Length")
+            return None
+        if n > limit:
+            self._json({"detail": f"audio too large ({_mb_label(limit)} MB max)"}, 413)
             return None
         chunks, left = [], n
         while left:
@@ -1339,10 +1720,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def do_OPTIONS(self):
+        if not self._allowed_origin():
+            self.close_connection = True
+            return self.send_error(403, "cross-origin request refused")
+        headers = self._cors_headers()
+        if not headers:
+            return self.send_error(405, "method not allowed")
+        self.send_response(204)
+        headers.update({"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                        "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Reuse-Token",
+                        "Access-Control-Max-Age": "600"})
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+
     def do_GET(self):
         if not self._allowed_origin():
             self.close_connection = True
             return self.send_error(403, "cross-origin request refused")
+        if self._rate_limited():
+            return
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             data = (ROOT / "index.html").read_bytes()
@@ -1369,6 +1767,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/store":
             with LOCK:
                 return self._json(_store_view())
+        if path == "/results":
+            _cleanup_expired()
+            with LOCK:
+                jobs_out = [_result_job_view(k, v) for k, v in JOBS.items()
+                            if isinstance(v, dict)]
+                batches_out = [_result_batch_view(k, v) for k, v in BATCHES.items()
+                               if isinstance(v, dict)]
+            jobs_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+            batches_out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+            return self._json({"jobs": jobs_out, "batches": batches_out,
+                               "ttl_hours": _result_ttl_hours(), "now": round(time.time())})
         if path == "/youtube/status":
             return self._json(youtube_status())
         if path.startswith("/youtube/download/"):
@@ -1409,6 +1818,12 @@ class Handler(BaseHTTPRequestHandler):
             if view is None:
                 return self._json({"stage": "unknown", "detail": "no such batch"}, 404)
             if len(parts) == 2:
+                if view["stage"] in TERMINAL:
+                    _maybe_callback_batch(batch_id)
+                    with LOCK:
+                        b = BATCHES.get(batch_id)
+                        if b:
+                            view = _batch_view(b)
                 return self._json(view)
             if parts[4] == "source":
                 # the input this slot was made from: a download keeps the run recoverable
@@ -1439,6 +1854,10 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 st = JOBS.get(job_id)
                 payload = FILES.get(job_id, b"")
+            if len(parts) == 2 and st and st.get("stage") in TERMINAL:
+                _maybe_callback_job(job_id)
+                with LOCK:
+                    st = JOBS.get(job_id) or st
             if len(parts) == 3 and parts[2] == "result":
                 if not st or st.get("stage") != "done":
                     return self._json({"detail": "job not finished"}, 409)
@@ -1459,6 +1878,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._allowed_origin():
             self.close_connection = True
             return self.send_error(403, "cross-origin request refused")
+        if self._rate_limited():
+            return
         path = self.path.split("?")[0]
         if path == "/modal/login/start":
             try:
@@ -1547,6 +1968,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"cancelled": cancelled})
         if path == "/store/clear":
             freed = 0
+            _cleanup_expired()
             with LOCK:
                 for k in [k for k, v in JOBS.items() if (v or {}).get("stage") in TERMINAL]:
                     freed += len(FILES.pop(k, b""))
@@ -1557,12 +1979,21 @@ class Handler(BaseHTTPRequestHandler):
                 view = _store_view()
             return self._json({"freed": freed, **view})
         if path == "/batch":
+            _cleanup_expired()
             q = parse_qs(urlparse(self.path).query)
             names = [n for n in (q.get("filename") or []) if n.strip()]
             if not names:
                 return self._json({"detail": "a batch needs at least one filename"}, 400)
-            if len(names) > MAX_BATCH_FILES:
-                return self._json({"detail": f"at most {MAX_BATCH_FILES} files per batch"}, 400)
+            max_files = _max_batch_files()
+            if len(names) > max_files:
+                return self._json({"detail": f"at most {max_files} files per batch"}, 400)
+            try:
+                callback_url = _validate_callback_url(
+                    (q.get("callback_url") or q.get("callback") or [""])[0])
+            except ValueError as e:
+                return self._json({"detail": str(e)}, 400)
+            host = (self.headers.get("Host") or "").strip()
+            base_url = f"http://{host}" if host else ""
             params = {k: (q.get(k) or [None])[0] for k in
                       ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
             fmt = params.get("fmt") if params.get("fmt") in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
@@ -1576,6 +2007,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stage": "collecting", "dir": tempfile.mkdtemp(prefix="reuse_batch_"),
                     "params": params, "fmt": fmt, "gpu": gpu, "created": time.time(),
                     "started": None, "elapsed": 0.0, "index": 0, "message": "", "log": [],
+                    "callback_url": callback_url, "base_url": base_url,
                     "files": [{"name": (Path(n).name or f"file{i + 1}"),
                                "suffix": (Path(n).suffix.lower() or ".wav"),
                                "size": 0, "status": "pending", "progress": 0.0, "error": "",
@@ -1631,7 +2063,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not payload:
                         return self._json({"detail": "empty upload"}, 400)
                     _evict_locked()
-                    if _store_bytes() + len(payload) > MAX_STORE:
+                    total_cap = _max_total_bytes()
+                    batch_bytes = sum(int(f.get("size") or 0) for f in b["files"])
+                    if batch_bytes + len(payload) > total_cap:
+                        return self._json({"detail": f"batch upload too large ({_mb_label(total_cap)} MB max)"}, 413)
+                    if _store_bytes() + len(payload) > _max_store_bytes():
                         return self._json({"detail": "server storage is full - clear results and retry"}, 507)
                     entry["data"] = payload
                     entry["size"] = len(payload)
@@ -1671,18 +2107,31 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/enhance":
             return self.send_error(404)
         q = parse_qs(urlparse(self.path).query)
+        try:
+            callback_url = _validate_callback_url(
+                (q.get("callback_url") or q.get("callback") or [""])[0])
+        except ValueError as e:
+            return self._json({"detail": str(e)}, 400)
         payload = self._body()
         if payload is None:
             return
         if not payload:
             return self._json({"detail": "empty upload"}, 400)
+        _cleanup_expired()
         job_id = uuid.uuid4().hex[:12]
+        host = (self.headers.get("Host") or "").strip()
+        base_url = f"http://{host}" if host else ""
+        filename = Path((q.get("filename") or ["input.wav"])[0]).name or "input.wav"
         with LOCK:
             _evict_locked()  # finished jobs first
-            if _store_bytes() + len(payload) > MAX_STORE:
+            if len(payload) > _max_total_bytes():
+                return self._json({"detail": f"audio too large ({_mb_label(_max_total_bytes())} MB max)"}, 413)
+            if _store_bytes() + len(payload) > _max_store_bytes():
                 return self._json({"detail": "server storage is full - clear finished results and retry"}, 507)
             FILES[job_id] = payload
-            JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0}
+            JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0,
+                            "created": time.time(), "filename": filename,
+                            "callback_url": callback_url, "base_url": base_url}
         if MODAL_MODE:
             params = {k: (q.get(k) or [None])[0] for k in
                       ("sr", "window", "hop", "amp", "mono", "start", "end", "gpu", "fmt")}
@@ -1697,48 +2146,65 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=_walk_job, args=(job_id, duration, fmt), daemon=True).start()
         self._json({"job": job_id, "gpu": "stub"})
 
+    def _delete_job(self, job_id: str) -> dict:
+        with LOCK:
+            st = JOBS.get(job_id) or {}
+            live = bool(st) and st.get("stage") not in TERMINAL
+            had = job_id in JOBS or job_id in FILES
+            if live:
+                CANCELED.add(job_id)  # stop the runner and keep it from re-adding the job
+                DELETED.add(job_id)
+            FILES.pop(job_id, None)
+            JOBS.pop(job_id, None)
+            proc = PROCS.get(job_id)
+        if live and proc is not None and proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
+        return {"deleted": had}
+
+    def _delete_batch(self, batch_id: str) -> dict:
+        with LOCK:
+            b = BATCHES.get(batch_id)
+            had = b is not None
+            proc = None
+            if b is not None and b["stage"] not in TERMINAL:
+                if b["stage"] == "collecting":
+                    _drop_batch(batch_id)  # no runner owns this dir yet
+                else:
+                    CANCELED.add(batch_id)  # deleting a live batch stops its run too
+                    proc = PROCS.get(batch_id)
+                    DELETED_BATCH_DIRS[batch_id] = b.get("dir", "")
+                    BATCHES.pop(batch_id, None)  # the runner removes its dir on exit
+            elif had:
+                _drop_batch(batch_id)
+        if proc is not None and proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
+        return {"deleted": had}
+
     def do_DELETE(self):
         if not self._allowed_origin():
             self.close_connection = True
             return self.send_error(403, "cross-origin request refused")
+        if self._rate_limited():
+            return
         path = self.path.split("?")[0]
         parts = path.strip("/").split("/")
         if len(parts) == 2 and parts[0] == "jobs" and parts[1]:
-            job_id = parts[1]
-            with LOCK:
-                st = JOBS.get(job_id) or {}
-                live = bool(st) and st.get("stage") not in TERMINAL
-                had = job_id in JOBS or job_id in FILES
-                if live:
-                    CANCELED.add(job_id)  # stop the runner and keep it from re-adding the job
-                    DELETED.add(job_id)
-                FILES.pop(job_id, None)
-                JOBS.pop(job_id, None)
-                proc = PROCS.get(job_id)
-            if live and proc is not None and proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
-            return self._json({"deleted": had})
+            return self._json(self._delete_job(parts[1]))
         if len(parts) == 2 and parts[0] == "batch" and parts[1]:
-            batch_id = parts[1]
+            return self._json(self._delete_batch(parts[1]))
+        if len(parts) == 2 and parts[0] == "results" and parts[1]:
+            rid = parts[1]
             with LOCK:
-                b = BATCHES.get(batch_id)
-                had = b is not None
-                proc = None
-                if b is not None and b["stage"] not in TERMINAL:
-                    if b["stage"] == "collecting":
-                        _drop_batch(batch_id)  # no runner owns this dir yet
-                    else:
-                        CANCELED.add(batch_id)  # deleting a live batch stops its run too
-                        proc = PROCS.get(batch_id)
-                        DELETED_BATCH_DIRS[batch_id] = b.get("dir", "")
-                        BATCHES.pop(batch_id, None)  # the runner removes its dir on exit
-                elif had:
-                    _drop_batch(batch_id)
-            if proc is not None and proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-                threading.Timer(10, lambda: proc.poll() is None and proc.kill()).start()
-            return self._json({"deleted": had})
+                kind = "job" if (rid in JOBS or rid in FILES) else ("batch" if rid in BATCHES else "")
+            if kind == "job":
+                out = self._delete_job(rid)
+                return self._json({"deleted": out["deleted"], "kind": "job"})
+            if kind == "batch":
+                out = self._delete_batch(rid)
+                return self._json({"deleted": out["deleted"], "kind": "batch"})
+            return self._json({"deleted": False})
         if len(parts) == 3 and parts[0] == "youtube" and parts[1] == "download" and parts[2]:
             live = _cancel_ingest(parts[2])
             with LOCK:

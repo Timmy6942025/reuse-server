@@ -6,8 +6,10 @@ Modal Dicts and the /results volume, so no request reaches Modal or a GPU.
 import importlib
 import json
 import sys
+import threading
 import time
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -839,3 +841,393 @@ def test_deploy_with_env_token_enables_web_without_the_flag(monkeypatch, capsys)
     assert rc == 0
     assert calls[0]["kwargs"]["env"]["REUSE_WEB_TOKEN"] == "envtok"
     assert "web console enabled" in printed
+
+
+# ---------------------------------------------------------------- results library + TTL
+def test_results_library_lists_downloads_and_deletes(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    now = time.time()
+    job_id = "a" * 16
+    ma.jobs[job_id] = {"stage": "done", "fmt": "flac", "size": 12, "created": now - 5,
+                       "updated_at": now - 5, "finished": now - 5, "filename": "clip.wav"}
+    (ma._test_root / f"{job_id}.flac").write_bytes(b"0123456789ab")
+    live_id = "b" * 16
+    ma.jobs[live_id] = {"stage": "enhancing", "created": now, "updated_at": now}
+
+    batch_id = client.post("/batch?filename=a.wav&filename=b.wav", headers=AUTH).json()["batch"]
+    client.post(f"/batch/{batch_id}/upload?index=0", content=b"first", headers=AUTH)
+    client.post(f"/batch/{batch_id}/upload?index=1", content=b"second", headers=AUTH)
+    client.post(f"/batch/{batch_id}/start", headers=AUTH)
+    ma._run_web_batch(lambda amp: amp, batch_id, process=StubProcess(payload=b"OUTPUT"),
+                      root=str(ma._test_root))
+
+    data = client.get("/results", headers=AUTH).json()
+    assert data["ttl_hours"] == 24.0
+    jobs = {j["id"]: j for j in data["jobs"]}
+    assert jobs[job_id]["kind"] == "job" and jobs[job_id]["status"] == "done"
+    assert jobs[job_id]["size"] == 12 and jobs[job_id]["filename"] == "clip.wav"
+    assert jobs[job_id]["files"][0]["url"] == f"/jobs/{job_id}/result"
+    assert jobs[job_id]["download_url"] == f"/jobs/{job_id}/result"
+    assert jobs[live_id]["status"] == "enhancing" and jobs[live_id]["download_url"] == ""
+    batches = {b["id"]: b for b in data["batches"]}
+    b = batches[batch_id]
+    assert b["kind"] == "batch" and b["status"] == "done" and b["total"] == 2
+    assert b["size"] == 12 and b["done"] == 2 and b["failed"] == 0
+    assert [f["url"] for f in b["files"]] == [
+        f"/batch/{batch_id}/file/0/result", f"/batch/{batch_id}/file/1/result"]
+    assert b["download_url"] == f"/batch/{batch_id}/file/0/result"
+    assert client.get(jobs[job_id]["download_url"], headers=AUTH).content == b"0123456789ab"
+    assert client.get(b["files"][1]["url"], headers=AUTH).content == b"OUTPUT"
+
+    assert client.delete(f"/results/{job_id}", headers=AUTH).json() == {
+        "deleted": True, "kind": "job"}
+    assert job_id not in ma.jobs and not (ma._test_root / f"{job_id}.flac").exists()
+    assert client.delete(f"/results/{batch_id}", headers=AUTH).json() == {
+        "deleted": True, "kind": "batch"}
+    assert batch_id not in ma.batches
+    assert not (ma._test_root / "batches" / batch_id).exists()
+    assert client.delete("/results/nope", headers=AUTH).json() == {"deleted": False}
+
+
+def test_result_ttl_cleanup_removes_old_finished_results(ma, monkeypatch):
+    now = time.time()
+    old = now - 2 * 3600
+    old_job = "c" * 16
+    ma.jobs[old_job] = {"stage": "done", "fmt": "flac", "size": 5, "created": old,
+                        "updated_at": old, "finished": old}
+    (ma._test_root / f"{old_job}.flac").write_bytes(b"old!!")
+    recent_job = "d" * 16
+    ma.jobs[recent_job] = {"stage": "done", "fmt": "flac", "size": 5, "created": now,
+                           "updated_at": now, "finished": now}
+    (ma._test_root / f"{recent_job}.flac").write_bytes(b"new!!")
+    live_job = "e" * 16
+    ma.jobs[live_job] = {"stage": "enhancing", "created": old, "updated_at": old}
+    old_batch = "a1b2c3d4e5f6"
+    ma.batches[old_batch] = {"stage": "done", "fmt": "flac", "created": old,
+                             "finished": old, "files": []}
+    bdir = ma._test_root / "batches" / old_batch
+    bdir.mkdir(parents=True)
+    (bdir / "out.flac").write_bytes(b"x")
+    live_batch = "f6e5d4c3b2a1"
+    ma.batches[live_batch] = {"stage": "collecting", "fmt": "flac", "created": old,
+                              "files": []}
+    orphan = ma._test_root / "orphan.flac"
+    orphan.write_bytes(b"orphan")
+    import os
+    os.utime(orphan, (old, old))
+
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "1")
+    removed = ma._cleanup_expired(now=now)
+    assert removed["jobs"] == 1 and removed["batches"] == 1
+    assert old_job not in ma.jobs and recent_job in ma.jobs and live_job in ma.jobs
+    assert old_batch not in ma.batches and live_batch in ma.batches
+    assert not (ma._test_root / f"{old_job}.flac").exists()
+    assert (ma._test_root / f"{recent_job}.flac").exists()
+    assert not bdir.exists() and not orphan.exists()
+
+    # TTL 0 disables expiry
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "0")
+    ma.jobs["f" * 16] = {"stage": "done", "fmt": "flac", "created": old, "finished": old}
+    assert ma._cleanup_expired(now=now)["disabled"] is True
+    assert "f" * 16 in ma.jobs
+
+
+def test_result_ttl_cleanup_runs_on_new_job_and_store_clear(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "1")
+    client = _client(ma)
+    old = time.time() - 2 * 3600
+    old_job = "1" * 16
+    ma.jobs[old_job] = {"stage": "done", "fmt": "flac", "size": 3, "created": old,
+                        "updated_at": old, "finished": old}
+    (ma._test_root / f"{old_job}.flac").write_bytes(b"old")
+    r = client.post("/enhance?filename=a.wav", content=b"audio", headers=AUTH)
+    assert r.status_code == 200
+    assert old_job not in ma.jobs and not (ma._test_root / f"{old_job}.flac").exists()
+
+    old_job2 = "2" * 16
+    ma.jobs[old_job2] = {"stage": "done", "fmt": "flac", "size": 3, "created": old,
+                         "updated_at": old, "finished": old}
+    (ma._test_root / f"{old_job2}.flac").write_bytes(b"old")
+    assert client.post("/store/clear", headers=AUTH).status_code == 200
+    assert old_job2 not in ma.jobs and not (ma._test_root / f"{old_job2}.flac").exists()
+
+
+# ---------------------------------------------------------------- ops hardening
+def test_rate_limit_token_bucket_per_token_and_ip(ma, monkeypatch):
+    bucket = ma._TokenBucket(60, 1)
+    assert bucket.take("k", now=0.0)[0] is True
+    ok, remaining, wait = bucket.take("k", now=0.0)
+    assert ok is False and remaining < 1 and wait > 0
+    assert bucket.take("k", now=1.1)[0] is True
+    assert bucket.take("other", now=0.0)[0] is True
+
+    monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "60")
+    monkeypatch.setenv("REUSE_RATE_LIMIT_BURST", "2")
+    client = _client(ma)
+    assert client.get("/jobs/x", headers=AUTH).status_code == 200
+    r = client.get("/jobs/x", headers=AUTH)
+    assert r.status_code == 200 and r.headers["x-ratelimit-limit"] == "60"
+    r = client.get("/jobs/x", headers=AUTH)
+    assert r.status_code == 429 and r.json()["detail"] == "rate limit exceeded"
+    assert int(r.headers["retry-after"]) >= 1
+    # invalid tokens are limited per IP, not per token string
+    bad = _client(ma)
+    assert bad.get("/jobs/x", headers={"X-Reuse-Token": "wrong"}).status_code == 401
+    assert bad.get("/jobs/x", headers={"X-Reuse-Token": "wrong2"}).status_code == 401
+    assert bad.get("/jobs/x", headers={"X-Reuse-Token": "wrong3"}).status_code == 429
+
+    monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "0")
+    unlimited = _client(ma)
+    for _ in range(10):
+        assert unlimited.get("/jobs/x", headers=AUTH).status_code == 200
+
+
+def test_upload_size_caps_are_configurable(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "0.01")  # ~10 KB per file
+    client = _client(ma)
+    r = client.post("/enhance?filename=a.wav", content=b"x" * 20000, headers=AUTH)
+    assert r.status_code == 413 and "audio too large (0.01 MB max)" in r.json()["detail"]
+    batch = client.post("/batch?filename=a.wav", headers=AUTH).json()["batch"]
+    r = client.post(f"/batch/{batch}/upload?index=0", content=b"x" * 20000, headers=AUTH)
+    assert r.status_code == 413 and "audio too large (0.01 MB max)" in r.json()["detail"]
+
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "1")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.02")  # ~20 KB per batch
+    client = _client(ma)
+    batch = client.post("/batch?filename=a.wav&filename=b.wav", headers=AUTH).json()["batch"]
+    assert client.post(f"/batch/{batch}/upload?index=0", content=b"x" * 15000,
+                       headers=AUTH).status_code == 200
+    r = client.post(f"/batch/{batch}/upload?index=1", content=b"x" * 15000, headers=AUTH)
+    assert r.status_code == 413 and "batch upload too large (0.02 MB max)" in r.json()["detail"]
+    r = client.post("/enhance?filename=a.wav", content=b"x" * 30000, headers=AUTH)
+    assert r.status_code == 413 and "audio too large (0.02 MB max)" in r.json()["detail"]
+
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "1024")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.01")
+    client = _client(ma)
+    r = client.post("/enhance?filename=a.wav", content=b"x" * 20000, headers=AUTH)
+    assert r.status_code == 507 and "storage is full" in r.json()["detail"]
+    assert client.get("/store", headers=AUTH).json()["max"] == int(0.01 * 1048576)
+
+    monkeypatch.setenv("REUSE_MAX_BATCH_FILES", "2")
+    client = _client(ma)
+    r = client.post("/batch?filename=a.wav&filename=b.wav&filename=c.wav", headers=AUTH)
+    assert r.status_code == 400 and "at most 2 files per batch" in r.json()["detail"]
+
+
+def test_cors_same_origin_default_and_configurable(ma, monkeypatch):
+    client = _client(ma)
+    assert client.get("/jobs/x", headers={**AUTH, "Origin": "http://testserver"}).status_code == 200
+    r = client.get("/jobs/x", headers={**AUTH, "Origin": "https://evil.example"})
+    assert r.status_code == 403 and r.json()["detail"] == "cross-origin request refused"
+    r = client.options("/enhance", headers={"Origin": "https://evil.example",
+                                           "Access-Control-Request-Method": "POST"})
+    assert r.status_code == 403
+
+    monkeypatch.setenv("REUSE_CORS_ORIGINS", "https://app.example.com")
+    client = _client(ma)
+    r = client.get("/jobs/x", headers={**AUTH, "Origin": "https://app.example.com"})
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "https://app.example.com"
+    assert r.headers["access-control-allow-credentials"] == "true"
+    assert "Origin" in r.headers.get("vary", "")
+    r = client.options("/enhance", headers={"Origin": "https://app.example.com",
+                                           "Access-Control-Request-Method": "POST"})
+    assert r.status_code == 204
+    assert "POST" in r.headers["access-control-allow-methods"]
+    assert "X-Reuse-Token" in r.headers["access-control-allow-headers"]
+    assert client.get("/jobs/x", headers={**AUTH, "Origin": "https://other.example"}).status_code == 403
+
+    monkeypatch.setenv("REUSE_CORS_ORIGINS", "*")
+    client = _client(ma)
+    r = client.get("/jobs/x", headers={**AUTH, "Origin": "https://anything.example"})
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "https://anything.example"
+
+
+def test_upload_stream_timeout_and_request_timeout(ma, monkeypatch):
+    import asyncio
+
+    async def slow_stream():
+        yield b"a"
+        await asyncio.sleep(0.2)
+        yield b"b"
+
+    async def fast_stream():
+        yield b"abcd"
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(ma._read_stream_limited(slow_stream(), 100, timeout=0.05))
+    with pytest.raises(OverflowError):
+        asyncio.run(ma._read_stream_limited(fast_stream(), 3, timeout=1.0))
+    assert asyncio.run(ma._read_stream_limited(fast_stream(), 10, timeout=1.0)) == b"abcd"
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("REUSE_REQUEST_TIMEOUT_S", "0.05")
+    api = ma._web_api(token="test-token", index_path=str(ma._test_index))
+
+    @api.get("/slow")
+    async def slow():
+        await asyncio.sleep(0.2)
+        return {"ok": True}
+
+    client = TestClient(api)
+    r = client.get("/slow", headers=AUTH)
+    assert r.status_code == 504 and r.json()["detail"] == "request timed out"
+
+
+# ---------------------------------------------------------------- callbacks
+class _CallbackServer:
+    def __init__(self, statuses=None):
+        self.requests = []
+        self.statuses = list(statuses or [200])
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n)
+                outer.requests.append({"path": self.path, "headers": dict(self.headers),
+                                       "body": body})
+                code = outer.statuses.pop(0) if len(outer.statuses) > 1 else outer.statuses[0]
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.srv.server_address[1]}/hook"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+
+
+@pytest.fixture
+def callback_server():
+    srv = _CallbackServer()
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def test_callback_url_validation(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    for bad in ("ftp://example.com/hook", "javascript:alert(1)", "http://",
+                "http://user:pass@example.com/hook", "https://example.com/a b"):
+        r = client.post(f"/enhance?filename=a.wav&callback_url={bad}", content=b"audio",
+                        headers=AUTH)
+        assert r.status_code == 400, bad
+        r = client.post(f"/batch?filename=a.wav&callback_url={bad}", headers=AUTH)
+        assert r.status_code == 400, bad
+    r = client.post("/enhance?filename=a.wav&callback_url=https://example.com/hook",
+                    content=b"audio", headers=AUTH)
+    assert r.status_code == 200
+
+
+def test_single_job_callback_posts_once_on_done_and_error(ma, monkeypatch, callback_server):
+    calls = _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    r = client.post(f"/enhance?filename=a.wav&callback_url={callback_server.url}",
+                    content=b"audio", headers=AUTH)
+    assert r.status_code == 200
+    job_id = r.json()["job"]
+    assert calls["run"][0][1]["callback_url"] == callback_server.url
+    ma.jobs[job_id] = {**ma.jobs[job_id], "stage": "done", "size": 123, "fmt": "flac",
+                       "updated_at": time.time()}
+    (ma._test_root / f"{job_id}.flac").write_bytes(b"x" * 123)
+    r = client.get(f"/jobs/{job_id}", headers=AUTH)
+    assert r.status_code == 200 and r.json()["callback_sent"] is True
+    assert len(callback_server.requests) == 1
+    body = json.loads(callback_server.requests[0]["body"])
+    assert body["kind"] == "job" and body["id"] == job_id and body["status"] == "done"
+    assert body["result_url"] == f"http://testserver/jobs/{job_id}/result"
+    assert body["size"] == 123 and body["error"] == ""
+    assert callback_server.requests[0]["headers"]["Content-Type"] == "application/json"
+    client.get(f"/jobs/{job_id}", headers=AUTH)
+    assert len(callback_server.requests) == 1  # never delivered twice
+
+    r = client.post(f"/enhance?filename=b.wav&callback_url={callback_server.url}",
+                    content=b"audio", headers=AUTH)
+    err_id = r.json()["job"]
+    ma.jobs[err_id] = {**ma.jobs[err_id], "stage": "error", "message": "boom",
+                       "updated_at": time.time()}
+    client.get(f"/jobs/{err_id}", headers=AUTH)
+    assert len(callback_server.requests) == 2
+    body = json.loads(callback_server.requests[1]["body"])
+    assert body["status"] == "error" and body["error"] == "boom" and body["result_url"] == ""
+
+
+def test_batch_callback_posts_on_completion_and_failure(ma, monkeypatch, callback_server):
+    _fake_enhance(monkeypatch, ma)
+    client = _client(ma)
+    b = client.post(f"/batch?filename=a.wav&filename=b.wav&callback_url={callback_server.url}",
+                    headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b}/upload?index=0", content=b"a", headers=AUTH)
+    client.post(f"/batch/{b}/upload?index=1", content=b"b", headers=AUTH)
+    client.post(f"/batch/{b}/start", headers=AUTH)
+    ma._run_web_batch(lambda amp: amp, b, process=StubProcess(payload=b"OUT"),
+                      root=str(ma._test_root))
+    assert len(callback_server.requests) == 1
+    body = json.loads(callback_server.requests[0]["body"])
+    assert body["kind"] == "batch" and body["id"] == b and body["status"] == "done"
+    assert body["done"] == 2 and body["failed"] == 0 and body["size"] == 6
+    assert body["files"][0]["url"] == f"http://testserver/batch/{b}/file/0/result"
+    assert body["result_url"] == body["files"][0]["url"]
+    assert ma.batches[b]["callback_sent"] is True
+    client.get(f"/batch/{b}", headers=AUTH)
+    assert len(callback_server.requests) == 1
+
+    b2 = client.post(f"/batch?filename=bad.wav&callback_url={callback_server.url}",
+                     headers=AUTH).json()["batch"]
+    client.post(f"/batch/{b2}/upload?index=0", content=b"bad", headers=AUTH)
+    client.post(f"/batch/{b2}/start", headers=AUTH)
+    ma._run_web_batch(lambda amp: amp, b2,
+                      process=StubProcess(fail_if=lambda audio: True),
+                      root=str(ma._test_root))
+    assert len(callback_server.requests) == 2
+    body = json.loads(callback_server.requests[1]["body"])
+    assert body["status"] == "error" and "boom" in body["error"]
+    assert body["failed"] == 1 and body["result_url"] == ""
+
+
+def test_callback_delivery_retries_at_most_once_and_bounds_timeout(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_CALLBACK_RETRY_S", "0")
+    srv = _CallbackServer(statuses=[500, 200])
+    try:
+        res = ma._deliver_callback(srv.url, {"x": 1}, timeout=2.0)
+        assert res == {"ok": True, "status": 200, "attempts": 2, "error": ""}
+        assert len(srv.requests) == 2
+    finally:
+        srv.close()
+    srv = _CallbackServer(statuses=[500, 500])
+    try:
+        res = ma._deliver_callback(srv.url, {"x": 1}, timeout=2.0)
+        assert res["ok"] is False and res["attempts"] == 2 and res["status"] == 500
+        assert len(srv.requests) == 2
+    finally:
+        srv.close()
+    srv = _CallbackServer(statuses=[200])
+    try:
+        res = ma._deliver_callback(srv.url, {"x": 1}, timeout=2.0)
+        assert res["ok"] is True and res["attempts"] == 1
+        assert len(srv.requests) == 1
+    finally:
+        srv.close()
+    # an unreachable endpoint fails fast with a bounded timeout
+    res = ma._deliver_callback("http://127.0.0.1:1/hook", {"x": 1}, timeout=0.2, retries=0)
+    assert res["ok"] is False and res["attempts"] == 1 and res["error"]

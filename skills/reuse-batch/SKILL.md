@@ -340,8 +340,19 @@ missing/wrong one). Deployed batches run as one `Enhance.run_web_batch` call
 on one GPU container, with inputs/outputs persisted on the `reuse-results`
 Volume at `/results/batches/{batch_id}/` so results survive container
 restarts; YouTube downloads stage under `/results/yt/{ingest_id}/` and join a
-batch slot with `POST /batch/{id}/ingest`. The endpoint is public - keep the
-token secret and stop the app when done with `reuse deploy --stop`; see
+batch slot with `POST /batch/{id}/ingest`. `GET /results` lists past jobs and
+batches with download links and `DELETE /results/{id}` removes one; finished
+results expire after `REUSE_RESULT_TTL_HOURS` (default 24, `0` disables;
+cleanup runs on new jobs/batches, `POST /store/clear`, `GET /results` and in
+the GPU container's `run()`). Batches accept `callback_url` (http/https): the
+server POSTs JSON with the batch id, status, result URLs, size and error on
+completion/failure, with a bounded timeout and at most one retry. Uploads are
+capped (`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
+`REUSE_MAX_STORE_MB` default 1024), requests are rate-limited per token/IP
+(`REUSE_RATE_LIMIT_RPM` default 120, `REUSE_RATE_LIMIT_BURST` default 40), and
+cross-origin requests are refused unless listed in `REUSE_CORS_ORIGINS`
+(same-origin by default). The endpoint is public - keep the token secret and
+stop the app when done with `reuse deploy --stop`; see
 [`docs/web-console.md`](../../docs/web-console.md). Per-row progress is parsed
 from the CLI bar (`[i/N] ... %`),
 results are served from disk with range support, "Download all (this batch)"

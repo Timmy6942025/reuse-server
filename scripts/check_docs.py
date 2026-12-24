@@ -75,6 +75,8 @@ ENDPOINTS = [
     "/store",
     "/store/clear",
     "/jobs/{id}",
+    "/results",
+    "/results/{id}",
 ]
 EXPECTED_JSON_FIELDS = [
     "done",
@@ -798,6 +800,8 @@ def code_route_line(src: str, endpoint: str) -> int | None:
         "/store": [r'path == "/store"'],
         "/store/clear": [r'path == "/store/clear"'],
         "/jobs/{id}": [r'path\.startswith\("/jobs/"\)'],
+        "/results": [r'path == "/results"'],
+        "/results/{id}": [r'parts\[0\] == "results"'],
     }
     last = None
     for pat in checks[endpoint]:
@@ -855,6 +859,71 @@ def check_deployed_web(root: Path, results: list[Result]) -> None:
               f"{', '.join(WEB_DOCS)}")
 
 
+CONSOLE_OPS_TOKENS = [
+    "REUSE_RESULT_TTL_HOURS",
+    "REUSE_RATE_LIMIT_RPM",
+    "REUSE_RATE_LIMIT_BURST",
+    "REUSE_MAX_FILE_MB",
+    "REUSE_MAX_TOTAL_MB",
+    "REUSE_MAX_STORE_MB",
+    "REUSE_CORS_ORIGINS",
+    "REUSE_CALLBACK_TIMEOUT_S",
+    "callback_url",
+    "_cleanup_expired",
+    "_deliver_callback",
+]
+MODAL_ONLY_OPS_TOKENS = [
+    "REUSE_UPLOAD_TIMEOUT_S",
+    "REUSE_REQUEST_TIMEOUT_S",
+]
+CONSOLE_OPS_DOCS = [
+    "README.md",
+    "docs/web-console.md",
+    "skills/reuse/SKILL.md",
+]
+CONSOLE_OPS_REQUIRED = [
+    "REUSE_RESULT_TTL_HOURS",
+    "REUSE_RATE_LIMIT_RPM",
+    "REUSE_MAX_FILE_MB",
+    "REUSE_MAX_TOTAL_MB",
+    "REUSE_CORS_ORIGINS",
+    "callback_url",
+    "/results",
+]
+
+
+def check_console_ops(root: Path, results: list[Result]) -> None:
+    failures: list[Result] = []
+    for rel in ("modal_app.py", "web/dev_server.py"):
+        src = read(root, rel)
+        for token in CONSOLE_OPS_TOKENS:
+            if token not in src:
+                failures.append(Result(False, "console ops", f"{rel} missing {token}", rel))
+    modal_src = read(root, "modal_app.py")
+    for token in MODAL_ONLY_OPS_TOKENS:
+        if token not in modal_src:
+            failures.append(Result(False, "console ops", f"modal_app.py missing {token}",
+                                   "modal_app.py"))
+    html = read(root, "web/index.html")
+    for token in ("serverHistory", "refreshServerRuns", "/results"):
+        if token not in html:
+            failures.append(Result(False, "console ops", f"web/index.html missing {token}",
+                                   "web/index.html"))
+    for doc in CONSOLE_OPS_DOCS:
+        text = read(root, doc)
+        for token in CONSOLE_OPS_REQUIRED:
+            if token not in text:
+                failures.append(Result(False, "console ops", f"missing {token}", doc))
+    batch_skill = read(root, "skills/reuse-batch/SKILL.md")
+    for token in ("callback_url", "/results", "REUSE_RESULT_TTL_HOURS"):
+        if token not in batch_skill:
+            failures.append(Result(False, "console ops", f"missing {token}",
+                                   "skills/reuse-batch/SKILL.md"))
+    add_group(results, "console ops", failures,
+              f"results library, TTL, rate limits, upload caps, CORS, timeouts and callbacks "
+              f"documented in {', '.join(CONSOLE_OPS_DOCS)} + skills/reuse-batch/SKILL.md")
+
+
 def check_stale(docs: dict[str, str], results: list[Result]) -> None:
     failures: list[Result] = []
     for doc in DOCS:
@@ -892,6 +961,7 @@ def run_checks(root: Path) -> list[Result]:
     check_json_fields(root, docs, results)
     check_endpoints(root, docs, results)
     check_deployed_web(root, results)
+    check_console_ops(root, results)
     check_stale(docs, results)
     return results
 
