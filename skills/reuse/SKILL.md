@@ -158,6 +158,28 @@ After a real run, `reuse calibrate [DIR] [--json]` compares the recorded
 GPU-seconds in `.reuse-batch.json` with the model offline and suggests updated
 RTF constants (it never edits `batch_cost.py`).
 
+## Drop folder and Finder Quick Action
+
+- **Watch a folder**: `reuse watch <folder>` polls the folder (stdlib only) and
+  enhances new audio/video files through the batch path, writing to
+  `<folder>/enhanced` (or `--out-dir`). It waits until a file's size and mtime
+  stay unchanged for `--settle` seconds (default 1.0) before picking it up,
+  skips partial files (`*.part`, `*.tmp`, `*.crdownload`, ...), hidden files,
+  previous outputs and files whose `<stem>.enhanced.<ext>` already exists, and
+  forwards `--preset`, `--sr`, `--window`, `--hop`, `--amp`, `--gpu`, `--mono`,
+  `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress` and `--deployed`
+  to the batch. `--once` does a single pass and exits with the batch status;
+  without it, Ctrl-C stops cleanly with exit 130. A failed file is not retried
+  until it is replaced or changed.
+- **Finder Quick Action (macOS)**: `reuse quick-action install` creates the
+  Finder Service "Enhance Audio with reuse" in `~/Library/Services` (a Run
+  Shell Script action calling the installed `reuse enhance` on the selected
+  files, writing `<stem>.enhanced.flac` next to audio and
+  `<stem>.enhanced.mp4` next to video, skipping existing outputs);
+  `reuse quick-action uninstall` removes it. Non-macOS systems get a clear
+  "macOS-only" error (exit 2). If Finder does not show it, enable it under
+  System Settings > Keyboard > Keyboard Shortcuts > Services.
+
 ## Web console
 
 From a checkout (any directory):

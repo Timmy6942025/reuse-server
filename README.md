@@ -83,6 +83,8 @@ reuse deploy                                      # deploy modal_app.py so jobs 
 reuse deploy --stop                               # stop the deployed app when done
 reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
 reuse web                                         # local web console (from a checkout)
+reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
+reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
 ```
@@ -254,6 +256,43 @@ deployed snapshot startup instead of 16 s and notes the 10 s scaledown idle.
 Dry-run buckets come from probing each file, sampling content analysis above
 50 files, pricing identical channels (any channel count) and mono files as one
 pass, and pricing video inputs by their audio stream.
+
+### Drop folder and Finder Quick Action
+
+```bash
+reuse watch ~/Dropbox/recordings                       # watch a folder; new files -> recordings/enhanced/
+reuse watch ~/Dropbox/recordings --once                # one pass over what is already there, then exit
+reuse watch ~/Dropbox/recordings --out-dir ~/enhanced --out-ext mp3 --deployed
+reuse quick-action install                             # macOS Finder Quick Action: Enhance Audio with reuse
+reuse quick-action uninstall                           # remove it from ~/Library/Services
+```
+
+`reuse watch <folder>` polls the top level of a folder (stdlib only, no extra
+dependencies) and enhances new audio/video files through the same batch path
+as `reuse enhance`: each wave is one batch call (one container per wave by
+default; `--parallel N` passes through), outputs land in `<folder>/enhanced`
+or `--out-dir`, and the enhance flags `--preset`, `--sr`, `--window`, `--hop`,
+`--amp`, `--gpu`, `--mono`, `--no-silence-skip`, `--out-ext`, `--parallel`,
+`--progress` and `--deployed` are forwarded. A file is picked up only after
+its size and mtime stay unchanged for `--settle` seconds (default 1.0, polled
+every `--interval` seconds, default 1.0), so a copy still in progress is not
+sent early. Partial files (`*.part`, `*.tmp`, `*.download`, `*.crdownload`,
+`*.partial`), hidden files, previous outputs (`*.enhanced.*`) and files whose
+`<stem>.enhanced.<ext>` already exists in the output folder are skipped; a
+failed file is not retried until it is replaced or changed. `--once` does a
+single pass (waiting `--settle` seconds to confirm stability) and exits with
+the batch's status; without `--once` it keeps watching until Ctrl-C, which
+stops cleanly with exit 130.
+
+`reuse quick-action install` creates the macOS Finder Service "Enhance Audio
+with reuse" at `~/Library/Services/Enhance Audio with reuse.workflow` (a
+Run Shell Script action that calls the installed `reuse enhance` on the
+selected files, writing `<stem>.enhanced.flac` next to each audio file and
+`<stem>.enhanced.mp4` next to each video, skipping outputs that already
+exist). `reuse quick-action uninstall` removes it. On non-macOS systems both
+print a clear "macOS-only" error and exit 2. If Finder does not list it
+immediately, enable it in System Settings > Keyboard > Keyboard Shortcuts >
+Services (or relaunch Finder).
 
 ### Cost model
 

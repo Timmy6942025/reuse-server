@@ -253,6 +253,25 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   is a note. `--force` is the single-file overwrite guard (an existing OUTPUT is
   refused without it).
 
+## Drop folder and Finder Quick Action
+
+For an ongoing stream of recordings, `reuse watch <folder>` polls the folder
+(stdlib only) and runs each wave of new audio/video files through the batch
+path - one batch call per wave (one container per wave by default; `--parallel`
+passes through), outputs in `<folder>/enhanced` or `--out-dir`. It waits until
+a file's size and mtime stay unchanged for `--settle` seconds (default 1.0)
+before picking it up, skips partial files (`*.part`, `*.tmp`, `*.crdownload`,
+...), hidden files, previous outputs and files whose `<stem>.enhanced.<ext>`
+already exists, and forwards `--preset`, `--sr`, `--window`, `--hop`, `--amp`,
+`--gpu`, `--mono`, `--no-silence-skip`, `--out-ext`, `--parallel`, `--progress`
+and `--deployed`. `--once` does one pass and exits with the batch status;
+without it, Ctrl-C stops cleanly (exit 130). A failed file is not retried until
+it is replaced or changed. On macOS, `reuse quick-action install` adds the
+Finder Service "Enhance Audio with reuse" (calls the installed `reuse enhance`
+on selected files, writing `<stem>.enhanced.flac` or `.mp4` next to each input
+and skipping existing outputs); `reuse quick-action uninstall` removes it.
+Non-macOS systems get a clear "macOS-only" error (exit 2).
+
 ## Verify the run
 
 - The batch summary reports throughput and cost from measured container-seconds
