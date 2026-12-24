@@ -33,10 +33,27 @@ def _restore_stock_scan() -> None:
     if _STOCK_SCAN_CUDA is None:
         return
     try:
+        from reuse_core.fused_scan import uninstall_fused_mamba_inner
+        uninstall_fused_mamba_inner()
+    except Exception:
+        pass
+    try:
         import mamba_ssm.ops.selective_scan_interface as ssi
         ssi.selective_scan_cuda = _STOCK_SCAN_CUDA
     except Exception:
         pass
+
+
+def _install_fused_scan(mod) -> bool:
+    """Route mamba_ssm's mamba_inner_fn through the fused dt_proj + scan path."""
+    if not hasattr(mod, "fwd_dt") or os.environ.get("REUSE_FUSED_SCAN", "1") == "0":
+        return False
+    try:
+        from reuse_core.fused_scan import install_fused_mamba_inner
+        return install_fused_mamba_inner(mod)
+    except Exception as e:
+        print(f"[cuda-backend] fused dt_proj+scan path unavailable ({type(e).__name__}: {e})", flush=True)
+        return False
 
 
 def _load_patched_scan(device: torch.device | None = None) -> bool:
@@ -71,6 +88,8 @@ def _load_patched_scan(device: torch.device | None = None) -> bool:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         ssi.selective_scan_cuda = mod
+        if _install_fused_scan(mod):
+            print("[cuda-backend] using fused dt_proj+scan path", flush=True)
         return True
     except Exception as e:  # ImportError / OSError / undefined symbol
         print(f"[cuda-backend] patched scan kernel unavailable ({type(e).__name__}: {e}); using stock kernel", flush=True)

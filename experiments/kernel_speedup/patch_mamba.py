@@ -56,9 +56,10 @@ VARIANTS: dict[str, dict] = {
     "w4i8": {"kernel": "warp", "rows_freq": 4, "items_freq": 8, "rows_time": 4, "items_time": 8},
     "w8i8": {"kernel": "warp", "rows_freq": 8, "items_freq": 8, "rows_time": 8, "items_time": 8},
     "w4m": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 8},
-    # shipped build (same kernel config as w4i16): built with --full as
-    # selective_scan_cuda_patched.so and mounted at /kernel/ship in modal_app.py
-    "ship": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16},
+    # shipped build (w4i16 kernel config + fused dt_proj forward entry point):
+    # built with --full as selective_scan_cuda_patched.so and mounted at
+    # /kernel/ship in modal_app.py
+    "ship": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True},
 }
 
 
@@ -130,6 +131,137 @@ def _warp_chunk_formula(rows_f: int, items_f: int, rows_t: int, items_t: int) ->
     )
 
 
+DT_H_FIELDS = """    void *__restrict__ out_z_ptr;
+    int dt_rank;
+    index_t dt_x_batch_stride;
+    index_t dt_x_rank_stride;
+    index_t dt_w_d_stride;
+    void *__restrict__ dt_x_ptr;
+    void *__restrict__ dt_w_ptr;
+};"""
+
+DT_CPP_FN = r"""
+std::vector<at::Tensor>
+selective_scan_fwd_dt(const at::Tensor &u, const at::Tensor &dt_x, const at::Tensor &dt_w,
+                      const at::Tensor &A, const at::Tensor &B, const at::Tensor &C,
+                      const c10::optional<at::Tensor> &D_,
+                      const c10::optional<at::Tensor> &z_,
+                      const c10::optional<at::Tensor> &delta_bias_,
+                      bool delta_softplus) {
+    auto input_type = u.scalar_type();
+    TORCH_CHECK(input_type == at::ScalarType::Float || input_type == at::ScalarType::Half || input_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(A.scalar_type() == at::ScalarType::Float);
+    TORCH_CHECK(dt_x.scalar_type() == input_type && dt_w.scalar_type() == input_type);
+    TORCH_CHECK(B.scalar_type() == input_type && C.scalar_type() == input_type);
+    TORCH_CHECK(u.is_cuda() && dt_x.is_cuda() && dt_w.is_cuda() && A.is_cuda() && B.is_cuda() && C.is_cuda());
+    TORCH_CHECK(u.stride(-1) == 1 || u.size(-1) == 1);
+    TORCH_CHECK(dt_x.stride(-1) == 1 && dt_w.is_contiguous());
+    const auto sizes = u.sizes();
+    const int batch_size = sizes[0];
+    const int dim = sizes[1];
+    const int seqlen = sizes[2];
+    const int dstate = A.size(1);
+    const int dt_rank = dt_w.size(1);
+    TORCH_CHECK(dt_rank == 4, "fused dt path requires dt_rank == 4");
+    TORCH_CHECK(dt_x.dim() == 3 && dt_x.size(0) == batch_size && dt_x.size(1) == dt_rank && dt_x.size(2) == seqlen);
+    TORCH_CHECK(dt_w.size(0) == dim);
+    TORCH_CHECK(dstate <= 256, "selective_scan only supports state dimension <= 256");
+    CHECK_SHAPE(u, batch_size, dim, seqlen);
+    CHECK_SHAPE(A, dim, dstate);
+    TORCH_CHECK(B.dim() == 4 && C.dim() == 4);
+    const int n_groups = B.size(1);
+    CHECK_SHAPE(B, batch_size, n_groups, dstate, seqlen);
+    CHECK_SHAPE(C, batch_size, n_groups, dstate, seqlen);
+    TORCH_CHECK(B.stride(-1) == 1 && C.stride(-1) == 1);
+    TORCH_CHECK(z_.has_value() && delta_bias_.has_value());
+    auto z = z_.value();
+    TORCH_CHECK(z.scalar_type() == input_type && z.is_cuda());
+    TORCH_CHECK(z.stride(-1) == 1 || z.size(-1) == 1);
+    CHECK_SHAPE(z, batch_size, dim, seqlen);
+    auto delta_bias = delta_bias_.value();
+    TORCH_CHECK(delta_bias.scalar_type() == at::ScalarType::Float && delta_bias.is_cuda());
+    TORCH_CHECK(delta_bias.stride(-1) == 1 || delta_bias.size(-1) == 1);
+    CHECK_SHAPE(delta_bias, dim);
+    if (D_.has_value()) {
+        auto D = D_.value();
+        TORCH_CHECK(D.scalar_type() == at::ScalarType::Float && D.is_cuda());
+        TORCH_CHECK(D.stride(-1) == 1 || D.size(-1) == 1);
+        CHECK_SHAPE(D, dim);
+    }
+    const int n_chunks = (seqlen + 511) / 512;
+    at::Tensor out_z = torch::empty_like(z);
+    SSMParamsBase params;
+    set_ssm_params_fwd(params, batch_size, dim, seqlen, dstate, n_groups, n_chunks, true, true,
+                       u, u, A, B, C, out_z, z, out_z,
+                       D_.has_value() ? D_.value().data_ptr() : nullptr,
+                       delta_bias.data_ptr(), nullptr, true, delta_softplus);
+    params.dt_rank = dt_rank;
+    params.dt_x_batch_stride = dt_x.stride(0);
+    params.dt_x_rank_stride = dt_x.stride(1);
+    params.dt_w_d_stride = dt_w.stride(0);
+    params.dt_x_ptr = dt_x.data_ptr();
+    params.dt_w_ptr = dt_w.data_ptr();
+    at::cuda::CUDAGuard device_guard{u.device()};
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    DISPATCH_ITYPE_FLOAT_AND_HALF_AND_BF16(u.scalar_type(), "selective_scan_fwd_dt", [&] {
+        selective_scan_fwd_dt_cuda<input_t, float>(params, stream);
+    });
+    return {out_z};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fwd", &selective_scan_fwd, "Selective scan forward");
+    m.def("bwd", &selective_scan_bwd, "Selective scan backward");
+    m.def("fwd_dt", &selective_scan_fwd_dt, "Selective scan forward with fused dt projection");
+}"""
+
+DT_KERNEL_FN = r"""
+template<typename input_t, typename weight_t>
+void selective_scan_fwd_dt_cuda(SSMParamsBase &params, cudaStream_t stream) {
+    selective_scan_fwd_warp_dt_launch<4, 16, input_t, weight_t>(params, stream);
+}
+"""
+
+
+def _apply_dt_patch(root: Path) -> None:
+    """Add the fused dt_proj + scan forward entry point (inference path)."""
+    hdr = root / "csrc/selective_scan/selective_scan.h"
+    htext = hdr.read_text()
+    old_fields = """    void *__restrict__ out_z_ptr;
+};"""
+    if "dt_x_ptr" not in htext:
+        htext = _replace(htext, old_fields, DT_H_FIELDS)
+        hdr.write_text(htext)
+    cpp = root / "csrc/selective_scan/selective_scan.cpp"
+    ctext = cpp.read_text()
+    if "selective_scan_fwd_dt" not in ctext:
+        old_decl = """template<typename input_t, typename weight_t>
+void selective_scan_fwd_cuda(SSMParamsBase &params, cudaStream_t stream);"""
+        new_decl = old_decl + """
+
+template<typename input_t, typename weight_t>
+void selective_scan_fwd_dt_cuda(SSMParamsBase &params, cudaStream_t stream);"""
+        ctext = _replace(ctext, old_decl, new_decl)
+        old_mod = """PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fwd", &selective_scan_fwd, "Selective scan forward");
+    m.def("bwd", &selective_scan_bwd, "Selective scan backward");
+}"""
+        ctext = _replace(ctext, old_mod, DT_CPP_FN.lstrip("\n"))
+        cpp.write_text(ctext)
+    fwd = root / "csrc/selective_scan/selective_scan_fwd_kernel.cuh"
+    ftext = fwd.read_text()
+    if "selective_scan_fwd_dt_cuda" not in ftext:
+        ftext = ftext.rstrip("\n") + "\n" + DT_KERNEL_FN.lstrip("\n")
+        fwd.write_text(ftext)
+    for name, itype in (("bf16", "at::BFloat16"), ("fp16", "at::Half"), ("fp32", "float")):
+        cu = root / f"csrc/selective_scan/selective_scan_fwd_{name}.cu"
+        cut = cu.read_text()
+        inst = f"template void selective_scan_fwd_dt_cuda<{itype}, float>(SSMParamsBase &params, cudaStream_t stream);"
+        if "selective_scan_fwd_dt_cuda" not in cut:
+            cut = cut.rstrip("\n") + "\n" + inst + "\n"
+            cu.write_text(cut)
+
+
 def _apply_warp(root: Path, spec: dict) -> None:
     """Install the warp-per-row kernel and dispatch RE-USE's two buckets to it."""
     fwd = root / "csrc/selective_scan/selective_scan_fwd_kernel.cuh"
@@ -152,7 +284,7 @@ def _apply_warp(root: Path, spec: dict) -> None:
             selective_scan_fwd_launch<32, 8, input_t, weight_t>(params, stream);
         }} else if (params.seqlen <= 512) {{
             if (params.dim % {rows_f} == 0) {{
-                selective_scan_fwd_warp_launch<{rows_f}, {items_f}, input_t, weight_t>(params, stream);
+                selective_scan_fwd_warp_launch<{rows_f}, {items_f}, false, input_t, weight_t>(params, stream);
             }} else {{
                 selective_scan_fwd_launch<32, 16, input_t, weight_t>(params, stream);
             }}
@@ -160,7 +292,7 @@ def _apply_warp(root: Path, spec: dict) -> None:
             selective_scan_fwd_launch<64, 16, input_t, weight_t>(params, stream);
         }} else {{
             if (params.dim % {rows_t} == 0) {{
-                selective_scan_fwd_warp_launch<{rows_t}, {items_t}, input_t, weight_t>(params, stream);
+                selective_scan_fwd_warp_launch<{rows_t}, {items_t}, false, input_t, weight_t>(params, stream);
             }} else {{
                 selective_scan_fwd_launch<128, 16, input_t, weight_t>(params, stream);
             }}
@@ -203,6 +335,8 @@ def _apply_warp(root: Path, spec: dict) -> None:
         count=2,
     )
     cpp.write_text(ctext)
+    if spec.get("fused_dt"):
+        _apply_dt_patch(root)
 
 
 def apply_patch(root: Path, spec: dict) -> None:
