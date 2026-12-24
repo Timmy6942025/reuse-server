@@ -3215,3 +3215,140 @@ def test_console_markup_accessibility_and_shortcuts():
     assert 'id="receipt" aria-live="polite"' in html
     assert 'class="sr-only"' in html
     assert '@keyframes pulse { 50%' in html
+
+
+# ---------------------------------------------------------------- robustness sweep
+def test_empty_uploads_are_rejected(http_server):
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"")
+    assert code == 400 and json.loads(body)["detail"] == "empty upload"
+    assert ds.JOBS == {}
+
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(body)["batch"]
+    code, body, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"")
+    assert code == 400 and json.loads(body)["detail"] == "empty upload"
+    assert ds.BATCHES[batch]["files"][0]["data"] is None
+    code, body, _ = _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+    assert code == 409 and "still uploading" in json.loads(body)["detail"]
+
+
+def test_modal_token_rejects_non_object_json(http_server):
+    for raw in (b"[]", b'"x"', b"null", b"123"):
+        code, body, _ = _request(f"{http_server}/modal/token", "POST", raw)
+        assert code == 400 and json.loads(body)["detail"] == "invalid JSON"
+
+
+def test_cancelled_collecting_batch_frees_uploaded_bytes(http_server):
+    batch = _batch(http_server, ["a.wav"], [_wav_bytes(0.1)])
+    with ds.LOCK:
+        assert ds._store_bytes() > 0
+    code, body, _ = _request(f"{http_server}/batch/{batch}/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    with ds.LOCK:
+        assert ds.BATCHES[batch]["files"][0]["data"] is None
+        assert ds._store_bytes() == 0
+
+
+def test_modal_batch_cancel_before_spawn_clears_uploaded_data():
+    b = _make_batch(["a.wav"], [b"A"])
+    with ds.LOCK:
+        ds.CANCELED.add("b1")
+    ds._run_modal_batch("b1")
+    assert b["stage"] == "cancelled" and b["files"][0]["data"] is None
+
+
+def test_stub_batch_mkdir_failure_finishes_as_error(monkeypatch):
+    b = _make_batch(["a.wav"], [b"A"])
+    orig = Path.mkdir
+
+    def boom(self, *a, **k):
+        if self.name == "out":
+            raise OSError("disk full")
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(Path, "mkdir", boom)
+    ds._walk_batch("b1")
+    st = ds._batch_view(b)
+    assert st["stage"] == "error"
+    assert "disk full" in st["message"]
+    assert b["files"][0]["data"] is None
+
+
+def test_batch_ingest_rejects_an_empty_download(http_server, tmp_path):
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "i1", "duration": 1.0, "size": 0,
+                            "path": str(empty), "error": "", "created": time.time(),
+                            "finished": time.time(), "dir": str(tmp_path / "i1")}
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/ingest?index=0", "POST",
+                            json.dumps({"ingest": "i1"}).encode())
+    assert code == 409 and "empty" in json.loads(raw)["detail"]
+    assert ds.BATCHES[batch]["files"][0].get("staged") is None
+
+
+def test_youtube_download_thread_rejects_an_empty_file(monkeypatch, tmp_path):
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    monkeypatch.setattr(yt, "download", lambda *a, **k: empty)
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(), "finished": None,
+                            "dir": str(tmp_path / "i1")}
+    ds._youtube_download("i1")
+    assert ds.INGESTS["i1"]["stage"] == "error"
+    assert "no media file" in ds.INGESTS["i1"]["error"]
+
+
+def test_youtube_endpoints_reject_a_malformed_url(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    for path in ("/youtube/resolve", "/youtube/download"):
+        code, raw, _ = _request(f"{http_server}{path}", "POST",
+                                json.dumps({"url": "http://[::1"}).encode(),
+                                headers={"Content-Type": "application/json"})
+        assert code == 400 and "not a link" in json.loads(raw)["detail"]
+
+
+def test_youtube_blood_falls_back_on_a_malformed_summary(fake_blood, fake_ytdlp, tmp_path):
+    fake_blood.configure(summary={"downloaded": "notalist"})
+    p = yt.download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", tmp_path / "d")
+    assert p.is_file() and p.stat().st_size > 0
+
+
+def test_youtube_blood_falls_back_when_the_file_is_empty(fake_blood, fake_ytdlp, tmp_path):
+    dest = tmp_path / "d"
+    dest.mkdir()
+    (dest / "empty.wav").write_bytes(b"")
+    fake_blood.configure(summary={"downloaded": [{"path": "empty.wav"}]})
+    p = yt.download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", dest)
+    assert p.is_file() and p.stat().st_size > 0
+
+
+def test_send_range_swallows_a_client_disconnect():
+    class Sink:
+        def write(self, data):
+            raise BrokenPipeError
+
+    h = object.__new__(ds.Handler)
+    h.headers = {"Range": ""}
+    h.wfile = Sink()
+    h.command = "GET"
+    h.close_connection = False
+    h.send_response = lambda code: None
+    h.send_header = lambda k, v: None
+    h.end_headers = lambda: None
+    h._send_range(10, "audio/wav", lambda a, b: b"x" * (b - a))
+    assert h.close_connection is True
+
+
+def test_batch_note_ignores_a_done_line_pointing_at_a_folder():
+    b = _make_batch(["a.wav"], [b"A"])
+    out_dir = Path(b["dir"]) / "out"
+    out_dir.mkdir(parents=True)
+    (out_dir / "0001.enhanced.flac").mkdir()
+    ds._batch_note("b1", f"a.wav -> {out_dir / '0001.enhanced.flac'}")
+    assert b["files"][0]["status"] == "pending"

@@ -444,3 +444,45 @@ def test_quick_action_script_enhances_selected_files_and_skips_existing(tmp_path
     assert r.returncode == 0
     assert "already exists" in r.stdout
     assert len(log.read_text().splitlines()) == 2
+
+
+def test_quick_action_script_handles_hostile_filenames_and_mixed_case_video(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Windows forbids quotes/newlines in filenames; Finder Quick Action is macOS-only")
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not installed")
+    log = tmp_path / "args.log"
+    fake_reuse = tmp_path / "reuse"
+    fake_reuse.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$@" >> "{log}"\n'
+        'if [ "$1" = "enhance" ]; then : > "$3"; fi\n')
+    fake_reuse.chmod(fake_reuse.stat().st_mode | stat.S_IXUSR)
+    script = tmp_path / "action.sh"
+    script.write_text(cli._quick_action_script(str(fake_reuse)))
+    names = ["a b.wav", "it's \"quoted\".wav", "a$b `tick` (1).wav", "日本語 ☕.wav",
+             "clip.Mp4", "done.enhanced.flac", "line\nbreak.wav"]
+    paths = []
+    for name in names:
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        paths.append(p)
+    nested = tmp_path / "dir\nwith newline"
+    nested.mkdir()
+    nested_file = nested / "in there.wav"
+    nested_file.write_bytes(b"x")
+    paths.append(nested_file)
+
+    r = subprocess.run([bash, str(script), *map(str, paths)], capture_output=True, text=True)
+
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "a b.enhanced.flac").is_file()
+    assert (tmp_path / "it's \"quoted\".enhanced.flac").is_file()
+    assert (tmp_path / "a$b `tick` (1).enhanced.flac").is_file()
+    assert (tmp_path / "日本語 ☕.enhanced.flac").is_file()
+    assert (tmp_path / "clip.enhanced.mp4").is_file()
+    assert (tmp_path / "line\nbreak.enhanced.flac").is_file()
+    assert (nested / "in there.enhanced.flac").is_file()
+    assert not (tmp_path / "done.enhanced.enhanced.flac").exists()
+    assert "skipping done.enhanced.flac (already enhanced)" in r.stdout

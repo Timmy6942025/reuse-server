@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -139,7 +140,7 @@ def version() -> str:
         _VERSION = ""
         try:
             r = subprocess.run([*command(), "--version"], capture_output=True, text=True,
-                               timeout=30)
+                               errors="replace", timeout=30)
             if r.returncode == 0:
                 _VERSION = (r.stdout or "").strip().splitlines()[0][:40]
         except Exception:
@@ -159,7 +160,11 @@ def normalize(url: str) -> str:
                            "invalid")
     from urllib.parse import urlsplit
 
-    host = (urlsplit(url).hostname or "").lower()
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        raise YouTubeError("that is not a link - paste a YouTube video, playlist or channel URL",
+                           "invalid") from None
     if host not in HOSTS:
         raise YouTubeError(f"{host or 'that host'} is not YouTube - paste a youtube.com "
                            "or youtu.be link", "invalid")
@@ -274,7 +279,8 @@ def resolve(url: str, timeout: int = 120) -> dict:
         else:
             per_attempt = remaining
         try:
-            r = subprocess.run(args, capture_output=True, text=True, timeout=per_attempt)
+            r = subprocess.run(args, capture_output=True, text=True, errors="replace",
+                               timeout=per_attempt)
         except subprocess.TimeoutExpired:
             last_timeout = YouTubeError("YouTube took too long to answer - try again", "timeout")
             if attempt == 0 and deadline - time.monotonic() > RETRY_BACKOFF_S:
@@ -298,17 +304,25 @@ def resolve(url: str, timeout: int = 120) -> dict:
     raise last_timeout or YouTubeError("YouTube took too long to answer - try again", "timeout")
 
 
+def _finite_float(value, default: float = 0.0) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
 def _thumbnail(e: dict) -> str:
     """A small thumbnail URL for a list row (the browser loads it straight from the CDN)."""
     th = e.get("thumbnails")
     if isinstance(th, list):
-        best = None
+        best, best_w = None, 0.0
         for t in th:
             if not isinstance(t, dict) or not t.get("url"):
                 continue
-            w = t.get("width") or 0
-            if w and w <= 480 and (best is None or w > (best.get("width") or 0)):
-                best = t
+            w = _finite_float(t.get("width"))
+            if w and w <= 480 and (best is None or w > best_w):
+                best, best_w = t, w
         if best is None:
             best = next((t for t in th if isinstance(t, dict) and t.get("url")), None)
         if best is not None:
@@ -344,7 +358,7 @@ def summarize(data: dict, url: str = "") -> dict:
             "id": vid,
             "url": str(e.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}"),
             "title": str(e.get("title") or vid).strip(),
-            "duration": float(e.get("duration") or 0.0),
+            "duration": _finite_float(e.get("duration")),
             "channel": str(e.get("channel") or e.get("uploader") or ""),
             "thumbnail": _thumbnail(e),
         })
@@ -356,7 +370,7 @@ def summarize(data: dict, url: str = "") -> dict:
         "id": str(data.get("id") or ""),
         "url": str(data.get("webpage_url") or url),
         "title": str(data.get("title") or "YouTube").strip(),
-        "duration": float(data.get("duration") or 0.0),
+        "duration": _finite_float(data.get("duration")),
         "channel": str(data.get("channel") or data.get("uploader") or ""),
         "entries": entries[:MAX_ENTRIES],
         "count": len(entries),
@@ -403,7 +417,8 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     dest.mkdir(parents=True, exist_ok=True)
     args = [*cmd, url, "--mode", "video" if quality == "video" else "audio",
             "--out", str(dest), "--json"]
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            errors="replace")
     if register is not None:
         register(proc)
     try:
@@ -418,18 +433,21 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     if proc.returncode != 0:
         raise _BloodFallback(f"blood-yt exited {proc.returncode}")
     data = _json_summary(out)
-    if not isinstance(data, dict) or data.get("failed") or not data.get("downloaded"):
+    rows = data.get("downloaded") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("failed")
+            or not isinstance(rows, list) or not rows or not isinstance(rows[0], dict)):
         raise _BloodFallback("blood-yt reported a failed entry")
-    row = data["downloaded"][0]
+    row = rows[0]
     path = Path(str(row.get("path") or ""))
     if not path.is_absolute():
         path = dest / path
     try:
         path = path.resolve()
         inside = path.is_relative_to(dest.resolve())
-    except OSError:
-        inside = False
-    if not inside or not path.is_file():
+        size = path.stat().st_size if inside and path.is_file() else 0
+    except (OSError, RuntimeError):
+        inside, size = False, 0
+    if not inside or size <= 0:
         raise _BloodFallback("blood-yt did not leave a file in the output folder")
     if on_progress is not None:
         on_progress(1.0)
@@ -473,7 +491,7 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -
     dest.mkdir(parents=True, exist_ok=True)
     for attempt in range(2):
         proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1)
+                                text=True, errors="replace", bufsize=1)
         if register is not None:
             register(proc)
         log: list[str] = []
@@ -500,7 +518,19 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -
             time.sleep(RETRY_BACKOFF_S)
             continue
         raise YouTubeError(failure_message(text), "error")
-    files = [p for p in dest.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+    try:
+        entries = list(dest.iterdir())
+    except OSError:
+        entries = []
+    files = []
+    for p in entries:
+        if not p.is_file() or p.name.endswith((".part", ".ytdl")):
+            continue
+        try:
+            if p.stat().st_size > 0:
+                files.append(p)
+        except OSError:
+            continue
     if not files:
         raise YouTubeError("the download produced no media file", "error")
     out = max(files, key=lambda p: p.stat().st_size)

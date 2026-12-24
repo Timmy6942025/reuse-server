@@ -407,3 +407,28 @@ def test_adapter_lives_at_repo_root_and_web_shim_shares_it():
     r = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert Path(r.stdout.strip()).resolve() == root / "youtube.py"
+
+
+@pytest.mark.parametrize("url", ["http://[::1", "http://[bad", "https://["])
+def test_normalize_rejects_malformed_ipv6_urls_as_youtube_errors(url):
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.normalize(url)
+    assert e.value.kind == "invalid"
+
+
+def test_summarize_tolerates_bad_durations_and_thumbnail_widths():
+    view = yt.summarize({"id": "x", "title": "t", "duration": "1:23",
+                         "thumbnails": [{"url": "u", "width": "640"}]}, "u")
+    assert view["duration"] == 0.0 and view["entries"][0]["duration"] == 0.0
+    assert view["entries"][0]["thumbnail"] == "u"
+
+    view = yt.summarize({"_type": "playlist", "entries": [
+        {"id": "a", "duration": "bad"}, {"id": "b", "duration": float("nan")}]}, "u")
+    assert [e["duration"] for e in view["entries"]] == [0.0, 0.0]
+    assert "NaN" not in json.dumps(view)
+
+
+def test_download_rejects_an_empty_output_file(fake_ytdlp, tmp_path):
+    fake_ytdlp.configure(download_bytes="")
+    with pytest.raises(yt.YouTubeError, match="no media file"):
+        yt.download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", tmp_path / "d")
