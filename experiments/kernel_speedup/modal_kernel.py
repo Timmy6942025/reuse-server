@@ -48,6 +48,8 @@ BUILD_IMAGE = (
     .add_local_file(HERE / "patch_mamba.py", remote_path="/root/patch_mamba.py")
     .add_local_file(HERE / "selective_scan_fwd_warp.cuh", remote_path="/root/selective_scan_fwd_warp.cuh")
     .add_local_file(HERE / "build_ext.py", remote_path="/root/build_ext.py")
+    .add_local_file(HERE / "fused_ln.cu", remote_path="/root/fused_ln.cu")
+    .add_local_file(HERE / "build_fused.py", remote_path="/root/build_fused.py")
 )
 
 # same base as modal_app.py's production image (prebuilt wheels, torch cu124)
@@ -273,6 +275,166 @@ def verify_bwd() -> str:
 @app.local_entrypoint()
 def bwd_main():
     print(verify_bwd.remote())
+
+
+@app.function(image=BUILD_IMAGE, cpu=8, timeout=1800, volumes={"/builds": builds})
+def build_fused() -> str:
+    """Build the fused LayerNorm+residual extension into /builds/ship."""
+    import subprocess
+
+    r = subprocess.run([sys.executable, "/root/build_fused.py", "/builds/ship"],
+                       capture_output=True, text=True)
+    log = r.stdout + r.stderr
+    keep = [ln for ln in log.splitlines()
+            if "registers" in ln or "spill" in ln or "Compiling entry function" in ln
+            or ln.startswith("[build]") or "error" in ln.lower()]
+    builds.commit()
+    out = "\n".join(keep[-80:])
+    if r.returncode != 0:
+        out += "\n" + log[-4000:]
+    return out
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def verify_fused(wav_raw: bytes, repeats: int = 4) -> str:
+    """A/B the fused LayerNorm+residual path against the stock bf16 path on L40S.
+
+    Interleaves stock/fused runs on the shipped config (patched scan kernel +
+    pad_mode=3) and on the stock wheel kernel (pad_mode=1), and scores both
+    against the fp32 reference and each other.
+    """
+    sys.path.insert(0, "/root")
+    import statistics
+    import time
+
+    import numpy as np
+    import torch
+
+    import bench_kernel
+    from server_cuda import CudaEnhancer
+
+    wav = bench_kernel.decode_wav(wav_raw)
+    out: dict = {}
+
+    def timed(enh, n=2):
+        enh(wav, 48000)  # full-length warmup: cuDNN autotune + allocator
+        torch.cuda.synchronize()
+        ts, y = [], None
+        for _ in range(n):
+            torch.cuda.synchronize()
+            t0 = time.time()
+            y = enh(wav, 48000)
+            torch.cuda.synchronize()
+            ts.append(round(time.time() - t0, 3))
+        return ts, y
+
+    fp32 = CudaEnhancer(weights_dir="/root/weights", amp="none", pad_mode=0)
+    y_fp32 = fp32(wav, 48000)
+    del fp32
+    torch.cuda.empty_cache()
+
+    # shipped config: patched scan kernel + pad_mode=3
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    out["patched_scan"] = enh.patched_scan
+    out["pad_mode"] = enh.pad_mode
+    out["fused_loaded"] = enh.fused_ln is not None
+    fused = enh.fused_ln
+    enh.fused_ln = None
+    t_stock, y_stock = timed(enh)
+    enh.fused_ln = fused
+    t_fused, y_fused = timed(enh)
+    ab = {"stock": [], "fused": []}
+    ys = {}
+    for r in range(repeats):
+        order = [("stock", None), ("fused", fused)] if r % 2 == 0 else [("fused", fused), ("stock", None)]
+        for name, f in order:
+            enh.fused_ln = f
+            torch.cuda.synchronize()
+            t0 = time.time()
+            y = enh(wav, 48000)
+            torch.cuda.synchronize()
+            ab[name].append(round(time.time() - t0, 3))
+            ys[name] = y
+    out["warmup_stock_s"] = t_stock
+    out["warmup_fused_s"] = t_fused
+    out["stock_s"] = ab["stock"]
+    out["fused_s"] = ab["fused"]
+    out["stock_median_s"] = round(statistics.median(ab["stock"]), 3)
+    out["fused_median_s"] = round(statistics.median(ab["fused"]), 3)
+    out["speedup"] = round(statistics.median(ab["stock"]) / statistics.median(ab["fused"]), 3)
+    out["si_sdr_stock_vs_fp32"] = round(bench_kernel.si_sdr(ys["stock"], y_fp32), 2)
+    out["si_sdr_fused_vs_fp32"] = round(bench_kernel.si_sdr(ys["fused"], y_fp32), 2)
+    out["si_sdr_fused_vs_stock"] = round(bench_kernel.si_sdr(ys["fused"], ys["stock"]), 2)
+    out["max_abs_fused_vs_stock"] = float(np.abs(ys["fused"] - ys["stock"]).max())
+    del enh
+    torch.cuda.empty_cache()
+
+    # stock wheel kernel + pad_mode=1: isolate the fused gain from the scan kernel
+    os.environ["REUSE_SCAN_SO"] = "/nonexistent/selective_scan_cuda.so"
+    base = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=1)
+    out["base_patched_scan"] = base.patched_scan
+    out["base_pad_mode"] = base.pad_mode
+    out["base_fused_loaded"] = base.fused_ln is not None
+    bfused = base.fused_ln
+    base.fused_ln = None
+    t_bstock, y_bstock = timed(base)
+    base.fused_ln = bfused
+    t_bfused, y_bfused = timed(base)
+    out["base_stock_s"] = t_bstock
+    out["base_fused_s"] = t_bfused
+    out["base_speedup"] = round(statistics.median(t_bstock) / statistics.median(t_bfused), 3)
+    out["base_si_sdr_fused_vs_fp32"] = round(bench_kernel.si_sdr(y_bfused, y_fp32), 2)
+    out["base_si_sdr_fused_vs_stock"] = round(bench_kernel.si_sdr(y_bfused, y_bstock), 2)
+    out["base_max_abs_fused_vs_stock"] = float(np.abs(y_bfused - y_bstock).max())
+    del base
+    torch.cuda.empty_cache()
+
+    # kernel-level check against the pure-torch reference (D=64 and generic D=8)
+    import importlib.util
+
+    from reuse_core.fused_ln import CudaFusedLN, TorchFusedLN
+
+    spec = importlib.util.spec_from_file_location("reuse_fused_ln", "/kernel/ship/reuse_fused_ln.so")
+    ext = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext)
+    cuda_ref, torch_ref = CudaFusedLN(ext), TorchFusedLN()
+    checks = {}
+    for D in (64, 8):
+        torch.manual_seed(0)
+        b, t, f, pad_t, pad_f = 2, 5, 7, 9, 8
+        x = torch.randn(b, D, t, f, device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+        a, e = cuda_ref.prep_input(x, t, f, pad_t), torch_ref.prep_input(x, t, f, pad_t)
+        d_prep = max(float((u.float() - v.float()).abs().max()) for u, v in zip(a, e))
+        out_fw = torch.randn(b * f, pad_t, D, device="cuda", dtype=torch.bfloat16)
+        out_bw = torch.randn(b * f, pad_t, D, device="cuda", dtype=torch.bfloat16)
+        res = torch.randn(b * f, t, D, device="cuda", dtype=torch.float32)
+        cat_c = cuda_ref.branch_add_cat(out_fw, out_bw, res, b, t, pad_t)
+        cat_r = torch_ref.branch_add_cat(out_fw, out_bw, res, b, t, pad_t)
+        d_cat = float((cat_c.float() - cat_r.float()).abs().max())
+        out_t = torch.randn(b * f, t, D, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(D, device="cuda")
+        bi = torch.randn(D, device="cuda")
+        yc = cuda_ref.norm_residual(out_t, res, w, bi, 1e-5, b, t, f, pad_f, True, True, True, True)
+        yr = torch_ref.norm_residual(out_t, res, w, bi, 1e-5, b, t, f, pad_f, True, True, True, True)
+        d_norm = [float((u.float() - v.float()).abs().max()) for u, v in zip(yc, yr)]
+        pc = cuda_ref.norm_residual(out_t, res, w, bi, 1e-5, b, t, f, 0, False, False, True, False)
+        pr = torch_ref.norm_residual(out_t, res, w, bi, 1e-5, b, t, f, 0, False, False, True, False)
+        d_plain = float((pc[1].float() - pr[1].float()).abs().max())
+        checks[f"D{D}"] = {"prep": d_prep, "cat": d_cat, "norm": d_norm, "plain": d_plain}
+    out["kernel_checks"] = checks
+    return json.dumps(out)
+
+
+@app.local_entrypoint()
+def build_fused_main():
+    """Build the fused LayerNorm+residual extension: /builds/ship/reuse_fused_ln.so."""
+    print(build_fused.remote())
+
+
+@app.local_entrypoint()
+def fused_main(wav: str = "", repeats: int = 4):
+    raw = Path(wav).read_bytes()
+    print(verify_fused.remote(raw, repeats=repeats))
 
 
 @app.local_entrypoint()

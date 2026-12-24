@@ -23,6 +23,7 @@ from reuse_core.pytorch_model import SEMamba
 from reuse_core.stft import mag_phase_istft, mag_phase_stft
 
 PATCHED_SCAN_SO = "/kernel/ship/selective_scan_cuda_patched.so"
+FUSED_LN_SO = "/kernel/ship/reuse_fused_ln.so"
 
 _STOCK_SCAN_CUDA = None
 
@@ -75,6 +76,36 @@ def _load_patched_scan(device: torch.device | None = None) -> bool:
         print(f"[cuda-backend] patched scan kernel unavailable ({type(e).__name__}: {e}); using stock kernel", flush=True)
         _restore_stock_scan()
         return False
+
+
+def _load_fused_ln(device: torch.device | None = None):
+    """Load the fused LayerNorm+residual extension, if usable.
+
+    The extension (experiments/kernel_speedup/fused_ln.cu) fuses the bf16
+    Mamba blocks' LayerNorm + residual add + layout transpose passes while
+    keeping the fp32 residual stream of the stock path. It is built for sm_89
+    (L40S) and mounted at FUSED_LN_SO (override: REUSE_FUSED_LN_SO). Returns a
+    CudaFusedLN wrapper, or None so the stock torch path is used.
+    """
+    path = Path(os.environ.get("REUSE_FUSED_LN_SO") or FUSED_LN_SO)
+    if not path.is_file():
+        return None
+    if device is not None:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        if torch.cuda.get_device_capability(device) != (8, 9):
+            print(f"[cuda-backend] fused LayerNorm kernel is sm_89-only; device is "
+                  f"{torch.cuda.get_device_name(device)}; using stock path", flush=True)
+            return None
+    try:
+        from reuse_core.fused_ln import CudaFusedLN
+        spec = importlib.util.spec_from_file_location("reuse_fused_ln", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return CudaFusedLN(mod)
+    except Exception as e:  # ImportError / OSError / undefined symbol
+        print(f"[cuda-backend] fused LayerNorm kernel unavailable ({type(e).__name__}: {e}); using stock path", flush=True)
+        return None
 
 
 def _weights_dir() -> Path:
@@ -138,6 +169,11 @@ class CudaEnhancer:
                 blk.pad_mode = pad_mode
         self.model = model.to(torch.device(device)).eval()
         self.device = torch.device(device)
+        self.fused_ln = None
+        if use_fused and self.device.type == "cuda":
+            self.fused_ln = _load_fused_ln(self.device)
+            if self.fused_ln is not None:
+                print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
         if self.device.type == "cuda":
             if torch.cuda.is_available():
                 torch.backends.cudnn.benchmark = True
@@ -171,11 +207,19 @@ class CudaEnhancer:
                 for blk in self.model.TSMamba:
                     blk.pad_mode = 1
         self.model = self.model.to(self.device)
+        if self.use_fused and self.fused_ln is None and self.device.type == "cuda":
+            self.fused_ln = _load_fused_ln(self.device)
+            if self.fused_ln is not None:
+                print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True
             for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
                 mod.to(memory_format=torch.channels_last)
         return self
+
+    def _fused_arg(self):
+        """Fused LayerNorm+residual kernels are bf16-only (fp32/fp16 keep stock)."""
+        return self.fused_ln if self.amp == "bf16" else None
 
     def _forward_graphed(self, mag: torch.Tensor, pha: torch.Tensor):
         """Manual CUDA-graph capture of the whole forward, per input shape.
@@ -188,16 +232,17 @@ class CudaEnhancer:
         entry = self._graph_cache.get(key)
         if entry is None:
             self._graph_cache.clear()  # one shape at a time: free the old pool first
+            fused = self._fused_arg()
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 for _ in range(3):
-                    self.model(mag, pha)
+                    self.model(mag, pha, fused=fused)
             torch.cuda.current_stream().wait_stream(side)
             smag, spha = mag.clone(), pha.clone()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                samp, spha_out, _ = self.model(smag, spha)
+                samp, spha_out, _ = self.model(smag, spha, fused=fused)
             entry = (g, smag, spha, samp, spha_out)
             self._graph_cache[key] = entry
         g, smag, spha, samp, spha_out = entry
@@ -245,8 +290,9 @@ class CudaEnhancer:
         if self.use_compile:
             if self._compiled_fwd is None or getattr(self, "_compiled_amp", None) != self.amp:
                 # reduce-overhead = CUDA graphs: removes per-op launch overhead
+                fused = self._fused_arg()
                 self._compiled_fwd = torch.compile(
-                    lambda m, p: self.model(m, p), mode="reduce-overhead")
+                    lambda m, p: self.model(m, p, fused=fused), mode="reduce-overhead")
                 self._compiled_amp = self.amp
             with self._autocast():
                 amp, ph, _ = self._compiled_fwd(mag, pha)
@@ -257,7 +303,7 @@ class CudaEnhancer:
             return out[0].cpu().numpy().astype(np.float32)
         if self.amp != "none":
             with self._autocast():
-                amp, ph, _ = self.model(mag, pha)
+                amp, ph, _ = self.model(mag, pha, fused=self._fused_arg())
             amp, ph = self._guarded(amp, ph, mag, pha)
         else:
             amp, ph, _ = self.model(mag, pha)
