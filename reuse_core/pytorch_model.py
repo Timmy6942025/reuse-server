@@ -377,6 +377,72 @@ def _pad2d(k: tuple[int, int], dil: tuple[int, int] = (1, 1)):
     return (int((k[0] * dil[0] - dil[0]) / 2), int((k[1] * dil[1] - dil[1]) / 2))
 
 
+def _autocast_dtype(device: torch.device):
+    """Autocast dtype for `device`, or None when autocast is off."""
+    try:
+        if torch.is_autocast_enabled(device.type):
+            return torch.get_autocast_dtype(device.type)
+    except TypeError:  # torch < 2.4 has no device_type argument
+        if device.type == "cuda" and torch.is_autocast_enabled():
+            return torch.get_autocast_gpu_dtype()
+        if device.type == "cpu" and torch.is_autocast_cpu_enabled():
+            return torch.get_autocast_cpu_dtype()
+    return None
+
+
+class InstanceNorm2d(nn.Module):
+    """InstanceNorm2d (affine) that keeps the input's memory format.
+
+    `nn.InstanceNorm2d` returns contiguous NCHW, which drops channels_last on
+    the conv stacks, and under autocast it runs a cast -> batch-norm -> cast
+    chain. Here the tensor is viewed so the per-(N, C) reduction runs along a
+    contiguous dim (channels_last -> [N, H*W, C], NCHW -> [N, C, H*W]);
+    mean/var are computed in fp32 and the affine transform is one addcmul in
+    the input dtype. The result keeps the input's layout, so the conv stacks
+    stay channels_last end to end.
+    """
+
+    def __init__(self, num_features: int, eps: float = 1e-5, affine: bool = True):
+        super().__init__()
+        self.num_features = num_features
+        self.eps = eps
+        if affine:
+            self.weight = nn.Parameter(torch.ones(num_features))
+            self.bias = nn.Parameter(torch.zeros(num_features))
+        else:
+            self.register_parameter("weight", None)
+            self.register_parameter("bias", None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() != 4:
+            return F.instance_norm(x, None, None, self.weight, self.bias, True, 0.0, self.eps)
+        N, C, H, W = x.shape
+        cl = x.is_contiguous(memory_format=torch.channels_last) and C > 1
+        if cl:
+            x2 = x.permute(0, 2, 3, 1).reshape(N, H * W, C)
+            dim = 1
+        elif x.is_contiguous():
+            x2 = x.reshape(N, C, H * W)
+            dim = 2
+        else:
+            return F.instance_norm(x, None, None, self.weight, self.bias, True, 0.0, self.eps)
+        var, mean = torch.var_mean(x2.float(), dim=dim, unbiased=False)
+        scale = torch.rsqrt(var + self.eps)
+        bias = -mean * scale
+        if self.weight is not None:
+            w = self.weight.float()
+            scale = scale * w
+            bias = bias * w + self.bias.float()
+        if cl:
+            scale, bias = scale.unsqueeze(1), bias.unsqueeze(1)
+        else:
+            scale, bias = scale.unsqueeze(2), bias.unsqueeze(2)
+        y = torch.addcmul(bias.to(x.dtype), x2, scale.to(x.dtype))
+        if cl:
+            return y.view(N, H, W, C).permute(0, 3, 1, 2)
+        return y.view(N, C, H, W)
+
+
 class SPConvTranspose2d(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, kernel_size, r: int = 1):
         super().__init__()
@@ -391,7 +457,10 @@ class SPConvTranspose2d(nn.Module):
         bs, nch, H, W = out.shape
         # reshape (not view): works with channels_last tensors too
         out = out.reshape(bs, self.r, nch // self.r, H, W)
-        out = out.permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // self.r, H, -1)
+        # No .contiguous(): for a channels_last conv output the permuted view is
+        # already channels_last [B, C, H, W*r] (the sub-pixel interleave is a
+        # pure re-stride), so reshape returns a view instead of copying to NCHW.
+        out = out.permute(0, 2, 3, 4, 1).reshape(bs, nch // self.r, H, -1)
         return out
 
 
@@ -406,7 +475,7 @@ class DenseBlock(nn.Module):
             self.dense_block.append(nn.Sequential(
                 nn.Conv2d(hid * (i + 1), hid, kernel_size, dilation=(dil, 1),
                           padding=_pad2d(kernel_size, (dil, 1))),
-                nn.InstanceNorm2d(hid, affine=True),
+                InstanceNorm2d(hid, affine=True),
                 nn.PReLU(hid),
             ))
 
@@ -424,11 +493,11 @@ class DenseEncoder(nn.Module):
         hid = cfg["model_cfg"]["hid_feature"]
         self.dense_conv_1 = nn.Sequential(
             nn.Conv2d(cfg["model_cfg"]["input_channel"], hid, (1, 1)),
-            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+            InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
         self.dense_block = DenseBlock(cfg, depth=4)
         self.dense_conv_2 = nn.Sequential(
             nn.Conv2d(hid, hid, (1, 3), stride=(4, 2)),
-            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+            InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
 
     def forward(self, x):
         x = self.dense_conv_1(x)
@@ -443,15 +512,25 @@ class _DecoderBase(nn.Module):
         self.dense_block = DenseBlock(cfg, depth=4)
         self.up_conv1 = nn.Sequential(
             SPConvTranspose2d(hid, hid, (1, 3), 2),
-            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+            InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
         self.up_conv2 = nn.Sequential(
             SPConvTranspose2d(hid, hid, (1, 3), 4),
-            nn.InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
+            InstanceNorm2d(hid, affine=True), nn.PReLU(hid))
 
     def _up(self, x):
+        # Under autocast the convs cast to the autocast dtype anyway; casting
+        # the decoder input once keeps the DenseBlock skip/cat tensors in that
+        # dtype instead of promoting them to fp32 (same conv inputs, half the
+        # cat traffic).
+        dt = _autocast_dtype(x.device)
+        if dt is not None and x.dtype != dt:
+            x = x.to(dt)
         x = self.dense_block(x)
         x = self.up_conv1(x)
-        return self.up_conv2(x.permute(0, 1, 3, 2)).permute(0, 1, 3, 2)
+        # Keep the [B, C, F', T'] layout (no permute back): the final 1x1 convs
+        # then run on contiguous/channels_last input, and SEMamba slices
+        # [:F, :T] directly.
+        return self.up_conv2(x.permute(0, 1, 3, 2))
 
 
 class MagDecoder(_DecoderBase):
@@ -506,10 +585,10 @@ class SEMamba(nn.Module):
         else:
             for block in self.TSMamba:
                 x = block(x)
-        mag = self.mask_decoder(x).squeeze(1)           # [B,T,Fout]
+        mag = self.mask_decoder(x).squeeze(1)           # [B,Fout,Tout]
         pha = self.phase_decoder(x).squeeze(1)
-        mag = mag[:, :T, :F].permute(0, 2, 1)           # [B,F,T]
-        pha = pha[:, :T, :F].permute(0, 2, 1)
+        mag = mag[:, :F, :T]                            # [B,F,T]
+        pha = pha[:, :F, :T]
         com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
         return mag, pha, com
 

@@ -312,3 +312,179 @@ def test_fused_ln_ignored_on_cpu():
         out = m(mag, pha, fused=TorchFusedLN())
     for a, b in zip(ref, out):
         assert torch.equal(a, b)
+
+
+def test_instance_norm_keeps_layout_and_matches_torch():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(0)
+    ref = torch.nn.InstanceNorm2d(8, affine=True).eval()
+    with torch.no_grad():
+        ref.weight.uniform_(0.5, 1.5)
+        ref.bias.uniform_(-0.5, 0.5)
+    norm = pm.InstanceNorm2d(8, affine=True).eval()
+    norm.load_state_dict(ref.state_dict(), strict=True)
+    x = torch.randn(2, 8, 12, 10)
+    with torch.no_grad():
+        y_ref = ref(x)
+        y = norm(x)
+        assert torch.allclose(y, y_ref, atol=1e-5, rtol=1e-4), (y - y_ref).abs().max()
+        assert y.is_contiguous() and not y.is_contiguous(memory_format=torch.channels_last)
+        x_cl = x.to(memory_format=torch.channels_last)
+        y_cl = norm(x_cl)
+        assert y_cl.is_contiguous(memory_format=torch.channels_last)
+        assert torch.allclose(y_cl, y_ref, atol=1e-5, rtol=1e-4)
+        # non-contiguous input falls back to F.instance_norm
+        x_nc = x.permute(0, 1, 3, 2)
+        y_nc = norm(x_nc)
+        assert torch.allclose(y_nc, ref(x_nc), atol=1e-5, rtol=1e-4)
+        # bf16 input keeps dtype and stays close to the fp32 reference
+        yb = norm(x.to(torch.bfloat16))
+        assert yb.dtype == torch.bfloat16
+        assert torch.allclose(yb.float(), y_ref, atol=0.05, rtol=0.05)
+
+
+def test_sp_conv_transpose_keeps_channels_last_and_matches_reference():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(1)
+    sp = pm.SPConvTranspose2d(8, 8, (1, 3), 4).eval().to(memory_format=torch.channels_last)
+    x = torch.randn(1, 8, 10, 12)
+    with torch.no_grad():
+        out = sp(x)
+        y = sp.conv(sp.pad1(x))
+        bs, nch, H, W = y.shape
+        ref = y.reshape(bs, sp.r, nch // sp.r, H, W).permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // sp.r, H, -1)
+        assert torch.allclose(out, ref, atol=1e-6)
+        x_cl = x.to(memory_format=torch.channels_last)
+        out_cl = sp(x_cl)
+        assert out_cl.is_contiguous(memory_format=torch.channels_last)
+        assert torch.allclose(out_cl, ref, atol=1e-6)
+        # channels_last conv output -> the sub-pixel reshape is a view (no copy)
+        y_cl = sp.conv(sp.pad1(x_cl))
+        view = y_cl.reshape(1, sp.r, sp.out_channels, y_cl.shape[2], y_cl.shape[3]).permute(0, 2, 3, 4, 1).reshape(1, sp.out_channels, y_cl.shape[2], -1)
+        assert view.data_ptr() == y_cl.data_ptr()
+        assert torch.allclose(view, ref, atol=1e-6)
+
+
+def test_decoder_layout_and_autocast_cast():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(2)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    m = pm.SEMamba(cfg).eval()
+    x = torch.randn(1, 8, 12, 10)
+    with torch.no_grad():
+        mo = m.mask_decoder(x)
+        po = m.phase_decoder(x)
+    # decoders return [B, 1, F', T'] (F' = 2F, T' = 4T)
+    assert mo.shape == (1, 1, 20, 48), mo.shape
+    assert po.shape == (1, 1, 20, 48), po.shape
+    assert mo.squeeze(1)[:, :10, :12].shape == (1, 10, 12)
+
+    dec = pm.MagDecoder(cfg).eval()
+    seen = {}
+    orig = dec.dense_block.forward
+
+    def spy(z):
+        seen["dtype"] = z.dtype
+        return orig(z)
+
+    dec.dense_block.forward = spy
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        dec(x)
+    assert seen["dtype"] == torch.bfloat16
+    with torch.no_grad():
+        dec(x)
+    assert seen["dtype"] == torch.float32
+
+
+def test_conv_stack_channels_last_parity():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(5)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    enc = pm.DenseEncoder(cfg).eval().to(memory_format=torch.channels_last)
+    x = torch.randn(1, 2, 16, 16)
+    with torch.no_grad():
+        y_nchw = enc(x)
+        y_cl = enc(x.to(memory_format=torch.channels_last))
+    assert y_cl.is_contiguous(memory_format=torch.channels_last)
+    assert torch.allclose(y_nchw, y_cl, atol=1e-5, rtol=1e-4), (y_nchw - y_cl).abs().max()
+    dec = pm.MagDecoder(cfg).eval().to(memory_format=torch.channels_last)
+    z = torch.randn(1, 8, 12, 10)
+    with torch.no_grad():
+        d_nchw = dec(z)
+        d_cl = dec(z.to(memory_format=torch.channels_last))
+    assert d_cl.is_contiguous(memory_format=torch.channels_last)
+    assert torch.allclose(d_nchw, d_cl, atol=1e-5, rtol=1e-4), (d_nchw - d_cl).abs().max()
+
+
+def test_semamba_conv_stack_matches_old_path():
+    torch = pytest.importorskip("torch")
+    import types
+
+    import reuse_core.pytorch_model as pm
+
+    torch.manual_seed(3)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "input_channel": 2, "output_channel": 1, "num_tfmamba": 1}}
+    m_new = pm.SEMamba(cfg).eval()
+    m_old = pm.SEMamba(cfg).eval()
+    m_old.load_state_dict(m_new.state_dict(), strict=True)
+
+    # swap the conv stack back to the pre-change path (nn.InstanceNorm2d,
+    # contiguous SP reshape, permuted decoder output)
+    for mod in m_old.modules():
+        for name, child in list(mod.named_children()):
+            if isinstance(child, pm.InstanceNorm2d):
+                old = torch.nn.InstanceNorm2d(child.num_features, eps=child.eps, affine=True)
+                old.weight = child.weight
+                old.bias = child.bias
+                setattr(mod, name, old)
+
+    def sp_forward(self, x):
+        x = self.pad1(x)
+        out = self.conv(x)
+        bs, nch, H, W = out.shape
+        out = out.reshape(bs, self.r, nch // self.r, H, W)
+        return out.permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // self.r, H, -1)
+
+    def old_up(self, x):
+        x = self.dense_block(x)
+        x = self.up_conv1(x)
+        return self.up_conv2(x.permute(0, 1, 3, 2)).permute(0, 1, 3, 2)
+
+    for dec in (m_old.mask_decoder, m_old.phase_decoder):
+        for seq in (dec.up_conv1, dec.up_conv2):
+            seq[0].forward = types.MethodType(sp_forward, seq[0])
+        dec._up = types.MethodType(old_up, dec)
+
+    def old_forward(self, noisy_mag, noisy_pha, fused=None):
+        x = torch.stack([noisy_mag, noisy_pha], dim=1).permute(0, 1, 3, 2)
+        B, C, T, F = x.shape
+        x = torch.cat([x, torch.zeros(B, C, T, 2, device=x.device, dtype=x.dtype)], dim=-1)
+        x = torch.cat([x, torch.zeros(B, C, 2, F + 2, device=x.device, dtype=x.dtype)], dim=-2)
+        x = self.dense_encoder(x)
+        for block in self.TSMamba:
+            x = block(x)
+        mag = self.mask_decoder(x).squeeze(1)[:, :T, :F].permute(0, 2, 1)
+        pha = self.phase_decoder(x).squeeze(1)[:, :T, :F].permute(0, 2, 1)
+        com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
+        return mag, pha, com
+
+    m_old.forward = types.MethodType(old_forward, m_old)
+    mag = torch.randn(1, 16, 20)
+    pha = torch.randn(1, 16, 20)
+    with torch.no_grad():
+        a = m_new(mag, pha)
+        b = m_old(mag, pha)
+    for x, y in zip(a, b):
+        assert x.shape == y.shape
+        assert torch.allclose(x, y, atol=1e-4, rtol=1e-4), (x - y).abs().max()
