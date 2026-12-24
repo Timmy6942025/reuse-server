@@ -1,4 +1,4 @@
-"""Modal GPU app for REUSEmac.
+"""Modal GPU app for RE-USE.
 
 Runs the RE-USE pipeline on server GPUs with NVIDIA's fused mamba_ssm kernel.
 
@@ -120,7 +120,7 @@ image = (
     _base_image
     .add_local_file(_WEIGHTS / "model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
     .add_local_file(_WEIGHTS / "config.json", remote_path="/root/weights/config.json", copy=True)
-    .add_local_python_source("reusemac")
+    .add_local_python_source("reuse_core")
     .add_local_file(ROOT / "pipeline.py", remote_path="/root/pipeline.py")
     .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
 )
@@ -222,7 +222,7 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
     total = files_total or len(items)
     t0 = time.time()
     own_dir = workdir is None
-    workdir = workdir or tempfile.mkdtemp(prefix="reusemac_batch_")
+    workdir = workdir or tempfile.mkdtemp(prefix="reuse_batch_")
     try:
         for i in range(len(items)):
             if items[i] is None:
@@ -725,7 +725,7 @@ class Enhance:
         import threading
         import time
 
-        workdir = tempfile.mkdtemp(prefix="reusemac_stream_")
+        workdir = tempfile.mkdtemp(prefix="reuse_stream_")
         ext = out_fmt if out_fmt in OUTPUT_FORMATS else "bin"
         out_path = os.path.join(workdir, f"out.{ext}")
         q: queue.Queue = queue.Queue()
@@ -1619,7 +1619,7 @@ def main(
                              sr=sr, window=window, hop=hop,
                              silence_skip=silence_skip, mono=mono, amp=amp,
                              start=start, end=end)
-    with tempfile.TemporaryDirectory(prefix="reusemac_local_") as d:
+    with tempfile.TemporaryDirectory(prefix="reuse_local_") as d:
         tmp = Path(d) / "enhanced.flac"
         tmp.write_bytes(flac)
         try:
@@ -1642,7 +1642,7 @@ def verify_parity(raw: bytes, sr: int = 16000) -> None:
     import numpy as np
     import torch
 
-    from reusemac.stft import mag_phase_istft_np, mag_phase_stft, mag_phase_stft_np
+    from reuse_core.stft import mag_phase_istft_np, mag_phase_stft, mag_phase_stft_np
     from server_cuda import CudaEnhancer
 
     x = np.frombuffer(raw, dtype=np.float32)
@@ -1683,7 +1683,7 @@ def probe_stages() -> None:
     import torch
 
     from server_cuda import CudaEnhancer
-    from reusemac.stft import mag_phase_istft, mag_phase_stft
+    from reuse_core.stft import mag_phase_istft, mag_phase_stft
 
     enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16")
     m = enh.model

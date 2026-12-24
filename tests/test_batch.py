@@ -1547,16 +1547,16 @@ def test_parallel_auth_abort_counts_in_flight_containers(tmp_path, monkeypatch, 
     assert "modal setup" in captured.err
 
 
-def test_missing_reusemac_still_emits_batch_json(tmp_path, monkeypatch, capsys):
+def test_missing_engine_still_emits_batch_json(tmp_path, monkeypatch, capsys):
     folder = _folder(tmp_path, "a.wav")
     out = tmp_path / "out"
-    monkeypatch.setitem(sys.modules, "reusemac", None)
+    monkeypatch.setitem(sys.modules, "reuse_core", None)
     rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
     captured = capsys.readouterr()
     assert rc == 2
     data = json.loads(captured.out)
-    assert "reusemac" in data["error"]
-    assert "reusemac" in captured.err
+    assert "reuse_core" in data["error"]
+    assert "reuse_core" in captured.err
 
 
 # ---------------------------------------------------------------- calibration actuals

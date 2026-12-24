@@ -419,7 +419,7 @@ def test_quiet_intro_pads_each_stereo_channel(tmp_path):
 
 
 def test_start_pad_gate():
-    from reusemac.chunking import Window
+    from reuse_core.chunking import Window
     from pipeline import _start_pad
 
     W = 2 * SR

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("modal")
-pytest.importorskip("reusemac")
+pytest.importorskip("reuse_core")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

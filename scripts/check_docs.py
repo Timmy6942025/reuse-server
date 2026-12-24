@@ -777,7 +777,7 @@ def check_json_fields(root: Path, docs: dict[str, str], results: list[Result]) -
         for field in fields:
             if field not in toks:
                 failures.append(Result(False, "batch --json", f"missing field '{field}'", doc, start))
-        for tok in sorted(toks - set(fields) - {"reusemac"}):
+        for tok in sorted(toks - set(fields)):
             failures.append(Result(False, "batch --json",
                                    f"mentions '{tok}', not emitted by _summary_json", doc, start))
     add_group(results, "batch --json", failures,

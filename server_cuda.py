@@ -4,7 +4,7 @@ The HF checkpoint's Mamba parameter names match `mamba_ssm.Mamba` exactly
 (in_proj, conv1d, x_proj, dt_proj, A_log, D, out_proj), so after building the
 pure-torch SEMamba we swap each `PureMamba` for the real fused CUDA module and
 load the same state dict. Everything else (encoder, decoders, STFT scaling,
-overlap-add, silence skip) is the same code that runs on the Mac.
+overlap-add, silence skip) is the bundled `reuse_core` code.
 
 Requires: torch (CUDA), mamba-ssm, causal-conv1d.
 """
@@ -18,12 +18,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from reusemac.pytorch_model import SEMamba
-from reusemac.stft import mag_phase_istft, mag_phase_stft
+from reuse_core.pytorch_model import SEMamba
+from reuse_core.stft import mag_phase_istft, mag_phase_stft
 
 
 def _weights_dir() -> Path:
-    env = os.environ.get("REUSEMAC_WEIGHTS")
+    env = os.environ.get("REUSE_WEIGHTS")
     for c in ([Path(env)] if env else []) + [Path.cwd() / "weights"]:
         if (c / "model.safetensors").exists():
             return c

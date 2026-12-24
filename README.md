@@ -82,7 +82,7 @@ reuse calibrate enhanced/                          # compare recorded GPU-second
 reuse deploy                                      # deploy modal_app.py so jobs use the GPU memory snapshot
 reuse deploy --web --token TOKEN                  # deploy the GPU snapshot + public web console
 reuse deploy --stop                               # stop the deployed app when done
-reuse doctor                                      # check ffmpeg, Modal sign-in, reusemac
+reuse doctor                                      # check ffmpeg, Modal sign-in, bundled engine
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
 reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
@@ -252,7 +252,7 @@ YouTube link, empty for local batches), `estimated_gpu_seconds`
 (the model's GPU-seconds for the files in this run) and `estimate_ratio`
 (measured `gpu_seconds` / `estimated_gpu_seconds`, 0 when the estimate is
 unknown), plus `error` on an early failure. Early exits in batch mode still
-emit the JSON object (including a missing `reusemac` or Modal client).
+emit the JSON object (including a missing bundled engine or Modal client).
 
 The `youtube` field lists each link passed to `reuse enhance` with `url`,
 `title`, `kind`, `id`, `videos`, `downloaded`, `skipped`, `truncated` and
@@ -704,10 +704,9 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
   need. `scaledown_window=10` means a deployed app stays billed for up to 10 s
   after its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
   52.6 s).
-- The image ships the `reusemac` package from your local Python environment
-  (`.add_local_python_source("reusemac")`), so fixes made in a `reusemac`
-  checkout must be in the installed copy - push them upstream or
-  `pip install -e` the local checkout before running.
+- The image ships the bundled `reuse_core` package from this repo
+  (`.add_local_python_source("reuse_core")`), so fixes to the audio core are
+  picked up by the next deploy.
 - Model weights are NVIDIA's (OpenMDW-1.1) and are fetched from Hugging Face
   on first import; they are gitignored.
 
