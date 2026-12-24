@@ -320,6 +320,29 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   public endpoint. Verified end to end with a real GPU job from the UI
   (`L40S · 48 kHz · 2 ch · 26.8 s · $0.015`).
 
+## Console motion and polish
+
+- **Motion system.** `web/index.html` defines shared motion tokens
+  (`--dur-1/2/3`, `--ease-out`, `--ease-in`, `--ease-spring`, `--ease-io`)
+  and uses them for hover/press feedback, focus rings, the sliding A/B and
+  Wave/Spec segmented indicator, custom YouTube checkboxes, animated link
+  underlines, and copy/download feedback.
+- **Entrances and exits.** The YouTube panel, shortcuts/confirm dialogs,
+  history drawer (staggered runs), fine-tuning details (animated
+  `::details-content`), queue rows (keyed reconciliation with enter, collapse
+  exit and FLIP reorder), receipt rows, toasts/notices, drop-zone drag state
+  and the idle scope all animate with transform/opacity.
+- **Progress and loading.** Progress bars transition smoothly with a shimmer
+  while running and an indeterminate sweep while waiting; the scope LED pulses
+  while busy or playing; A/B source changes crossfade the scope; status text
+  ticks on change; resolve, decode, zip and Modal actions show spinners.
+- **Theme and reduced motion.** Theme flips crossfade the palette and
+  crossfade the sun/moon icon; `prefers-reduced-motion: reduce` disables every
+  new animation and transition (including scripted FLIP/exit motion) while
+  keeping all static state cues. Covered by static token/reduced-motion checks
+  and four browser tests (reduced motion, queue enter/exit/reorder,
+  theme/copy/scope swap, busy shimmer/checkbox).
+
 ## Verification summary
 
 - Local (Linux, no GPU): pipeline round-trips at 44.1 k <-> 48 k, stereo
