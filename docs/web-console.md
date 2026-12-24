@@ -61,8 +61,9 @@ API clients can instead send `X-Reuse-Token: <TOKEN>` or
   `run_web_batch(batch_id)`, which reads inputs from `/results`, writes outputs
   to `/results`, and updates the `reuse-batches` Dict with progress.
 - **`yt_fetch` (CPU function):** downloads one YouTube item into
-  `/results/yt/{ingest_id}/` through `web/youtube.py` (yt-dlp is installed in
-  the image), updating the `reuse-ingests` Dict. `POST /batch/{id}/ingest`
+  `/results/yt/{ingest_id}/` through the shared `youtube.py` adapter
+  (`web/youtube.py` is a compatibility shim; yt-dlp is installed in the image),
+  updating the `reuse-ingests` Dict. `POST /batch/{id}/ingest`
   moves a finished download into a batch slot.
 - **Modal Dicts:** `reuse-jobs` (single jobs), `reuse-batches` (batch records
   and cancel flags), `reuse-ingests` (YouTube downloads).
@@ -111,7 +112,8 @@ deadline scaled from the batch's audio. `fmt` supports `flac`, `wav`, `mp3`,
 
 `GET /youtube/status`, `POST /youtube/resolve`, `POST /youtube/download`,
 `GET /youtube/download/{id}` (and `/source`) and `DELETE /youtube/download/{id}`
-work server-side through `web/youtube.py` and yt-dlp in the image. Downloads
+work server-side through the shared `youtube.py` adapter and yt-dlp in the
+image. Downloads
 are staged on `/results` and handed to a batch slot with
 `POST /batch/{id}/ingest`. The local-only cookies/browser-profile options
 (`REUSE_YT_COOKIES`, `REUSE_YT_COOKIES_FROM_BROWSER`) and the Blood prototype

@@ -288,7 +288,7 @@ Single jobs write `/results/{job_id}.{ext}`; deployed batches upload inputs to
 GPU container, and write outputs to `/results/batches/{batch_id}/out/`,
 committing the `reuse-results` Volume after each file. YouTube downloads run
 in a CPU `yt_fetch` function into `/results/yt/{ingest_id}/` via
-`web/youtube.py` (yt-dlp is installed in the image). Job/batch/download
+the shared `youtube.py` adapter (yt-dlp is installed in the image). Job/batch/download
 records live in Modal Dicts (`reuse-jobs`, `reuse-batches`, `reuse-ingests`),
 so results and status survive web or GPU container restarts. See
 [`docs/web-console.md`](web-console.md) for the API, security notes and

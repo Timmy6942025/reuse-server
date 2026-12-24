@@ -110,6 +110,8 @@ if (ROOT / "experiments/triton_scan/triton_scan.py").is_file():
     image = image.add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
 if (ROOT / "web/index.html").is_file():
     image = image.add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
+if (ROOT / "youtube.py").is_file():
+    image = image.add_local_file(ROOT / "youtube.py", remote_path="/root/youtube.py")
 if (ROOT / "web/youtube.py").is_file():
     image = image.add_local_file(ROOT / "web/youtube.py", remote_path="/root/web/youtube.py")
 
@@ -349,15 +351,23 @@ def _media_type(ext: str) -> str:
 
 
 def _youtube_adapter():
-    """Import web/youtube.py from the checkout (or /root/web in the container)."""
+    """Import the shared YouTube adapter (top-level youtube.py, else web/ shim)."""
     import sys
 
-    web_dir = str(ROOT / "web")
-    if web_dir not in sys.path:
-        sys.path.insert(0, web_dir)
-    import youtube  # noqa: PLC0415 - optional in an installed wheel
+    root = str(ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        import youtube  # noqa: PLC0415 - optional in an installed wheel
 
-    return youtube
+        return youtube
+    except ImportError:
+        web_dir = str(ROOT / "web")
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import youtube  # noqa: PLC0415
+
+        return youtube
 
 
 def _settle_web_batch(batch_id: str, cancelled: bool) -> dict | None:

@@ -512,6 +512,12 @@ def test_youtube_download_error_and_cancel(ma, monkeypatch):
     assert client.get(f"/youtube/download/{live_id}", headers=AUTH).status_code == 404
 
 
+def test_youtube_adapter_prefers_the_top_level_module(ma):
+    yt = ma._youtube_adapter()
+    assert Path(yt.__file__).resolve() == (ROOT / "youtube.py").resolve()
+    assert callable(yt.download) and callable(yt.resolve)
+
+
 def test_youtube_missing_adapter_is_503(ma, monkeypatch):
     _fake_enhance(monkeypatch, ma)
 
