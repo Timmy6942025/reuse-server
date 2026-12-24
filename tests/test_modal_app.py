@@ -31,6 +31,21 @@ def ma(tmp_path, monkeypatch):
     monkeypatch.setenv("REUSE_CACHE", str(tmp_path))
     sys.modules.pop("modal_app", None)
     mod = importlib.import_module("modal_app")
+
+    class FakeVolume:
+        def reload(self):
+            pass
+
+        def commit(self):
+            pass
+
+    results_root = tmp_path / "results"
+    results_root.mkdir()
+    mod.jobs = {}
+    mod.batches = {}
+    mod.ingests = {}
+    mod.results = FakeVolume()
+    mod.RESULTS_ROOT = str(results_root)
     yield mod
     sys.modules.pop("modal_app", None)
 

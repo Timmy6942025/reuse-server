@@ -497,39 +497,45 @@ def _cleanup_expired(ttl_hours: float | None = None, now: float | None = None,
     cutoff = now - ttl * 3600
     base = Path(root or RESULTS_ROOT)
     removed = {"jobs": 0, "batches": 0, "files": 0}
-    for k, v in list(jobs.items()):
-        if not isinstance(v, dict) or str(k).startswith("cancel:"):
-            continue
-        if v.get("stage") not in ("done", "error", "cancelled"):
-            continue
-        ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
-        if not ts or ts >= cutoff:
-            continue
-        jobs.pop(k, None)
-        removed["jobs"] += 1
-        if JOB_ID_RE.fullmatch(str(k)):
-            ext = v.get("fmt", "flac")
-            try:
-                p = base / f"{k}.{ext}"
-                if p.is_file():
-                    p.unlink()
-                    removed["files"] += 1
-            except OSError:
-                pass
-    for k, v in list(batches.items()):
-        if not isinstance(v, dict) or str(k).startswith("cancel:"):
-            continue
-        if v.get("stage") not in ("done", "error", "cancelled"):
-            continue
-        ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
-        if not ts or ts >= cutoff:
-            continue
-        batches.pop(k, None)
-        removed["batches"] += 1
-        target = _batch_dir(str(k), str(base))
-        if target is not None and target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-            removed["files"] += 1
+    try:
+        for k, v in list(jobs.items()):
+            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+                continue
+            if v.get("stage") not in ("done", "error", "cancelled"):
+                continue
+            ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
+            if not ts or ts >= cutoff:
+                continue
+            jobs.pop(k, None)
+            removed["jobs"] += 1
+            if JOB_ID_RE.fullmatch(str(k)):
+                ext = v.get("fmt", "flac")
+                try:
+                    p = base / f"{k}.{ext}"
+                    if p.is_file():
+                        p.unlink()
+                        removed["files"] += 1
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    try:
+        for k, v in list(batches.items()):
+            if not isinstance(v, dict) or str(k).startswith("cancel:"):
+                continue
+            if v.get("stage") not in ("done", "error", "cancelled"):
+                continue
+            ts = v.get("finished") or v.get("updated_at") or v.get("created") or 0
+            if not ts or ts >= cutoff:
+                continue
+            batches.pop(k, None)
+            removed["batches"] += 1
+            target = _batch_dir(str(k), str(base))
+            if target is not None and target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+                removed["files"] += 1
+    except Exception:
+        pass
     try:
         results.reload()
     except Exception:
@@ -1510,23 +1516,38 @@ def _web_api(token: str | None = None, index_path: str | None = None):
 
     def _store_bytes() -> int:
         total = 0
-        for k, v in jobs.items():
-            if isinstance(v, dict) and not str(k).startswith("cancel:"):
-                total += int(v.get("size") or 0)
-        for k, v in batches.items():
-            if isinstance(v, dict) and not str(k).startswith("cancel:"):
-                total += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
-                             for f in (v.get("files") or []))
-        for k, v in ingests.items():
-            if isinstance(v, dict):
-                total += int(v.get("size") or 0)
+        try:
+            for k, v in jobs.items():
+                if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                    total += int(v.get("size") or 0)
+        except Exception:
+            pass
+        try:
+            for k, v in batches.items():
+                if isinstance(v, dict) and not str(k).startswith("cancel:"):
+                    total += sum(int(f.get("size") or 0) + int(f.get("out_size") or 0)
+                                 for f in (v.get("files") or []))
+        except Exception:
+            pass
+        try:
+            for k, v in ingests.items():
+                if isinstance(v, dict):
+                    total += int(v.get("size") or 0)
+        except Exception:
+            pass
         return total
 
     def _store_view() -> dict:
-        n_jobs = sum(1 for k, v in jobs.items()
-                     if isinstance(v, dict) and not str(k).startswith("cancel:"))
-        n_batches = sum(1 for k, v in batches.items()
-                        if isinstance(v, dict) and not str(k).startswith("cancel:"))
+        try:
+            n_jobs = sum(1 for k, v in jobs.items()
+                         if isinstance(v, dict) and not str(k).startswith("cancel:"))
+        except Exception:
+            n_jobs = 0
+        try:
+            n_batches = sum(1 for k, v in batches.items()
+                            if isinstance(v, dict) and not str(k).startswith("cancel:"))
+        except Exception:
+            n_batches = 0
         return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": n_jobs,
                 "batches": n_batches}
 
