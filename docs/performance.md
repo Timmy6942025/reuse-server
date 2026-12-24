@@ -449,3 +449,45 @@ constant instead.
 `--sr 0` sends band-limited input to 32 kHz (`recommend_sr`), which the BWE
 analysis showed is not audibly different from 48 kHz - so it is the cheapest
 configuration with no audible loss.
+
+## Quality eval harness (`scripts/eval_quality.py`)
+
+`scripts/eval_quality.py` is the first-class quality gate for changes to the
+enhancement path (kernels, autocast, overlap, rates). It wraps
+`experiments/eval/evaluate.py` (metrics and the Modal batch call) and
+`experiments/hillclimb/rex.py` (REX) without modifying either:
+
+```bash
+python scripts/eval_quality.py --list       # reference set, configs, gate (free)
+python scripts/eval_quality.py --selftest   # metric math and clip generator (free)
+python scripts/eval_quality.py --run        # real Modal GPU run (spends GPU time)
+```
+
+`--run` enhances a small fixed reference set twice on Modal: once with the fp32
+reference config (`--sr 48000 --amp none --window 30 --hop 15`) and once with
+the candidate config (default `48 kHz bf16`, i.e. `--sr 48000`). Each output
+is scored against the fp32 reference with SI-SDR (higher is better) and
+log-spectral distance, LSD (lower is better; mean over frames of the RMS dB
+difference between the 20*log10 magnitude spectra of the mono mixes, each frame
+floored 60 dB below its own peak). The worst clip's SI-SDR is the gate value:
+the script prints the REX table and exits non-zero when it is below the 40 dB
+gate (`--gate` overrides it). `--json` prints one machine-readable object with
+the per-clip scores, worst SI-SDR/LSD, REX, GPU seconds and spend.
+
+The built-in reference set is generated deterministically (two short clips: a
+mono speech-like harmonic/formant signal and a stereo wideband speech-like
+clip with high-band hiss), so the gate works in a fresh checkout without the
+gitignored benchmark MP3s. Pass `--clips FILE...` to score real speech instead
+- e.g. the `experiments/eval/evaluate.py` benchmark clips or a noisy/wideband
+set. REX on the tiny built-in set is dominated by container startup (a few
+seconds of audio against a full container call), so use longer `--clips` when
+comparing REX between configs. A built-in-set run makes two small Modal calls
+and cost ~$0.02 in the Dec 2026 measurement (48 kHz bf16 vs fp32: 46.9 dB
+mono, 46.3 dB stereo, LSD 0.05 / 0.07 dB).
+
+The gate is a fidelity check against the fp32 reference, not an absolute
+quality score: a candidate that changes the bandwidth (32 kHz on band-limited
+speech) or the adaptive default can score below 40 dB even when the difference
+is inaudible above 16 kHz - use `experiments/eval/evaluate.py` and a listening
+test for those. For speed knobs (bf16, overlap, kernels) 48 kHz bf16 measures
+~44 dB against fp32, comfortably above the gate.
