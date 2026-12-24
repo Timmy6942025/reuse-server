@@ -1201,6 +1201,10 @@ def test_motion_reduced_motion_disables_animations(console):
 
 
 def test_motion_queue_rows_enter_exit_and_reorder(console):
+    console.cdp.call("Emulation.setEmulatedMedia", {
+        "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     files = [console.wav("mv-a.wav"), console.wav("mv-b.wav"), console.wav("mv-c.wav")]
     console.upload(*files)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
@@ -1229,6 +1233,10 @@ def test_motion_queue_rows_enter_exit_and_reorder(console):
 
 
 def test_motion_theme_crossfade_copy_and_scope_swap(console):
+    console.cdp.call("Emulation.setEmulatedMedia", {
+        "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     t = console.eval("""(() => {
       const root = document.documentElement;
       const before = root.dataset.theme === 'dark';
@@ -1272,6 +1280,10 @@ def test_motion_theme_crossfade_copy_and_scope_swap(console):
 
 
 def test_motion_busy_shimmer_and_youtube_checkbox(console):
+    console.cdp.call("Emulation.setEmulatedMedia", {
+        "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     files = [console.wav("busy-a.wav"), console.wav("busy-b.wav")]
     console.upload(*files)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
