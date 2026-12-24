@@ -33,9 +33,9 @@ Starter plan includes **$30/month free credits** (Team: $100).
 **Full sermon (616 s), L40S, 30 s windows / 25 % overlap, bf16: 93.3 s wall
 (RTF 0.151) ≈ $0.05.** This is the practical number: short-clip measurements
 below overstate cost because model load and kernel JIT dominate them. It
-predates the patched scan kernel and the fused LayerNorm+residual kernels,
-which together cut one 30 s window from ~2.3 s to ~1.54 s (-33 %, see the
-hill-climb log).
+predates the patched scan kernel, the fused LayerNorm+residual kernels and the
+conv-stack fixes, which together cut one 30 s window from ~2.3 s to ~1.24 s
+(-46 %, see the hill-climb log).
 
 | GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
 |---|---|---|---|---|
@@ -91,11 +91,15 @@ one model pass (highest quality, no chunk seams).
 | grid-order swap (dim on x, batch on y) | **no gain**: 2.36 vs 2.32 s; padded freq scan 5.02 vs 3.76 ms. Not shipped |
 | bf16 `LayerNorm` (`F.layer_norm` on bf16, fp32 accumulation) | **-13 %** (2.30 -> 2.00 s; 1.66 s with the patched kernel) but **~4 dB below stock bf16** (40.1 vs 44.3 dB SI-SDR against the same fp32 reference): `nn.LayerNorm` under autocast returns fp32, so the residual add uses the unrounded norm output; rounding it to bf16 costs ~4 dB. Rounding the affine weight/bias is not the cause (fp32 norm with bf16-rounded weight/bias: 43.6 dB). Not shipped |
 | fused LayerNorm + residual kernels (`experiments/kernel_speedup/fused_ln.cu`, shipped as `reuse_fused_ln.so`) | **-24 %** per 30 s window on the shipped config: 1.994 -> 1.522 s (1.31x, median of 4 interleaved runs, L40S, bf16, patched scan kernel + `pad_mode=3`; an earlier run 2.009 -> 1.536 s); on the stock wheel kernel + `pad_mode=1`: 2.295 -> 1.886 s (1.22x). **Quality parity**: SI-SDR 44.28 dB vs the fp32 reference (stock bf16 44.39 dB; 47.83 dB vs the stock bf16 output, max abs diff 0.0059); `scripts/eval_quality.py --run` worst SI-SDR 46.50 dB (mono 46.87, stereo 46.50), LSD 0.05/0.07, REX 1.84, $0.021. Keeps the stock fp32 residual stream (fp32 LayerNorm from the bf16 projection output, fp32 residual adds, bf16 rounding only where the next matmul would cast anyway) and fuses the fp32 elementwise passes into three kernels: block-0 transpose/flip/cast (`prep_input`), the branch residual adds + flips + concat (`branch_add_cat`), and LayerNorm + TFMamba residual add + layout transpose + padded bf16 copies (`norm_residual`). `CudaEnhancer` loads it on sm_89 for bf16 and falls back to the stock torch path otherwise |
+| channels_last-preserving `InstanceNorm2d` + `SPConvTranspose2d` view reshape + decoder layout (`reuse_core/pytorch_model.py`) | **-19 %** per 30 s window on the shipped config: 1.533 -> 1.244 s (1.23x, median of 4 interleaved runs, L40S, bf16, patched scan + `pad_mode=3` + fused LayerNorm); encoder 325 -> 132 ms, decoders 191 -> 95 ms, blocks ~1.00 s, STFT/iSTFT ~1.3 ms, post 0.9 ms. On the non-fused path (stock torch blocks): 2.006 -> 1.705 s (1.18x). **Quality parity**: SI-SDR 44.79 dB vs the fp32 reference (shipped 44.34; 43.80 dB vs the shipped bf16 output, max abs 0.0081); `scripts/eval_quality.py --run` worst SI-SDR 46.33 dB (mono 46.84, stereo 46.33; shipped 46.50), LSD 0.05/0.07, REX 1.63, $0.021. Three fixes: (1) `InstanceNorm2d` views channels_last as `[N, H*W, C]` (NCHW as `[N, C, H*W]`), computes per-(N,C) mean/var in fp32 and applies the affine as one `addcmul` in the input dtype, keeping channels_last (`nn.InstanceNorm2d` returns NCHW and under autocast runs cast -> batch-norm -> cast; on channels_last it took 31 ms vs 8.5 ms); (2) `SPConvTranspose2d` drops `.contiguous()`: for a channels_last conv output the sub-pixel interleave is a pure re-stride view (up2 reshape 24.5 -> 0 ms; NCHW inputs still copy as before); (3) decoders keep `[B, C, F', T']` (no permute back) and `SEMamba.forward` slices `[:, :F, :T]`, so the final 1x1 convs run on contiguous/channels_last input (mask final conv 13.4 -> 1.2 ms; phase convs + atan2 26.8 -> ~3 ms), and `_DecoderBase._up` casts an fp32 decoder input to the autocast dtype once (same conv inputs, bf16 cats instead of fp32; no-op on the fused path, which already hands the decoders bf16) |
+| `torch.compile` on the encoder + decoders only (no scan op inside) | **0 graph breaks** (each module compiles to one graph). On the pre-change path: 1.997 -> 1.602 s static (1.25x, -20 %) / 1.624 s dynamic (1.23x, -19 %), SI-SDR 44.82 / 44.70 dB vs fp32 (base 44.39). On top of the shipped conv-stack fixes: 1.198 -> 1.098 s static (1.09x, -8 %) / 1.150 s dynamic (1.04x, -4 %), SI-SDR 44.79 / 44.75 dB (new 44.52). **Not shipped**: warmup is 20.6 s static / 50.9 s dynamic cold (first call, 30 s shape), 11.5 s with the Inductor+Triton cache on the `reuse-kernel-builds` volume (`/kernel/inductor`, `/kernel/triton`); static recompiles on a new shape (14.8 s for a 3 s window) and on amp changes (16.0 s for fp32), dynamic recompiles on amp changes (54.0 s for fp32); `mode="reduce-overhead"` (CUDA graphs) fails with "accessing tensor output of CUDAGraphs that has been overwritten by a subsequent run" when several compiled modules run in one forward. The per-window gain (48-100 ms) does not repay the 11-51 s warmup on ephemeral `modal run` (a 10-min file at 50 % overlap is 39 windows -> 2-4 s saved), and the deployed snapshot would pay 20-51 s extra creation time for a 4-8 % steady-state gain |
 
-Fresh profile of one 30 s window at 48 kHz, bf16 (`probe_stages`, Dec 2026):
-2.43 s end to end - encoder 333 ms, 30 blocks 1800 ms (time scan 28 ms +
-freq scan 25 ms per block), decoders 193 ms, STFT/iSTFT ~2 ms. The blocks are
-74 % of the window and the scans are most of each block.
+Fresh profile of one 30 s window at 48 kHz, bf16 on the shipped path (patched
+scan + `pad_mode=3` + fused LayerNorm + conv-stack fixes, Dec 2026): 1.24 s
+end to end - encoder 132 ms, 30 blocks 1002 ms, decoders 95 ms, STFT/iSTFT
+~1.3 ms, post 0.9 ms. The blocks are 81 % of the window and the scans are most
+of each block; the non-scan stages dropped from 516 ms (encoder 325 +
+decoders 191) to 227 ms.
 
 The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
 (matmul/tensor-core) form, which requires weight conversion + short

@@ -3157,8 +3157,8 @@ def probe_stages() -> None:
         t_blk1 = tm(lambda: m.TSMamba[0](xe))
         t_blocks = tm(lambda: [blk(xe) for blk in m.TSMamba], n=1)
         def dec():
-            mo = m.mask_decoder(xe).squeeze(1)[:, :T, :F].permute(0, 2, 1)
-            po = m.phase_decoder(xe).squeeze(1)[:, :T, :F].permute(0, 2, 1)
+            mo = m.mask_decoder(xe).squeeze(1)[:, :F, :T]
+            po = m.phase_decoder(xe).squeeze(1)[:, :F, :T]
             return mo, po
 
         t_dec = tm(dec)
