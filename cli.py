@@ -149,6 +149,18 @@ APP_NAME = "reuse-server"  # modal_app.py's App name: `reuse deploy` and the sna
 
 _ANALYZE_LIMIT = 50       # content checks per file: sample bigger batches instead
 _VIDEO_CONTAINERS = {".mp4", ".mov", ".mkv", ".webm"}
+_MAX_CHANNELS = {"mp3": 2, "m4a": 8, "mp4": 8}
+
+
+def _channel_error(ext: str, channels: int, mono: bool) -> str | None:
+    """An encoder ceiling that is a local fact: fail before paying for a container."""
+    if mono:
+        return None
+    max_ch = _MAX_CHANNELS.get(ext)
+    if max_ch and channels > max_ch:
+        alt = "flac or m4a" if ext == "mp3" else "flac"
+        return f"{ext} supports at most {max_ch} channels - use --mono, {alt}"
+    return None
 
 
 def _dual_mono(path: Path, threshold_db: float = -50.0, seconds: float | None = None,
@@ -377,6 +389,17 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     ext = plan["ext"]
     max_bytes = plan["max_bytes"]
     single = plan["single"]
+
+    if not args.mono:
+        for f in secs:
+            msg = _channel_error(ext, chans[f], False)
+            if msg:
+                print(f"error: {msg} ({f.name})", file=sys.stderr)
+                if as_json:
+                    print(json.dumps({"dry_run": True, "files": len(files),
+                                      "audio_seconds": round(audio_s, 1),
+                                      "unreadable": [str(f) for f in bad], "error": msg}))
+                return 2
 
     if files and audio_s <= 0:
         msg = (f"0 s of estimated audio from {len(files)} file(s) - check --start/--end "
@@ -1066,8 +1089,12 @@ def _load_manifest(out_dir: Path) -> dict:
 def _save_manifest(out_dir: Path, man: dict) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = out_dir / f"{MANIFEST}.{os.getpid()}.tmp"  # one temp per process, never shared
-    tmp.write_text(json.dumps(man, indent=1, sort_keys=True))
-    tmp.replace(out_dir / MANIFEST)
+    try:
+        tmp.write_text(json.dumps(man, indent=1, sort_keys=True))
+        tmp.replace(out_dir / MANIFEST)
+    except BaseException:
+        _unlink(tmp)
+        raise
 
 
 def _manifest_entry(man: dict, f: Path) -> dict | None:
@@ -1422,6 +1449,24 @@ def _too_long(dst: Path) -> bool:
     return any(len(os.fsencode(part)) > _NAME_MAX for part in dst.parts[1:])
 
 
+def _output_blocked(dst: Path) -> str | None:
+    """A local reason the output path can never be written (checked before launch)."""
+    if dst.is_dir():
+        return "output path is a folder"
+    parent = dst.parent
+    while parent != parent.parent:
+        if parent.exists():
+            if not parent.is_dir():
+                return f"output folder {parent} is not a folder"
+            if not os.access(parent, os.W_OK):
+                return f"output folder {parent} is not writable"
+            return None
+        if parent.is_symlink():
+            return f"output folder {parent} is not a folder"
+        parent = parent.parent
+    return None
+
+
 def _part_path(dst: Path) -> Path:
     """Per-process .part: two runs can never interleave writes to one file."""
     return dst.with_name(f"{dst.name}.part.{os.getpid()}")
@@ -1434,6 +1479,44 @@ def _unlink(path: Path | None) -> None:
         path.unlink()
     except OSError:
         pass
+
+
+def _clean_stale_parts(out_dir: Path) -> None:
+    """Drop .part files and manifest temps a killed run left (we hold the lock)."""
+    try:
+        paths = list(out_dir.rglob("*.part*"))
+    except OSError:
+        paths = []
+    for p in paths:
+        name = p.name
+        if name.endswith(".part"):
+            if not _OUTPUT_NAME.search(name[:-5]):
+                continue
+        elif ".part." in name:
+            stem, _, pid_s = name.rpartition(".part.")
+            if not pid_s.isdigit() or not _OUTPUT_NAME.search(stem):
+                continue
+            pid = int(pid_s)
+            if pid == os.getpid() or _pid_alive(pid):
+                continue
+        else:
+            continue
+        try:
+            if p.is_file() or p.is_symlink():
+                p.unlink()
+        except OSError:
+            pass
+    try:
+        tmps = list(out_dir.glob(f"{MANIFEST}.*.tmp"))
+    except OSError:
+        tmps = []
+    for p in tmps:
+        pid_s = p.name[len(MANIFEST) + 1:-4]
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        if pid == os.getpid() or not _pid_alive(pid):
+            _unlink(p)
 
 
 def _save_result(f: Path, data: bytes | Path, out_dir: Path, names: dict, suffix: str = "",
@@ -1922,10 +2005,19 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             if _too_long(dst):
                 fail(f, f"output path is too long ({len(os.fsencode(dst))} bytes)")
                 continue
+            blocked = _output_blocked(dst)
+            if blocked:
+                fail(f, blocked)
+                continue
             try:
-                dur = probe(f).duration_s
+                info = probe(f)
+                dur = info.duration_s
             except Exception as e:
                 fail(f, f"unreadable: {_short_err(e)}")
+                continue
+            ch_err = _channel_error(ext, info.channels, args.mono)
+            if ch_err:
+                fail(f, ch_err)
                 continue
             if f.suffix.lower() in _VIDEO_CONTAINERS:
                 dur = _audio_duration(f) or dur  # crop the audio track, not the picture
@@ -2458,6 +2550,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     try:
         with _out_dir_lock(out_dir):
             held.append(True)
+            _clean_stale_parts(out_dir)
             if requested_parallel > 10:
                 print("note: capping --parallel at 10 (Modal's Starter plan allows 10 "
                       "concurrent GPUs)", file=sys.stderr)
@@ -2684,7 +2777,7 @@ def cmd_enhance(args) -> int:
             return bad("no audio files found"
                        + (f" ({len(previous)} previous output(s) were skipped)" if previous else ""))
         video = [f for f in local_files if f.suffix.lower() in VIDEO_EXT]
-        if video and ext not in VIDEO_EXT:
+        if video and f".{ext}" not in VIDEO_EXT:
             print(f"note: {len(video)} input(s) are video - --out-ext {ext} keeps the enhanced "
                   "audio only (use --out-ext mp4 to keep the picture)", file=sys.stderr)
         rel = _rel_paths(local_inputs, local_files) if args.preserve_tree else None
@@ -2710,6 +2803,8 @@ def cmd_enhance(args) -> int:
             def finished(f: Path) -> bool:
                 dst = out_dir / local_names[f]
                 try:
+                    if not dst.is_file():
+                        return False
                     size = dst.stat().st_size
                 except OSError:
                     return False
@@ -2914,11 +3009,31 @@ def cmd_enhance(args) -> int:
     except OSError as e:
         print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
         return 2
+    if _too_long(dst):
+        print(f"error: output path is too long ({len(os.fsencode(dst))} bytes)", file=sys.stderr)
+        return 2
+    blocked = _output_blocked(dst)
+    if blocked:
+        print(f"error: {blocked}", file=sys.stderr)
+        return 2
+    try:
+        with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".reuse-write-", delete=True):
+            pass
+    except OSError as e:
+        print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
+        return 2
     from reusemac.audio import probe
     try:
-        dur = probe(src).duration_s
+        info = probe(src)
+        dur = info.duration_s
     except Exception as e:
         print(f"error: cannot read {src}: {_short_err(e)}", file=sys.stderr)
+        return 2
+    want_ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
+    want_ext = want_ext if want_ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
+    ch_err = _channel_error(want_ext, info.channels, args.mono)
+    if ch_err:
+        print(f"error: {ch_err}", file=sys.stderr)
         return 2
     if src.suffix.lower() in _VIDEO_CONTAINERS:
         dur = _audio_duration(src) or dur  # crop the audio track, not the picture
@@ -3075,15 +3190,28 @@ def cmd_enhance(args) -> int:
     if not part.exists() or part.stat().st_size == 0:
         print("error: the job returned no audio", file=sys.stderr)
         return 1
-    part.replace(tmp)
-    if want == ext:  # the server already produced the final format
-        shutil.move(str(tmp), str(dst))
-    else:
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(dst)],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
-            return 1
+    local = None
+    try:
+        part.replace(tmp)
+        local = dst.parent / f".reuse-{os.getpid()}-{time.time_ns()}.{want}"
+        if want == ext:  # the server already produced the final format
+            shutil.copyfile(tmp, local)
+        else:
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(local)],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
+                return 1
+        os.replace(local, dst)
+        local = None
+    except KeyboardInterrupt:
+        print("\ncancelled", file=sys.stderr)
+        return 130
+    except OSError as e:
+        print(f"error: cannot write {dst}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        _unlink(local)
     wall = time.time() - t0
     if args.json:
         print(json.dumps({"output": str(dst), "seconds": round(wall, 1),
@@ -3293,9 +3421,15 @@ for f in "$@"; do
   [ -f "$f" ] || continue
   dir=$(dirname "$f")
   name=$(basename "$f")
+  case "$name" in
+    *.enhanced.*|*.enhanced-*.*)
+      echo "reuse: skipping $name (already enhanced)"
+      continue ;;
+  esac
   stem=${{name%.*}}
   ext=${{name##*.}}
-  case "$ext" in
+  ext_lc=$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')
+  case "$ext_lc" in
     mp4|MP4|mov|MOV|mkv|MKV|webm|WEBM) out_ext=mp4 ;;
     *) out_ext=flac ;;
   esac
@@ -3304,7 +3438,7 @@ for f in "$@"; do
     echo "reuse: skipping $name ($out already exists)"
     continue
   fi
-  if ! reuse_enhance "$f" "$out"; then
+  if ! reuse_enhance -- "$f" "$out"; then
     status=1
   fi
 done

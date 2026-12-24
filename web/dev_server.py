@@ -510,6 +510,8 @@ def _youtube_download(ingest_id: str) -> None:
         info: dict = {}
         path = yt.download(url, d, quality, on_progress=progress, register=register, info=info)
         size = path.stat().st_size
+        if size <= 0:
+            raise yt.YouTubeError("the download produced no media file", "error")
         try:
             duration = _probe(path)[0]
         except Exception:
@@ -550,6 +552,11 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
         if rec["stage"] != "done" or not rec.get("path"):
             return {"detail": "that download is not finished yet"}, 409
         src = Path(rec["path"])
+        try:
+            if src.stat().st_size <= 0:
+                return {"detail": "that download is empty"}, 409
+        except OSError:
+            return {"detail": "that download is gone - fetch it again"}, 404
         suffix = src.suffix.lower() or ".wav"
         dest = Path(b["dir"]) / "src" / f"{index + 1:04d}{suffix}"
         entry["staging"] = True  # reserve the slot before the move leaves LOCK
@@ -561,6 +568,15 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
         with LOCK:
             entry.pop("staging", None)
         return {"detail": f"could not stage that download: {e}"[:300]}, 409
+    if size <= 0:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        with LOCK:
+            entry.pop("staging", None)
+            _drop_ingest(ingest_id)
+        return {"detail": "that download is empty"}, 409
     with LOCK:
         entry.pop("staging", None)
         entry.update(staged=str(dest), suffix=suffix, size=size,
@@ -579,6 +595,8 @@ def _batch_finish(batch_id: str, cancelled: bool, message: str = "") -> None:
         started = b.get("started") or time.time()
         b["elapsed"] = round(time.time() - started, 1)
         b["finished"] = time.time()
+        for f in b["files"]:
+            f["data"] = None  # a terminal batch never needs the uploaded bytes again
         if cancelled:
             b["stage"] = "cancelled"
             for f in b["files"]:
@@ -676,14 +694,15 @@ def _run_modal_batch(batch_id: str) -> None:
     """The queue as ONE CLI batch run: one container, one startup, warm chunks."""
     with LOCK:
         b = BATCHES.get(batch_id)
-        if b is not None and batch_id in CANCELED:
+        early_cancel = b is not None and batch_id in CANCELED
+        if early_cancel:
             CANCELED.discard(batch_id)
-            b["stage"] = "cancelled"
-            b["finished"] = time.time()
-            return
-        if b is not None:
+        elif b is not None:
             d, params, fmt, gpu = b["dir"], dict(b["params"]), b["fmt"], b["gpu"]
             files = b["files"]
+    if early_cancel:
+        _batch_finish(batch_id, True)
+        return
     if b is None:
         _batch_cleanup_deleted(batch_id)
         return
@@ -816,25 +835,22 @@ def _walk_batch(batch_id: str) -> None:
     t0 = time.time()
     with LOCK:
         b = BATCHES.get(batch_id)
-        if b is not None and batch_id in CANCELED:
+        early_cancel = b is not None and batch_id in CANCELED
+        if early_cancel:
             CANCELED.discard(batch_id)
-            b["stage"] = "cancelled"
-            b["finished"] = time.time()
-            for f in b["files"]:
-                f["data"] = None
-            return
-        if b is not None:
+        elif b is not None:
             b["stage"] = "running"
             b["started"] = t0
             out_dir = Path(b["dir"]) / "out"
             in_dir = Path(b["dir"]) / "in"
             fmt = b["fmt"]
             files = b["files"]
+    if early_cancel:
+        _batch_finish(batch_id, True)
+        return
     if b is None:
         _batch_cleanup_deleted(batch_id)
         return
-    out_dir.mkdir(parents=True, exist_ok=True)
-    in_dir.mkdir(parents=True, exist_ok=True)
 
     def cancelled() -> bool:
         with LOCK:
@@ -844,6 +860,8 @@ def _walk_batch(batch_id: str) -> None:
             return True
 
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        in_dir.mkdir(parents=True, exist_ok=True)
         for i, f in enumerate(files):
             if cancelled():
                 _batch_finish(batch_id, True)
@@ -902,6 +920,8 @@ def _walk_batch(batch_id: str) -> None:
                          fmt=echo_fmt, data=None, src=str(src_path))
                 b["elapsed"] = round(time.time() - t0, 1)
         _batch_finish(batch_id, False)
+    except Exception as e:
+        _batch_finish(batch_id, False, f"{type(e).__name__}: {e}"[:300])
     finally:
         with LOCK:
             b = BATCHES.get(batch_id)
@@ -1256,7 +1276,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{n}")
         self.end_headers()
         if not head:
-            self.wfile.write(read(start, end + 1))
+            try:
+                self.wfile.write(read(start, end + 1))
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
     def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
         self._send_range(len(payload), ctype, lambda a, b: payload[a:b], head)
@@ -1264,16 +1287,20 @@ class Handler(BaseHTTPRequestHandler):
     def _send_file(self, path: Path, ctype: str, head: bool = False) -> None:
         """A result served from disk: a 512 MB batch output never sits in memory twice."""
         try:
-            with open(path, "rb") as fh:
-                size = os.fstat(fh.fileno()).st_size
-
-                def read(a: int, b: int) -> bytes:
-                    fh.seek(a)
-                    return fh.read(b - a)
-
-                self._send_range(size, ctype, read, head)
+            fh = open(path, "rb")
         except OSError:
-            self.send_error(404)
+            return self.send_error(404)
+        with fh:
+            size = os.fstat(fh.fileno()).st_size
+
+            def read(a: int, b: int) -> bytes:
+                fh.seek(a)
+                return fh.read(b - a)
+
+            try:
+                self._send_range(size, ctype, read, head)
+            except OSError:
+                self.close_connection = True
 
     def _body(self) -> bytes | None:
         """Validated request body; sends the error response itself and returns None."""
@@ -1438,6 +1465,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except ValueError:
                 return self._json({"connected": False, "detail": "invalid JSON"}, 400)
+            if not isinstance(body, dict):
+                return self._json({"connected": False, "detail": "invalid JSON"}, 400)
             try:
                 tid, tsecret = body.get("token_id"), body.get("token_secret")
                 if not (isinstance(tid, str) and isinstance(tsecret, str)):
@@ -1590,6 +1619,8 @@ class Handler(BaseHTTPRequestHandler):
                     entry = b["files"][index]
                     if entry["data"] is not None or entry.get("staged") or entry.get("staging"):
                         return self._json({"detail": "file already uploaded"}, 409)
+                    if not payload:
+                        return self._json({"detail": "empty upload"}, 400)
                     _evict_locked()
                     if _store_bytes() + len(payload) > MAX_STORE:
                         return self._json({"detail": "server storage is full - clear results and retry"}, 507)
@@ -1634,6 +1665,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._body()
         if payload is None:
             return
+        if not payload:
+            return self._json({"detail": "empty upload"}, 400)
         job_id = uuid.uuid4().hex[:12]
         with LOCK:
             _evict_locked()  # finished jobs first
