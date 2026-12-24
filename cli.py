@@ -22,7 +22,9 @@ import inspect
 import json
 import math
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -2738,6 +2740,341 @@ def cmd_enhance(args) -> int:
     return 0
 
 
+WATCH_PARTIAL_SUFFIXES = {".part", ".tmp", ".download", ".crdownload", ".partial"}
+WATCH_MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
+
+
+def _pos_secs(s: str) -> float:
+    v = float(s)
+    if not math.isfinite(v) or v <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number > 0")
+    return v
+
+
+def _watch_scan(folder: Path, out_dir: Path, ext: str) -> dict[Path, tuple[int, int]]:
+    """Top-level media files in folder -> (size, mtime_ns), skipping partials and existing outputs."""
+    found: dict[Path, tuple[int, int]] = {}
+    try:
+        entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return found
+    for p in entries:
+        name = p.name
+        if name.startswith(".") or _OUTPUT_NAME.search(name):
+            continue
+        suffix = p.suffix.lower()
+        if suffix in WATCH_PARTIAL_SUFFIXES or suffix not in WATCH_MEDIA_EXT:
+            continue
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0:
+            continue
+        if (out_dir / f"{p.stem}.enhanced.{ext}").exists():
+            continue
+        found[p] = (st.st_size, st.st_mtime_ns)
+    return found
+
+
+def _watch_stable(candidates: dict[Path, tuple[int, int]],
+                  pending: dict[Path, tuple[tuple[int, int], float]],
+                  now: float, settle: float) -> list[Path]:
+    """Files whose (size, mtime) has not changed for at least settle seconds."""
+    ready: list[Path] = []
+    for path, sig in candidates.items():
+        prev = pending.get(path)
+        if prev is None or prev[0] != sig:
+            pending[path] = (sig, now)
+            continue
+        if now - prev[1] >= settle:
+            ready.append(path)
+    for path in list(pending):
+        if path not in candidates:
+            del pending[path]
+    ready.sort(key=lambda p: p.name.casefold())
+    for path in ready:
+        pending.pop(path, None)
+    return ready
+
+
+def _watch_enhance_args(args, wave: list[Path], out_dir: Path) -> argparse.Namespace:
+    return argparse.Namespace(
+        input=[str(f) for f in wave],
+        preset=getattr(args, "preset", None),
+        sr=getattr(args, "sr", None),
+        window=getattr(args, "window", None),
+        hop=getattr(args, "hop", None),
+        amp=getattr(args, "amp", "bf16"),
+        gpu=getattr(args, "gpu", "L40S"),
+        mono=bool(getattr(args, "mono", False)),
+        no_silence_skip=bool(getattr(args, "no_silence_skip", False)),
+        force=False,
+        out_dir=str(out_dir),
+        out_ext=getattr(args, "out_ext", None),
+        preserve_tree=False,
+        skip_existing=True,
+        trust_existing=False,
+        parallel=getattr(args, "parallel", None),
+        dry_run=False,
+        start=0.0,
+        end=0.0,
+        json=False,
+        progress=bool(getattr(args, "progress", False)),
+        deployed=bool(getattr(args, "deployed", False)),
+        _parser=None,
+    )
+
+
+def _watch_log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _watch_duration(seconds: float) -> str:
+    return f"{seconds:.1f} s" if seconds < 120 else f"{seconds / 60:.1f} min"
+
+
+def _watch_run_wave(args, wave: list[Path], out_dir: Path) -> int:
+    shown = ", ".join(f.name for f in wave[:4])
+    if len(wave) > 4:
+        shown += f" (+{len(wave) - 4} more)"
+    _watch_log(f"enhancing {len(wave)} file(s) -> {out_dir}: {shown}")
+    t0 = time.monotonic()
+    rc = cmd_enhance(_watch_enhance_args(args, wave, out_dir))
+    elapsed = _watch_duration(time.monotonic() - t0)
+    if rc == 0:
+        _watch_log(f"wave done in {elapsed}")
+    elif rc == 130:
+        _watch_log("cancelled")
+    else:
+        _watch_log(f"wave failed (exit {rc}) after {elapsed}; fix or replace the file to retry")
+    return rc
+
+
+def cmd_watch(args) -> int:
+    folder = Path(args.folder)
+    if not folder.is_dir():
+        print(f"error: {folder} is not a folder", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out_dir) if args.out_dir else folder / "enhanced"
+    if out_dir.resolve() == folder.resolve():
+        print("error: --out-dir must be a different folder from the watched folder", file=sys.stderr)
+        return 2
+    ext = args.out_ext or "flac"
+    interval, settle = args.interval, args.settle
+    if args.once:
+        candidates = _watch_scan(folder, out_dir, ext)
+        if settle > 0:
+            pending = {p: (sig, time.monotonic()) for p, sig in candidates.items()}
+            time.sleep(settle)
+            candidates = _watch_scan(folder, out_dir, ext)
+            ready = _watch_stable(candidates, pending, time.monotonic(), settle)
+        else:
+            ready = sorted(candidates, key=lambda p: p.name.casefold())
+        if not ready:
+            print(f"no new audio/video files in {folder}", file=sys.stderr)
+            return 0
+        return _watch_run_wave(args, ready, out_dir)
+
+    _watch_log(f"watching {folder} -> {out_dir} "
+               f"(poll {interval:g} s, settle {settle:g} s; Ctrl-C to stop)")
+    pending: dict[Path, tuple[tuple[int, int], float]] = {}
+    attempted: dict[Path, tuple[int, int]] = {}
+    try:
+        while True:
+            candidates = _watch_scan(folder, out_dir, ext)
+            for path in list(attempted):
+                if candidates.get(path) != attempted[path]:
+                    del attempted[path]
+            fresh = {p: sig for p, sig in candidates.items() if attempted.get(p) != sig}
+            ready = _watch_stable(fresh, pending, time.monotonic(), settle)
+            if ready:
+                for path in ready:
+                    attempted[path] = candidates[path]
+                rc = _watch_run_wave(args, ready, out_dir)
+                if rc == 130:
+                    return 130
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print(f"\nstopped watching {folder}", file=sys.stderr)
+        return 130
+
+
+QUICK_ACTION_NAME = "Enhance Audio with reuse"
+QUICK_ACTION_BUNDLE_ID = "com.reuse-server.quick-action.enhance-audio"
+_QA_INPUT_UUID = "7C0B6E2A-5B1D-4E3F-9A6C-2D8F1B4E7A10"
+_QA_OUTPUT_UUID = "3F5A9C1D-8E2B-4A7C-B6D4-1E9F0A2C5B83"
+_QA_ACTION_UUID = "A1D4E7F2-6C3B-4B8E-9F5A-0C2D7E1B4A96"
+
+
+def _quick_action_home() -> Path:
+    return Path.home()
+
+
+def _quick_action_dir(home: Path | None = None) -> Path:
+    return (home or Path.home()) / "Library" / "Services" / f"{QUICK_ACTION_NAME}.workflow"
+
+
+def _quick_action_command() -> str:
+    """Shell command prefix for the installed reuse CLI (absolute: Finder's PATH is minimal)."""
+    exe = shutil.which("reuse")
+    if exe:
+        return shlex.quote(exe)
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
+
+
+def _quick_action_script(command: str | None = None) -> str:
+    cmd = command or _quick_action_command()
+    return f"""#!/bin/bash
+# Enhance the files selected in Finder with reuse.
+set -u
+reuse_enhance() {{
+  {cmd} enhance "$@"
+}}
+status=0
+for f in "$@"; do
+  [ -f "$f" ] || continue
+  dir=$(dirname "$f")
+  name=$(basename "$f")
+  stem=${{name%.*}}
+  ext=${{name##*.}}
+  case "$ext" in
+    mp4|MP4|mov|MOV|mkv|MKV|webm|WEBM) out_ext=mp4 ;;
+    *) out_ext=flac ;;
+  esac
+  out="$dir/$stem.enhanced.$out_ext"
+  if [ -e "$out" ]; then
+    echo "reuse: skipping $name ($out already exists)"
+    continue
+  fi
+  if ! reuse_enhance "$f" "$out"; then
+    status=1
+  fi
+done
+exit $status
+"""
+
+
+def _quick_action_info_plist() -> dict:
+    return {
+        "CFBundleDevelopmentRegion": "English",
+        "CFBundleExecutable": "",
+        "CFBundleIdentifier": QUICK_ACTION_BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": QUICK_ACTION_NAME,
+        "CFBundlePackageType": "BNDL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "NSServices": [
+            {
+                "NSMenuItem": {"default": QUICK_ACTION_NAME},
+                "NSMessage": "runWorkflowAsService",
+                "NSRequiredContext": {"NSApplicationIdentifier": "com.apple.finder"},
+                "NSSendFileTypes": ["public.audio", "public.movie"],
+            }
+        ],
+    }
+
+
+def _quick_action_workflow(script: str) -> dict:
+    return {
+        "actions": [
+            {
+                "action": {
+                    "ActionBundlePath": "/System/Library/Automator/Run Shell Script.action",
+                    "ActionName": "Run Shell Script",
+                    "ActionParameters": {
+                        "CheckedForUserDefaultShell": True,
+                        "COMMAND_STRING": script,
+                        "inputMethod": 1,
+                        "shell": "/bin/bash",
+                        "source": "",
+                    },
+                    "AMAccepts": {"Container": "List", "Optional": True,
+                                  "Types": ["com.apple.cocoa.path"]},
+                    "AMActionVersion": "2.0.3",
+                    "AMApplication": ["Automator"],
+                    "AMParameterProperties": {
+                        "CheckedForUserDefaultShell": {},
+                        "COMMAND_STRING": {},
+                        "inputMethod": {},
+                        "shell": {},
+                        "source": {},
+                    },
+                    "AMProvides": {"Container": "List",
+                                   "Types": ["com.apple.cocoa.string"]},
+                    "BundleIdentifier": "com.apple.RunShellScript",
+                    "CanShowSelectedItemsWhenRun": False,
+                    "CanShowWhenRun": True,
+                    "Category": ["AMCategoryUtilities"],
+                    "CFBundleVersion": "2.0.3",
+                    "Class Name": "RunShellScriptAction",
+                    "InputUUID": _QA_INPUT_UUID,
+                    "Keywords": ["Shell", "Script"],
+                    "OutputUUID": _QA_OUTPUT_UUID,
+                    "UnlocalizedApplications": ["Automator"],
+                    "UUID": _QA_ACTION_UUID,
+                },
+                "isViewVisible": True,
+            }
+        ],
+        "AMApplicationBuild": "521",
+        "AMApplicationVersion": "2.10",
+        "AMDocumentVersion": "2",
+        "connectors": {},
+        "workflowMetaData": {
+            "serviceApplicationBundleID": "com.apple.finder",
+            "serviceApplicationPath": "/System/Library/CoreServices/Finder.app",
+            "serviceInputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+            "serviceOutputTypeIdentifier": "com.apple.Automator.nothing",
+            "serviceProcessesInput": False,
+            "workflowTypeIdentifier": "com.apple.Automator.servicesMenu",
+        },
+    }
+
+
+def _quick_action_install(home: Path | None = None, command: str | None = None) -> Path:
+    bundle = _quick_action_dir(home)
+    contents = bundle / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    script = _quick_action_script(command)
+    (contents / "Info.plist").write_bytes(
+        plistlib.dumps(_quick_action_info_plist(), fmt=plistlib.FMT_XML))
+    (contents / "document.wflow").write_bytes(
+        plistlib.dumps(_quick_action_workflow(script), fmt=plistlib.FMT_XML))
+    return bundle
+
+
+def _quick_action_uninstall(home: Path | None = None) -> bool:
+    bundle = _quick_action_dir(home)
+    if not bundle.exists():
+        return False
+    shutil.rmtree(bundle)
+    return True
+
+
+def cmd_quick_action(args) -> int:
+    if sys.platform != "darwin":
+        print(f"error: Finder Quick Actions are macOS-only (this is {sys.platform})", file=sys.stderr)
+        return 2
+    if args.action == "install":
+        command = _quick_action_command()
+        bundle = _quick_action_install(_quick_action_home(), command)
+        print(f"installed Finder Quick Action '{QUICK_ACTION_NAME}' -> {bundle}")
+        print(f"  runs: {command} enhance <selected files>")
+        print(f"  Finder: right-click selected audio/video -> Quick Actions -> '{QUICK_ACTION_NAME}'")
+        print("  not listed? enable it in System Settings > Keyboard > Keyboard Shortcuts > "
+              "Services (or relaunch Finder)")
+        return 0
+    if _quick_action_uninstall(_quick_action_home()):
+        print(f"removed Finder Quick Action '{QUICK_ACTION_NAME}'")
+    else:
+        print(f"Finder Quick Action '{QUICK_ACTION_NAME}' is not installed")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="reuse", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2818,6 +3155,42 @@ def main(argv=None) -> int:
     w.add_argument("--stub", action="store_true", help="fake backend: no GPU, echoes the input")
     w.add_argument("--passthrough", help="file every finished job returns (handy with --stub)")
     w.set_defaults(func=cmd_web)
+
+    wa = sub.add_parser("watch", help="watch a folder and enhance new audio/video files dropped into it")
+    wa.add_argument("folder", help="folder to watch (top level)")
+    wa.add_argument("--out-dir", help="output folder (default: <folder>/enhanced)")
+    wa.add_argument("--once", action="store_true", help="scan once, enhance what is ready, and exit")
+    wa.add_argument("--interval", type=_pos_secs, default=1.0, metavar="S",
+                    help="poll interval in seconds (default 1.0)")
+    wa.add_argument("--settle", type=_secs, default=1.0, metavar="S",
+                    help="seconds a new file's size must stay unchanged before it is picked up "
+                         "(default 1.0)")
+    wa.add_argument("--preset", choices=list(PRESETS),
+                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz, auto windows")
+    wa.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content)")
+    wa.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
+    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
+    wa.add_argument("--amp", choices=["bf16", "none"], default="bf16",
+                    help="compute precision (default bf16)")
+    wa.add_argument("--gpu", default="L40S", help="L40S (default, best value) or H100")
+    wa.add_argument("--mono", action="store_true", help="mix down to mono instead of per-channel")
+    wa.add_argument("--no-silence-skip", action="store_true")
+    wa.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a", "mp4"], default=None,
+                    help="output format (default flac, lossless; mp4 keeps a video's picture)")
+    wa.add_argument("--parallel", type=int, default=None, metavar="N",
+                    help="run up to N files at once on N containers, max 10 "
+                         "(default 1: one container per wave)")
+    wa.add_argument("--progress", action="store_true",
+                    help="keep the live progress bar even when stderr is not a terminal")
+    wa.add_argument("--deployed", action="store_true",
+                    help="run on the deployed app (reuse deploy) so GPU memory snapshots apply")
+    wa.set_defaults(func=cmd_watch)
+
+    qa = sub.add_parser("quick-action",
+                        help="install or remove the macOS Finder Quick Action (Enhance Audio with reuse)")
+    qa.add_argument("action", choices=["install", "uninstall"],
+                    help="install or remove the Finder Quick Action")
+    qa.set_defaults(func=cmd_quick_action)
 
     args = ap.parse_args(argv)
     return args.func(args)

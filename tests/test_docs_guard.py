@@ -89,6 +89,23 @@ def test_missing_subcommand_fails(repo_copy: Path, doc: str, sub: str) -> None:
     assert doc in proc.stdout
 
 
+@pytest.mark.parametrize("doc,sub", [
+    ("README.md", "watch"),
+    ("skills/reuse/SKILL.md", "watch"),
+    ("skills/reuse-batch/SKILL.md", "watch"),
+    ("README.md", "quick-action"),
+    ("skills/reuse/SKILL.md", "quick-action"),
+    ("skills/reuse-batch/SKILL.md", "quick-action"),
+])
+def test_missing_mac_ergonomics_subcommand_fails(repo_copy: Path, doc: str, sub: str) -> None:
+    replace_all(repo_copy / doc, f"reuse {sub}", f"reuse {sub}x")
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert sub in proc.stdout
+    assert doc in proc.stdout
+
+
 @pytest.mark.parametrize("doc", [
     "README.md",
     "skills/reuse/SKILL.md",
@@ -226,6 +243,16 @@ def test_code_drift_subcommand_fails(repo_copy: Path) -> None:
     assert proc.returncode == 1
     assert "FAIL" in proc.stdout
     assert "calibrate" in proc.stdout
+    assert "cli.py" in proc.stdout
+
+
+@pytest.mark.parametrize("sub", ["watch", "quick-action"])
+def test_code_drift_mac_ergonomics_subcommand_fails(repo_copy: Path, sub: str) -> None:
+    replace_all(repo_copy / "cli.py", f'add_parser("{sub}"', f'add_parser("{sub}X"')
+    proc = run_checker(repo_copy)
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+    assert sub in proc.stdout
     assert "cli.py" in proc.stdout
 
 

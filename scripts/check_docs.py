@@ -47,6 +47,8 @@ TRACKED_SUBCOMMANDS = [
     "doctor",
     "update",
     "web",
+    "watch",
+    "quick-action",
 ]
 SUBCOMMAND_DOCS = {
     "enhance": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
@@ -56,6 +58,8 @@ SUBCOMMAND_DOCS = {
     "doctor": ["README.md", "skills/reuse/SKILL.md"],
     "update": ["README.md", "skills/reuse/SKILL.md"],
     "web": ["README.md", "skills/reuse/SKILL.md"],
+    "watch": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "quick-action": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
 }
 FORMAT_TOKENS = ("flac", "wav", "mp3", "m4a", "mp4", "ogg", "opus", "aac", "alac", "aiff")
 CODECS = "wav|flac|mp3|m4a|mp4|opus|ogg"
