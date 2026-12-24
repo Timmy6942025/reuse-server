@@ -189,3 +189,126 @@ def test_tfmamba_pad_mode_is_exact():
         blk.pad_mode = 3
         y3 = blk(x)
     assert torch.allclose(y0, y3, atol=1e-5, rtol=1e-4), (y0 - y3).abs().max()
+
+
+def _fake_mamba(torch, d):
+    class FakeMamba(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.lin = torch.nn.Linear(d, d)
+            self.d_inner = 2 * d
+            self.d_state = 4
+
+        def forward(self, x):
+            return self.lin(x)
+
+    return FakeMamba(d)
+
+
+class _Fp32Norm:
+    """Emulates CUDA autocast's nn.LayerNorm (fp32 output) on CPU."""
+
+    @staticmethod
+    def wrap(torch, norm):
+        class Fp32Norm(torch.nn.LayerNorm):
+            def forward(self, x):
+                return torch.nn.functional.layer_norm(
+                    x.float(), self.normalized_shape, self.weight, self.bias, self.eps)
+
+        n = Fp32Norm(norm.normalized_shape, eps=norm.eps)
+        with torch.no_grad():
+            n.weight.copy_(norm.weight)
+            n.bias.copy_(norm.bias)
+        return n
+
+
+def test_fused_ln_matches_stock_path():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(0)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "num_tfmamba": 2, "input_channel": 2, "output_channel": 1}}
+    m = pm.SEMamba(cfg).eval()
+    for blk in m.TSMamba:
+        for mb in (blk.time_mamba, blk.freq_mamba):
+            mb.forward_blocks = _fake_mamba(torch, 8)
+            mb.backward_blocks = _fake_mamba(torch, 8)
+            mb.norm = _Fp32Norm.wrap(torch, mb.norm)
+    mag = torch.randn(1, 16, 20)
+    pha = torch.randn(1, 16, 20)
+    for pad_mode in (0, 1, 2, 3):
+        for blk in m.TSMamba:
+            blk.pad_mode = pad_mode
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            x = torch.stack([mag, pha], dim=1).permute(0, 1, 3, 2)
+            b, c, t, f = x.shape
+            x = torch.cat([x, torch.zeros(b, c, t, 2)], dim=-1)
+            x = torch.cat([x, torch.zeros(b, c, 2, f + 2)], dim=-2)
+            xe = m.dense_encoder(x)
+            xs = xe
+            for blk in m.TSMamba:
+                xs = blk(xs)
+            xf = m._forward_fused(xe, TorchFusedLN())
+        # the fused path writes bf16 for the decoders (stock returns fp32 and
+        # the first decoder conv casts to bf16 under autocast)
+        assert xf.dtype == torch.bfloat16
+        assert torch.equal(xs.to(torch.bfloat16), xf), (xs.to(torch.bfloat16).float() - xf.float()).abs().max()
+
+
+def test_fused_ln_torch_reference_layouts():
+    torch = pytest.importorskip("torch")
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(3)
+    fused = TorchFusedLN()
+    b, c, t, f = 2, 8, 5, 7
+    x = torch.randn(b, c, t, f).to(torch.bfloat16).to(memory_format=torch.channels_last)
+    s_fp32, s_bf16, s_flip = fused.prep_input(x, t, f, 8)
+    xt = x.permute(0, 3, 2, 1).contiguous().view(b * f, t, c)
+    assert torch.equal(s_fp32, xt.float())
+    assert torch.equal(s_bf16[:, :t], xt)
+    assert torch.equal(s_bf16[:, t:], torch.zeros(b * f, 8 - t, c, dtype=torch.bfloat16))
+    assert torch.equal(s_flip[:, :t], torch.flip(xt, dims=[1]))
+    assert torch.equal(s_flip[:, t:], torch.zeros(b * f, 8 - t, c, dtype=torch.bfloat16))
+
+    out_fw = torch.randn(b * f, 8, c).to(torch.bfloat16)
+    out_bw = torch.randn(b * f, 8, c).to(torch.bfloat16)
+    residual = torch.randn(b * f, t, c)
+    cat = fused.branch_add_cat(out_fw, out_bw, residual, b, t, 8)
+    ref_fw = out_fw[:, :t].float() + residual
+    ref_bw = torch.flip(out_bw[:, :t], dims=[1]).float() + residual
+    assert torch.equal(cat, torch.cat([ref_fw, ref_bw], dim=-1).to(torch.bfloat16).reshape(b * f * t, 2 * c))
+
+    out = torch.randn(b * f, t, c).to(torch.bfloat16)
+    w = torch.randn(c)
+    bias = torch.randn(c)
+    y_fp32, y_bf16, y_flip = fused.norm_residual(out, residual, w, bias, 1e-5, b, t, f, 9, True, True, True, True)
+    y = torch.nn.functional.layer_norm(out.float(), (c,), w, bias, 1e-5) + residual
+    yt = y.view(b, f, t, c).transpose(1, 2).contiguous()
+    assert torch.equal(y_fp32, yt.reshape(b * t * f, c))
+    yb = torch.nn.functional.pad(yt.to(torch.bfloat16), (0, 0, 0, 9 - f))
+    assert torch.equal(y_bf16, yb.reshape(b * t, 9, c))
+    yf = torch.nn.functional.pad(torch.flip(yt, dims=[2]).to(torch.bfloat16), (0, 0, 0, 9 - f))
+    assert torch.equal(y_flip, yf.reshape(b * t, 9, c))
+    _, y_plain, _ = fused.norm_residual(out, residual, w, bias, 1e-5, b, t, f, 0, False, False, True, False)
+    assert torch.equal(y_plain, y.to(torch.bfloat16).reshape(b * f * t, c))
+
+
+def test_fused_ln_ignored_on_cpu():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(4)
+    cfg = {"model_cfg": {"hid_feature": 8, "d_state": 4, "d_conv": 4, "expand": 2,
+                         "num_tfmamba": 1, "input_channel": 2, "output_channel": 1}}
+    m = pm.SEMamba(cfg).eval()
+    mag = torch.randn(1, 16, 20)
+    pha = torch.randn(1, 16, 20)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        ref = m(mag, pha)
+        out = m(mag, pha, fused=TorchFusedLN())
+    for a, b in zip(ref, out):
+        assert torch.equal(a, b)

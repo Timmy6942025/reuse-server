@@ -33,8 +33,9 @@ Starter plan includes **$30/month free credits** (Team: $100).
 **Full sermon (616 s), L40S, 30 s windows / 25 % overlap, bf16: 93.3 s wall
 (RTF 0.151) ≈ $0.05.** This is the practical number: short-clip measurements
 below overstate cost because model load and kernel JIT dominate them. It
-predates the patched scan kernel, which cuts one 30 s window from ~2.3 s to
-~2.0 s (-13 to -15 % across runs, see the hill-climb log).
+predates the patched scan kernel and the fused LayerNorm+residual kernels,
+which together cut one 30 s window from ~2.3 s to ~1.54 s (-33 %, see the
+hill-climb log).
 
 | GPU | config | RTF (end-to-end) | $ per audio-minute | 10-min file |
 |---|---|---|---|---|
@@ -89,6 +90,7 @@ one model pass (highest quality, no chunk seams).
 | stock kernel with `kNRows` > 1 (2/4/8 dim rows per block, with the 2.3.2 shared-memory fix) | **slower**: time scan 6.75 vs 7.70 ms but freq scan 5.96 vs 3.76 ms, end-to-end 2.39 vs 2.32 s. Not shipped |
 | grid-order swap (dim on x, batch on y) | **no gain**: 2.36 vs 2.32 s; padded freq scan 5.02 vs 3.76 ms. Not shipped |
 | bf16 `LayerNorm` (`F.layer_norm` on bf16, fp32 accumulation) | **-13 %** (2.30 -> 2.00 s; 1.66 s with the patched kernel) but **~4 dB below stock bf16** (40.1 vs 44.3 dB SI-SDR against the same fp32 reference): `nn.LayerNorm` under autocast returns fp32, so the residual add uses the unrounded norm output; rounding it to bf16 costs ~4 dB. Rounding the affine weight/bias is not the cause (fp32 norm with bf16-rounded weight/bias: 43.6 dB). Not shipped |
+| fused LayerNorm + residual kernels (`experiments/kernel_speedup/fused_ln.cu`, shipped as `reuse_fused_ln.so`) | **-24 %** per 30 s window on the shipped config: 1.994 -> 1.522 s (1.31x, median of 4 interleaved runs, L40S, bf16, patched scan kernel + `pad_mode=3`; an earlier run 2.009 -> 1.536 s); on the stock wheel kernel + `pad_mode=1`: 2.295 -> 1.886 s (1.22x). **Quality parity**: SI-SDR 44.28 dB vs the fp32 reference (stock bf16 44.39 dB; 47.83 dB vs the stock bf16 output, max abs diff 0.0059); `scripts/eval_quality.py --run` worst SI-SDR 46.50 dB (mono 46.87, stereo 46.50), LSD 0.05/0.07, REX 1.84, $0.021. Keeps the stock fp32 residual stream (fp32 LayerNorm from the bf16 projection output, fp32 residual adds, bf16 rounding only where the next matmul would cast anyway) and fuses the fp32 elementwise passes into three kernels: block-0 transpose/flip/cast (`prep_input`), the branch residual adds + flips + concat (`branch_add_cat`), and LayerNorm + TFMamba residual add + layout transpose + padded bf16 copies (`norm_residual`). `CudaEnhancer` loads it on sm_89 for bf16 and falls back to the stock torch path otherwise |
 
 Fresh profile of one 30 s window at 48 kHz, bf16 (`probe_stages`, Dec 2026):
 2.43 s end to end - encoder 333 ms, 30 blocks 1800 ms (time scan 28 ms +

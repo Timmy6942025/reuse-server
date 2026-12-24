@@ -1,0 +1,490 @@
+// Fused LayerNorm + residual kernels for RE-USE's bf16 Mamba blocks.
+//
+// The stock bf16 path keeps the inter-block residual stream in fp32 because
+// nn.LayerNorm under autocast returns fp32; every MambaBlock then pays fp32
+// elementwise passes for the branch residual adds, flips, concat, autocast
+// casts and the two layout transposes. These kernels keep the same fp32 math
+// (fp32 LayerNorm from the bf16 projection output, fp32 residual adds, bf16
+// rounding only where the next matmul would cast anyway) while fusing:
+//
+//   prep_input      block-0 input: transpose TF -> FT, flip, cast to fp32, pad
+//   branch_add_cat  out_fw + x and flip(out_bw + flip(x)) -> bf16 concat
+//   norm_residual   LayerNorm(out) + residual -> fp32 stream + padded bf16
+//                   copies (forward and flipped) in the transposed layout
+//
+// Layouts: rows are (b, j, i) with i the branch's sequence axis (length L)
+// and j the other axis (length J); the transposed output is rows (b, i, j).
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <vector>
+
+namespace {
+
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+constexpr int kMaxD = 1024;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ __nv_bfloat162 bf16x2(float a, float b) {
+    return __floats2bfloat162_rn(a, b);
+}
+
+// ---------------------------------------------------------------- prep_input
+__global__ void prep_input_kernel(
+    const __nv_bfloat16* __restrict__ x,   // [b, t, f, c] storage (channels_last [b,c,t,f])
+    float* __restrict__ s_fp32,             // [b*f, t, c]
+    __nv_bfloat16* __restrict__ s_bf16,     // [b*f, pad_t, c]
+    __nv_bfloat16* __restrict__ s_flip,     // [b*f, pad_t, c]
+    int b, int t, int f, int c, int pad_t)
+{
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total = b * f * pad_t;
+    if (warp >= total) return;
+    const int tp = warp % pad_t;
+    const int tmp = warp / pad_t;
+    const int fi = tmp % f;
+    const int bi = tmp / f;
+    const int row_pad = warp;
+    if (tp >= t) {
+        for (int k = lane; k < c; k += 32) {
+            s_bf16[(size_t)row_pad * c + k] = __float2bfloat16(0.f);
+            s_flip[(size_t)row_pad * c + k] = __float2bfloat16(0.f);
+        }
+        return;
+    }
+    const size_t src = (((size_t)bi * t + tp) * f + fi) * c;
+    const size_t dst_fp32 = (((size_t)bi * f + fi) * t + tp) * c;
+    const size_t dst_flip = (((size_t)bi * f + fi) * pad_t + (t - 1 - tp)) * c;
+    for (int k = lane; k < c; k += 32) {
+        __nv_bfloat16 v = x[src + k];
+        s_fp32[dst_fp32 + k] = __bfloat162float(v);
+        s_bf16[(size_t)row_pad * c + k] = v;
+        s_flip[dst_flip + k] = v;
+    }
+}
+
+// ------------------------------------------------------------ branch_add_cat
+template <int D>
+__global__ void branch_add_cat_fixed_kernel(
+    const __nv_bfloat16* __restrict__ out_fw,  // [B*J, Lp, D]
+    const __nv_bfloat16* __restrict__ out_bw,  // [B*J, Lp, D]
+    const float* __restrict__ residual,         // [B*J, L, D]
+    __nv_bfloat16* __restrict__ cat,            // [B*J, L, 2D]
+    int B, int J, int L, int Lp)
+{
+    constexpr int PAIRS = (D / 2 + 31) / 32;
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total = B * J * L;
+    if (warp >= total) return;
+    const int i = warp % L;
+    const int tmp = warp / L;
+    const int j = tmp % J;
+    const int b = tmp / J;
+    const int r_fw = (b * J + j) * Lp + i;
+    const int r_bw = (b * J + j) * Lp + (L - 1 - i);
+    const __nv_bfloat162* fw = reinterpret_cast<const __nv_bfloat162*>(out_fw + (size_t)r_fw * D);
+    const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(out_bw + (size_t)r_bw * D);
+    const float2* res = reinterpret_cast<const float2*>(residual + (size_t)warp * D);
+    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(cat + (size_t)warp * 2 * D);
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            __nv_bfloat162 a = fw[p];
+            __nv_bfloat162 c = bw[p];
+            float2 r = res[p];
+            dst[p] = bf16x2(__bfloat162float(a.x) + r.x, __bfloat162float(a.y) + r.y);
+            dst[D / 2 + p] = bf16x2(__bfloat162float(c.x) + r.x, __bfloat162float(c.y) + r.y);
+        }
+    }
+}
+
+__global__ void branch_add_cat_generic_kernel(
+    const __nv_bfloat16* __restrict__ out_fw,
+    const __nv_bfloat16* __restrict__ out_bw,
+    const float* __restrict__ residual,
+    __nv_bfloat16* __restrict__ cat,
+    int B, int J, int L, int Lp, int D)
+{
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total = B * J * L;
+    if (warp >= total) return;
+    const int i = warp % L;
+    const int tmp = warp / L;
+    const int j = tmp % J;
+    const int b = tmp / J;
+    const int r_fw = (b * J + j) * Lp + i;
+    const int r_bw = (b * J + j) * Lp + (L - 1 - i);
+    for (int k = lane; k < D; k += 32) {
+        float r = residual[(size_t)warp * D + k];
+        cat[(size_t)warp * 2 * D + k] =
+            __float2bfloat16(__bfloat162float(out_fw[(size_t)r_fw * D + k]) + r);
+        cat[(size_t)warp * 2 * D + D + k] =
+            __float2bfloat16(__bfloat162float(out_bw[(size_t)r_bw * D + k]) + r);
+    }
+}
+
+// ------------------------------------------------------------ norm_residual
+template <int D>
+__global__ void norm_residual_transpose_fixed_kernel(
+    const __nv_bfloat16* __restrict__ out,   // [B*J, L, D]
+    const float* __restrict__ residual,       // [B*J, L, D]
+    const float* __restrict__ weight,         // [D]
+    const float* __restrict__ bias,           // [D]
+    float* __restrict__ y_fp32,               // [B*L, J, D] or null
+    __nv_bfloat16* __restrict__ y_bf16,       // [B*L, Lp, D]
+    __nv_bfloat16* __restrict__ y_flip,       // [B*L, Lp, D] or null
+    int B, int L, int J, int Lp, float eps)
+{
+    constexpr int PAIRS = (D / 2 + 31) / 32;
+    __shared__ float sw[D];
+    __shared__ float sb[D];
+    for (int k = threadIdx.x; k < D; k += blockDim.x) {
+        sw[k] = weight[k];
+        sb[k] = bias[k];
+    }
+    __syncthreads();
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total = B * L * Lp;
+    if (warp >= total) return;
+    const int jp = warp % Lp;
+    const int tmp = warp / Lp;
+    const int i = tmp % L;
+    const int b = tmp / L;
+    const int r_pad = warp;
+    if (jp >= J) {
+        __nv_bfloat162 zero = bf16x2(0.f, 0.f);
+        __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(y_bf16 + (size_t)r_pad * D);
+        __nv_bfloat162* dstf = y_flip ? reinterpret_cast<__nv_bfloat162*>(y_flip + (size_t)r_pad * D) : nullptr;
+#pragma unroll
+        for (int q = 0; q < PAIRS; ++q) {
+            const int p = lane + q * 32;
+            if (p < D / 2) {
+                dst[p] = zero;
+                if (dstf) dstf[p] = zero;
+            }
+        }
+        return;
+    }
+    const int r_in = (b * J + jp) * L + i;
+    const int r_out = (b * L + i) * J + jp;
+    const int r_flip = (b * L + i) * Lp + (J - 1 - jp);
+    const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(out + (size_t)r_in * D);
+    const float2* res = reinterpret_cast<const float2*>(residual + (size_t)r_in * D);
+    float2 xv[PAIRS];
+    float2 rv[PAIRS];
+    float sum = 0.f;
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            __nv_bfloat162 v = src[p];
+            xv[q] = make_float2(__bfloat162float(v.x), __bfloat162float(v.y));
+            rv[q] = res[p];
+            sum += xv[q].x + xv[q].y;
+        }
+    }
+    const float mean = warp_sum(sum) / (float)D;
+    float var = 0.f;
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            float d0 = xv[q].x - mean;
+            float d1 = xv[q].y - mean;
+            var += d0 * d0 + d1 * d1;
+        }
+    }
+    const float rstd = rsqrtf(warp_sum(var) / (float)D + eps);
+    float2* dst32 = y_fp32 ? reinterpret_cast<float2*>(y_fp32 + (size_t)r_out * D) : nullptr;
+    __nv_bfloat162* dst16 = reinterpret_cast<__nv_bfloat162*>(y_bf16 + (size_t)r_pad * D);
+    __nv_bfloat162* dstf = y_flip ? reinterpret_cast<__nv_bfloat162*>(y_flip + (size_t)r_flip * D) : nullptr;
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            const int k = 2 * p;
+            float y0 = (xv[q].x - mean) * rstd * sw[k] + sb[k] + rv[q].x;
+            float y1 = (xv[q].y - mean) * rstd * sw[k + 1] + sb[k + 1] + rv[q].y;
+            if (dst32) dst32[p] = make_float2(y0, y1);
+            __nv_bfloat162 yb = bf16x2(y0, y1);
+            dst16[p] = yb;
+            if (dstf) dstf[p] = yb;
+        }
+    }
+}
+
+__global__ void norm_residual_transpose_generic_kernel(
+    const __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ residual,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ y_fp32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    __nv_bfloat16* __restrict__ y_flip,
+    int B, int L, int J, int Lp, int D, float eps)
+{
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int total = B * L * Lp;
+    if (warp >= total) return;
+    const int jp = warp % Lp;
+    const int tmp = warp / Lp;
+    const int i = tmp % L;
+    const int b = tmp / L;
+    if (jp >= J) {
+        for (int k = lane; k < D; k += 32) {
+            y_bf16[(size_t)warp * D + k] = __float2bfloat16(0.f);
+            if (y_flip) y_flip[(size_t)warp * D + k] = __float2bfloat16(0.f);
+        }
+        return;
+    }
+    const int r_in = (b * J + jp) * L + i;
+    const int r_out = (b * L + i) * J + jp;
+    const int r_flip = (b * L + i) * Lp + (J - 1 - jp);
+    const __nv_bfloat16* src = out + (size_t)r_in * D;
+    const float* res = residual + (size_t)r_in * D;
+    float sum = 0.f;
+    for (int k = lane; k < D; k += 32) sum += __bfloat162float(src[k]);
+    const float mean = warp_sum(sum) / (float)D;
+    float var = 0.f;
+    for (int k = lane; k < D; k += 32) {
+        float d = __bfloat162float(src[k]) - mean;
+        var += d * d;
+    }
+    const float rstd = rsqrtf(warp_sum(var) / (float)D + eps);
+    for (int k = lane; k < D; k += 32) {
+        float y = (__bfloat162float(src[k]) - mean) * rstd * weight[k] + bias[k] + res[k];
+        if (y_fp32) y_fp32[(size_t)r_out * D + k] = y;
+        __nv_bfloat16 yb = __float2bfloat16(y);
+        y_bf16[(size_t)warp * D + k] = yb;
+        if (y_flip) y_flip[(size_t)r_flip * D + k] = yb;
+    }
+}
+
+template <int D>
+__global__ void norm_residual_plain_fixed_kernel(
+    const __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ residual,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int N, float eps)
+{
+    constexpr int PAIRS = (D / 2 + 31) / 32;
+    __shared__ float sw[D];
+    __shared__ float sb[D];
+    for (int k = threadIdx.x; k < D; k += blockDim.x) {
+        sw[k] = weight[k];
+        sb[k] = bias[k];
+    }
+    __syncthreads();
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(out + (size_t)warp * D);
+    const float2* res = reinterpret_cast<const float2*>(residual + (size_t)warp * D);
+    float2 xv[PAIRS];
+    float2 rv[PAIRS];
+    float sum = 0.f;
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            __nv_bfloat162 v = src[p];
+            xv[q] = make_float2(__bfloat162float(v.x), __bfloat162float(v.y));
+            rv[q] = res[p];
+            sum += xv[q].x + xv[q].y;
+        }
+    }
+    const float mean = warp_sum(sum) / (float)D;
+    float var = 0.f;
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            float d0 = xv[q].x - mean;
+            float d1 = xv[q].y - mean;
+            var += d0 * d0 + d1 * d1;
+        }
+    }
+    const float rstd = rsqrtf(warp_sum(var) / (float)D + eps);
+    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(y_bf16 + (size_t)warp * D);
+#pragma unroll
+    for (int q = 0; q < PAIRS; ++q) {
+        const int p = lane + q * 32;
+        if (p < D / 2) {
+            const int k = 2 * p;
+            float y0 = (xv[q].x - mean) * rstd * sw[k] + sb[k] + rv[q].x;
+            float y1 = (xv[q].y - mean) * rstd * sw[k + 1] + sb[k + 1] + rv[q].y;
+            dst[p] = bf16x2(y0, y1);
+        }
+    }
+}
+
+__global__ void norm_residual_plain_generic_kernel(
+    const __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ residual,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int N, int D, float eps)
+{
+    const int warp = (blockIdx.x * kWarps) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const __nv_bfloat16* src = out + (size_t)warp * D;
+    const float* res = residual + (size_t)warp * D;
+    float sum = 0.f;
+    for (int k = lane; k < D; k += 32) sum += __bfloat162float(src[k]);
+    const float mean = warp_sum(sum) / (float)D;
+    float var = 0.f;
+    for (int k = lane; k < D; k += 32) {
+        float d = __bfloat162float(src[k]) - mean;
+        var += d * d;
+    }
+    const float rstd = rsqrtf(warp_sum(var) / (float)D + eps);
+    for (int k = lane; k < D; k += 32) {
+        float y = (__bfloat162float(src[k]) - mean) * rstd * weight[k] + bias[k] + res[k];
+        y_bf16[(size_t)warp * D + k] = __float2bfloat16(y);
+    }
+}
+
+// ------------------------------------------------------------------ host API
+std::vector<torch::Tensor> prep_input(torch::Tensor x, int64_t t, int64_t f, int64_t pad_t) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16, "prep_input: bf16 CUDA tensor expected");
+    TORCH_CHECK(x.dim() == 4, "prep_input: [b, c, t, f] expected");
+    TORCH_CHECK(x.is_contiguous(at::MemoryFormat::ChannelsLast), "prep_input: channels_last expected");
+    const int b = (int)x.size(0), c = (int)x.size(1);
+    TORCH_CHECK(x.size(2) == t && x.size(3) == f, "prep_input: shape mismatch");
+    TORCH_CHECK(pad_t >= t, "prep_input: pad_t < t");
+    auto opts_f = x.options().dtype(torch::kFloat32);
+    auto opts_b = x.options();
+    auto s_fp32 = torch::empty({b * f, t, c}, opts_f);
+    auto s_bf16 = torch::empty({b * f, pad_t, c}, opts_b);
+    auto s_flip = torch::empty({b * f, pad_t, c}, opts_b);
+    const int total = b * (int)f * (int)pad_t;
+    const int blocks = (total + kWarps - 1) / kWarps;
+    prep_input_kernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+        s_fp32.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(s_bf16.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(s_flip.data_ptr<at::BFloat16>()),
+        b, (int)t, (int)f, c, (int)pad_t);
+    return {s_fp32, s_bf16, s_flip};
+}
+
+torch::Tensor branch_add_cat(torch::Tensor out_fw, torch::Tensor out_bw, torch::Tensor residual,
+                             int64_t B, int64_t L, int64_t Lp) {
+    TORCH_CHECK(out_fw.is_cuda() && out_fw.scalar_type() == torch::kBFloat16 && out_fw.is_contiguous(),
+                "branch_add_cat: contiguous bf16 out_fw expected");
+    TORCH_CHECK(out_bw.is_cuda() && out_bw.scalar_type() == torch::kBFloat16 && out_bw.is_contiguous(),
+                "branch_add_cat: contiguous bf16 out_bw expected");
+    TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == torch::kFloat32 && residual.is_contiguous(),
+                "branch_add_cat: contiguous fp32 residual expected");
+    TORCH_CHECK(out_fw.dim() == 3 && out_bw.sizes() == out_fw.sizes(), "branch_add_cat: shape mismatch");
+    const int64_t rows = out_fw.size(0);
+    TORCH_CHECK(B > 0 && rows % B == 0, "branch_add_cat: rows not divisible by B");
+    const int64_t J = rows / B;
+    const int64_t D = out_fw.size(2);
+    TORCH_CHECK(out_fw.size(1) == Lp && out_bw.size(1) == Lp, "branch_add_cat: Lp mismatch");
+    TORCH_CHECK(residual.size(0) == rows && residual.size(1) == L && residual.size(2) == D,
+                "branch_add_cat: residual shape mismatch");
+    TORCH_CHECK(D > 0 && D <= kMaxD, "branch_add_cat: unsupported D");
+    auto cat = torch::empty({rows * L, 2 * D}, out_fw.options());
+    const int total = (int)(rows * L);
+    const int blocks = (total + kWarps - 1) / kWarps;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const auto* fw = reinterpret_cast<const __nv_bfloat16*>(out_fw.data_ptr<at::BFloat16>());
+    const auto* bw = reinterpret_cast<const __nv_bfloat16*>(out_bw.data_ptr<at::BFloat16>());
+    const float* res = residual.data_ptr<float>();
+    auto* dst = reinterpret_cast<__nv_bfloat16*>(cat.data_ptr<at::BFloat16>());
+    if (D == 64) {
+        branch_add_cat_fixed_kernel<64><<<blocks, kThreads, 0, stream>>>(
+            fw, bw, res, dst, (int)B, (int)J, (int)L, (int)Lp);
+    } else {
+        branch_add_cat_generic_kernel<<<blocks, kThreads, 0, stream>>>(
+            fw, bw, res, dst, (int)B, (int)J, (int)L, (int)Lp, (int)D);
+    }
+    return cat;
+}
+
+std::vector<torch::Tensor> norm_residual(
+    torch::Tensor out, torch::Tensor residual, torch::Tensor weight, torch::Tensor bias,
+    double eps, int64_t B, int64_t L, int64_t J, int64_t Lp_next,
+    bool transpose_out, bool write_fp32, bool write_bf16, bool write_flip) {
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kBFloat16 && out.is_contiguous(),
+                "norm_residual: contiguous bf16 out expected");
+    TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == torch::kFloat32 && residual.is_contiguous(),
+                "norm_residual: contiguous fp32 residual expected");
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kFloat32 && weight.is_contiguous(),
+                "norm_residual: fp32 weight expected");
+    TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == torch::kFloat32 && bias.is_contiguous(),
+                "norm_residual: fp32 bias expected");
+    TORCH_CHECK(out.dim() == 3 && residual.sizes() == out.sizes(), "norm_residual: shape mismatch");
+    TORCH_CHECK(out.size(0) == B * J && out.size(1) == L, "norm_residual: out shape mismatch");
+    const int64_t D = out.size(2);
+    TORCH_CHECK(weight.numel() == D && bias.numel() == D, "norm_residual: affine shape mismatch");
+    TORCH_CHECK(D > 0 && D <= kMaxD, "norm_residual: unsupported D");
+    auto opts_f = residual.options();
+    auto opts_b = out.options();
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+    const float* res = residual.data_ptr<float>();
+    const float* w = weight.data_ptr<float>();
+    const float* bi = bias.data_ptr<float>();
+    if (!transpose_out) {
+        TORCH_CHECK(!write_fp32 && !write_flip, "norm_residual: plain output is bf16 only");
+        auto y_bf16 = torch::empty({B * J * L, D}, opts_b);
+        const int total = (int)(B * J * L);
+        const int blocks = (total + kWarps - 1) / kWarps;
+        auto* dst = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr<at::BFloat16>());
+        if (D == 64) {
+            norm_residual_plain_fixed_kernel<64><<<blocks, kThreads, 0, stream>>>(
+                src, res, w, bi, dst, total, (float)eps);
+        } else {
+            norm_residual_plain_generic_kernel<<<blocks, kThreads, 0, stream>>>(
+                src, res, w, bi, dst, total, (int)D, (float)eps);
+        }
+        return {torch::empty({0}, opts_f), y_bf16, torch::empty({0}, opts_b)};
+    }
+    TORCH_CHECK(write_bf16, "norm_residual: transposed output requires write_bf16");
+    TORCH_CHECK(Lp_next >= J, "norm_residual: Lp_next < J");
+    auto y_fp32 = write_fp32 ? torch::empty({B * L * J, D}, opts_f) : torch::empty({0}, opts_f);
+    auto y_bf16 = torch::empty({B * L, Lp_next, D}, opts_b);
+    auto y_flip = write_flip ? torch::empty({B * L, Lp_next, D}, opts_b) : torch::empty({0}, opts_b);
+    const int total = (int)(B * L * Lp_next);
+    const int blocks = (total + kWarps - 1) / kWarps;
+    float* fp32_ptr = write_fp32 ? y_fp32.data_ptr<float>() : nullptr;
+    auto* bf16_ptr = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr<at::BFloat16>());
+    auto* flip_ptr = write_flip ? reinterpret_cast<__nv_bfloat16*>(y_flip.data_ptr<at::BFloat16>()) : nullptr;
+    if (D == 64) {
+        norm_residual_transpose_fixed_kernel<64><<<blocks, kThreads, 0, stream>>>(
+            src, res, w, bi, fp32_ptr, bf16_ptr, flip_ptr,
+            (int)B, (int)L, (int)J, (int)Lp_next, (float)eps);
+    } else {
+        norm_residual_transpose_generic_kernel<<<blocks, kThreads, 0, stream>>>(
+            src, res, w, bi, fp32_ptr, bf16_ptr, flip_ptr,
+            (int)B, (int)L, (int)J, (int)Lp_next, (int)D, (float)eps);
+    }
+    return {y_fp32, y_bf16, y_flip};
+}
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("prep_input", &prep_input, "transpose/flip/cast block-0 input (CUDA)");
+    m.def("branch_add_cat", &branch_add_cat, "fused branch residual adds + concat (CUDA)");
+    m.def("norm_residual", &norm_residual, "fused LayerNorm + residual (CUDA)");
+}

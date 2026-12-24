@@ -1793,6 +1793,10 @@ class Enhance:
         # (stock bf16: 44.2-44.3 dB). The patched extension is mounted at
         # /kernel/ship; if it is missing or the GPU is not sm_89, CudaEnhancer
         # falls back to the stock kernel and pad_mode 1.
+        # The fused LayerNorm+residual extension (also /kernel/ship) keeps the
+        # fp32 residual stream and fuses the fp32 elementwise passes: 1.54 s
+        # per 30 s window on top of the patched kernel (1.31x), SI-SDR 44.3 dB
+        # vs fp32; it falls back to the stock torch path when missing.
         # The padding is exact in the math: each scan branch is padded on its
         # causal-neutral side (trailing zeros for the forward scan; trailing
         # zeros after the flip for the backward scan, so conv1d's bias cannot

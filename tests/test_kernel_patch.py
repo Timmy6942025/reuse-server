@@ -386,3 +386,57 @@ def test_non_warp_time_chunk_patches_bwd(tmp_path):
     assert cpp.count(line) == 2
     bwd = (cs / "selective_scan_bwd_kernel.cuh").read_text()
     assert bwd.count("selective_scan_bwd_launch<64, 16, input_t, weight_t>") == 2
+
+
+def _fake_fused_ln_module():
+    mod = types.ModuleType("reuse_core.fused_ln")
+
+    class CudaFusedLN:
+        def __init__(self, ext):
+            self.ext = ext
+
+    mod.CudaFusedLN = CudaFusedLN
+    return mod
+
+
+def test_missing_fused_ln_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setenv("REUSE_FUSED_LN_SO", str(tmp_path / "nope.so"))
+    assert mod._load_fused_ln(torch.device("cuda")) is None
+
+
+def test_unloadable_fused_ln_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    bad = tmp_path / "bad.so"
+    bad.write_bytes(b"not an extension")
+    monkeypatch.setenv("REUSE_FUSED_LN_SO", str(bad))
+    assert mod._load_fused_ln(torch.device("cuda")) is None
+
+
+def test_valid_fused_ln_loads_wrapper(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_ln", _fake_fused_ln_module())
+    ext = tmp_path / "reuse_fused_ln.py"
+    ext.write_text("def norm_residual(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_LN_SO", str(ext))
+    wrapper = mod._load_fused_ln(torch.device("cuda"))
+    assert wrapper is not None
+    assert wrapper.ext.norm_residual(1) == (1,)
+
+
+def test_non_sm89_fused_ln_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch, capability=(9, 0))
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_ln", _fake_fused_ln_module())
+    ext = tmp_path / "reuse_fused_ln.py"
+    ext.write_text("def norm_residual(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_LN_SO", str(ext))
+    assert mod._load_fused_ln(torch.device("cuda")) is None
+
+
+def test_cpu_device_fused_ln_returns_none(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    monkeypatch.setitem(sys.modules, "reuse_core.fused_ln", _fake_fused_ln_module())
+    ext = tmp_path / "reuse_fused_ln.py"
+    ext.write_text("def norm_residual(*args):\n    return args\n")
+    monkeypatch.setenv("REUSE_FUSED_LN_SO", str(ext))
+    assert mod._load_fused_ln(torch.device("cpu")) is None

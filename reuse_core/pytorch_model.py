@@ -270,6 +270,22 @@ class MambaBlock(nn.Module):
         out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
         return self.norm(out)
 
+    def forward_fused(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor,
+                      x_fp32: torch.Tensor, fused) -> torch.Tensor:
+        """Fused CUDA path: branch residual adds + concat in one kernel.
+
+        x_bf16 / xb_bf16: [B, Lp, D] bf16 forward / flipped-backward branch
+        inputs (padded with trailing zeros to Lp); x_fp32: [B, L, D] fp32
+        residual. Returns output_proj(cat) [B*L, D] bf16; the final norm is
+        fused with the TFMambaBlock residual add by the caller.
+        """
+        B, Lp, D = x_bf16.shape
+        L = x_fp32.shape[1]
+        out_fw = self.forward_blocks(x_bf16)
+        out_bw = self.backward_blocks(xb_bf16)
+        cat = fused.branch_add_cat(out_fw, out_bw, x_fp32, B, L, Lp)
+        return self.output_proj(cat)
+
 
 class TFMambaBlock(nn.Module):
     def __init__(self, cfg: dict, scan_chunk: int = 64, scan_mode: str = "loop", scan_dtype: torch.dtype = torch.float32):
@@ -320,6 +336,40 @@ class TFMambaBlock(nn.Module):
         else:
             xf = self.freq_mamba(xf) + xf
         return xf.view(b, t, f, c).permute(0, 3, 1, 2)
+
+    def forward_fused(self, s_fp32: torch.Tensor, s_bf16: torch.Tensor,
+                      s_flip: torch.Tensor, fused, b: int, t: int, f: int,
+                      is_last: bool = False):
+        """Fused CUDA path for one block (same math as forward, fused passes).
+
+        s_fp32: [b*f, t, c] fp32 residual stream (FT layout); s_bf16 / s_flip:
+        [b*f, pad_t, c] bf16 padded forward / flipped-backward time-branch
+        inputs. Returns (z_fp32, z_bf16, z_flip) for the next block (FT layout,
+        padded along t), or the TF-layout bf16 block output [b, c, t, f] when
+        is_last.
+        """
+        c = s_fp32.shape[2]
+        pad_f = self._pad_to(f) if self.pad_mode >= 1 else f
+        out_t = self.time_mamba.forward_fused(s_bf16, s_flip, s_fp32, fused)
+        y_fp32, y_bf16, y_flip = fused.norm_residual(
+            out_t.view(b * f, t, c), s_fp32,
+            self.time_mamba.norm.weight, self.time_mamba.norm.bias,
+            self.time_mamba.norm.eps, b, t, f, pad_f,
+            True, True, True, True)
+        out_f = self.freq_mamba.forward_fused(y_bf16, y_flip, y_fp32.view(b * t, f, c), fused)
+        if is_last:
+            _, y_last, _ = fused.norm_residual(
+                out_f.view(b * t, f, c), y_fp32.view(b * t, f, c),
+                self.freq_mamba.norm.weight, self.freq_mamba.norm.bias,
+                self.freq_mamba.norm.eps, b, f, t, 0, False, False, True, False)
+            return y_last.view(b, t, f, c).permute(0, 3, 1, 2)
+        pad_t = self._pad_to(t) if self.pad_mode >= 2 else t
+        z_fp32, z_bf16, z_flip = fused.norm_residual(
+            out_f.view(b * t, f, c), y_fp32.view(b * t, f, c),
+            self.freq_mamba.norm.weight, self.freq_mamba.norm.bias,
+            self.freq_mamba.norm.eps, b, f, t, pad_t,
+            True, True, True, True)
+        return z_fp32, z_bf16, z_flip
 
 
 # --------------------------------------------------------------------- codec
@@ -440,7 +490,7 @@ class SEMamba(nn.Module):
         self.mask_decoder = MagDecoder(cfg)
         self.phase_decoder = PhaseDecoder(cfg)
 
-    def forward(self, noisy_mag: torch.Tensor, noisy_pha: torch.Tensor):
+    def forward(self, noisy_mag: torch.Tensor, noisy_pha: torch.Tensor, fused=None):
         x = torch.stack([noisy_mag, noisy_pha], dim=1)  # [B,2,F,T]
         x = x.permute(0, 1, 3, 2)                       # [B,2,T,F]
         B, C, T, F = x.shape
@@ -451,11 +501,30 @@ class SEMamba(nn.Module):
         if x.is_cuda:
             x = x.to(memory_format=torch.channels_last)  # cuDNN faster for the conv stages
         x = self.dense_encoder(x)
-        for block in self.TSMamba:
-            x = block(x)
+        if fused is not None and x.is_cuda and x.dtype == torch.bfloat16:
+            x = self._forward_fused(x, fused)
+        else:
+            for block in self.TSMamba:
+                x = block(x)
         mag = self.mask_decoder(x).squeeze(1)           # [B,T,Fout]
         pha = self.phase_decoder(x).squeeze(1)
         mag = mag[:, :T, :F].permute(0, 2, 1)           # [B,F,T]
         pha = pha[:, :T, :F].permute(0, 2, 1)
         com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
         return mag, pha, com
+
+    def _forward_fused(self, x: torch.Tensor, fused) -> torch.Tensor:
+        """Run all TFMambaBlocks through the fused LayerNorm+residual kernels."""
+        b, c, t, f = x.shape
+        x = x.contiguous(memory_format=torch.channels_last)
+        blk0 = self.TSMamba[0]
+        pad_t = blk0._pad_to(t) if blk0.pad_mode >= 2 else t
+        s_fp32, s_bf16, s_flip = fused.prep_input(x, t, f, pad_t)
+        n = len(self.TSMamba)
+        for i, blk in enumerate(self.TSMamba):
+            res = blk.forward_fused(s_fp32, s_bf16, s_flip, fused, b, t, f, is_last=(i == n - 1))
+            if i == n - 1:
+                return res
+            s_fp32, s_bf16, s_flip = res
+            s_fp32 = s_fp32.view(b * f, t, c)
+        return res
