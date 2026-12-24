@@ -300,7 +300,7 @@ def test_batch_upload_start_run_and_result_persist(ma, monkeypatch):
     ma._run_web_batch(lambda amp: ("enh", amp), batch_id, process=stub,
                       root=str(ma._test_root))
     assert [c["audio"] for c in stub.calls] == [b"first", b"second"]
-    assert stub.calls[0]["out_path"].endswith(f"batches/{batch_id}/out/0001.flac")
+    assert Path(stub.calls[0]["out_path"]).parts[-4:] == ("batches", batch_id, "out", "0001.flac")
     assert (ma._test_root / "batches" / batch_id / "out" / "0002.flac").read_bytes() == b"FLACDATA"
 
     view = client.get(f"/batch/{batch_id}", headers=AUTH).json()
