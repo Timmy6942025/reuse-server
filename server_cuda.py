@@ -24,6 +24,19 @@ from reuse_core.stft import mag_phase_istft, mag_phase_stft
 
 PATCHED_SCAN_SO = "/kernel/ship/selective_scan_cuda_patched.so"
 
+_STOCK_SCAN_CUDA = None
+
+
+def _restore_stock_scan() -> None:
+    """Put mamba_ssm's stock selective_scan extension back after a patch."""
+    if _STOCK_SCAN_CUDA is None:
+        return
+    try:
+        import mamba_ssm.ops.selective_scan_interface as ssi
+        ssi.selective_scan_cuda = _STOCK_SCAN_CUDA
+    except Exception:
+        pass
+
 
 def _load_patched_scan(device: torch.device | None = None) -> bool:
     """Swap mamba_ssm's selective_scan extension for the patched build, if usable.
@@ -32,20 +45,27 @@ def _load_patched_scan(device: torch.device | None = None) -> bool:
     for RE-USE's two sequence buckets) is built by experiments/kernel_speedup
     and mounted at PATCHED_SCAN_SO (override: REUSE_SCAN_SO). It is compiled
     for sm_89 (L40S) only, so other GPUs keep the stock wheel kernel. Returns
-    True when the swap happened; a missing or incompatible file falls back.
+    True when the swap happened; a missing or incompatible file falls back and
+    restores the stock extension if an earlier call had swapped it in.
     """
+    global _STOCK_SCAN_CUDA
     path = Path(os.environ.get("REUSE_SCAN_SO") or PATCHED_SCAN_SO)
     if not path.is_file():
+        _restore_stock_scan()
         return False
     if device is not None:
         if device.type != "cuda" or not torch.cuda.is_available():
+            _restore_stock_scan()
             return False
         if torch.cuda.get_device_capability(device) != (8, 9):
             print(f"[cuda-backend] patched scan kernel is sm_89-only; device is "
                   f"{torch.cuda.get_device_name(device)}; using stock kernel", flush=True)
+            _restore_stock_scan()
             return False
     try:
         import mamba_ssm.ops.selective_scan_interface as ssi
+        if _STOCK_SCAN_CUDA is None:
+            _STOCK_SCAN_CUDA = ssi.selective_scan_cuda
         spec = importlib.util.spec_from_file_location("selective_scan_cuda_patched", str(path))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -53,6 +73,7 @@ def _load_patched_scan(device: torch.device | None = None) -> bool:
         return True
     except Exception as e:  # ImportError / OSError / undefined symbol
         print(f"[cuda-backend] patched scan kernel unavailable ({type(e).__name__}: {e}); using stock kernel", flush=True)
+        _restore_stock_scan()
         return False
 
 
@@ -96,8 +117,8 @@ class CudaEnhancer:
                 print("[cuda-backend] using fused mamba_ssm kernel (patched warp-per-row scan)", flush=True)
             else:
                 print("[cuda-backend] using fused mamba_ssm kernel", flush=True)
-            if pad_mode >= 3 and not self.patched_scan:
-                pad_mode = 1  # the 512-slot time padding only pays off with the patched kernel
+        if pad_mode >= 3 and not self.patched_scan:
+            pad_mode = 1  # the 512-slot time padding only pays off with the patched kernel
         self.pad_mode = pad_mode
         wd = Path(weights_dir) if weights_dir else _weights_dir()
         cfg = json.load(open(wd / "config.json"))
@@ -140,9 +161,15 @@ class CudaEnhancer:
         self.device = torch.device(device)
         if self.use_fused and not self.patched_scan and self.device.type == "cuda":
             self.patched_scan = _load_patched_scan(self.device)
-            if self.patched_scan and self._requested_pad_mode >= 3:
+            if self.patched_scan:
+                if self._requested_pad_mode >= 3:
+                    self.pad_mode = self._requested_pad_mode
+                    for blk in self.model.TSMamba:
+                        blk.pad_mode = self._requested_pad_mode
+            elif self.pad_mode >= 3:
+                self.pad_mode = 1
                 for blk in self.model.TSMamba:
-                    blk.pad_mode = self._requested_pad_mode
+                    blk.pad_mode = 1
         self.model = self.model.to(self.device)
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True

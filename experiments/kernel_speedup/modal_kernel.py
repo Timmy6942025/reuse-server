@@ -148,10 +148,11 @@ def scan_main(variants: str = "stock", repeats: int = 3, scan_iters: int = 8):
 def verify_ship(wav_raw: bytes) -> str:
     """End-to-end check of the shipped path: patched .so + pad_mode=3.
 
-    Builds the baseline with REUSE_SCAN_SO pointed at a missing file, so it
-    exercises the fallback (stock kernel, pad_mode 3 -> 1) and gives the
-    current-production timing; then builds the shipped enhancer from the
-    mounted volume and compares time and SI-SDR against the fp32 reference.
+    Builds the shipped enhancer first, then the baseline with REUSE_SCAN_SO
+    pointed at a missing file, so it exercises the fallback (stock kernel,
+    pad_mode 3 -> 1, stock extension restored) and gives the current-production
+    timing; then compares time and SI-SDR against the fp32 reference and the
+    padded vs unpadded bf16 outputs.
     """
     sys.path.insert(0, "/root")
     import statistics
@@ -167,7 +168,7 @@ def verify_ship(wav_raw: bytes) -> str:
     out: dict = {}
 
     def timed(enh, n=2):
-        enh(wav[:48000], 48000)
+        enh(wav, 48000)  # full-length warmup: cuDNN autotune + allocator
         torch.cuda.synchronize()
         ts, y = [], None
         for _ in range(n):
@@ -177,6 +178,13 @@ def verify_ship(wav_raw: bytes) -> str:
             torch.cuda.synchronize()
             ts.append(round(time.time() - t0, 3))
         return ts, y
+
+    ship = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    out["ship_patched"] = ship.patched_scan
+    out["ship_pad_mode"] = ship.pad_mode
+    t_ship, y_ship = timed(ship)
+    del ship
+    torch.cuda.empty_cache()
 
     os.environ["REUSE_SCAN_SO"] = "/nonexistent/selective_scan_cuda.so"
     base = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
@@ -192,21 +200,79 @@ def verify_ship(wav_raw: bytes) -> str:
     torch.cuda.empty_cache()
 
     del os.environ["REUSE_SCAN_SO"]
-    ship = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
-    out["ship_patched"] = ship.patched_scan
-    out["ship_pad_mode"] = ship.pad_mode
-    t_ship, y_ship = timed(ship)
-    del ship
+    pad0 = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=0)
+    out["pad0_patched"] = pad0.patched_scan
+    t_pad0, y_pad0 = timed(pad0)
+    del pad0
     torch.cuda.empty_cache()
 
     out["stock_s"] = t_stock
     out["ship_s"] = t_ship
+    out["pad0_s"] = t_pad0
     out["speedup"] = round(statistics.median(t_stock) / statistics.median(t_ship), 3)
+    out["pad3_vs_pad0"] = round(statistics.median(t_pad0) / statistics.median(t_ship), 3)
     out["si_sdr_stock_vs_fp32"] = round(bench_kernel.si_sdr(y_stock, y_fp32), 2)
     out["si_sdr_ship_vs_fp32"] = round(bench_kernel.si_sdr(y_ship, y_fp32), 2)
     out["si_sdr_ship_vs_stock"] = round(bench_kernel.si_sdr(y_ship, y_stock), 2)
     out["max_abs_ship_vs_stock"] = float(np.abs(y_ship - y_stock).max())
+    out["si_sdr_ship_vs_pad0"] = round(bench_kernel.si_sdr(y_ship, y_pad0), 2)
+    out["max_abs_ship_vs_pad0"] = float(np.abs(y_ship - y_pad0).max())
     return json.dumps(out)
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def verify_bwd() -> str:
+    """Check the shipped extension's forward+backward at long sequence lengths."""
+    sys.path.insert(0, "/root")
+    import importlib.util
+
+    import torch
+    from mamba_ssm.ops import selective_scan_interface as ssi
+
+    stock = ssi.selective_scan_cuda
+    spec = importlib.util.spec_from_file_location(
+        "selective_scan_cuda_patched", "/kernel/ship/selective_scan_cuda_patched.so")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = {}
+    for (B, D, L, N) in [(1, 8, 1501, 16), (1, 8, 1536, 16), (1, 8, 481, 16), (1, 8, 512, 16),
+                         (1, 8, 300, 16), (1, 8, 100, 16), (1, 6, 1501, 16), (1, 6, 300, 16)]:
+        torch.manual_seed(0)
+        dtype = torch.bfloat16
+        u = torch.randn(B, D, L, device="cuda", dtype=dtype)
+        delta = torch.randn(B, D, L, device="cuda", dtype=dtype) * 0.5
+        A = -torch.exp(torch.randn(D, N, device="cuda") * 0.1)
+        Bm = torch.randn(B, 1, N, L, device="cuda", dtype=dtype)
+        Cm = torch.randn(B, 1, N, L, device="cuda", dtype=dtype)
+        Dv = torch.zeros(D, device="cuda")
+        db = torch.zeros(D, device="cuda")
+        dout = torch.randn(B, D, L, device="cuda", dtype=dtype)
+        o, x = mod.fwd(u, delta, A, Bm, Cm, Dv, None, db, True)
+        grads = mod.bwd(u, delta, A, Bm, Cm, Dv, None, db, dout, x, None, None, True, False)
+        ro, rx = stock.fwd(u, delta, A, Bm, Cm, Dv, None, db, True)
+        rgrads = stock.bwd(u, delta, A, Bm, Cm, Dv, None, db, dout, rx, None, None, True, False)
+        torch.cuda.synchronize()
+        key = f"B{B}_D{D}_L{L}_N{N}"
+        rec = {
+            "fwd_max_abs": float((o.float() - ro.float()).abs().max()),
+            "x_shape": list(x.shape),
+            "x_stock_shape": list(rx.shape),
+        }
+        for name, g, rg in zip(("du", "ddelta", "dA", "dB", "dC", "dD", "ddelta_bias"),
+                               grads[:7], rgrads[:7]):
+            if g is None or rg is None:
+                continue
+            rec[name] = float((g.float() - rg.float()).abs().max())
+        out[key] = rec
+        print(f"[bwd] {key}: {rec}", flush=True)
+        del u, delta, A, Bm, Cm, Dv, db, dout, o, x, ro, rx, grads, rgrads
+        torch.cuda.empty_cache()
+    return json.dumps(out)
+
+
+@app.local_entrypoint()
+def bwd_main():
+    print(verify_bwd.remote())
 
 
 @app.local_entrypoint()

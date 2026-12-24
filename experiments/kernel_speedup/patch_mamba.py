@@ -62,28 +62,7 @@ VARIANTS: dict[str, dict] = {
 }
 
 
-def _replace(text: str, old: str, new: str, count: int = 1) -> str:
-    n = text.count(old)
-    if n < count:
-        raise SystemExit(f"patch anchor not found ({n} < {count}): {old[:80]!r}")
-    return text.replace(old, new, count)
-
-
-def _apply_warp(root: Path, spec: dict) -> None:
-    """Install the warp-per-row kernel and dispatch RE-USE's two buckets to it."""
-    fwd = root / "csrc/selective_scan/selective_scan_fwd_kernel.cuh"
-    cpp = root / "csrc/selective_scan/selective_scan.cpp"
-    header = Path(__file__).resolve().parent / "selective_scan_fwd_warp.cuh"
-    shutil.copy2(header, root / "csrc/selective_scan/selective_scan_fwd_warp.cuh")
-    rows_f, items_f = int(spec["rows_freq"]), int(spec["items_freq"])
-    rows_t, items_t = int(spec["rows_time"]), int(spec["items_time"])
-    text = fwd.read_text()
-    text = _replace(
-        text,
-        '#include "static_switch.h"',
-        '#include "static_switch.h"\n#include "selective_scan_fwd_warp.cuh"',
-    )
-    old_dispatch = """    #ifndef USE_ROCM
+FWD_DISPATCH_STOCK = """    #ifndef USE_ROCM
         if (params.seqlen <= 128) {           
             selective_scan_fwd_launch<32, 4, input_t, weight_t>(params, stream);
         } else if (params.seqlen <= 256) {
@@ -95,7 +74,77 @@ def _apply_warp(root: Path, spec: dict) -> None:
         } else {
             selective_scan_fwd_launch<128, 16, input_t, weight_t>(params, stream);
         }
+    #else
+        if (params.seqlen <= 256) {
+            selective_scan_fwd_launch<64, 4, input_t, weight_t>(params, stream);
+        } else if (params.seqlen <= 512) {
+            selective_scan_fwd_launch<64, 8, input_t, weight_t>(params, stream);
+        } else if (params.seqlen <= 1024) {
+            selective_scan_fwd_launch<64, 16, input_t, weight_t>(params, stream);
+        } else {
+            selective_scan_fwd_launch<128, 16, input_t, weight_t>(params, stream);
+        }
+    #endif"""
+FWD_DISPATCH_HEAD = FWD_DISPATCH_STOCK.split("    #else")[0] + "    #else"
+BWD_DISPATCH_STOCK = """    #ifndef USE_ROCM
+        if (params.seqlen <= 128) {
+            selective_scan_bwd_launch<32, 4, input_t, weight_t>(params, stream);
+        } else if (params.seqlen <= 256) {
+            selective_scan_bwd_launch<32, 8, input_t, weight_t>(params, stream);
+        } else if (params.seqlen <= 512) {
+            selective_scan_bwd_launch<32, 16, input_t, weight_t>(params, stream);
+        } else if (params.seqlen <= 1024) {
+            selective_scan_bwd_launch<64, 16, input_t, weight_t>(params, stream);
+        } else {
+            selective_scan_bwd_launch<128, 16, input_t, weight_t>(params, stream);
+        }
     #else"""
+BWD_ELSE_STOCK = (
+    "        } else {\n"
+    "            selective_scan_bwd_launch<128, 16, input_t, weight_t>(params, stream);\n"
+    "        }\n"
+    "    #else"
+)
+N_CHUNKS_STOCK = "    const int n_chunks = (seqlen + 2048 - 1) / 2048;"
+
+
+def _replace(text: str, old: str, new: str, count: int = 1) -> str:
+    n = text.count(old)
+    if n < count:
+        raise SystemExit(f"patch anchor not found ({n} < {count}): {old[:80]!r}")
+    return text.replace(old, new, count)
+
+
+def _warp_chunk_formula(rows_f: int, items_f: int, rows_t: int, items_t: int) -> str:
+    """n_chunks expression matching the patched forward dispatch.
+
+    The warp kernel scans in 32*kNItems-slot chunks; the stock fallback
+    kernels keep their own chunk sizes (128/256/512/1024/2048), so the chunk
+    count must follow whichever kernel the dispatch picks for (seqlen, dim).
+    """
+    cf, ct = 32 * items_f, 32 * items_t
+    return (
+        f"    const int n_chunks = seqlen <= 512 ? (dim % {rows_f} == 0 ? (seqlen + {cf} - 1) / {cf} : 1)\n"
+        f"                       : seqlen <= 1024 ? 1\n"
+        f"                       : (dim % {rows_t} == 0 ? (seqlen + {ct} - 1) / {ct} : (seqlen + 2048 - 1) / 2048);"
+    )
+
+
+def _apply_warp(root: Path, spec: dict) -> None:
+    """Install the warp-per-row kernel and dispatch RE-USE's two buckets to it."""
+    fwd = root / "csrc/selective_scan/selective_scan_fwd_kernel.cuh"
+    bwd = root / "csrc/selective_scan/selective_scan_bwd_kernel.cuh"
+    cpp = root / "csrc/selective_scan/selective_scan.cpp"
+    header = Path(__file__).resolve().parent / "selective_scan_fwd_warp.cuh"
+    shutil.copy2(header, root / "csrc/selective_scan/selective_scan_fwd_warp.cuh")
+    rows_f, items_f = int(spec["rows_freq"]), int(spec["items_freq"])
+    rows_t, items_t = int(spec["rows_time"]), int(spec["items_time"])
+    text = fwd.read_text()
+    text = _replace(
+        text,
+        '#include "static_switch.h"',
+        '#include "static_switch.h"\n#include "selective_scan_fwd_warp.cuh"',
+    )
     new_dispatch = f"""    #ifndef USE_ROCM
         if (params.seqlen <= 128) {{           
             selective_scan_fwd_launch<32, 4, input_t, weight_t>(params, stream);
@@ -117,16 +166,41 @@ def _apply_warp(root: Path, spec: dict) -> None:
             }}
         }}
     #else"""
-    text = _replace(text, old_dispatch, new_dispatch)
+    text = _replace(text, FWD_DISPATCH_HEAD, new_dispatch)
     fwd.write_text(text)
+    # backward reads the saved chunk prefixes x and loops over n_chunks with
+    # kChunkSize = kNThreads * kNItems, so its launch config and chunk count
+    # must match the forward kernel's chunk layout for every (seqlen, dim).
+    new_bwd_dispatch = f"""    #ifndef USE_ROCM
+        if (params.seqlen <= 128) {{
+            selective_scan_bwd_launch<32, 4, input_t, weight_t>(params, stream);
+        }} else if (params.seqlen <= 256) {{
+            selective_scan_bwd_launch<32, 8, input_t, weight_t>(params, stream);
+        }} else if (params.seqlen <= 512) {{
+            if (params.dim % {rows_f} == 0) {{
+                selective_scan_bwd_launch<32, {items_f}, input_t, weight_t>(params, stream);
+            }} else {{
+                selective_scan_bwd_launch<32, 16, input_t, weight_t>(params, stream);
+            }}
+        }} else if (params.seqlen <= 1024) {{
+            selective_scan_bwd_launch<64, 16, input_t, weight_t>(params, stream);
+        }} else {{
+            if (params.dim % {rows_t} == 0) {{
+                selective_scan_bwd_launch<32, {items_t}, input_t, weight_t>(params, stream);
+            }} else {{
+                selective_scan_bwd_launch<128, 16, input_t, weight_t>(params, stream);
+            }}
+        }}
+    #else"""
+    btext = bwd.read_text()
+    btext = _replace(btext, BWD_DISPATCH_STOCK, new_bwd_dispatch)
+    bwd.write_text(btext)
     ctext = cpp.read_text()
     ctext = _replace(
         ctext,
-        "    const int n_chunks = (seqlen + 2048 - 1) / 2048;",
-        f"    const int n_chunks = seqlen <= 512 ? (seqlen + {32 * items_f} - 1) / {32 * items_f}\n"
-        f"                       : seqlen <= 1024 ? (seqlen + 1024 - 1) / 1024\n"
-        f"                       : (seqlen + {32 * items_t} - 1) / {32 * items_t};",
-        count=1,
+        N_CHUNKS_STOCK,
+        _warp_chunk_formula(rows_f, items_f, rows_t, items_t),
+        count=2,
     )
     cpp.write_text(ctext)
 
@@ -195,29 +269,6 @@ def apply_patch(root: Path, spec: dict) -> None:
     )
 
     # dispatch: add kNRows to every launch and use the tuned configs for our buckets.
-    old_dispatch = """    #ifndef USE_ROCM
-        if (params.seqlen <= 128) {           
-            selective_scan_fwd_launch<32, 4, input_t, weight_t>(params, stream);
-        } else if (params.seqlen <= 256) {
-            selective_scan_fwd_launch<32, 8, input_t, weight_t>(params, stream);
-        } else if (params.seqlen <= 512) {
-            selective_scan_fwd_launch<32, 16, input_t, weight_t>(params, stream);
-        } else if (params.seqlen <= 1024) {
-            selective_scan_fwd_launch<64, 16, input_t, weight_t>(params, stream);
-        } else {
-            selective_scan_fwd_launch<128, 16, input_t, weight_t>(params, stream);
-        }
-    #else
-        if (params.seqlen <= 256) {
-            selective_scan_fwd_launch<64, 4, input_t, weight_t>(params, stream);
-        } else if (params.seqlen <= 512) {
-            selective_scan_fwd_launch<64, 8, input_t, weight_t>(params, stream);
-        } else if (params.seqlen <= 1024) {
-            selective_scan_fwd_launch<64, 16, input_t, weight_t>(params, stream);
-        } else {
-            selective_scan_fwd_launch<128, 16, input_t, weight_t>(params, stream);
-        }
-    #endif"""
     new_dispatch = f"""    #ifndef USE_ROCM
         if (params.seqlen <= 128) {{           
             selective_scan_fwd_launch<32, 4, 1, input_t, weight_t>(params, stream);
@@ -241,18 +292,34 @@ def apply_patch(root: Path, spec: dict) -> None:
             selective_scan_fwd_launch<128, 16, 1, input_t, weight_t>(params, stream);
         }}
     #endif"""
-    text = _replace(text, old_dispatch, new_dispatch)
+    text = _replace(text, FWD_DISPATCH_STOCK, new_dispatch)
     fwd.write_text(text)
 
     if time_chunk != 2048:
+        if time_chunk != cfg_time[0] * cfg_time[1]:
+            raise SystemExit(f"time_chunk {time_chunk} != cfg_time chunk {cfg_time[0] * cfg_time[1]}")
         ctext = cpp.read_text()
         ctext = _replace(
             ctext,
-            "    const int n_chunks = (seqlen + 2048 - 1) / 2048;",
-            f"    const int n_chunks = (seqlen + {time_chunk} - 1) / {time_chunk};",
-            count=1,
+            N_CHUNKS_STOCK,
+            f"    const int n_chunks = seqlen <= 1024 ? 1 : (seqlen + {time_chunk} - 1) / {time_chunk};",
+            count=2,
         )
         cpp.write_text(ctext)
+        bwd_cfg = {2048: (128, 16), 1024: (64, 16), 512: (32, 16), 256: (32, 8), 128: (32, 4)}.get(time_chunk)
+        if bwd_cfg is None:
+            raise SystemExit(f"no backward launch config for time_chunk={time_chunk}")
+        bwd = root / "csrc/selective_scan/selective_scan_bwd_kernel.cuh"
+        btext = bwd.read_text()
+        btext = _replace(
+            btext,
+            BWD_ELSE_STOCK,
+            "        } else {\n"
+            f"            selective_scan_bwd_launch<{bwd_cfg[0]}, {bwd_cfg[1]}, input_t, weight_t>(params, stream);\n"
+            "        }\n"
+            "    #else",
+        )
+        bwd.write_text(btext)
 
 
 def main(argv: list[str] | None = None) -> int:
