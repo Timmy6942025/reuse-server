@@ -345,8 +345,10 @@ failure kind/action/item and message; **Copy all** copies the list as
 empties it. Failures from downloads, previews, batches and YouTube resolves
 are recorded there instead of only flashing a toast. Long WAV previews decode
 a bounded prefix (up to 120 s) for the waveform/spectrogram; large compressed
-files decode at a reduced sample rate (down to 8 kHz) to keep the decoded PCM
-under a 96 MB cap, and files the browser cannot preview show a non-error
+files decode at a reduced sample rate (down to 8 kHz) to keep the waveform PCM
+under a 96 MB cap, while the spectrogram uses its own full-rate decode (capped
+at 384 MB) so long files keep the full 0-24 kHz axis, stereo waveforms label
+the left/right lanes L and R, and files the browser cannot preview show a non-error
 `preview skipped` state while still recording the reason in the error history.
 The cost estimate recomputes when the audio metadata loads, using the real
 duration instead of the compressed-size guess. Playlist downloads run at most
