@@ -287,11 +287,53 @@ def test_streaming_falls_back_for_m4a(tmp_path):
     assert chunks and all(c[2] > 0 for c in chunks)
 
 
-def test_streaming_falls_back_for_sample_rate_mismatch(tmp_path):
-    res, chunks = compare(tmp_path, "sr_mismatch", sr=24000)
+def test_streaming_resamples_to_the_source_rate(tmp_path):
+    res, chunks = compare(tmp_path, "sr_down", sr=24000)
     assert res["restarted"] is False
-    assert res["gpu_pass_s"] is None
-    assert chunks and all(c[2] > 0 for c in chunks)
+    assert res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
+    res, chunks = compare(tmp_path, "sr_down_wav", sr=24000, out_fmt="wav")
+    assert res["restarted"] is False and res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
+
+
+def test_streaming_resamples_up_to_a_48k_source(tmp_path):
+    src = make_wav(tmp_path / "in48.wav", sr=48000, seconds=4.0)
+    data = src.read_bytes()
+    prod = tmp_path / "up.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", 32000, 1.0, 0.5, True, None, "flac",
+                  out_path=str(prod))
+    got, res, chunks = stream_result(FakeEnh(), data, ".wav", tmp_path / "up.stream.flac",
+                                     sr=32000, window=1.0, hop=0.5)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is False and res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
+
+
+def test_streaming_context_resamples_up_to_a_48k_source(tmp_path):
+    src = make_wav(tmp_path / "in48ctx.wav", sr=48000, seconds=8.0)
+    data = src.read_bytes()
+    prod = tmp_path / "upctx.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", 32000, 4.0, 0.0, True, None, "flac",
+                  out_path=str(prod))
+    got, res, _ = stream_result(FakeEnh(), data, ".wav", tmp_path / "upctx.stream.flac",
+                                sr=32000, window=4.0, hop=0.0)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is False and res["gpu_pass_s"] is not None
+
+
+def test_streaming_resampled_overshoot_restarts_and_matches(tmp_path):
+    src = make_wav(tmp_path / "in48over.wav", sr=48000, seconds=4.0)
+    data = src.read_bytes()
+    prod = tmp_path / "upover.prod.flac"
+    process_audio(FakeEnh(5.0, linear=True), data, ".wav", 32000, 1.0, 0.5, True, None,
+                  "flac", out_path=str(prod))
+    got, res, chunks = stream_result(FakeEnh(5.0, linear=True), data, ".wav",
+                                     tmp_path / "upover.stream.flac", sr=32000,
+                                     window=1.0, hop=0.5)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is True
+    assert any(c[2] > 0 for c in chunks)
 
 
 def test_streaming_falls_back_for_tagged_source(tmp_path):

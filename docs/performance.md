@@ -98,10 +98,13 @@ same file measures **71.8 s mean (66.8 / 76.8 s), RTF 0.120, $0.0388** per
 than the Hann 30/15 mean; GPU pass 45.5 s mean (`gpu_pass_s` 44.2 / 46.7 s;
 GPU-only RTF 0.076). With the automatic rate (`--amp bf16`, no `--sr`), the
 band-limited benchmark picks 32 kHz: the server pass is 38.6 s mean (`gpu_s`
-38.5 / 38.8 s) but the wall is **94.1 s mean (96.8 / 91.4 s), RTF 0.157,
-$0.0516** per 10-min file ($0.310/audio-hour) because the 32 kHz → 48 kHz
-resampled output cannot stream during the pass (REUS-73's `can_stream`
-requires `out_rate == sr`), so the 83.6 MB FLAC transfers after it.
+38.5 / 38.8 s). Before the resampled-streaming follow-up the 32 kHz → 48 kHz
+output could not stream during the pass, so the 83.6 MB FLAC transferred
+after it and the wall was **94.1 s mean (96.8 / 91.4 s), RTF 0.157, $0.0516**
+per 10-min file ($0.310/audio-hour); `process_audio_stream` now resamples in
+the streaming encoder (same ffmpeg resample/trim/pad chain as `process_audio`,
+byte-identical in tests), so auto-rate output streams during the pass like the
+48 kHz run (end-to-end re-measurement pending Modal credits).
 
 **Quality:** same-container A/B on current main is **byte-identical**:
 mono 53,620,718 bytes (SI-SDR 178.33 dB, max abs 0.0), stereo 107,209,971
@@ -127,14 +130,24 @@ the ±0.6 dB envelope REUS-66 documented for this candidate, 0.075 dB beyond
 the harness's 0.5 dB default tolerance), PESQ worst delta -0.007 (reverb),
 STOI worst delta -0.0016 (noisy), LSD worst delta -0.118 (better), hf_db
 worst delta -0.268 (noisy), SNR worst delta -0.184 (clipped); all other
-conditions within ±0.21 dB SI-SDR. On a 162.9 s concatenated real-recording
-file (20 clips, 48 kHz, exercises multi-window blending) candidate vs
-production is SI-SDR 14.13 dB, LSD 6.30 dB, STOI 0.9947, hf_db -1.23 dB
-(-0.036 dB after gain compensation), max abs 0.485: the model is not
-shift-equivariant, so different chunk boundaries give different waveforms
-even when both are close to clean; the candidate's pre-limit peak was ~1.148
-vs ~1.001, so `_limit_peak` attenuated the whole file by ~13 % (about
--1.2 dB).
+conditions within ±0.21 dB SI-SDR. Re-run in the same container/process
+(L40S SM89, production default `cudnn.benchmark=True`, two repeats each):
+production and candidate repeats are bit-identical, and the clipped delta
+persists at -0.575 dB (PESQ 0.000, STOI -0.0009, LSD -2.443 better, SNR
+-0.186), so it is a deterministic windowing difference (production's 15 s
+half-windows at the edges vs the candidate's full-length 30 s edge windows),
+not cross-container noise; the `cudnn.benchmark=False` variant is pending
+Modal credits. On a 162.9 s concatenated real-recording file (20 clips,
+48 kHz, exercises multi-window blending) candidate vs production is SI-SDR
+14.13 dB, LSD 6.30 dB, STOI 0.9947, hf_db -1.23 dB, max abs 0.485: the model
+is not shift-equivariant, so different chunk boundaries give different
+waveforms even when both are close to clean. The candidate's pre-limit RMS is
++0.54 dB vs production and the context weight sum is exactly 1.0 (min
+0.99999997, max 1.00000003), so blending adds no gain; both configs peak at
+84.4258 s inside the `clipped-librispeech-heavy` clip (context window 3's
+kept region [78, 104] s, not a crossfade), where the candidate reaches 1.574
+vs production's 1.356, so `_limit_peak` scales the candidate more (gain 0.635
+vs 0.737) and the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886).
 
 **What changed (pipeline efficiency, REUS-69/73):** (1) **lossless local
 upload compression** - PCM WAV/AIFF (16/24-bit) and video audio tracks are
@@ -146,7 +159,7 @@ and the growing output file is tailed so chunks reach the client while the
 pass is still running (`process_audio_stream`); the client patches the final
 FLAC/WAV header (total samples, MD5, RIFF sizes) from the `done` event. An
 overshoot (> 1.0) aborts the encoder, finishes the pass, applies `_limit_peak`
-and re-encodes with a `restart` event; mp3/m4a/mp4, resampling, dual mono and
+and re-encodes with a `restart` event; mp3/m4a/mp4, dual mono and
 tagged sources fall back to the existing encoder and stream the finished file.
 `stream=False` defaults and the `_accepts_stream` probe keep older deployed
 apps and clients working. The old 93.3 s / RTF 0.151 headline (616 s, L40S
@@ -169,7 +182,11 @@ single flat pass, identical to before. An explicit `--hop` selects the legacy
 Hann overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset
 quality` pins 24 s context-padded windows. `batch_cost.overlap_factor` prices
 the context default at 0.577 of the 50 % table (30/26/2), and the streaming
-path (`process_audio_stream`) uses the same planner and weights.
+path (`process_audio_stream`) uses the same planner and weights. Resampled
+output (processing rate != source rate) now streams too: `_StreamEncoder`
+applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
+auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
+instead of transferring after it.
 
 | GPU | kernels | config | RTF (GPU-only) | RTF (end-to-end wall) | $ per audio-minute (GPU-only) | 10-min file (wall, cost) |
 |---|---|---|---|---|---|---|

@@ -506,7 +506,8 @@ class _StreamEncoder:
     thread tails the file and emits chunks as they appear."""
 
     def __init__(self, out_path: str, sr: int, channels: int, out_fmt: str,
-                 chunk_sink, chunk_size: int | None = None):
+                 chunk_sink, chunk_size: int | None = None,
+                 out_rate: int | None = None, expected_out_frames: int | None = None):
         import threading
 
         self.out_path = out_path
@@ -520,8 +521,14 @@ class _StreamEncoder:
         self._sink_error: str | None = None
         self._err = tempfile.TemporaryFile()
         codec = {"flac": "flac", "wav": "pcm_f32le"}[out_fmt]
+        resamp = []
+        if out_rate and out_rate != sr:
+            resamp = ["-ar", str(out_rate)]
+            if expected_out_frames is not None:
+                resamp += ["-af", f"aresample={out_rate},atrim=end_sample={expected_out_frames},"
+                                  f"apad=whole_len={expected_out_frames},asetpts=N/SR/TB"]
         cmd = ["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ac", str(channels),
-               "-ar", str(sr), "-i", "pipe:0", "-c:a", codec, out_path]
+               "-ar", str(sr), "-i", "pipe:0", *resamp, "-c:a", codec, out_path]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL,
                                      stderr=self._err)
@@ -668,10 +675,12 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
     (hop <= 0) and Hann overlap-add for an explicit hop.
 
     Falls back to the non-streaming process_audio for formats/inputs that do
-    not stream (lossy outputs, resampling, dual mono, tagged sources) and
-    emits the finished file's chunks with a known total. Pass `out_path` when
-    the encoded file should outlive the call (otherwise it lives in the temp
-    directory and is removed on return).
+    not stream (lossy outputs, dual mono, tagged sources) and emits the
+    finished file's chunks with a known total. Resampled output (processing
+    rate != source rate) streams too: the encoder resamples and trims/pads to
+    the exact source duration. Pass `out_path` when the encoded file should
+    outlive the call (otherwise it lives in the temp directory and is removed
+    on return).
     """
     import shutil
     import time
@@ -784,8 +793,9 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
 
         out_rate = _out_rate(out_fmt, info.sample_rate)
         tags = _source_tags(src)
-        can_stream = (out_fmt in ("flac", "wav") and out_rate == sr
-                      and nch == nch_in and not tags)
+        can_stream = out_fmt in ("flac", "wav") and nch == nch_in and not tags
+        expected_out_frames = (int(round(n_region * out_rate / sr))
+                               if out_rate != sr else None)
         if not can_stream:
             # fall back to the existing encoder and stream the finished file
             dst = out_path or os.path.join(d, f"out.{out_fmt}")
@@ -808,7 +818,8 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
         dst = out_path or os.path.join(d, f"out.{out_fmt}")
-        encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink)
+        encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink,
+                                 out_rate=out_rate, expected_out_frames=expected_out_frames)
         overshoot = [False]
 
         if use_context:
@@ -934,7 +945,8 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             if overshoot[0]:
                 _limit_peak(raw_out, n_region, nch_in)
                 encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in,
-                                n_frames=n_region, out_sample_rate=out_rate)
+                                n_frames=n_region, out_sample_rate=out_rate,
+                                expected_out_frames=expected_out_frames)
                 if report:
                     report("restart")
                 with open(dst, "rb") as fh:
