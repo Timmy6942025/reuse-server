@@ -507,3 +507,67 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
 - On Modal (L40S): fp32 at 30 s windows without OOM; stereo bit-identical
   channels; bf16 vs fp32 outputs 44.2 dB SI-SDR apart; the `reuse` CLI and the
   web `--modal` path each completed a real 30 s job.
+
+## End-to-end pipeline efficiency (upload compression + streaming results)
+
+- **Lossless local upload compression (`cli.py` `_upload_payload`).** PCM
+  WAV/AIFF (16/24-bit, <= 8 channels) and video audio tracks are transcoded
+  locally to FLAC before upload; already-compressed audio (flac/mp3/m4a/aac/
+  ogg/opus/wma/wv/ape/alac), float/32-bit PCM, MP4-muxing inputs (which need
+  the picture) and files under 1 MB are sent raw. Tags are preserved with
+  `-map_metadata 0`; any ffprobe/ffmpeg failure falls back to the raw bytes.
+  600 s mono 48 kHz WAV 57.6 MB -> 20.45 MB (2.82x, 0.47 s local encode);
+  600 s stereo 115.2 MB -> 40.91 MB (2.82x, 0.86 s); decoded PCM md5 identical
+  for both (`cc7f72c9...` mono, `ac235b87...` stereo).
+- **Streaming the result during the GPU pass (`pipeline.py`
+  `process_audio_stream`).** OLA regions are finalized as soon as no future
+  window can touch them (`[finalized, next_window.start)`), divided by the
+  shared window sum, peak-checked and fed to a streaming ffmpeg encoder
+  (`_StreamEncoder`: `-f f32le -i pipe:0 -c:a flac|pcm_f32le`); a reader thread
+  tails the growing output file and emits 2 MB chunks while the pass is still
+  running. The client patches the final FLAC/WAV header (total samples, MD5,
+  RIFF sizes) from the `done` event (`_patch_header`). An overshoot (> 1.0)
+  aborts the encoder, finishes the pass, applies `_limit_peak` and re-encodes
+  the whole file, emitting a `restart` event and chunks with a known total;
+  mp3/m4a/mp4, resampling, dual mono and tagged sources fall back to the
+  existing encoder and stream the finished file. `stream=False` defaults and
+  the `_accepts_stream` probe keep older deployed apps and clients working;
+  the streaming encoder uses a temp file for stderr (no pipe deadlock), aborts
+  cleanly on cancel/errors, and cleans up its memmaps on Windows.
+- **Batch `gpu_s` accounting.** Streaming's `done` event adds `gpu_pass_s`
+  (the GPU-pass time, excluding the overlapped encode) alongside `gpu_s` (file
+  wall time); batch summaries/manifests record `gpu_pass_s` and use it for
+  `gpu_only_s` / `gpu_only_seconds` / `rtf_gpu`, `_calibrate` prefers the
+  recorded `gpu_only_s`, and the single-file `--json` adds `gpu_pass_s`.
+  Existing `--json` fields, the `[i/N]` progress format and the chunk/event
+  protocol stay backward compatible.
+- **Measured on current main `bc0351d1` (L40S SM89, ephemeral `modal run`,
+  600 s 48 kHz, 30 s window / hop 15 s, bf16, FLAC).** Mono: production
+  77.0 s wall (RTF 0.128), $0.0447 per 10-min file ($0.268/audio-hour);
+  integrated 58.1 / 56.7 s (mean 57.4 s, RTF 0.096), $0.0337 / $0.0329 (mean
+  $0.0333, $0.200/audio-hour) -> 19.6 s (25.5%) faster and 25.5% cheaper;
+  GPU pass 38.5 / 38.7 s (`gpu_pass_s`). Stereo: production 119.6 s
+  (RTF 0.199), $0.0694 ($0.416/audio-hour); integrated 99.0 / 99.7 s (mean
+  99.3 s, RTF 0.166), $0.0575 / $0.0579 (mean $0.0577, $0.346/audio-hour) ->
+  20.2 s (16.9%) faster and 16.9% cheaper; GPU pass 75.3 / 77.2 s.
+- **Quality.** Same-container A/B on current main: byte-identical (mono
+  53,620,718 bytes, SI-SDR 178.33 dB, max abs 0.0; stereo 107,209,971 bytes,
+  SI-SDR 178.32 dB, max abs 0.0); per-window median 0.899 s (production) vs
+  0.918 s (streaming) mono and 0.899 vs 0.910 s stereo, so the documented
+  0.907 s/window and GPU-only RTF 0.062 are unchanged within noise. Separate
+  containers: CLI outputs vs production SI-SDR 48.15-48.58 dB / max abs
+  0.0050-0.0056, the same as production run-to-run (48.29-48.38 dB / 0.0050);
+  the 8-clip held-out suite (REUS-71) is objective parity `pass` (listening
+  sign-off pending).
+- **Tests.** New coverage in `tests/test_streaming.py` (byte-identity across
+  mono/stereo/overshoot/single-window/WAV/crop/silence/fallbacks, chunks
+  arriving during the pass, cancel, encoder errors), `tests/test_upload_payload.py`
+  (lossless md5 for 16/24-bit WAV and AIFF, video extraction, MP4 raw,
+  float/32-bit raw, >8 channels, compressed raw, tags, threshold, ffprobe/
+  ffmpeg fallbacks, `_accepts_stream`, `_patch_header`, `_consume_stream`
+  restart/done/header), `tests/test_modal_app.py` (`run_stream(stream=True)`,
+  `_batch_events(stream=True)`, `run_batch(stream=True)` protocol and real
+  pipeline parity), `tests/test_batch.py` (serial/parallel/retry streaming
+  protocol, `gpu_pass_s` accounting, single-file `--json`) and
+  `tests/test_cli_helpers.py` (`_calibrate` prefers `gpu_only_s`). Full suite:
+  916 passed, 28 skipped.

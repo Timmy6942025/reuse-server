@@ -639,6 +639,20 @@ def test_calibrate_aggregates_buckets_and_suggests_rtf(tmp_path, capsys):
     assert "never edits" in out
 
 
+def test_calibrate_prefers_the_recorded_gpu_only_seconds(tmp_path, capsys):
+    root = tmp_path / "out"
+    ent = _actual("a.wav", 2.0, 3600)
+    ent["cpu_s"] = 0.5
+    ent["gpu_only_s"] = 1.8  # streaming records the GPU pass directly
+    _manifest(root, {"a": ent})
+    rc = cli.main(["calibrate", str(root), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    b = data["buckets"][0]
+    assert b["gpu_seconds"] == pytest.approx(1.8, abs=0.01)
+    assert b["actual_rtf"] == pytest.approx(1.8 / 3600, abs=1e-5)
+
+
 def test_calibrate_json_shape_and_amp_bucket(tmp_path, capsys):
     root = tmp_path / "out"
     _manifest(root, {

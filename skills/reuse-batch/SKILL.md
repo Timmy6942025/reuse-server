@@ -164,8 +164,9 @@ These come from the measured RTF table in `docs/performance.md` and
 content, so wideband files run at their own rate (the estimate assumes 48 kHz)
 and band-limited ones at 32 kHz. These are pre-kernel L40S (SM89) model
 numbers; the Dec 24-25 sm_89-only kernels are faster (measured mono 48 kHz
-bf16 25 % overlap: 0.062 GPU-only, 69.0 s end-to-end wall for a 600 s file,
-~$0.04; see `docs/performance.md`). H100 (SM90) falls back to the stock path
+bf16 25 % overlap: 0.062 GPU-only, 57.4 s end-to-end wall for a 600 s file,
+~$0.033 with the pipeline-efficiency integration; production 77.0 s / $0.045
+on current main; see `docs/performance.md`). H100 (SM90) falls back to the stock path
 (the sm_89-only kernels do not load there) and costs about twice as much, so
 stay on the L40S default.
 

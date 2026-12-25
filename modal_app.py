@@ -30,7 +30,7 @@ import modal
 
 ROOT = Path(__file__).resolve().parent
 
-from pipeline import OUTPUT_FORMATS, process_audio
+from pipeline import OUTPUT_FORMATS, process_audio, process_audio_stream
 
 app = modal.App("reuse-server")
 
@@ -1058,7 +1058,8 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
                   index_offset: int = 0, files_total: int = 0, process=None,
-                  workdir: str | None = None, stall_s: float = STALL_S):
+                  workdir: str | None = None, stall_s: float = STALL_S,
+                  stream: bool = False, process_stream=None):
     """One batch's event stream: JSON progress events, then chunk tuples.
 
     `items` is a list of (name, suffix, audio bytes); it is emptied as it is
@@ -1074,7 +1075,10 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
     import threading
     import time
 
+    import base64
+
     process = process or process_audio
+    process_stream = process_stream or process_audio_stream
     total = files_total or len(items)
     t0 = time.time()
     own_dir = workdir is None
@@ -1099,12 +1103,20 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
                                    "files": total, "elapsed": round(time.time() - t0, 1),
                                    **info}))
 
-            def work(_audio=audio, _q=q, _box=box, _report=report):
+            def work(_audio=audio, _q=q, _box=box, _report=report, _name=name):
                 try:
-                    _box["path"] = process(enh_factory(amp), _audio, suffix, sr, window, hop,
-                                           silence_skip, _report, out_fmt, mono=mono,
-                                           start=start, end=end, out_path=out_path,
-                                           cancel=cancel)
+                    if stream:
+                        _box["res"] = process_stream(
+                            enh_factory(amp), _audio, suffix, sr, window, hop,
+                            silence_skip, _report, out_fmt, mono=mono,
+                            start=start, end=end, out_path=out_path, cancel=cancel,
+                            chunk_sink=lambda item, _q=_q, _name=_name: _q.put(
+                                ("chunk", _name, item[1], item[2], item[3])))
+                    else:
+                        _box["path"] = process(enh_factory(amp), _audio, suffix, sr, window, hop,
+                                               silence_skip, _report, out_fmt, mono=mono,
+                                               start=start, end=end, out_path=out_path,
+                                               cancel=cancel)
                 except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
                     _box["error"] = f"{type(e).__name__}: {e}"
                     _box["type"] = type(e).__name__
@@ -1118,6 +1130,30 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
                                                         "index": _i, "files": _files,
                                                         "quiet_s": quiet}), stall_s=stall_s)
             items[i] = None  # this file's bytes are not needed again
+            if stream:
+                res = box.get("res")
+                size = int(res.get("size") or 0) if res else 0
+                if "error" in box or not res or not size:
+                    if "error" not in box:
+                        box = {"error": "encoder returned no output", "type": "EncodeError"}
+                    yield _error_event(name, index, total, box, t0)
+                    continue
+                done_ev = {
+                    "stage": "done", "file": name, "index": index, "files": total,
+                    "size": size, "format": out_fmt,
+                    "chunks": int(res["chunks"]),
+                    "restarted": bool(res.get("restarted")),
+                    "header": base64.b64encode(res["header"]).decode(),
+                    "elapsed": round(time.time() - t0, 1),
+                    "gpu_s": round(time.time() - file_t0, 1)}
+                if res.get("gpu_pass_s") is not None:
+                    done_ev["gpu_pass_s"] = round(float(res["gpu_pass_s"]), 1)
+                yield json.dumps(done_ev)
+                try:
+                    os.unlink(res["path"])
+                except OSError:
+                    pass
+                continue
             path = box.get("path")
             size = os.path.getsize(path) if path and os.path.exists(path) else 0
             if "error" in box or not size:
@@ -1831,7 +1867,8 @@ class Enhance:
     def run_batch(self, items: list, sr: int, window: float, hop: float,
                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
-                  index_offset: int = 0, files_total: int = 0):
+                  index_offset: int = 0, files_total: int = 0,
+                  stream: bool = False):
         """Process many files in one container, streaming results back.
 
         `items` is a list of (name, suffix, audio bytes). Yields JSON progress
@@ -1845,15 +1882,23 @@ class Enhance:
         yield from _batch_events(self._enh, items, sr, window, hop,
                                  silence_skip=silence_skip, mono=mono, amp=amp,
                                  start=start, end=end, out_fmt=out_fmt,
-                                 index_offset=index_offset, files_total=files_total)
+                                 index_offset=index_offset, files_total=files_total,
+                                 stream=stream)
 
     @modal.method()
     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
-                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
+                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
+                   stream: bool = False):
         """Yield JSON progress events, then the encoded file chunk by chunk as
         ("chunk", index, total, bytes) - bounded memory on both ends, since the
-        result is written to disk in the container and streamed back from it."""
+        result is written to disk in the container and streamed back from it.
+
+        With `stream=True` the encoder runs while the GPU pass is still going
+        and chunks are yielded as the output file grows (total=0 until the
+        final done event carries the chunk count and the final header bytes).
+        """
+        import base64
         import queue
         import shutil
         import tempfile
@@ -1875,10 +1920,17 @@ class Enhance:
 
         def work():
             try:
-                process_audio(self._enh(amp), audio, suffix, sr, window, hop,
-                              silence_skip, report, out_fmt, mono=mono,
-                              start=start, end=end, out_path=out_path, cancel=cancel)
-                box["path"] = out_path
+                if stream:
+                    box["res"] = process_audio_stream(
+                        self._enh(amp), audio, suffix, sr, window, hop,
+                        silence_skip, report, out_fmt, mono=mono,
+                        start=start, end=end, out_path=out_path, cancel=cancel,
+                        chunk_sink=lambda item: q.put(item))
+                else:
+                    process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+                                  silence_skip, report, out_fmt, mono=mono,
+                                  start=start, end=end, out_path=out_path, cancel=cancel)
+                    box["path"] = out_path
             except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
                 box["error"] = f"{type(e).__name__}: {e}"
                 box["type"] = type(e).__name__
@@ -1890,6 +1942,23 @@ class Enhance:
         try:
             yield from _drain(q, th, cancel, heartbeat=lambda quiet: json.dumps(
                 {"stage": "waiting", "quiet_s": quiet, "elapsed": round(time.time() - t0, 1)}))
+            if stream:
+                res = box.get("res")
+                size = int(res.get("size") or 0) if res else 0
+                if "error" in box or not res or not size:
+                    if "error" not in box:
+                        box = {"error": "encoder returned no output", "type": "EncodeError"}
+                    yield _error_event("", 0, 1, box, t0)
+                    return
+                done_ev = {
+                    "stage": "done", "chunks": int(res["chunks"]), "size": size,
+                    "restarted": bool(res.get("restarted")),
+                    "header": base64.b64encode(res["header"]).decode(),
+                    "elapsed": round(time.time() - t0, 1)}
+                if res.get("gpu_pass_s") is not None:
+                    done_ev["gpu_pass_s"] = round(float(res["gpu_pass_s"]), 1)
+                yield json.dumps(done_ev)
+                return
             path = box.get("path")
             size = os.path.getsize(path) if path and os.path.exists(path) else 0
             if "error" in box or not size:
