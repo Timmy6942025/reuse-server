@@ -486,3 +486,14 @@ def test_quick_action_script_handles_hostile_filenames_and_mixed_case_video(tmp_
     assert (nested / "in there.enhanced.flac").is_file()
     assert not (tmp_path / "done.enhanced.enhanced.flac").exists()
     assert "skipping done.enhanced.flac (already enhanced)" in r.stdout
+
+
+def test_watch_scan_includes_m4v_and_avi_but_not_typescript(tmp_path):
+    folder = tmp_path / "drop"
+    out = tmp_path / "out"
+    _touch(folder / "a.m4v")
+    _touch(folder / "b.avi")
+    _touch(folder / "code.ts")
+    _touch(folder / "notes.txt")
+
+    assert set(cli._watch_scan(folder, out, "flac")) == {folder / "a.m4v", folder / "b.avi"}
