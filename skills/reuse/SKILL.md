@@ -340,10 +340,13 @@ container, per-row progress parsed from the CLI bar, per-row download links,
 "Download all (this batch)" zip with CLI-style `-1`/`-2` naming, one cost
 confirmation per batch, a batch receipt (done/failed, elapsed, ETA, audio,
 throughput, cost), a stop after three consecutive failed files, and reload
-reattach to a live batch. The store holds at most 1 GiB in memory, 500 files
-per batch and 20 batches (oldest finished evicted, 60 s grace); the batch
-deadline scales from total audio (floor 30 min, cap 4 h). MP4 batches need a
-CLI with `--out-ext mp4` (this checkout has it).
+reattach to a live batch. The local server holds at most 1 GiB of single-job
+results in memory, 16 GiB of batch/download staging on disk
+(`REUSE_MAX_TOTAL_MB`/`REUSE_MAX_STORE_MB`/`REUSE_MAX_INGEST_MB`), 500 files
+per batch, 500 waiting YouTube downloads (`REUSE_MAX_INGEST_ITEMS`) and 20
+batches (oldest finished evicted, 60 s grace); YouTube downloads run at most 3
+at a time, and the batch deadline scales from total audio (floor 30 min, cap
+4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has it).
 
 **YouTube input**: under the drop zone, **or upload from YouTube** expands a
 single paste box for a video, playlist/series or channel link; press Enter and

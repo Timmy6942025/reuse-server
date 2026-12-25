@@ -610,7 +610,10 @@ behind the logo button, protected while a batch is in flight. On the deployed
 console the same drawer switches to the server-side results library
 (`GET /results`), so past jobs and batches are listed from `/results` with
 their download links and deleted through `DELETE /results/{id}`; the local
-dev server keeps the browser-local history.
+dev server keeps the browser-local history. The topbar **Errors** button opens
+a persisted error-history panel (last 200 failures with timestamps, **Copy
+all** and **Clear**); long WAV previews decode a bounded prefix (up to 120 s)
+and unpreviewable files show a non-error `preview skipped` state.
 
 Queued rows can be reordered before starting with the `↑`/`↓` buttons on each
 row (keyboard accessible; the order is saved across reloads). **pause** in the
@@ -702,6 +705,9 @@ there writes the normal Modal config, so your terminal is signed in too.
 fakes YouTube resolve/download (no network or yt-dlp needed), fails any
 filename containing `fail` on its first attempt (so retry and the failure
 breaker can be exercised), and `--stub-tick` scales the fake progress timing.
+Stub playlists accept `count=N` (1-200, default 3) for big-playlist testing;
+YouTube URLs containing `fail` always fail and URLs containing `flaky` fail
+once then succeed on retry.
 
 The browser-level end-to-end tests drive the real `web/index.html` against
 `web/dev_server.py --stub` in headless Chrome through the DevTools protocol
@@ -712,12 +718,17 @@ The browser-level end-to-end tests drive the real `web/index.html` against
 python -m pytest tests/test_console_e2e.py -q
 ```
 
-The local server keeps at most 1 GiB of results in memory, 500 files per batch
-and 20 batches (the oldest finished batch and its temp dirs are evicted, with a
-60 s grace period before a just-finished result can go). A batch's kill
-deadline scales from its total audio (floor 30 min, cap 4 h). MP4 batches need
-a CLI with `--out-ext mp4` (this checkout has it); an older CLI refuses
-`fmt=mp4` with a 400 and the console runs video items one at a time.
+The local server keeps at most 1 GiB of single-job results in memory, 16 GiB
+of batch/download staging on disk (`REUSE_MAX_TOTAL_MB`, `REUSE_MAX_STORE_MB`
+and `REUSE_MAX_INGEST_MB`), 500 files per batch, 500 waiting YouTube downloads
+(`REUSE_MAX_INGEST_ITEMS`) and 20 batches (the oldest finished batch and its
+temp dirs are evicted, with a 60 s grace period before a just-finished result
+can go). YouTube downloads run at most 3 at a time, and a 120-item playlist
+queues, restores across reloads and batches without hitting the connection
+backlog. A batch's kill deadline scales from its total audio (floor 30 min, cap
+4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has it); an
+older CLI refuses `fmt=mp4` with a 400 and the console runs video items one at
+a time.
 
 ### YouTube input
 

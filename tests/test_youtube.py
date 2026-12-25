@@ -432,3 +432,34 @@ def test_download_rejects_an_empty_output_file(fake_ytdlp, tmp_path):
     fake_ytdlp.configure(download_bytes="")
     with pytest.raises(yt.YouTubeError, match="no media file"):
         yt.download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", tmp_path / "d")
+
+
+def test_summarize_keeps_a_120_entry_playlist():
+    entries = [{"id": f"vid{i:08d}", "title": f"Part {i}", "duration": 60.0 + i}
+               for i in range(1, 121)]
+    view = yt.summarize({"_type": "playlist", "id": "PL120", "title": "Long series",
+                         "entries": entries}, "https://www.youtube.com/playlist?list=PL120")
+    assert view["kind"] == "playlist"
+    assert view["count"] == 120 and len(view["entries"]) == 120 and view["truncated"] is False
+    assert view["entries"][0]["title"] == "Part 1" and view["entries"][-1]["title"] == "Part 120"
+    assert view["entries"][-1]["url"] == "https://www.youtube.com/watch?v=vid00000120"
+    assert sum(e["duration"] for e in view["entries"]) == pytest.approx(
+        sum(60.0 + i for i in range(1, 121)))
+
+
+def test_resolve_returns_all_120_playlist_entries(fake_ytdlp):
+    info = {"_type": "playlist", "id": "PL120", "title": "Long series",
+            "entries": [{"id": f"vid{i:08d}", "title": f"Part {i}", "duration": 60.0 + i}
+                        for i in range(1, 121)]}
+    fake_ytdlp.configure(info=info)
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL120")
+    assert view["kind"] == "playlist" and view["count"] == 120
+    assert len(view["entries"]) == 120 and view["truncated"] is False
+    args = fake_ytdlp.calls()[0]
+    assert "--flat-playlist" in args and args[-1] == "https://www.youtube.com/playlist?list=PL120"
+
+
+def test_summarize_truncates_above_200_entries():
+    entries = [{"id": f"v{i}", "title": f"Part {i}"} for i in range(201)]
+    view = yt.summarize({"_type": "playlist", "id": "PL201", "title": "Huge", "entries": entries})
+    assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
