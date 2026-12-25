@@ -205,6 +205,7 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
     x = np.asarray(x, dtype=np.float32).reshape(-1)
     if x.size == 0 or sr <= 0:
         return _empty_speech_metrics(0.0)
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     analyzed = float(x.size) / float(sr)
     frame = max(1, int(round(SPEECH_FRAME_S * sr)))
     hop = max(1, int(round(SPEECH_HOP_S * sr)))
@@ -361,6 +362,8 @@ def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
         if speech:
             out.update(_empty_speech_metrics(0.0))
         return out
+    clipped = float((np.abs(x) > 0.99).mean())
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     X = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
     f = np.fft.rfftfreq(len(x), 1 / sr)
     # content edge: highest 1/12-octave band above (peak - 55 dB) of smoothed
@@ -380,7 +383,7 @@ def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
         floor_db = -120.0
     out = {"duration_s": info.duration_s, "sample_rate": info.sample_rate,
            "bandwidth_hz": bandwidth, "noise_floor_dbfs": floor_db,
-           "clipped_frac": float((np.abs(x) > 0.99).mean())}
+           "clipped_frac": clipped}
     if speech:
         out.update(speech_metrics(x, sr))
     return out

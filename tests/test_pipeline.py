@@ -632,6 +632,60 @@ def test_output_within_full_scale_is_not_scaled(tmp_path):
     assert float(np.abs(frames).max()) == pytest.approx(0.6, abs=0.01)
 
 
+def _write_float_wav(path: Path, x: np.ndarray, sr: int = SR) -> Path:
+    import soundfile as sf
+
+    sf.write(path, np.asarray(x, dtype=np.float32), sr, subtype="FLOAT")
+    return path
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_input_samples_are_sanitized_not_zeroing_the_output(tmp_path, bad):
+    """One inf sample used to make _limit_peak compute gain 0 and zero the file;
+    NaN samples survived into the WAV output."""
+    x = _signal(0.5, SR, freq=440)
+    x[100] = bad
+    src = _write_float_wav(tmp_path / "bad.wav", x)
+    out = tmp_path / "out.wav"
+    _process(src, out, window=0.5, hop=0.25)
+    _, _, frames = read_wav(out)
+    assert np.isfinite(frames).all()
+    assert float(np.abs(frames).max()) == pytest.approx(0.3, abs=0.02)
+    assert frames[100, 0] == 0.0
+
+
+def test_limit_peak_scales_finite_overshoot_and_drops_non_finite(tmp_path):
+    from pipeline import _limit_peak
+
+    x = np.full(1000, 1.5, dtype=np.float32)
+    x[10] = np.inf
+    x[20] = np.nan
+    raw = tmp_path / "x.raw"
+    x.tofile(raw)
+    gain = _limit_peak(str(raw), len(x), 1)
+    y = np.fromfile(raw, dtype=np.float32)
+    assert np.isfinite(y).all()
+    assert y[10] == 0.0 and y[20] == 0.0
+    assert gain == pytest.approx(0.999 / 1.5)
+    assert float(np.abs(y).max()) == pytest.approx(0.999, abs=1e-4)
+
+
+def test_dual_mono_detection_ignores_non_finite_samples(tmp_path):
+    """An inf in one channel made diff == peak == inf, so true stereo was
+    treated as dual mono and the second channel was overwritten."""
+    from pipeline import _dual_mono_raw
+
+    t = np.arange(SR) / SR
+    left = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    right = (0.3 * np.sin(2 * np.pi * 660 * t)).astype(np.float32)
+    left[100] = np.inf
+    raw = tmp_path / "st.raw"
+    np.stack([left, right], axis=1).astype(np.float32).tofile(raw)
+    assert _dual_mono_raw(str(raw), len(t), 2) is False
+    np.stack([left, left], axis=1).astype(np.float32).tofile(raw)
+    assert _dual_mono_raw(str(raw), len(t), 2) is True
+
+
 # ---------------------------------------------------------------- formats
 def test_unknown_output_format_is_rejected(tmp_path):
     src = make_wav(tmp_path / "in.wav", seconds=0.5, channels=1)
@@ -678,6 +732,86 @@ def test_wav_output_still_keeps_the_source_rate(tmp_path):
     assert (sr, ch) == (44100, 2)
 
 
+@pytest.mark.parametrize("src_rate,expected", [(4000, 8000), (7350, 8000), (40000, 44100)])
+def test_mp3_snaps_an_unsupported_source_rate(tmp_path, src_rate, expected):
+    """libmp3lame only accepts a fixed rate table; 4/7.35/40 kHz used to fail
+    the encoder after the GPU pass."""
+    src = make_wav(tmp_path / "in.wav", sr=src_rate, seconds=0.5, channels=1)
+    out = tmp_path / "out.mp3"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                  out_fmt="mp3", out_path=str(out))
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate",
+                        "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+    assert int(r.stdout.strip()) == expected
+
+
+@pytest.mark.parametrize("src_rate,expected", [(4000, 7350), (40000, 44100), (50000, 48000)])
+def test_m4a_snaps_an_unsupported_source_rate(tmp_path, src_rate, expected):
+    src = make_wav(tmp_path / "in.wav", sr=src_rate, seconds=0.5, channels=1)
+    out = tmp_path / "out.m4a"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                  out_fmt="m4a", out_path=str(out))
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate",
+                        "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+    assert int(r.stdout.strip()) == expected
+
+
+def test_mp4_snaps_an_unsupported_audio_rate(tmp_path):
+    src = tmp_path / "clip.mov"
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "sine=duration=1",
+                    "-f", "lavfi", "-i", "color=c=blue:s=32x32:d=1",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "40000",
+                    "-shortest", str(src)], check=True, timeout=120)
+    out = tmp_path / "out.mp4"
+    process_audio(StubEnhancer(), src.read_bytes(), ".mov", SR, 0.5, 0.25, True,
+                  out_fmt="mp4", out_path=str(out))
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                        "-show_entries", "stream=sample_rate", "-of", "csv=p=0", str(out)],
+                       capture_output=True, text=True, check=True)
+    assert int(r.stdout.strip()) == 44100
+
+
+@pytest.mark.parametrize("fmt,src_rate,expected", [
+    ("mp3", 4000, 8000), ("mp3", 7350, 8000), ("mp3", 40000, 44100),
+    ("mp3", 50000, 48000), ("mp3", 96000, 48000), ("mp3", 44100, 44100),
+    ("m4a", 4000, 7350), ("m4a", 40000, 44100), ("m4a", 50000, 48000),
+    ("m4a", 60000, 64000), ("m4a", 80000, 88200), ("m4a", 192000, 96000),
+    ("mp4", 40000, 44100), ("wav", 40000, 40000), ("flac", 96000, 96000),
+])
+def test_out_rate_snaps_to_encoder_supported_rates(fmt, src_rate, expected):
+    from pipeline import _out_rate
+
+    assert _out_rate(fmt, src_rate) == expected
+
+
+def test_flac_refuses_more_than_eight_channels_before_enhancing(tmp_path):
+    """FLAC tops out at 8 channels; failing after the GPU pass wasted the run."""
+    import soundfile as sf
+
+    x = np.stack([_signal(0.25, SR, freq=200 + 50 * c) for c in range(9)], axis=1)
+    src = tmp_path / "nine.wav"
+    sf.write(src, x.astype(np.float32), SR, subtype="PCM_16")
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="at most 8 channels"):
+        process_audio(enh, src.read_bytes(), ".wav", SR, 0.5, 0.25, True, out_fmt="flac")
+    assert enh.calls == []
+
+
+def test_wav_carries_more_than_eight_channels(tmp_path):
+    import soundfile as sf
+
+    x = np.stack([_signal(0.25, SR, freq=200 + 50 * c) for c in range(9)], axis=1)
+    src = tmp_path / "nine.wav"
+    sf.write(src, x.astype(np.float32), SR, subtype="PCM_16")
+    out = tmp_path / "out.wav"
+    process_audio(StubEnhancer(), src.read_bytes(), ".wav", SR, 0.5, 0.25, True,
+                  out_fmt="wav", out_path=str(out))
+    _, _, ch = probe_audio(out)
+    assert ch == 9
+
+
 # ---------------------------------------------------------------- mp4 checks
 def test_mp4_without_a_video_stream_fails_before_enhancing(tmp_path):
     src = make_wav(tmp_path / "audio.wav", seconds=0.5, channels=1)
@@ -715,6 +849,117 @@ def test_mp4_mux_replaces_the_sound_and_keeps_the_picture(tmp_path):
                         "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
     kinds = r.stdout.split()
     assert "video" in kinds and "audio" in kinds
+
+
+def _make_delayed_video(path: Path, video_s: float = 2.0, audio_s: float = 2.0,
+                        delay: float = 0.476) -> Path:
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", f"sine=duration={video_s}",
+                    "-f", "lavfi", "-i", f"color=c=blue:s=32x32:d={video_s}",
+                    "-itsoffset", str(delay), "-f", "lavfi", "-i", f"sine=duration={audio_s}",
+                    "-map", "2:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)],
+                   check=True, timeout=120)
+    return path
+
+
+def _make_short_video(path: Path, video_s: float = 1.0, audio_s: float = 2.0) -> Path:
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", f"sine=duration={audio_s}",
+                    "-f", "lavfi", "-i", f"color=c=blue:s=32x32:d={video_s}",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)],
+                   check=True, timeout=120)
+    return path
+
+
+def _stream_kinds(path: Path) -> list[str]:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True)
+    return r.stdout.split()
+
+
+def test_mp4_crop_past_the_video_end_with_delayed_audio_fails_before_enhancing(tmp_path):
+    """Audio delayed 0.476 s in a 2 s video ends at 1.52 s on the audio timeline;
+    a crop at 1.6 s used to mux a video-only MP4 (the audio stream vanished)."""
+    src = _make_delayed_video(tmp_path / "delayed.mp4")
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="past the end of the video"):
+        process_audio(enh, src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                      out_fmt="mp4", start=1.6)
+    assert enh.calls == []
+
+
+def test_mp4_crop_ending_past_the_video_fails_before_enhancing(tmp_path):
+    """A 1 s picture with 2 s of sound must be rejected, not silently cut to 1 s."""
+    src = _make_short_video(tmp_path / "short.mp4", video_s=1.0, audio_s=2.0)
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="crop ends at .* past the end of the video"):
+        process_audio(enh, src.read_bytes(), ".mp4", SR, 0.5, 0.25, True, out_fmt="mp4")
+    assert enh.calls == []
+
+
+def test_mp4_crop_ending_past_delayed_audio_video_fails(tmp_path):
+    """Crop 1.0 s to the end of a delayed 2 s audio track: the picture ends at
+    1.52 s, so the 2.0 s crop used to be cut to ~0.55 s."""
+    src = _make_delayed_video(tmp_path / "delayed.mp4")
+    enh = StubEnhancer()
+    with pytest.raises(ValueError, match="crop ends at .* past the end of the video"):
+        process_audio(enh, src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                      out_fmt="mp4", start=1.0)
+    assert enh.calls == []
+
+
+def test_mp4_crop_with_delayed_audio_keeps_the_full_crop(tmp_path):
+    """A crop that fits inside the delayed audio's video span keeps its length."""
+    src = _make_delayed_video(tmp_path / "delayed.mp4")
+    out = tmp_path / "out.mp4"
+    process_audio(StubEnhancer(), src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                  out_fmt="mp4", start=0.5, end=1.5, out_path=str(out))
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,duration:format=duration", "-of", "json", str(out)],
+                       capture_output=True, text=True, check=True)
+    data = json.loads(r.stdout)
+    assert {s["codec_type"] for s in data["streams"]} == {"video", "audio"}
+    assert float(data["format"]["duration"]) == pytest.approx(1.0, abs=0.1)
+
+
+def test_mp4_no_crop_keeps_a_delayed_audio_track_in_sync(tmp_path):
+    """A delayed audio track (start_time > 0) must stay at its offset in the
+    output, not jump to container 0."""
+    src = _make_delayed_video(tmp_path / "delayed.mp4", video_s=2.0, audio_s=1.5,
+                              delay=0.4)
+    out = tmp_path / "out.mp4"
+    process_audio(StubEnhancer(), src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                  out_fmt="mp4", out_path=str(out))
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                        "-show_entries", "stream=start_time", "-of", "csv=p=0", str(out)],
+                       capture_output=True, text=True, check=True)
+    assert float(r.stdout.strip()) == pytest.approx(0.4, abs=0.1)
+
+
+def test_mp4_short_video_with_aac_padding_is_not_rejected(tmp_path):
+    """Normal AAC padding (up to ~0.03 s at 48 kHz) must not trip the end check."""
+    src = _make_video(tmp_path / "clip.mp4", seconds=0.5)
+    out = tmp_path / "out.mp4"
+    process_audio(StubEnhancer(), src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                  out_fmt="mp4", out_path=str(out))
+    assert set(_stream_kinds(out)) == {"video", "audio"}
+
+
+def test_mp4_low_rate_aac_padding_is_not_rejected(tmp_path):
+    """At 7350 Hz an AAC frame is 0.14 s; a 0.3 s video's padding is not a crop error."""
+    src = tmp_path / "lowrate.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "sine=duration=0.3",
+                    "-f", "lavfi", "-i", "color=c=blue:s=32x32:d=0.3",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "7350", "-shortest",
+                    str(src)], check=True, timeout=120)
+    out = tmp_path / "out.mp4"
+    process_audio(StubEnhancer(), src.read_bytes(), ".mp4", SR, 0.5, 0.25, True,
+                  out_fmt="mp4", out_path=str(out))
+    assert set(_stream_kinds(out)) == {"video", "audio"}
 
 
 # ---------------------------------------------------------------- tags

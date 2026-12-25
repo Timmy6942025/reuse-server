@@ -1497,3 +1497,31 @@ def test_context_weights_unity_accepts_plans_and_rejects_gaps():
                                         wins[1].keep_start + 1, wins[1].keep_end)]
     assert not chunking.context_weights_unity(gapped, 60_000, 4000)
     assert not chunking.context_weights_unity(wins, 0, 4000)
+
+
+def test_mag_phase_stft_np_pads_short_inputs_with_zeros(monkeypatch):
+    """Short inputs must use torch's constant (zero) padding, not edge padding."""
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    monkeypatch.delitem(sys.modules, "reuse_core.stft", raising=False)
+    try:
+        from reuse_core.stft import mag_phase_stft_np, scaled_stft_cfg
+
+        sr = 16000
+        n_fft, hop, win = scaled_stft_cfg(sr)
+        window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(win) / win)).astype(np.float32)
+        rng = np.random.default_rng(0)
+        for n in (10, 319, 320, 321, 640, 1000):
+            y = rng.standard_normal(n).astype(np.float32)
+            mode = "reflect" if n > win // 2 else "constant"
+            ypad = np.pad(y, win // 2, mode=mode)
+            n_frames = 1 + (len(ypad) - win) // hop
+            frames = np.stack([ypad[i * hop:i * hop + win] for i in range(n_frames)])
+            spec = np.fft.rfft(frames * window, n=n_fft, axis=-1).T
+            mag, pha = mag_phase_stft_np(y, sr)
+            assert np.allclose(mag, np.log1p(np.abs(spec)).astype(np.float32), atol=1e-5), n
+            assert np.allclose(pha, np.angle(spec).astype(np.float32), atol=1e-5), n
+    finally:
+        sys.modules.pop("reuse_core.stft", None)
