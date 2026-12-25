@@ -948,13 +948,14 @@ the harness's 0.5 dB default tolerance), PESQ worst delta -0.007 (reverb),
 STOI worst delta -0.0016 (noisy), LSD worst delta -0.118 (better), hf_db
 worst delta -0.268 (noisy), SNR worst delta -0.184 (clipped); all other
 conditions within ±0.21 dB SI-SDR. Re-run in the same container/process
-(L40S SM89, production default `cudnn.benchmark=True`, two repeats each):
+(L40S SM89, on pre-REUS-75 main `510931a1` with the then-default
+`cudnn.benchmark=True`, two repeats each):
 production and candidate repeats are bit-identical, and the clipped delta
 persists at -0.575 dB (PESQ 0.000, STOI -0.0009, LSD -2.443 better, SNR
 -0.186), so it is a deterministic windowing difference (production's 15 s
 half-windows at the edges vs the candidate's full-length 30 s edge windows),
-not cross-container noise; the `cudnn.benchmark=False` variant is pending
-Modal credits. On a 162.9 s concatenated real-recording file (20 clips,
+not cross-container noise; the `cudnn.benchmark=False` variant (now the
+production default since REUS-75) is pending Modal credits. On a 162.9 s concatenated real-recording file (20 clips,
 48 kHz, exercises multi-window blending) candidate vs production is SI-SDR
 14.13 dB, LSD 6.30 dB, STOI 0.9947, hf_db -1.23 dB, max abs 0.485: the model
 is not shift-equivariant, so different chunk boundaries give different

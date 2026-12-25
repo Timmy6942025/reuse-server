@@ -650,13 +650,15 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   even when both are close to clean.
 - **Follow-up: same-container clipped delta and real_long peak.** Re-ran
   production and candidate in the same container/process (L40S SM89,
-  production default `cudnn.benchmark=True`, two repeats each, all 9 clips +
+  on pre-REUS-75 main `510931a1` with the then-default
+  `cudnn.benchmark=True`, two repeats each, all 9 clips +
   real_long): repeats are bit-identical and the clipped SI-SDR delta persists
   at -0.575 dB (PESQ 0.000, STOI -0.0009, LSD -2.443 better, SNR -0.186), so
   it is a deterministic windowing difference (production's 15 s half-windows
   at the edges vs the candidate's full-length 30 s edge windows), not
-  cross-container noise; the `cudnn.benchmark=False` variant is pending Modal
-  credits (workspace spend limit). The context weight sum is exactly 1.0
+  cross-container noise; the `cudnn.benchmark=False` variant (now the
+  production default since REUS-75) is pending Modal credits (workspace spend
+  limit). The context weight sum is exactly 1.0
   (min 0.99999997, max 1.00000003) on every clip, and the candidate's
   pre-limit RMS is +0.03 to +0.13 dB vs production on the 9 clips (+0.54 dB
   on real_long), so blending adds no gain. On real_long both configs peak at
