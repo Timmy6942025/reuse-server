@@ -271,15 +271,16 @@ class MambaBlock(nn.Module):
         out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
         return self.norm(out)
 
-    def _mamba_fused(self, fw, x: torch.Tensor, fused) -> torch.Tensor:
-        """One mamba_ssm.Mamba branch with the fused pre-scan kernel.
+    def _mamba_scan(self, fw, x: torch.Tensor, fused):
+        """One mamba_ssm.Mamba branch through the fused pre-scan + scan kernels.
 
-        Same math as mamba_ssm.Mamba.forward's fast path: in_proj matmul,
-        causal_conv1d+silu, x_proj, dt_proj, B/C copies, selective_scan and
-        out_proj, with in_proj/conv/x_proj fused into one kernel and dt_proj +
-        B/C fused into the patched scan's fwd_dt entry. Falls back to the stock
-        module when the kernel, the fwd_dt entry or the shape is unsupported,
-        or when REUSE_FUSED_SCAN=0 disables the fused dt path.
+        Same math as mamba_ssm.Mamba.forward's fast path up to the scan: in_proj
+        matmul, causal_conv1d+silu, x_proj, dt_proj, B/C copies and
+        selective_scan, with in_proj/conv/x_proj fused into one kernel and
+        dt_proj + B/C fused into the patched scan's fwd_dt entry. Returns the
+        raw scan output out_z [B, 256, L] bf16, or None when the kernel, the
+        fwd_dt entry or the shape is unsupported (or REUSE_FUSED_SCAN=0
+        disables the fused dt path).
         """
         B, L, _ = x.shape
         in_proj = getattr(fw, "in_proj", None)
@@ -288,28 +289,48 @@ class MambaBlock(nn.Module):
                 and getattr(fw, "d_conv", None) == 4
                 and in_proj is not None and getattr(in_proj, "bias", None) is None
                 and conv1d is not None and getattr(conv1d, "bias", None) is not None):
-            return fw(x)
+            return None
         if os.environ.get("REUSE_FUSED_SCAN", "1") == "0":
-            return fw(x)
+            return None
         if not (getattr(fused, "has_mamba_pre", False) and getattr(fused, "use_mamba_pre", True)
                 and x.is_contiguous() and x.dtype == torch.bfloat16):
-            return fw(x)
-        import torch.nn.functional as F
-        from einops import rearrange
+            return None
         from mamba_ssm.ops import selective_scan_interface as ssi
 
         scan = ssi.selective_scan_cuda
         if not hasattr(scan, "fwd_dt"):
-            return fw(x)
+            return None
         conv_out, z, x_dbl = fused.mamba_pre(
             x, fw.in_proj.weight, fw.conv1d.weight.view(fw.d_inner, fw.d_conv),
             fw.conv1d.bias, fw.x_proj.weight, B, L)
         A, Dv, dt_bias, dt_w = fused.scan_params(fw)
-        out_z = scan.fwd_dt(
+        return scan.fwd_dt(
             conv_out, x_dbl[:, :4], dt_w, A,
             x_dbl[:, 4:20].unsqueeze(1), x_dbl[:, 20:36].unsqueeze(1),
             Dv, z, dt_bias, True)[0]
+
+    def _mamba_fused(self, fw, x: torch.Tensor, fused) -> torch.Tensor:
+        """One mamba_ssm.Mamba branch with the fused pre-scan kernel.
+
+        Falls back to the stock module when the fused scan path is unavailable
+        (see ``_mamba_scan``).
+        """
+        out_z = self._mamba_scan(fw, x, fused)
+        if out_z is None:
+            return fw(x)
+        import torch.nn.functional as F
+        from einops import rearrange
         return F.linear(rearrange(out_z, "b d l -> b l d"), fw.out_proj.weight, fw.out_proj.bias)
+
+    def _mamba_scan_pair(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor, fused):
+        """Both branches' raw scan outputs (out_z_fw, out_z_bw), or (None, None)."""
+        out_fw = self._mamba_scan(self.forward_blocks, x_bf16, fused)
+        if out_fw is None:
+            return None, None
+        out_bw = self._mamba_scan(self.backward_blocks, xb_bf16, fused)
+        if out_bw is None:
+            return None, None
+        return out_fw, out_bw
 
     def forward_fused(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor,
                       x_fp32: torch.Tensor, fused) -> torch.Tensor:
@@ -395,12 +416,35 @@ class TFMambaBlock(nn.Module):
         """
         c = s_fp32.shape[2]
         pad_f = self._pad_to(f) if self.pad_mode >= 1 else f
+        pad_t = self._pad_to(t) if self.pad_mode >= 2 else t
+        if (getattr(fused, "has_mamba_post", False) and getattr(fused, "use_mamba_post", True)
+                and c == 64 and s_fp32.dtype == torch.float32):
+            z_fw, z_bw = self.time_mamba._mamba_scan_pair(s_bf16, s_flip, fused)
+            if z_fw is not None:
+                y_fp32, y_bf16, y_flip = fused.mamba_post(
+                    z_fw, z_bw, s_fp32, self.time_mamba, b, t, f, pad_t, pad_f,
+                    True, True, True, True)
+                z_fw, z_bw = self.freq_mamba._mamba_scan_pair(y_bf16, y_flip, fused)
+                if z_fw is not None:
+                    if is_last:
+                        _, y_last, _ = fused.mamba_post(
+                            z_fw, z_bw, y_fp32.view(b * t, f, c), self.freq_mamba, b, f, t, pad_f, 0,
+                            False, False, True, False)
+                        return y_last.view(b, t, f, c).permute(0, 3, 1, 2)
+                    return fused.mamba_post(
+                        z_fw, z_bw, y_fp32.view(b * t, f, c), self.freq_mamba, b, f, t, pad_f, pad_t,
+                        True, True, True, True)
+                return self._freq_tail(y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last)
         out_t = self.time_mamba.forward_fused(s_bf16, s_flip, s_fp32, fused)
         y_fp32, y_bf16, y_flip = fused.norm_residual(
             out_t.view(b * f, t, c), s_fp32,
             self.time_mamba.norm.weight, self.time_mamba.norm.bias,
             self.time_mamba.norm.eps, b, t, f, pad_f,
             True, True, True, True)
+        return self._freq_tail(y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last)
+
+    def _freq_tail(self, y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last):
+        c = y_fp32.shape[-1]
         out_f = self.freq_mamba.forward_fused(y_bf16, y_flip, y_fp32.view(b * t, f, c), fused)
         if is_last:
             _, y_last, _ = fused.norm_residual(
@@ -408,13 +452,11 @@ class TFMambaBlock(nn.Module):
                 self.freq_mamba.norm.weight, self.freq_mamba.norm.bias,
                 self.freq_mamba.norm.eps, b, f, t, 0, False, False, True, False)
             return y_last.view(b, t, f, c).permute(0, 3, 1, 2)
-        pad_t = self._pad_to(t) if self.pad_mode >= 2 else t
-        z_fp32, z_bf16, z_flip = fused.norm_residual(
+        return fused.norm_residual(
             out_f.view(b * t, f, c), y_fp32.view(b * t, f, c),
             self.freq_mamba.norm.weight, self.freq_mamba.norm.bias,
             self.freq_mamba.norm.eps, b, f, t, pad_t,
             True, True, True, True)
-        return z_fp32, z_bf16, z_flip
 
 
 # --------------------------------------------------------------------- codec
