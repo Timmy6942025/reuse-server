@@ -8,6 +8,14 @@ project runs it on Modal with NVIDIA's fused `mamba_ssm` selective-scan kernel,
 handles files of any length with bounded memory, keeps stereo stereo, and gives
 you three ways in: a `reuse` command, a local web console, and an HTTP API.
 
+> **Local-only: never deploy.** reuse-server is meant to run on your own machine.
+> `reuse web` is the local web console (binds `127.0.0.1` only); GPU jobs run
+> ephemerally through `modal run` (`reuse enhance`) and stop when the command
+> exits. Do not deploy it: `reuse deploy` is disabled by default and refuses
+> unless `REUSE_ALLOW_DEPLOY=1` is set explicitly, and `modal deploy` is blocked
+> the same way. Never create a public web endpoint. See [`AGENTS.md`](AGENTS.md)
+> for the rule agents working on this repo must follow.
+
 ## Let your agent do it
 
 Most people don't set this up by hand anymore. Paste this into your coding agent:
@@ -80,9 +88,9 @@ reuse enhance in.wav out.wav --loudness -16        # normalize to -16 LUFS, true
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
-reuse deploy                                      # deploy modal_app.py so jobs use the GPU memory snapshot
-reuse deploy --web --token TOKEN                  # deploy the GPU snapshot + public web console
-reuse deploy --stop                               # stop the deployed app when done
+reuse deploy                                      # disabled by default (local-only); requires REUSE_ALLOW_DEPLOY=1
+reuse deploy --web --token TOKEN                  # disabled by default; public console, requires REUSE_ALLOW_DEPLOY=1
+reuse deploy --stop                               # stop a deployed app if one exists
 reuse doctor                                      # check ffmpeg, Modal sign-in, bundled engine
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
@@ -106,7 +114,7 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 | `--force` | off | single file: overwrite an existing OUTPUT (without it an existing output is refused) |
 | `--json` | off | machine-readable result on stdout (progress stays on stderr) |
 | `--progress` | off | keep the live progress bar even when stderr is not a terminal (for UIs that parse it) |
-| `--deployed` | off | run on the deployed app (`reuse deploy`) so GPU memory snapshots apply; `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
+| `--deployed` | off | run on a deployed app if one exists (reuse-server is local-only and never deployed by default); `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
 | `--loudness LUFS` | off | opt-in loudness normalization of the enhanced output to an integrated target (-70 to -5 LUFS, e.g. `-16` for podcasts, `-14` for streaming) |
 | `--true-peak dBTP` | -1.0 | true-peak ceiling for `--loudness` (-9 to 0 dBTP; requires `--loudness`) |
 
@@ -205,7 +213,7 @@ Every file in a batch shares **one container per group**: model load, CUDA
 init and kernel JIT are paid once for the files the container holds, not once
 per file - that is where the savings come from, and they matter most for short
 files (startup is 16 s in the cost model; measured 8.8 s call -> first event
-ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed; a
+ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed (optional, disabled by default); a
 10-minute stereo 48 kHz file is ~190 s of GPU time in the pre-kernel L40S
 model). `REUSE_BATCH_MB` (default
 256, a float; `0` = one file
@@ -279,13 +287,18 @@ every extra container pays its own startup, so parallel is faster but not
 cheaper per file. GPU choice does not change with batching: L40S stays
 cheapest per audio-hour.
 
-**Deployed snapshot path.** `reuse deploy` runs `modal deploy modal_app.py`
-(prints the app id and URL) and `reuse deploy --stop` stops the deployed app.
+**Deployed snapshot path (disabled by default).** reuse-server is local-only and
+never meant to be deployed. `reuse deploy` refuses with an error unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly, and `modal deploy modal_app.py` is
+blocked the same way. `reuse deploy --stop` always works to stop an existing
+deployment. If a deployment already exists, `reuse deploy` runs
+`modal deploy modal_app.py` (prints the app id and URL) and
 `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
 also enables the deployed web console; plain `reuse deploy` without a token
 leaves the web endpoint disabled (`503`) so it cannot be used by strangers.
-See [`docs/web-console.md`](docs/web-console.md) for the console, token auth,
-persistence on `/results` and the security notes.
+Do not deploy: use `reuse web` for the local console and ephemeral `modal run`
+for GPU jobs. See [`docs/web-console.md`](docs/web-console.md) for the console,
+token auth, persistence on `/results` and the security notes.
 With `--deployed` (or `REUSE_DEPLOYED=1`, which the web console inherits) the
 CLI calls the deployed `Enhance` class via `modal.Cls.from_name("reuse-server",
 "Enhance")` instead of the ephemeral `with app.run()` context, so Modal's GPU
@@ -573,8 +586,11 @@ does not exist exits 2). It only suggests constants - it never edits
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
-Deploy once with `reuse deploy` to use the GPU memory snapshot (`--deployed` /
-`REUSE_DEPLOYED=1`); stop it with `reuse deploy --stop`.
+reuse-server is local-only: ephemeral `modal run` is the only GPU path. A
+deployed snapshot app is optional and disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`); `--deployed` / `REUSE_DEPLOYED=1` is a
+read path that falls back to ephemeral when nothing is deployed. Stop an
+existing deployment with `reuse deploy --stop`.
 
 ## Web console
 
@@ -616,18 +632,25 @@ the shortcuts dialog. The `⌘ ↵` button in the Run dock opens the full list.
 The console has a skip link, visible focus rings, screen-reader status and
 progress announcements, and light/dark themes that meet WCAG AA contrast.
 
+**The local console is `reuse web`.** It binds `127.0.0.1` only, needs no token
+and is the supported console. reuse-server is local-only and never meant to be
+deployed; the deployed console below is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`) and must not be used to expose a public
+endpoint.
+
 ```bash
 reuse web                         # local console, real GPU jobs through your account
 reuse web --stub                  # UI preview, fake backend (free, instant)
 reuse web --port 9000 --passthrough out.flac  # other knobs
-reuse deploy --web --token TOKEN  # deployed console (GPU snapshot + public web endpoint)
-REUSE_WEB_TOKEN=... reuse deploy --web  # token from the environment
-reuse deploy --stop               # stop the deployed app (GPU + console)
+reuse deploy --web --token TOKEN  # disabled by default (local-only); public console, requires REUSE_ALLOW_DEPLOY=1
+REUSE_WEB_TOKEN=... reuse deploy --web  # token from the environment (still requires REUSE_ALLOW_DEPLOY=1)
+reuse deploy --stop               # stop a deployed app if one exists (GPU + console)
 ```
 
-The deployed console serves the same page and the full console API (single
-jobs, batch queue, server-side YouTube, `/store`, `/results`) from Modal, with
-token auth and results persisted on the `reuse-results` Volume at `/results`.
+If you explicitly opt in with `REUSE_ALLOW_DEPLOY=1`, the deployed console
+serves the same page and the full console API (single jobs, batch queue,
+server-side YouTube, `/store`, `/results`) from Modal, with token auth and
+results persisted on the `reuse-results` Volume at `/results`.
 Open the printed console URL once with `?token=TOKEN` (it sets a cookie for the
 browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`. Without a token
 the server refuses every request (`503`); wrong or missing tokens get `401`.
@@ -760,13 +783,16 @@ age-restricted videos, has no Windows target, and depends on one undocumented
 YouTube client, so it stays opt-in; see [`blood/yt/README.md`](blood/yt/README.md).
 
 > **A Modal web endpoint is public.** Anyone with the URL reaches the server;
-> the console token is the only gate. `reuse deploy --web` requires a token
-> (`--token` or `REUSE_WEB_TOKEN`), the server compares it in constant time and
-> refuses to serve without one (`503`), and `/health` is the only public route.
-> Keep the token secret, use the HTTPS console URL, and stop the app when done:
-> `reuse deploy --stop` (or `modal app stop reuse-server`). The GPU class is
-> capped at one container (`max_containers=1`). The local console (`reuse web`)
-> stays on `127.0.0.1` and needs no token.
+> the console token is the only gate. reuse-server is local-only and never meant
+> to be deployed: `reuse deploy` and `reuse deploy --web` are disabled by
+> default and require `REUSE_ALLOW_DEPLOY=1`. If you ever opt in,
+> `reuse deploy --web` requires a token (`--token` or `REUSE_WEB_TOKEN`), the
+> server compares it in constant time and refuses to serve without one (`503`),
+> and `/health` is the only public route. Keep the token secret, use the HTTPS
+> console URL, and stop the app when done: `reuse deploy --stop` (or
+> `modal app stop reuse-server`). The GPU class is capped at one container
+> (`max_containers=1`). The local console (`reuse web`) stays on `127.0.0.1`
+> and needs no token.
 
 ## HTTP API
 
@@ -1035,7 +1061,8 @@ sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
 ~10-11 s for 3 MB batches; 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s
 call -> first event on a snapshot-restored deployed app, first hit 10.5 s while
 creating the snapshot). `reuse deploy` + `--deployed` (or `REUSE_DEPLOYED=1`)
-runs on the deployed snapshot app and prices startup at 4 s instead of 16 s.
+runs on the deployed snapshot app and prices startup at 4 s instead of 16 s
+(deploying is disabled by default: reuse-server is local-only).
 
 ## Pricing (Modal, Dec 2026)
 
@@ -1046,14 +1073,22 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 ## Deployment notes
 
+**reuse-server is local-only and never meant to be deployed.** Ephemeral
+`modal run` (`reuse enhance`) is the only GPU path; `reuse web` is the local
+console. `reuse deploy` and `modal deploy` are disabled unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly, and no public web endpoint should be
+created. The notes below describe the optional snapshot path for completeness;
+do not deploy.
+
 - Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to
   1.8-3.9 s call -> first event on restored containers (first hit 10.5 s while
   creating the snapshot; deploy 3.0 s cached), but only apply to deployed apps:
-  `modal deploy modal_app.py`, not `modal run`. The GPU class enables GPU
-  snapshots (`experimental_options={"enable_gpu_snapshot": True}`); deploying
-  is what re-exposes the public web endpoint, so stop deployments you don't
-  need. `scaledown_window=10` means a deployed app stays billed for up to 10 s
-  after its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
+  `modal deploy modal_app.py`, not `modal run` (deploying is disabled by default
+  and never intended for reuse-server). The GPU class enables GPU snapshots
+  (`experimental_options={"enable_gpu_snapshot": True}`); deploying is what
+  re-exposes the public web endpoint, so stop deployments you don't need.
+  `scaledown_window=10` means a deployed app stays billed for up to 10 s after
+  its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
   52.6 s).
 - The image ships the bundled `reuse_core` package from this repo
   (`.add_local_python_source("reuse_core")`), so fixes to the audio core are
