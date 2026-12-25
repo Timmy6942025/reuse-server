@@ -1,0 +1,135 @@
+namespace blood_audio_eval
+
+/// Interleaved float32 audio clip: `samples.len() == frames * channels`.
+pub struct Clip {
+    pub sample_rate: u32
+    pub channels: u64
+    pub frames: u64
+    pub samples: Vec<f32>
+}
+
+pub fn Clip.duration_s(c: Clip) -> f64 {
+    if c.sample_rate == 0 { 0.0 } else { c.frames.to_f64() / c.sample_rate.to_f64() }
+}
+
+pub fn Clip.all_finite(c: Clip) -> bool {
+    for i in 0..c.samples.len() {
+        if !std.f32.is_finite(c.samples[i]) { return false }
+    }
+    true
+}
+
+/// Equal-weight channel mean (mono mixdown), matching numpy's `x.mean(axis=1)`.
+pub fn Clip.mono(c: Clip) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(c.frames)
+    if c.channels == 1 {
+        for i in 0..c.frames { out.push(c.samples[i]) }
+    } else {
+        let inv = 1.0 / c.channels.to_f64()
+        for i in 0..c.frames {
+            let sum: f64 = 0.0
+            for ch in 0..c.channels {
+                sum = sum + c.samples[i * c.channels + ch].to_f64()
+            }
+            out.push((sum * inv).to_f32())
+        }
+    }
+    out
+}
+
+/// Interleaved stereo view for `audio.analyze_qa`: stereo kept, mono duplicated, >2 channels
+/// folded to a mono mix duplicated into both channels.
+pub fn Clip.stereo(c: Clip) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(c.frames * 2)
+    if c.channels == 2 {
+        for i in 0..(c.frames * 2) { out.push(c.samples[i]) }
+    } else if c.channels == 1 {
+        for i in 0..c.frames {
+            out.push(c.samples[i])
+            out.push(c.samples[i])
+        }
+    } else {
+        let m = c.mono()
+        for i in 0..c.frames {
+            out.push(m[i])
+            out.push(m[i])
+        }
+    }
+    out
+}
+
+pub fn Clip.rms(c: Clip) -> f64 {
+    if c.samples.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..c.samples.len() {
+        let v = c.samples[i].to_f64()
+        sum = sum + v * v
+    }
+    std.f64.sqrt(sum / c.samples.len().to_f64())
+}
+
+/// Frame-aligned excerpt starting at `start_frame` (clamped to the clip).
+pub fn Clip.excerpt(c: Clip, start_frame: u64, frames: u64) -> Clip {
+    let ch = c.channels
+    let avail = if start_frame < c.frames { c.frames - start_frame } else { 0 }
+    let n = std.num.min<u64>(frames, avail)
+    let out: Vec<f32> = Vec.with_capacity(n * ch)
+    for i in 0..(n * ch) {
+        out.push(c.samples[start_frame * ch + i])
+    }
+    Clip { sample_rate: c.sample_rate, channels: ch, frames: n, samples: out }
+}
+
+/// Decodes a native FLAC stream (4-32 bits, 1-8 channels) into interleaved float32.
+pub fn decode_flac(data: [u8]) -> Clip fails { Error } {
+    let info = match try { flac.probe(data)? } {
+        .Ok(i) => i,
+        .Err(e) => fail err("FLAC probe failed: $e"),
+    }
+    let stride = match try { info.format.frame_bytes()? } {
+        .Ok(s) => s,
+        .Err(e) => fail err("FLAC format invalid: $e"),
+    }
+    let max_bytes = if info.samples_per_channel > 0 { info.samples_per_channel * stride } else { 1u64 << 40 }
+    let audio = match try { flac.decode(data, max_bytes)? } {
+        .Ok(a) => a,
+        .Err(e) => fail err("FLAC decode failed: $e"),
+    }
+    let fmt = audio.format
+    let ch = fmt.channels.to_u64()
+    let bps = fmt.bits_per_sample
+    let bytes = (bps.to_u64() + 7) / 8
+    let stride2 = ch * bytes
+    if stride2 == 0 || audio.pcm_le.len() % stride2 != 0 { fail err("FLAC PCM length mismatch") }
+    let frames = audio.pcm_le.len() / stride2
+    let pcm = audio.pcm_le.view_of()
+    let samples: Vec<f32> = Vec.with_capacity(frames * ch)
+    for i in 0..(frames * ch) {
+        let off = i * bytes
+        let v = if bps == 8u8 {
+            pcm[off].to_i8().to_f32() / 128.0
+        } else if bps == 16u8 {
+            u16_le(pcm, off).to_i16().to_f32() / 32768.0
+        } else if bps == 24u8 {
+            decode_pcm24(pcm, off)
+        } else if bps == 32u8 {
+            decode_pcm32(pcm, off)
+        } else {
+            fail err("unsupported FLAC bit depth")
+        }
+        samples.push(v)
+    }
+    Clip { sample_rate: fmt.sample_rate, channels: ch, frames, samples }
+}
+
+/// Decodes WAV or FLAC bytes by magic (`RIFF` / `fLaC`).
+pub fn load_clip_bytes(data: [u8]) -> Clip fails { Error } {
+    if data.len >= 4 && tag_eq(data, 0, 'R', 'I', 'F', 'F') { return decode_wav(data)? }
+    if data.len >= 4 && tag_eq(data, 0, 'f', 'L', 'a', 'C') { return decode_flac(data)? }
+    fail err("unrecognized audio format (expected WAV or FLAC)")
+}
+
+pub fn load_clip(path: str) -> Clip needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    load_clip_bytes(data.view_of())?
+}

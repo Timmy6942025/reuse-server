@@ -1,0 +1,231 @@
+/// Offline tests for the native audio evaluation prototype: WAV/FLAC round-trips,
+/// SI-SDR/LSD math, BS.1770 QA, worst-frame selection, CLI parsing, listening export and bench.
+namespace blood_audio_eval
+
+priv fn test_clip_mono(n: u64, sr: u32) -> Clip {
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let two_pi = 6.283185307179586476925286766559
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        samples.push((0.3 * std.f64.sin(two_pi * 440.0 * t)).to_f32())
+    }
+    Clip { sample_rate: sr, channels: 1, frames: n, samples }
+}
+
+test "fmt_num formats fixed decimals" {
+    assert fmt_num(1.2345, 2) == "1.23"
+    assert fmt_num(-0.5, 1) == "-0.5"
+    assert fmt_num(0.0, 2) == "0.00"
+    assert fmt_num(1234.0, 0) == "1234"
+}
+
+test "WAV 16/24/f32 round-trip preserves samples" {
+    let c = test_clip_mono(4800, 48000)
+    let w16 = encode_wav_pcm16(c)?
+    let d16 = decode_wav(w16.view_of())?
+    assert d16.sample_rate == 48000
+    assert d16.channels == 1
+    assert d16.frames == 4800
+    let max_err: f64 = 0.0
+    for i in 0..4800 {
+        let e = (d16.samples[i].to_f64() - c.samples[i].to_f64()).abs()
+        if e > max_err { max_err = e }
+    }
+    assert max_err < 2.0 / 32768.0 + 1e-9
+    let wf = encode_wav_f32(c)?
+    let df = decode_wav(wf.view_of())?
+    for i in 0..4800 { assert df.samples[i] == c.samples[i] }
+    let w24 = encode_wav_pcm24(c)?
+    let d24 = decode_wav(w24.view_of())?
+    let max_err24: f64 = 0.0
+    for i in 0..4800 {
+        let e = (d24.samples[i].to_f64() - c.samples[i].to_f64()).abs()
+        if e > max_err24 { max_err24 = e }
+    }
+    assert max_err24 < 2.0 / 8388608.0 + 1e-9
+}
+
+test "stereo WAV round-trip and mono mixdown" {
+    let samples: Vec<f32> = [0.5, -0.5, 0.25, 0.75, -0.25, 0.0]
+    let c = Clip { sample_rate: 48000, channels: 2, frames: 3, samples }
+    let w = encode_wav_f32(c)?
+    let d = decode_wav(w.view_of())?
+    assert d.channels == 2 && d.frames == 3
+    for i in 0..6 { assert d.samples[i] == c.samples[i] }
+    let m = c.mono()
+    assert m.len() == 3
+    assert m[0].abs() < 1e-6
+    assert (m[1] - 0.5).abs() < 1e-6
+    assert (m[2] - (-0.125)).abs() < 1e-6
+}
+
+test "FLAC encode/decode round-trip is lossless" {
+    let c = test_clip_mono(4800, 48000)
+    let pcm: Vec<u8> = Vec.with_capacity(4800 * 2)
+    for i in 0..4800 {
+        let x = std.f64.clamp(c.samples[i].to_f64(), -1.0, 1.0)
+        let q = (x * 32767.0).to_i32()
+        pcm.push_u16_le((q & 0xFFFF).to_u16())
+    }
+    let fmt = flac.Format { sample_rate: 48000, channels: 1, bits_per_sample: 16 }
+    let enc = match try { flac.encode(fmt, pcm.view_of())? } {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+    let dec = decode_flac(enc.view_of())?
+    assert dec.sample_rate == 48000 && dec.channels == 1 && dec.frames == 4800
+    for i in 0..4800 {
+        let expected = pcm[i * 2].to_u16() | (pcm[i * 2 + 1].to_u16() << 8)
+        let got = (dec.samples[i] * 32768.0).to_i32()
+        assert got == expected.to_i16().to_i32()
+    }
+}
+
+test "SI-SDR is scale-invariant and matches a known noise level" {
+    let c = test_clip_mono(4800, 48000)
+    assert si_sdr_clip(c, c) > 100.0
+    let scaled: Vec<f32> = []
+    for i in 0..c.samples.len() { scaled.push(c.samples[i] * 0.5) }
+    let sc = Clip { sample_rate: 48000, channels: 1, frames: 4800, samples: scaled }
+    assert si_sdr_clip(sc, c) > 100.0
+    let noisy: Vec<f32> = []
+    let state: u64 = 12345
+    for i in 0..c.samples.len() {
+        noisy.push(c.samples[i] + audio.rng_bipolar(mut state) * 0.003)
+    }
+    let nc = Clip { sample_rate: 48000, channels: 1, frames: 4800, samples: noisy }
+    let s2 = si_sdr_clip(nc, c)
+    assert s2 > 25.0 && s2 < 55.0
+}
+
+test "LSD is zero for identical signals and grows with noise" {
+    let c = test_clip_mono(4800, 48000)
+    let m = c.mono()
+    assert lsd_db(m.view_of(), m.view_of()) < 1e-6
+    let noisy: Vec<f32> = []
+    let state: u64 = 999
+    for i in 0..m.len() { noisy.push(m[i] + audio.rng_bipolar(mut state) * 0.01) }
+    let l1 = lsd_db(noisy.view_of(), m.view_of())
+    assert l1 > 0.01 && l1 < 60.0
+    let louder: Vec<f32> = []
+    let state2: u64 = 999
+    for i in 0..m.len() { louder.push(m[i] + audio.rng_bipolar(mut state2) * 0.1) }
+    let l2 = lsd_db(louder.view_of(), m.view_of())
+    assert l2 > l1
+}
+
+test "HF band diff is zero for identical signals" {
+    let c = test_clip_mono(4800, 48000)
+    let m = c.mono()
+    assert hf_db_diff(m.view_of(), m.view_of(), 48000, 12000.0).abs() < 1e-6
+}
+
+test "QA loudness of a -23 dBFS RMS 997 Hz mono sine is about -23 LUFS" {
+    let n: u64 = 48000 * 3
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let two_pi = 6.283185307179586476925286766559
+    let amp = 0.100118
+    for i in 0..n {
+        let t = i.to_f64() / 48000.0
+        samples.push((amp * std.f64.sin(two_pi * 997.0 * t)).to_f32())
+    }
+    let c = Clip { sample_rate: 48000, channels: 1, frames: n, samples }
+    let q = analyze_qa_clip(c)?
+    assert (q.integrated_lufs - (-23.0)).abs() < 0.3
+    assert (q.true_peak_dbtp - (-20.0)).abs() < 0.5
+    assert q.clipped_samples == 0
+    assert q.mono_adjusted
+}
+
+test "QA counts clipped samples" {
+    let samples: Vec<f32> = Vec.filled(4800, 1.5)
+    let c = Clip { sample_rate: 48000, channels: 1, frames: 4800, samples }
+    let q = analyze_qa_clip(c)?
+    assert q.clipped_samples > 0
+}
+
+test "worst_frame finds the degraded frame" {
+    let n: u64 = 48000 * 4
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let two_pi = 6.283185307179586476925286766559
+    for i in 0..n {
+        let t = i.to_f64() / 48000.0
+        samples.push((0.3 * std.f64.sin(two_pi * 440.0 * t)).to_f32())
+    }
+    let ref_c = Clip { sample_rate: 48000, channels: 1, frames: n, samples }
+    let bad: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / 48000.0
+        let v = 0.3 * std.f64.sin(two_pi * 440.0 * t)
+        if i >= 48000 * 2 && i < 48000 * 3 {
+            bad.push((v + 0.1 * std.f64.sin(two_pi * 1000.0 * t)).to_f32())
+        } else {
+            bad.push(v.to_f32())
+        }
+    }
+    let cand = Clip { sample_rate: 48000, channels: 1, frames: n, samples: bad }
+    let scores = frame_si_sdr(cand, ref_c, 1.0, 0.5)
+    assert scores.len() > 0
+    let w = worst_frame(scores)
+    let wf = match w {
+        .Some(f) => f
+        .None => FrameScore { start_s: -1.0, si_sdr_db: 0.0, rms_db: 0.0 }
+    }
+    assert wf.start_s >= 1.5 && wf.start_s <= 2.5
+}
+
+test "parse_args handles commands and flags" {
+    let o = parse_args(["metrics", "--ref", "a.wav", "--cand", "b.wav", "--json", "--no-qa"])?
+    assert o.cmd == "metrics" && o.ref == "a.wav" && o.cand == "b.wav" && o.json && o.no_qa
+    let l = parse_args(["listen", "--prod", "p", "--cand", "c", "--out", "d", "--seconds", "5", "--at", "start"])?
+    assert l.seconds == 5.0 && l.at == "start"
+    let b = parse_args(["bench", "--wav", "w", "--repeat", "2"])?
+    assert b.repeat == 2
+    let bad = try {
+        let _ = parse_args(["metrics", "--bogus"])?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad
+}
+
+test "listen writes aligned excerpts and notes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-eval-listen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = test_clip_mono(48000, 48000)
+        let prod_path = std.path.join(dir, "prod.wav")
+        let cand_path = std.path.join(dir, "cand.wav")
+        std.sys.Fs.write(prod_path, encode_wav_f32(c)?)?
+        std.sys.Fs.write(cand_path, encode_wav_f32(c)?)?
+        let out = std.path.join(dir, "listen")
+        let m = export_listening(ListenRequest { prod_path, cand_path, ref_path: "", out_dir: out.clone(), seconds: 0.5, at: "worst" })?
+        assert m.files.len() == 2
+        assert m.seconds > 0.49 && m.seconds < 0.51
+        let notes = std.sys.Fs.read_text(std.path.join(out, "NOTES.md"))?
+        assert notes.contains("SI-SDR(cand vs prod)")
+        assert notes.contains("floor, not proof of parity")
+        assert std.sys.Fs.exists(std.path.join(out, "manifest.json"))?
+        assert std.sys.Fs.exists(std.path.join(out, "listening-notes.md"))?
+    }
+}
+
+test "bench reports native operations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-eval-bench")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = test_clip_mono(4800, 48000)
+        let wav_path = std.path.join(dir, "t.wav")
+        std.sys.Fs.write(wav_path, encode_wav_pcm16(c)?)?
+        let res = bench_clip(wav_path, "", "", 1)?
+        assert res.ops.len() >= 7
+        let names: Vec<str> = []
+        for op in res.ops { names.push(op.name.clone()) }
+        assert names.contains("wav_decode")
+        assert names.contains("lsd")
+        assert names.contains("si_sdr")
+    }
+}

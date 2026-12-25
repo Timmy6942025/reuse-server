@@ -994,9 +994,10 @@ pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
 youtube.py        shared YouTube adapter (yt-dlp; CLI and web console)
 web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
+blood/audio-eval/ native audio eval/front-end prototype (Blood; metrics, listening, bench)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 scripts/          docs/attribution guardrails and the quality eval gate
-experiments/      kernel/serving research and measurements
+experiments/      kernel/serving research and measurements (experiments/blood/: Blood prototype driver)
 docs/             performance log and engineering log
 ```
 
