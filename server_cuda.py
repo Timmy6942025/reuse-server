@@ -234,7 +234,16 @@ class CudaEnhancer:
                 self._apply_conv_fused()
         if self.device.type == "cuda":
             if torch.cuda.is_available():
-                torch.backends.cudnn.benchmark = True
+                # Deterministic across containers: cuDNN autotuning
+                # (benchmark=True) picks different conv algorithms per
+                # container, so production outputs varied by up to 1.86 dB
+                # SI-SDR vs fp32 on clipped30 (REUS-68/75). The heuristic
+                # choice (benchmark=False) is bit-identical across fresh
+                # containers and costs <=0.4% per 30 s window (within
+                # run-to-run noise). Do not enable
+                # torch.use_deterministic_algorithms: it costs ~24% and
+                # changes the output.
+                torch.backends.cudnn.benchmark = False
             # conv-heavy stages only (the Mamba path is channel-first by design)
             for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
                 mod.to(memory_format=torch.channels_last)
@@ -290,7 +299,7 @@ class CudaEnhancer:
                     print("[cuda-backend] using fused InstanceNorm+PReLU conv-stack kernels", flush=True)
         self._apply_conv_fused()
         if self.device.type == "cuda":
-            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.benchmark = False
             for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
                 mod.to(memory_format=torch.channels_last)
         return self

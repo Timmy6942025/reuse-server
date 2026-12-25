@@ -326,6 +326,17 @@ def test_enhancer_to_cuda_sets_pad_mode(tmp_path, monkeypatch):
     assert [blk.pad_mode for blk in enh.model.TSMamba] == [3, 3]
 
 
+def test_enhancer_disables_cudnn_benchmark_for_determinism(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch)
+    (tmp_path / "config.json").write_text("{}")
+    torch.backends.cudnn.benchmark = True
+    enh = mod.CudaEnhancer(weights_dir=str(tmp_path), amp="bf16", pad_mode=3, device="cuda")
+    assert torch.backends.cudnn.benchmark is False
+    torch.backends.cudnn.benchmark = True
+    enh.to("cuda")
+    assert torch.backends.cudnn.benchmark is False
+
+
 def test_enhancer_without_mamba_downgrades_pad_mode(tmp_path, monkeypatch):
     mod, ssi, torch = _load_enhancer_env(monkeypatch, mamba_ok=False)
     (tmp_path / "config.json").write_text("{}")

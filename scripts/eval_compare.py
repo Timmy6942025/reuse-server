@@ -23,7 +23,12 @@ quality parity. The harness therefore also reports:
     before the overall verdict can be "pass";
   * isolated GPU/window performance (gpu_only_seconds, GPU-only RTF, s per
     30 s window) separately from real end-to-end CLI wall time and cost
-    (startup, upload, decode, encode, transfer; $ per audio-minute/hour).
+    (startup, upload, decode, encode, transfer; $ per audio-minute/hour);
+  * the container-level noise floor: production is deterministic across
+    containers since cudnn.benchmark=False (measured 0.00 dB SI-SDR spread
+    across fresh containers, REUS-75). `--control` runs production twice in
+    separate containers, reports the measured per-metric floor and requires
+    candidate-vs-production deltas beyond max(tolerance, floor).
 
 Modes
 -----
@@ -35,6 +40,10 @@ Run mode (spends Modal GPU time; one CLI batch per config):
 
     # candidate code in another worktree, same settings:
     python scripts/eval_compare.py --run --manifest ... --cand-repo /path/to/worktree
+
+    # measure the container-level noise floor (runs production twice in
+    # separate containers) and widen tolerances by it:
+    python scripts/eval_compare.py --run --manifest ... --control
 
 Offline mode (free; scores outputs you already produced):
 
@@ -79,6 +88,17 @@ SI_SDR_FLOOR_DB = 40.0
 TOLERANCES = {
     "si_sdr": 0.5, "lsd": 0.1, "stoi": 0.005, "pesq": 0.05,
     "hf_db": 0.5, "snr_db": 0.5, "max_abs": 0.01,
+}
+# Container-level noise floor: production is deterministic across containers
+# since cudnn.benchmark=False (REUS-75: 0.00 dB SI-SDR spread across 3 fresh
+# containers on clipped30 and reverb30; before the fix cuDNN autotuning gave
+# up to 1.86 dB SI-SDR spread on clipped30). `--control` runs production twice
+# in separate containers and measures the floor for the current suite.
+DOCUMENTED_NOISE_FLOOR = {
+    "si_sdr_db": 0.0,
+    "note": "production is deterministic across containers (cudnn.benchmark=False; "
+            "measured 0.00 dB SI-SDR spread across 3 fresh containers on clipped30 "
+            "and reverb30, REUS-75; 1.86 dB before the fix)",
 }
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".mp4", ".aiff", ".aif")
 REF_KIND = {"vs_clean": "clean", "vs_fp32": "fp32", "vs_production": "production"}
@@ -500,9 +520,68 @@ def _is_regression(metric: str, cand: float, prod: float, tol: float) -> bool:
     return delta > tol
 
 
+def _noise_floor_from_control(control_rows: list[dict], metrics: list[str],
+                              tolerances: dict) -> dict:
+    """Per-metric container noise floor from a second production run.
+
+    ``control_rows`` are scored with the control output as the candidate and
+    the normal production output as production, so each row's clean/fp32
+    blocks give the score shift between two production runs in separate
+    containers. The floor for a metric is the largest absolute shift across
+    clips and references; effective tolerances are max(configured, floor).
+    """
+    floors = {}
+    for m in metrics:
+        worst = None
+        for ref_key, ref_label in (("vs_clean", "clean"), ("vs_fp32", "fp32")):
+            for r in control_rows:
+                block = r.get(ref_key) or {}
+                p = block.get("production", {}).get(m)
+                c = block.get("candidate", {}).get(m)
+                if not p or not c or p.get("value") is None or c.get("value") is None:
+                    continue
+                delta = float(c["value"]) - float(p["value"])
+                cand = {"delta": delta, "abs_delta": abs(delta),
+                        "clip": r["id"], "reference": ref_label}
+                if worst is None or cand["abs_delta"] > worst["abs_delta"]:
+                    worst = cand
+        if worst is not None:
+            floors[m] = worst
+    direct = {}
+    for m in metrics:
+        spec = METRICS.METRIC_SPECS[m]
+        if "production" not in spec["references"]:
+            continue
+        vals = []
+        for r in control_rows:
+            block = (r.get("vs_production") or {}).get("candidate", {}).get(m)
+            if block and block.get("value") is not None:
+                vals.append((r["id"], float(block["value"])))
+        if vals:
+            higher = spec["higher_is_better"]
+            worst_val = min(v for _, v in vals) if higher else max(v for _, v in vals)
+            worst_clip = next(cid for cid, v in vals if v == worst_val)
+            direct[m] = {"worst": worst_val, "worst_clip": worst_clip}
+    effective = {}
+    for m in METRICS.METRIC_SPECS:
+        base = float(tolerances.get(m, 0.0))
+        floor = float(floors.get(m, {}).get("abs_delta", 0.0))
+        effective[m] = max(base, floor)
+    return {
+        "measured": True,
+        "source": "production run twice in separate containers (--control)",
+        "metrics": floors,
+        "production_vs_control": direct,
+        "configured_tolerances": {m: float(tolerances.get(m, 0.0)) for m in METRICS.METRIC_SPECS},
+        "effective_tolerances": effective,
+    }
+
+
 def _parity(rows: list[dict], aggs: dict, tolerances: dict,
-            si_sdr_floor: float, listening: dict) -> dict:
+            si_sdr_floor: float, listening: dict,
+            noise_floor: dict | None = None) -> dict:
     checks = []
+    floor_metrics = (noise_floor or {}).get("metrics", {}) if isinstance(noise_floor, dict) else {}
     for ref_key, label in (("vs_clean", "clean"), ("vs_fp32", "fp32")):
         if not any(r.get(ref_key) for r in rows):
             continue
@@ -510,7 +589,9 @@ def _parity(rows: list[dict], aggs: dict, tolerances: dict,
             spec = METRICS.METRIC_SPECS[m]
             if REF_KIND[ref_key] not in spec["references"]:
                 continue
-            tol = float(tolerances.get(m, 0.0))
+            base_tol = float(tolerances.get(m, 0.0))
+            floor_tol = float((floor_metrics.get(m) or {}).get("abs_delta", 0.0))
+            tol = max(base_tol, floor_tol)
             deltas = []
             regressed = []
             prod_vals = []
@@ -538,6 +619,7 @@ def _parity(rows: list[dict], aggs: dict, tolerances: dict,
                                              float(np.mean(prod_vals)), tol)
             checks.append({
                 "reference": label, "metric": m, "tolerance": tol,
+                "configured_tolerance": base_tol, "noise_floor": floor_tol,
                 "mean_delta": mean_delta, "worst_delta": worst_delta,
                 "worst_clip": worst_clip,
                 "regressed_clips": [cid for cid, _ in regressed],
@@ -1035,6 +1117,37 @@ def render_report(results: dict) -> str:
     lines.append("- Every metric below names its reference: `clean` = clean ground-truth speech, "
                  "`fp32` = fp32 reference output, `production` = current production output.")
     lines.append("")
+    nf = results.get("noise_floor") or {}
+    lines.append("### Container noise floor")
+    lines.append("")
+    if nf.get("measured"):
+        lines.append("Measured by running production twice in separate containers (`--control`). "
+                     "Candidate-vs-production deltas must exceed max(configured tolerance, measured floor).")
+        lines.append("")
+        lines.append("| metric | configured tolerance | measured floor (max abs delta) | effective tolerance | worst clip | reference |")
+        lines.append("|---|---|---|---|---|---|")
+        eff = nf.get("effective_tolerances", {})
+        for m in results["metrics"]:
+            f = (nf.get("metrics") or {}).get(m)
+            if not f:
+                continue
+            lines.append(f"| {m} | {nf.get('configured_tolerances', {}).get(m, 0):g} | "
+                         f"{f['abs_delta']:.4f} | {eff.get(m, 0):g} | {f['clip']} | {f['reference']} |")
+        direct = nf.get("production_vs_control") or {}
+        if direct:
+            lines.append("")
+            lines.append("Production vs control similarity: " + ", ".join(
+                f"{m} worst {d['worst']:.4g} (`{d['worst_clip']}`)" for m, d in direct.items()) + ".")
+        cs = nf.get("control_summary") or {}
+        if cs:
+            lines.append("")
+            lines.append(f"Control run: {float(cs.get('seconds') or 0):.1f} s wall, "
+                         f"${float(cs.get('cost_usd') or 0):.4f}.")
+    else:
+        doc = nf.get("documented") or DOCUMENTED_NOISE_FLOOR
+        lines.append("Not measured in this run (pass `--control` to run production twice in separate "
+                     "containers and measure it). " + doc.get("note", ""))
+    lines.append("")
     lines.append("### Clips")
     lines.append("")
     lines.append("| clip | condition | language | device | duration | clean reference |")
@@ -1282,6 +1395,7 @@ def run_compare(suite: dict, metrics: list[str], pesq_mode: str = "wb",
                 run: bool = False, prod_repo: Path = ROOT, cand_repo: Path = ROOT,
                 prod_flags: list[str] | None = None, cand_flags: list[str] | None = None,
                 fp32_flags: list[str] | None = None, do_fp32: bool = True,
+                control: bool = False,
                 workdir: Path | None = None, listening_dir: Path | None = None,
                 listening_notes: str | None = None,
                 si_sdr_floor: float = SI_SDR_FLOOR_DB,
@@ -1311,19 +1425,41 @@ def run_compare(suite: dict, metrics: list[str], pesq_mode: str = "wb",
             fp32_summary = enhance_fn(prod_repo, fp32_flags, fp32_dir, clip_paths)
         else:
             fp32_summary = None
+        control_dir = (work / "production_control") if control else None
+        if control_dir is not None:
+            print(f"running production control ({' '.join(prod_flags) or 'defaults'}) "
+                  f"on {len(clips)} clip(s) for the container noise floor...", flush=True)
+            control_summary = enhance_fn(prod_repo, prod_flags, control_dir, clip_paths)
+        else:
+            control_summary = None
     else:
         fp32_summary = None
+        control_dir = None
+        control_summary = None
     if prod_dir is None or cand_dir is None:
         raise ValueError("provide --run or both --prod-dir and --cand-dir")
     prod_paths = _collect_outputs(Path(prod_dir), clips, "production")
     cand_paths = _collect_outputs(Path(cand_dir), clips, "candidate")
     fp32_paths = _collect_outputs(Path(fp32_dir), clips, "fp32") if fp32_dir else {}
+    control_paths = (_collect_outputs(Path(control_dir), clips, "production control")
+                     if control_dir else {})
 
     rows = []
     for c in clips:
         rows.append(_score_clip(c, prod_paths[c["id"]], cand_paths[c["id"]],
                                 fp32_paths.get(c["id"]), metrics, pesq_mode))
     aggs = _aggregate(rows, metrics, suite["conditions"])
+    if control_paths:
+        control_rows = [
+            _score_clip(c, prod_paths[c["id"]], control_paths[c["id"]],
+                        fp32_paths.get(c["id"]), metrics, pesq_mode)
+            for c in clips
+        ]
+        noise_floor = _noise_floor_from_control(control_rows, metrics, tolerances)
+        noise_floor["control_summary"] = control_summary
+        noise_floor["control_dir"] = str(control_dir)
+    else:
+        noise_floor = {"measured": False, "documented": DOCUMENTED_NOISE_FLOOR}
 
     if listening_dir is None:
         listening_dir = work / "listening"
@@ -1349,7 +1485,8 @@ def run_compare(suite: dict, metrics: list[str], pesq_mode: str = "wb",
     listening = export_listening(Path(listening_dir), suite, rows, prod_paths, cand_paths,
                                  fp32_paths, configs, aggs)
     listening.update(read_listening_notes(listening_notes, [c["id"] for c in clips]))
-    parity = _parity(rows, aggs, tolerances, si_sdr_floor, listening)
+    parity = _parity(rows, aggs, tolerances, si_sdr_floor, listening, noise_floor=noise_floor)
+    effective_tolerances = (noise_floor or {}).get("effective_tolerances", dict(tolerances))
     perf = {
         "production": _perf(prod_summary, audio_seconds),
         "candidate": _perf(cand_summary, audio_seconds),
@@ -1367,6 +1504,8 @@ def run_compare(suite: dict, metrics: list[str], pesq_mode: str = "wb",
         "clips": rows,
         "aggregates": aggs,
         "parity": parity,
+        "noise_floor": noise_floor,
+        "tolerances": {"configured": dict(tolerances), "effective": effective_tolerances},
         "performance": perf,
         "listening": listening,
         "workdir": str(work),
@@ -1519,6 +1658,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cand-flags", help=f"candidate CLI flags (default: {' '.join(PRODUCTION_FLAGS)})")
     ap.add_argument("--fp32-flags", help=f"fp32 reference CLI flags (default: {' '.join(FP32_FLAGS)})")
     ap.add_argument("--no-fp32", action="store_true", help="skip the fp32 reference run")
+    ap.add_argument("--control", action="store_true",
+                    help="run production twice in separate containers to measure the container "
+                         "noise floor and widen tolerances by it")
     ap.add_argument("--workdir", help="keep outputs here (default: a temp dir)")
     ap.add_argument("--listening-dir", help="listening export directory (default: <workdir>/listening)")
     ap.add_argument("--listening-notes", help="filled notes.json for listening sign-off")
@@ -1547,6 +1689,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fp32 flags:       {' '.join(FP32_FLAGS)}")
         print(f"SI-SDR floor vs fp32: {SI_SDR_FLOOR_DB:g} dB (floor only, not proof of parity)")
         print("tolerances (candidate vs production): " + ", ".join(f"{k}={v:g}" for k, v in TOLERANCES.items()))
+        print("container noise floor: " + DOCUMENTED_NOISE_FLOOR["note"])
+        print("  pass --control to measure the floor on this suite (runs production twice in separate containers)")
         print(f"PESQ engine: {METRICS.PESQ_ENGINE}")
         print("\nlistening: production vs candidate WAVs + notes.json/notes.md + index.html A/B player; "
               "sign-off is required for overall 'pass'")
@@ -1575,7 +1719,7 @@ def main(argv: list[str] | None = None) -> int:
             cand_summary=_load_summary(a.cand_summary),
             run=a.run, prod_repo=Path(a.prod_repo), cand_repo=Path(a.cand_repo),
             prod_flags=prod_flags, cand_flags=cand_flags, fp32_flags=fp32_flags,
-            do_fp32=not a.no_fp32,
+            do_fp32=not a.no_fp32, control=a.control,
             workdir=Path(a.workdir) if a.workdir else None,
             listening_dir=Path(a.listening_dir) if a.listening_dir else None,
             listening_notes=a.listening_notes,
