@@ -496,6 +496,9 @@ if "--list" in args:
     sys.exit(0)
 out = Path(args[args.index("--out") + 1])
 mode = args[args.index("--mode") + 1]
+if cfg.get("summary") is not None:
+    print(json.dumps(cfg["summary"]))
+    sys.exit(cfg.get("exit", 0))
 if cfg.get("exit"):
     print("blood-yt: playability UNPLAYABLE: This video is not available", file=sys.stderr)
     sys.exit(cfg["exit"])
@@ -610,6 +613,14 @@ def test_blood_listing_view_synthesizes_a_video_entry_and_truncates():
     assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
     with pytest.raises(yt.YouTubeError, match="no playable"):
         yt._blood_listing_view({"ok": True, "kind": "playlist", "id": "PL", "entries": []}, "u")
+
+
+def test_blood_listing_view_keeps_the_truncated_flag():
+    view = yt._blood_listing_view({
+        "ok": True, "kind": "playlist", "id": "PL", "title": "Big", "truncated": True,
+        "entries": [{"id": "aaaaaaaaaaa", "title": "Part 1"}],
+    }, "u")
+    assert view["truncated"] is True and view["count"] == 1
 
 
 def test_blood_failure_keeps_the_ytdlp_error(fake_ytdlp, fake_blood, tmp_path):
@@ -823,3 +834,133 @@ def test_cli_youtube_setup_reports_failure(monkeypatch, capsys):
     rc = cli.main(["youtube-setup"])
     out = capsys.readouterr()
     assert rc == 1 and "blood build failed" in out.err
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("youtube.com/watch?v=dQw4w9WgXcQ", "https://youtube.com/watch?v=dQw4w9WgXcQ"),
+    ("www.youtube.com/playlist?list=PL1", "https://www.youtube.com/playlist?list=PL1"),
+    ("m.youtube.com/watch?v=dQw4w9WgXcQ", "https://m.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ("music.youtube.com/watch?v=dQw4w9WgXcQ", "https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ("youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"),
+    ("youtube-nocookie.com/embed/dQw4w9WgXcQ",
+     "https://youtube-nocookie.com/embed/dQw4w9WgXcQ"),
+])
+def test_normalize_accepts_schemeless_youtube_links(raw, want):
+    assert yt.normalize(raw) == want
+
+
+@pytest.mark.parametrize("bad", [
+    "youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+    "notyoutube.com/watch?v=dQw4w9WgXcQ",
+    "vimeo.com/123",
+])
+def test_normalize_rejects_schemeless_non_youtube_links(bad):
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.normalize(bad)
+    assert e.value.kind == "invalid"
+
+
+def test_resolve_normalizes_a_schemeless_link(fake_ytdlp):
+    yt.resolve("youtube.com/watch?v=dQw4w9WgXcQ")
+    assert fake_ytdlp.calls()[0][-1] == "https://youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+def test_effective_backend_uses_blood_when_ytdlp_is_missing(monkeypatch):
+    monkeypatch.delenv(yt.BACKEND_ENV, raising=False)
+    monkeypatch.setattr(yt, "available", lambda: False)
+    monkeypatch.setattr(yt, "blood_command", lambda: ["/opt/bin/blood-yt"])
+    assert yt.effective_backend() == "blood"
+    monkeypatch.setattr(yt, "available", lambda: True)
+    assert yt.effective_backend() == "yt-dlp"
+
+
+def _bad_executable(tmp_path: Path, name: str) -> Path:
+    bad = tmp_path / (f"{name}.exe" if os.name == "nt" else name)
+    bad.write_text("not an executable")
+    if os.name != "nt":
+        bad.chmod(0o755)
+    return bad
+
+
+def test_download_falls_back_when_blood_cannot_execute(fake_ytdlp, tmp_path, monkeypatch):
+    bad = _bad_executable(tmp_path, "blood-yt")
+    monkeypatch.setenv(yt.BACKEND_ENV, "blood")
+    monkeypatch.setattr(yt, "blood_command", lambda: [str(bad)])
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+
+
+def test_download_keeps_the_bot_check_error_when_blood_cannot_execute(fake_ytdlp, tmp_path,
+                                                                      monkeypatch):
+    bad = _bad_executable(tmp_path, "blood-yt")
+    fake_ytdlp.configure(download=[{"error": "Sign in to confirm you're not a bot"}])
+    monkeypatch.setattr(yt, "blood_command", lambda: [str(bad)])
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert "prove it is human" in str(e.value)
+
+
+def test_blood_download_keeps_the_error_reason(fake_ytdlp, fake_blood, tmp_path, monkeypatch):
+    def missing():
+        raise yt.YouTubeError("yt-dlp is not installed", "missing")
+
+    monkeypatch.setattr(yt, "command", missing)
+    fake_blood.configure(exit=1, summary={
+        "ok": False, "mode": "audio", "out_dir": str(tmp_path / "d"), "downloaded": [],
+        "failed": [{"id": "dQw4w9WgXcQ",
+                    "error": "playability UNPLAYABLE: This video is private"}]})
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert str(e.value) == "This video is private - only its owner can play it."
+
+
+def test_blood_download_keeps_the_stderr_reason(fake_ytdlp, fake_blood, tmp_path, monkeypatch):
+    def missing():
+        raise yt.YouTubeError("yt-dlp is not installed", "missing")
+
+    monkeypatch.setattr(yt, "command", missing)
+    fake_blood.configure(exit=1)
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert str(e.value) == "This video is unavailable - removed, or not allowed to be embedded."
+
+
+def test_failure_message_maps_blood_playability_reasons():
+    assert yt.failure_message("playability UNPLAYABLE: This video is private") == \
+        "This video is private - only its owner can play it."
+    assert yt.failure_message("This video is unavailable") == \
+        "This video is unavailable - removed, or not allowed to be embedded."
+
+
+def test_download_rejects_a_non_youtube_url(fake_ytdlp, tmp_path):
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.download("https://example.com/video.mp4", tmp_path / "d")
+    assert e.value.kind == "invalid"
+    assert fake_ytdlp.calls() == []
+
+
+def test_download_normalizes_a_bare_id(fake_ytdlp, tmp_path):
+    yt.download("dQw4w9WgXcQ", tmp_path / "d")
+    assert fake_ytdlp.calls()[0][-1] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+def test_ytdlp_exec_failure_is_a_youtube_error(fake_ytdlp, tmp_path, monkeypatch):
+    bad = _bad_executable(tmp_path, "yt-dlp")
+    monkeypatch.setattr(yt, "command", lambda: [str(bad)])
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    assert e.value.kind == "missing" and "could not run" in str(e.value)
+    with pytest.raises(yt.YouTubeError) as e2:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert e2.value.kind == "missing" and "could not run" in str(e2.value)
+
+
+def test_ytdlp_exec_failure_falls_back_to_blood(fake_ytdlp, fake_blood, tmp_path, monkeypatch):
+    bad = _bad_executable(tmp_path, "yt-dlp")
+    monkeypatch.setattr(yt, "command", lambda: [str(bad)])
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL1")
+    assert view["count"] == 2
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert path.name == "clip [dQw4w9WgXcQ].m4a"

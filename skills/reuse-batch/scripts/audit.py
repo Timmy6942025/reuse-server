@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="price a --mono batch (one pass, mono output)")
     ap.add_argument("--sr", type=int, default=0,
                     help="price an explicit --sr (default 0 = native rate; band-limited "
-                         "speech runs at 32 kHz = 0.71x, so this is an upper bound)")
+                         "speech runs at 32 kHz = 0.73x, so this is an upper bound)")
     ap.add_argument("--out-ext", default="flac", choices=["flac", "wav", "mp3", "m4a", "mp4"],
                     help="output format to price for size (default flac)")
     ap.add_argument("--include-enhanced", action="store_true",

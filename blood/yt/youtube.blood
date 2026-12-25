@@ -79,6 +79,7 @@ pub struct Listing {
     pub channel: str,
     pub thumbnail: str,
     pub entries: Vec<ListedEntry>,
+    pub truncated: bool,
 }
 
 pub fn is_video_id(s: str) -> bool {
@@ -109,24 +110,73 @@ priv fn query_param(query: str, key: str) -> Option<str> {
     .None
 }
 
-pub fn parse_target(raw: str) -> Target fails { Fault } {
+priv struct ParsedUrl {
+    host: str,
+    path: str,
+    query: str,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn normalize_host(raw: str) -> str {
+    let h = ascii_lower(raw.trim())
+    let at = h.find("@") ?? h.len
+    let h1 = if at < h.len { h[at + 1..].clone() } else { h.clone() }
+    let colon = h1.find(":") ?? h1.len
+    let h2 = if colon < h1.len { h1[0..colon].clone() } else { h1 }
+    if h2.len > 1 && h2.ends_with(".") {
+        h2[0..h2.len - 1].clone()
+    } else {
+        h2
+    }
+}
+
+priv fn split_url(raw: str) -> ParsedUrl {
     let input = raw.trim()
-    if input.is_empty() { fail Fault.Usage { detail: "empty URL" } }
-    if is_video_id(input) { return Target.Video { id: input.clone() } }
-    let url = if input.starts_with("http://") || input.starts_with("https://") {
+    let low = ascii_lower(input)
+    let url = if low.starts_with("http://") || low.starts_with("https://") {
         input.clone()
     } else {
-        "https://$input"
+        "https://${input}"
     }
     let scheme_end = url.find("://") ?? 0
     let host_start = scheme_end + 3
     let rest = url[host_start..]
     let slash = rest.find("/") ?? rest.len
-    let host = rest[0..slash]
+    let host = normalize_host(rest[0..slash])
     let path_query = rest[slash..]
-    let qpos = path_query.find("?") ?? path_query.len
-    let path = path_query[0..qpos].clone()
-    let query = if qpos < path_query.len { path_query[qpos + 1..].clone() } else { "" }
+    let hash = path_query.find("#") ?? path_query.len
+    let pq = if hash < path_query.len { path_query[0..hash].clone() } else { path_query.clone() }
+    let qpos = pq.find("?") ?? pq.len
+    let raw_path = pq[0..qpos].clone()
+    let query = if qpos < pq.len { pq[qpos + 1..].clone() } else { "" }
+    let path = raw_path
+    while path.len > 1 && path.ends_with("/") {
+        path = path[0..path.len - 1].clone()
+    }
+    ParsedUrl { host: host, path: path, query: query }
+}
+
+pub fn parse_target(raw: str) -> Target fails { Fault } {
+    let input = raw.trim()
+    if input.is_empty() { fail Fault.Usage { detail: "empty URL" } }
+    if is_video_id(input) { return Target.Video { id: input.clone() } }
+    let u = split_url(input)
+    let host = u.host.clone()
+    let path = u.path.clone()
+    let query = u.query.clone()
     if host == "youtu.be" || host.ends_with(".youtu.be") {
         if path.len > 1 {
             let seg = first_segment(path[1..])
@@ -134,11 +184,14 @@ pub fn parse_target(raw: str) -> Target fails { Fault } {
         }
         fail Fault.Unsupported { detail: "unsupported youtu.be URL: $raw" }
     }
-    let is_yt = host == "youtube.com" || host.ends_with(".youtube.com") || host.ends_with(".youtube-nocookie.com")
+    let is_yt = host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com" || host.ends_with(".youtube-nocookie.com")
     if !is_yt { fail Fault.Unsupported { detail: "not a YouTube URL: $raw" } }
     if path == "/watch" {
         if query_param(query, "v") is .Some(v) && is_video_id(v) {
             return Target.Video { id: v.clone() }
+        }
+        if query_param(query, "list") is .Some(list_id) && !list_id.is_empty() {
+            return Target.Playlist { id: list_id.clone() }
         }
         fail Fault.Unsupported { detail: "watch URL without a valid v parameter" }
     }
@@ -148,6 +201,12 @@ pub fn parse_target(raw: str) -> Target fails { Fault } {
     }
     if path.starts_with("/embed/") {
         let seg = first_segment(path[7..])
+        if seg == "videoseries" {
+            if query_param(query, "list") is .Some(list_id) && !list_id.is_empty() {
+                return Target.Playlist { id: list_id.clone() }
+            }
+            fail Fault.Unsupported { detail: "embed playlist URL without a list parameter" }
+        }
         if is_video_id(seg) { return Target.Video { id: seg.clone() } }
     }
     if path.starts_with("/live/") {
@@ -161,18 +220,57 @@ pub fn parse_target(raw: str) -> Target fails { Fault } {
         fail Fault.Unsupported { detail: "playlist URL without a list parameter" }
     }
     if path.starts_with("/@") || path.starts_with("/channel/") || path.starts_with("/c/") || path.starts_with("/user/") {
-        let mut_base = path.clone()
-        if mut_base.ends_with("/featured") { mut_base = mut_base[0..mut_base.len - 9].clone() }
-        let base = if mut_base.ends_with("/videos") {
-            mut_base.clone()
-        } else if mut_base.ends_with("/") {
-            "${mut_base}videos"
+        let base_end = if path.starts_with("/@") {
+            let seg = first_segment(path[1..])
+            1 + seg.len
+        } else if path.starts_with("/channel/") {
+            let seg = first_segment(path[9..])
+            9 + seg.len
+        } else if path.starts_with("/c/") {
+            let seg = first_segment(path[3..])
+            3 + seg.len
         } else {
-            "${mut_base}/videos"
+            let seg = first_segment(path[5..])
+            5 + seg.len
         }
-        return Target.Channel { url: "https://www.youtube.com$base" }
+        let base = path[0..base_end].clone()
+        let rest_path = if base_end < path.len { path[base_end + 1..].clone() } else { "" }
+        let tab = if rest_path == "videos" || rest_path == "shorts" || rest_path == "streams" {
+            rest_path.clone()
+        } else if rest_path == "live" {
+            "streams"
+        } else {
+            "videos"
+        }
+        return Target.Channel { url: "https://www.youtube.com${base}/${tab}" }
     }
     fail Fault.Unsupported { detail: "unsupported YouTube URL: $raw" }
+}
+
+priv fn list_id_for_video_url(raw: str) -> Option<str> {
+    let input = raw.trim()
+    if input.is_empty() || is_video_id(input) { return .None }
+    let u = split_url(input)
+    let is_video_url = u.path == "/watch" || u.host == "youtu.be" || u.host.ends_with(".youtu.be")
+    if !is_video_url { return .None }
+    match query_param(u.query, "list") {
+        .Some(id) => if id.is_empty() { .None } else { .Some(id.clone()) },
+        .None => .None,
+    }
+}
+
+pub fn parse_list_target(raw: str) -> Target fails { Fault } {
+    let target = parse_target(raw)?
+    match target {
+        Target.Video { id } => {
+            match list_id_for_video_url(raw) {
+                .Some(list_id) => Target.Playlist { id: list_id },
+                .None => Target.Video { id },
+            }
+        }
+        Target.Playlist { id } => Target.Playlist { id },
+        Target.Channel { url } => Target.Channel { url },
+    }
 }
 
 /// Finds the balanced JSON object that follows `marker` in `html` (used for `ytInitialData`).
@@ -378,6 +476,12 @@ priv fn codec_rank(mime: str) -> u64 {
     else { 0 }
 }
 
+priv fn audio_rank(mime: str) -> u64 {
+    if mime.starts_with("audio/mp4") && mime.contains("mp4a") { 2 }
+    else if mime.starts_with("audio/mp4") { 1 }
+    else { 0 }
+}
+
 /// Best audio: prefer m4a (AAC) for compatibility, then highest bitrate.
 pub fn pick_audio(formats: Vec<Format>) -> Option<Format> {
     let best: Option<Format> = .None
@@ -386,9 +490,9 @@ pub fn pick_audio(formats: Vec<Format>) -> Option<Format> {
         let better = match best {
             .None => true,
             .Some(b) => {
-                let fm = f.mime.starts_with("audio/mp4")
-                let bm = b.mime.starts_with("audio/mp4")
-                if fm != bm { fm } else { f.bitrate > b.bitrate }
+                let fr = audio_rank(f.mime)
+                let br = audio_rank(b.mime)
+                if fr != br { fr > br } else { f.bitrate > b.bitrate }
             }
         }
         if better { best = .Some(f.clone()) }
@@ -468,27 +572,42 @@ pub fn safe_stem(title: str, id: str) -> str {
 }
 
 pub fn http_get_text(url: str, max_bytes: u64) -> str needs { http.Client } fails { Fault } {
-    let req = match try {
-        http.ClientRequest.get(url)
-            .with_header("User-Agent", UA_WEB)?
-            .with_header("Accept-Language", "en-us,en;q=0.5")?
-            .with_header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")?
-            .with_max_response_bytes(max_bytes)
-    } {
-        .Ok(r) => r,
-        .Err(_) => fail Fault.Http { detail: "invalid request header" },
+    let cur = url.clone()
+    let hops: u64 = 0
+    while hops < 6 {
+        let req = match try {
+            http.ClientRequest.get(cur)
+                .with_header("User-Agent", UA_WEB)?
+                .with_header("Accept-Language", "en-us,en;q=0.5")?
+                .with_header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")?
+                .with_max_response_bytes(max_bytes)
+        } {
+            .Ok(r) => r,
+            .Err(_) => fail Fault.Http { detail: "invalid request header" },
+        }
+        let resp = match try { http.Client.execute(req)? } {
+            .Ok(r) => r,
+            .Err(e) => fail Fault.Http { detail: e.describe() },
+        }
+        let status = resp.status
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            let loc = resp.header("location") ?? ""
+            if loc.is_empty() {
+                fail Fault.Http { detail: "GET $cur returned HTTP ${status} without Location" }
+            }
+            cur = resolve_location(cur, loc)
+            hops += 1
+            continue
+        }
+        if status < 200 || status >= 300 {
+            fail Fault.Http { detail: "GET $cur returned HTTP ${status}" }
+        }
+        match try { resp.text()? } {
+            .Ok(t) => return t,
+            .Err(e) => fail Fault.Http { detail: e.describe() },
+        }
     }
-    let resp = match try { http.Client.execute(req)? } {
-        .Ok(r) => r,
-        .Err(e) => fail Fault.Http { detail: e.describe() },
-    }
-    if resp.status < 200 || resp.status >= 300 {
-        fail Fault.Http { detail: "GET $url returned HTTP ${resp.status}" }
-    }
-    match try { resp.text()? } {
-        .Ok(t) => t,
-        .Err(e) => fail Fault.Http { detail: e.describe() },
-    }
+    fail Fault.Http { detail: "too many redirects" }
 }
 
 pub fn fetch_visitor_data() -> str needs { http.Client } fails { Fault } {
@@ -622,13 +741,15 @@ pub fn text_value(c: std.json.Cursor) -> str {
     if !simple.is_empty() { return simple }
     match cursor_field(c, "runs") {
         .Some(runs) => {
+            let out = std.text.with_capacity(64)
             let rc = runs
             loop {
                 let next: Option<std.json.Cursor> = match try { rc.next_elem()? } { .Ok(v) => v, .Err(_) => .None }
                 let el = match next { .Some(e) => e, .None => break }
                 let t = cursor_str(el, "text")
-                if !t.is_empty() { return t }
+                if !t.is_empty() { out.push(t) }
             }
+            if !out.is_empty() { return out }
         }
         .None => (),
     }
@@ -1009,6 +1130,11 @@ pub fn listing_entries(data: str) -> Vec<ListedEntry> {
     out
 }
 
+/// Whether `ytInitialData` has a continuation item (more entries than this first page).
+pub fn listing_truncated(data: str) -> bool {
+    data.contains("\"continuationItemRenderer\"") || data.contains("\"continuationCommand\"")
+}
+
 pub fn playlist_title(data: str) -> str {
     let root = std.json.Cursor.new(data)
     match cursor_field(root, "metadata") {
@@ -1184,6 +1310,7 @@ pub fn parse_video_listing(id: str, body: str) -> Listing fails { Fault } {
         channel: author,
         thumbnail,
         entries: [entry],
+        truncated: false,
     }
 }
 
@@ -1210,7 +1337,7 @@ priv fn fill_entry_channels(entries: Vec<ListedEntry>, channel: str) -> Vec<List
 
 /// Resolves a video, playlist or channel link into the console's listing shape, no download.
 pub fn list_target(raw: str) -> Listing needs { http.Client } fails { Fault } {
-    let target = parse_target(raw)?
+    let target = parse_list_target(raw)?
     match target {
         Target.Video { id } => {
             let visitor = fetch_visitor_data()?
@@ -1237,6 +1364,7 @@ pub fn list_target(raw: str) -> Listing needs { http.Client } fails { Fault } {
                 channel,
                 thumbnail: "",
                 entries: filled,
+                truncated: listing_truncated(data),
             }
         }
         Target.Channel { url } => {
@@ -1261,6 +1389,7 @@ pub fn list_target(raw: str) -> Listing needs { http.Client } fails { Fault } {
                 channel: title,
                 thumbnail: "",
                 entries: filled,
+                truncated: listing_truncated(data),
             }
         }
     }
