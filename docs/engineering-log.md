@@ -890,6 +890,67 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   `window_hop` (30, 22) / (24, 16), 30/22/2 factors). Full suite: 975 passed,
   34 skipped.
 
+## Non-GPU wall overhead (REUS-77)
+
+Cut the non-GPU wall time of the production pipeline without changing the
+output. Ephemeral `modal run` apps cannot use memory snapshots (Modal logs
+"Memory snapshots are disabled for ephemeral apps"), so the cold start is
+imports + model init + CUDA warmup, not a snapshot restore.
+
+- **Container load.** `server_cuda._import_mamba()` imports
+  `mamba_ssm.modules.mamba_simple.Mamba` through a stub package with the real
+  `__path__`, skipping `mamba_ssm/__init__.py` (which pulls in transformers,
+  307 modules, ~0.6 s) and falling back to the normal import on any
+  unexpected layout. The fused Mamba blocks are built on the meta device and
+  `load_state_dict(..., assign=True)` assigns the checkpoint weights directly
+  instead of random-initializing them (~1 s). Cold load in the probe:
+  4.45/3.48 s → 3.14/3.14 s; patched scan + fused_ln + fused_conv still load.
+- **Streaming pass.** `reuse_core.chunking.context_weights_unity()` detects
+  context plans whose weights sum to exactly 1.0 in float32 (contiguous kept
+  regions covering the file, F <= each non-final hop; adjacent raised-cosine
+  ramps r and 1-r sum to 1.0 exactly). `process_audio_stream` then skips the
+  wsum temp file, the per-window wsum accumulation, the division and the
+  zero-fill, and finalize passes the output memmap straight to the encoder
+  (no write-back). `_StreamEncoder` feeds ffmpeg from a writer thread with a
+  bounded queue (maxsize 8) so the GPU pass never blocks on the pipe (write
+  blocking 0.66 s mono / 1.29 s stereo → 0.001 s); `abort()` terminates
+  ffmpeg before closing stdin so a blocked writer cannot deadlock.
+  `decode_to_raw` writes the raw PCM file directly from ffmpeg when no
+  channel mixdown is needed and computes the envelope from the memmap with
+  the same frame-wise accumulation (bit-identical; the pipe path stays for
+  mono mixdown of multichannel input). The Hann path is unchanged.
+- **Client.** The local WAV→FLAC upload transcode (`_upload_payload`, 0.46 s
+  mono / 0.82 s stereo) runs in a daemon thread while `app.run()` sets up the
+  app (~3.2 s), for single-file runs and the first group of a serial batch;
+  unreadable inputs are still reported before any job is submitted.
+- **Same-container A/B (L40S SM89, old vs new in one container):** mono
+  22.97 → 22.32 s (non-enhancer 1.73 → 0.90 s; enhancer calls 21.24 → 21.41 s,
+  noise), stereo 46.54 → 45.44 s (non-enhancer 3.18 → 1.62 s; enhancer
+  43.36 → 43.82 s, noise); outputs byte-identical (mono sha256 `c7f0627f…`,
+  stereo `28b08e43…`, max abs diff 0.0).
+- **End-to-end (real CLI, batch mode, 4 interleaved runs each on main
+  `60b5384a` vs the REUS-77 commit `526d8356`, measured before REUS-78 changed
+the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
+  44.35 s; $0.0239 → $0.0242), stereo 70.13 → 66.19 s mean (median 69.81 →
+  66.00 s; $0.0380 → $0.0364); combined mean 57.38 → 55.25 s (-2.1 s,
+  -3.7%). Modal's upload + scheduling + boot varies by ±5-8 s per run (mono
+  pre-server 16.5-27.7 s), which swamps the ~1-3 s saving in a single run;
+  the server-side elapsed time is consistently lower: mono 23.25 → 22.23 s
+  (-1.0 s), stereo 46.52 → 44.08 s (-2.4 s), with non-overlapping ranges. The
+  candidate's CLI outputs are byte-identical to the old pipeline's (sha256
+  above).
+- **Not changed:** `app.run()` (~3.2 s; a minimal app is ~2.5 s, splitting the
+  app judged too risky), FLAC compression level, CUDA-init overlap,
+  decode/GPU overlap.
+- **Tests.** New coverage in `tests/test_reuse_core.py`
+  (`context_weights_unity` accepts plans and rejects gaps),
+  `tests/test_pipeline.py` (`decode_to_raw` matches the pipe reference for
+  1/1, 2/2, 2/1), `tests/test_streaming.py` (context streaming skips the
+  wsum temp file), `tests/test_kernel_patch.py` (`_import_mamba` stub +
+  fallback, meta/assign, pure-torch assign False) and
+  `tests/test_deployed.py` (single-file upload error reported without a
+  job). Full suite: 983 passed, 34 skipped.
+
 ## Cost estimate recalibration, no-store console HTML and large-file preview
 
 - **Problem.** The console quoted "2.2 min · $0.07" for a 600 s mono 48 kHz WAV

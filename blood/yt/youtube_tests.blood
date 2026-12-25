@@ -174,3 +174,113 @@ test "player_request_body names the visionos client and video id" {
     assert body.contains("\"videoId\":\"jNQXAC9IVRw\"")
     assert body.contains("\"clientVersion\":\"1.02\"")
 }
+
+test "parse_duration_text reads mm:ss and h:mm:ss" {
+    assert parse_duration_text("3:55") == 235
+    assert parse_duration_text("1:02:03") == 3723
+    assert parse_duration_text("0:19") == 19
+    assert parse_duration_text("19") == 19
+    assert parse_duration_text("LIVE") == 0
+    assert parse_duration_text("") == 0
+    assert parse_duration_text("1:2:3:4") == 0
+}
+
+priv fn sample_lockup_json() -> str {
+    "{\"contentId\":\"fOT0BUpITw8\",\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentImage\":{\"thumbnailViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://i.ytimg.com/vi/fOT0BUpITw8/hq1.jpg\",\"width\":168,\"height\":94},{\"url\":\"https://i.ytimg.com/vi/fOT0BUpITw8/hq2.jpg\",\"width\":336,\"height\":188},{\"url\":\"https://i.ytimg.com/vi/fOT0BUpITw8/hq3.jpg\",\"width\":1280,\"height\":720}]},\"overlays\":[{\"thumbnailBottomOverlayViewModel\":{\"badges\":[{\"thumbnailBadgeViewModel\":{\"text\":\"3:55\"}}]}}]}},\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"BELLAKEO\"},\"metadata\":{\"contentMetadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"Peso Pluma\",\"commandRuns\":[{\"onTap\":{\"innertubeCommand\":{\"browseEndpoint\":{\"browseId\":\"UC1\"}}}}]}}]},{\"metadataParts\":[{\"text\":{\"content\":\"792M\"}}]}]}}}}}"
+}
+
+test "parse_lockup_entry reads id, title, channel, duration, thumbnail" {
+    let root = std.json.Cursor.new(sample_lockup_json())
+    let e = match parse_lockup_entry(root) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert e.id == "fOT0BUpITw8"
+    assert e.title == "BELLAKEO"
+    assert e.channel == "Peso Pluma"
+    assert e.duration_s == 235
+    assert e.thumbnail == "https://i.ytimg.com/vi/fOT0BUpITw8/hq2.jpg"
+}
+
+test "parse_lockup_entry ignores view counts on a channel page" {
+    let json = "{\"contentId\":\"jNQXAC9IVRw\",\"contentImage\":{\"thumbnailViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg\",\"width\":480,\"height\":270}]},\"overlays\":[{\"thumbnailBottomOverlayViewModel\":{\"badges\":[{\"thumbnailBadgeViewModel\":{\"text\":\"0:19\"}}]}}]}},\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Me at the zoo\"},\"metadata\":{\"contentMetadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"452M\"},\"leadingIcon\":{\"name\":\"PLAY_ARROW_OUTLINED\"}},{\"text\":{\"content\":\"21y ago\"}}]}]}}}}}"
+    let root = std.json.Cursor.new(json)
+    let e = match parse_lockup_entry(root) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert e.id == "jNQXAC9IVRw"
+    assert e.title == "Me at the zoo"
+    assert e.channel == ""
+    assert e.duration_s == 19
+}
+
+test "parse_shorts_entry reads the reel endpoint and overlay title" {
+    let json = "{\"entityId\":\"ABC\",\"accessibilityText\":\"How sticky can natto get? #shorts, 763 views - play Short\",\"onTap\":{\"innertubeCommand\":{\"reelWatchEndpoint\":{\"videoId\":\"LlWtGlWPl18\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/LlWtGlWPl18/frame0.jpg\",\"width\":1080,\"height\":1920}]}}}},\"overlayMetadata\":{\"primaryText\":{\"content\":\"How sticky can natto get? #shorts\"}},\"thumbnailViewModel\":{\"thumbnailViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://i.ytimg.com/vi/LlWtGlWPl18/oar2.jpg\",\"width\":405,\"height\":720}]}}}}"
+    let root = std.json.Cursor.new(json)
+    let e = match parse_shorts_entry(root) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert e.id == "LlWtGlWPl18"
+    assert e.title == "How sticky can natto get? #shorts"
+    assert e.duration_s == 0
+    assert e.thumbnail == "https://i.ytimg.com/vi/LlWtGlWPl18/frame0.jpg"
+}
+
+test "parse_legacy_entry reads playlistVideoRenderer fields" {
+    let json = "{\"videoId\":\"aaaaaaaaaaa\",\"title\":{\"runs\":[{\"text\":\"Part 1\"}]},\"lengthText\":{\"simpleText\":\"10:00\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Some Church\"}]},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg\",\"width\":480,\"height\":270}]}}"
+    let root = std.json.Cursor.new(json)
+    let e = match parse_legacy_entry(root) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert e.id == "aaaaaaaaaaa"
+    assert e.title == "Part 1"
+    assert e.duration_s == 600
+    assert e.channel == "Some Church"
+    assert e.thumbnail == "https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg"
+}
+
+test "listing_entries walks mixed renderers and dedupes" {
+    let data = "{\"contents\":{\"a\":{\"lockupViewModel\":{\"contentId\":\"fOT0BUpITw8\",\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"One\"}}}}},\"b\":[{\"shortsLockupViewModel\":{\"onTap\":{\"innertubeCommand\":{\"reelWatchEndpoint\":{\"videoId\":\"LlWtGlWPl18\"}}},\"overlayMetadata\":{\"primaryText\":{\"content\":\"Short\"}}}},{\"playlistVideoRenderer\":{\"videoId\":\"aaaaaaaaaaa\",\"title\":{\"simpleText\":\"Part 1\"},\"lengthText\":{\"simpleText\":\"1:00\"}}},{\"lockupViewModel\":{\"contentId\":\"fOT0BUpITw8\",\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"One again\"}}}}}]}}"
+    let entries = listing_entries(data)
+    assert entries.len() == 3
+    assert entries[0].id == "fOT0BUpITw8" && entries[0].title == "One"
+    assert entries[1].id == "LlWtGlWPl18" && entries[1].title == "Short"
+    assert entries[2].id == "aaaaaaaaaaa" && entries[2].duration_s == 60
+}
+
+test "playlist and channel metadata come from ytInitialData" {
+    let playlist = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Sunday series\"}},\"header\":{\"playlistHeaderRenderer\":{\"ownerText\":{\"runs\":[{\"text\":\"Some Church\"}]}}}}"
+    assert playlist_title(playlist) == "Sunday series"
+    assert playlist_channel(playlist) == "Some Church"
+    let channel = "{\"metadata\":{\"channelMetadataRenderer\":{\"title\":\"jawed\",\"externalId\":\"UC4QobU6STFB0P71PMvOGN5A\"}}}"
+    assert channel_title(channel) == "jawed"
+    assert channel_id(channel) == "UC4QobU6STFB0P71PMvOGN5A"
+}
+
+test "parse_video_listing reads videoDetails without formats" {
+    let body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"jNQXAC9IVRw\",\"title\":\"Me at the zoo\",\"author\":\"jawed\",\"lengthSeconds\":\"19\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg\",\"width\":480,\"height\":360}]}}}"
+    let listing = parse_video_listing("jNQXAC9IVRw", body)?
+    assert listing.kind == "video"
+    assert listing.id == "jNQXAC9IVRw"
+    assert listing.title == "Me at the zoo"
+    assert listing.channel == "jawed"
+    assert listing.duration_s == 19
+    assert listing.thumbnail == "https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg"
+    assert listing.entries.len() == 1
+    assert listing.entries[0].id == "jNQXAC9IVRw"
+    let bad = "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"This video is not available\"}}"
+    assert try { let _ = parse_video_listing("XqZsoesa55w", bad)?; false }
+        catch { Fault.Playability { status, reason } => status == "UNPLAYABLE" && reason == "This video is not available", _ => ? }
+}
+
+test "parse_args accepts --list and --probe" {
+    let o = parse_args(["jNQXAC9IVRw", "--list", "--json"])?
+    assert o.list && o.json
+    let o2 = parse_args(["https://www.youtube.com/@jawed", "--probe"])?
+    assert o2.list && !o2.json
+    let o3 = parse_args(["jNQXAC9IVRw"])?
+    assert !o3.list
+}

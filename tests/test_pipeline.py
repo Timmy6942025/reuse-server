@@ -917,3 +917,65 @@ def test_context_crop_and_dual_mono(tmp_path):
     crop = x[SR:4 * SR]
     assert np.allclose(frames[:, 0], 2.0 * crop, atol=2e-3)
     assert np.allclose(frames[:, 1], 2.0 * crop, atol=2e-3)
+
+
+def _pipe_decode_reference(src: Path, dst_raw: Path, target_sr: int, channels: int = 1):
+    """The original pipe decode: raw bytes + RMS envelope, for parity checks."""
+    from reuse_core.audio import probe
+
+    info = probe(src)
+    block_frames = 1 << 16
+    env_sq, acc_sq, acc_frames = [], 0.0, 0
+    env_frames = max(1, int(round(0.1 * target_sr)))
+    n_frames = 0
+    dec_ch = info.channels if channels == 1 else channels
+    ac = ["-ac", str(dec_ch)] if dec_ch != info.channels else []
+    cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0",
+           "-f", "f32le", *ac, "-ar", str(target_sr), "-"]
+    with open(dst_raw, "wb") as fout, subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        while True:
+            raw = proc.stdout.read(block_frames * dec_ch * 4)
+            if not raw:
+                break
+            arr = np.frombuffer(raw, dtype=np.float32)
+            if dec_ch > 1 and len(arr) % dec_ch:
+                arr = arr[:len(arr) - (len(arr) % dec_ch)]
+            if dec_ch > 1:
+                arr = arr.reshape(-1, dec_ch)
+                if channels == 1:
+                    mono = arr.mean(axis=1)
+                    fout.write(mono.tobytes())
+                    arr = mono
+                else:
+                    fout.write(arr.tobytes())
+                    arr = np.sqrt((arr.astype(np.float64) ** 2).mean(axis=1))
+            else:
+                fout.write(arr.tobytes())
+            idx = 0
+            while idx < len(arr):
+                take = min(env_frames - acc_frames, len(arr) - idx)
+                seg = arr[idx:idx + take]
+                acc_sq += float((seg.astype(np.float64) ** 2).sum())
+                acc_frames += take
+                idx += take
+                if acc_frames == env_frames:
+                    env_sq.append(acc_sq / env_frames)
+                    acc_sq, acc_frames = 0.0, 0
+            n_frames += len(arr)
+    if acc_frames > 0:
+        env_sq.append(acc_sq / acc_frames)
+    return np.sqrt(np.array(env_sq, dtype=np.float64)), n_frames
+
+
+@pytest.mark.parametrize("channels,out_channels", [(1, 1), (2, 2), (2, 1)])
+def test_decode_to_raw_matches_the_pipe_reference(tmp_path, channels, out_channels):
+    from reuse_core.audio import decode_to_raw
+
+    src = make_wav(tmp_path / "in.wav", sr=SR, seconds=1.5, channels=channels)
+    got_raw = tmp_path / "got.raw"
+    ref_raw = tmp_path / "ref.raw"
+    info, env, n = decode_to_raw(str(src), got_raw, SR, channels=out_channels)
+    ref_env, ref_n = _pipe_decode_reference(src, ref_raw, SR, channels=out_channels)
+    assert n == ref_n == info.duration_s * SR
+    assert got_raw.read_bytes() == ref_raw.read_bytes()
+    assert np.array_equal(env, ref_env)

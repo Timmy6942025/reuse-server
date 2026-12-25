@@ -288,15 +288,25 @@ deadline scaled from the batch's audio. `fmt` supports `flac`, `wav`, `mp3`,
 
 ## YouTube
 
-`GET /youtube/status`, `POST /youtube/resolve`, `POST /youtube/download`,
-`GET /youtube/download/{id}` (and `/source`) and `DELETE /youtube/download/{id}`
-work server-side through the shared `youtube.py` adapter and yt-dlp in the
-image. Downloads
-are staged on `/results` and handed to a batch slot with
-`POST /batch/{id}/ingest`. The local-only cookies/browser-profile options
-(`REUSE_YT_COOKIES`, `REUSE_YT_COOKIES_FROM_BROWSER`) and the Blood prototype
-are not available in the deployed image; the deployed console uses yt-dlp's
-default session.
+`GET /youtube/status`, `POST /youtube/setup`, `POST /youtube/resolve`,
+`POST /youtube/download`, `GET /youtube/download/{id}` (and `/source`) and
+`DELETE /youtube/download/{id}` work server-side through the shared
+`youtube.py` adapter and yt-dlp in the image. Downloads are staged on
+`/results` and handed to a batch slot with `POST /batch/{id}/ingest`.
+
+Locally, when yt-dlp is missing or YouTube answers with its "confirm you're
+not a bot" check, resolve and download fall back automatically to the native
+`blood-yt` downloader (no cookies, no password prompts). `GET /youtube/status`
+reports `ready`, `blood_available`, `blood_path`, `setup_available`,
+`setup_stage`, `setup_error` and `setup_command`; the YouTube panel offers a
+one-click **Set up native YouTube downloader** button that calls
+`POST /youtube/setup` (or run `reuse youtube-setup`), which installs the Blood
+toolchain into `~/.blood` if absent and builds `~/.cache/reuse/blood-yt` with
+no sudo, keychain access or prompts. A bot-check error response carries
+`needs_setup: true` when blood-yt is not installed yet. The local-only
+cookies/browser-profile options (`REUSE_YT_COOKIES`,
+`REUSE_YT_COOKIES_FROM_BROWSER`) and the Blood downloader are not available in
+the deployed image; the deployed console uses yt-dlp's default session.
 
 ## API summary
 

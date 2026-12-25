@@ -969,7 +969,7 @@ def test_completion_scripts_cover_subcommands_and_flags(shell, capsys):
     out = capsys.readouterr().out
     assert rc == 0 and out.strip()
     for sub in ("enhance", "analyze", "calibrate", "update", "doctor", "deploy",
-                "web", "watch", "quick-action", "completion"):
+                "web", "watch", "quick-action", "youtube-setup", "completion"):
         assert sub in out
     for flag in ("loudness", "true-peak", "out-ext", "deployed", "progress", "parallel"):
         assert flag in out

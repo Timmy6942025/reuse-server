@@ -3546,6 +3546,23 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             except Exception:
                 pass  # the run still proceeds; the summary reports 0 (unknown)
             groups = list(_groups(runnable, max_bytes))
+            # Serial batches: transcode the first group's upload payloads while
+            # Modal sets up the app (app.run() is ~3 s of network setup; the
+            # local WAV -> FLAC pass is ~0.5-0.8 s per 10-minute file).
+            first_group = [f for f in (groups[0] if groups else []) if f not in completed]
+            prefetched: dict[Path, tuple[bytes, str]] = {}
+            prefetch_errors: dict[Path, Exception] = {}
+            prefetch_thread = None
+            if parallel == 1 and first_group:
+                def prefetch_first_group() -> None:
+                    for f in first_group:
+                        try:
+                            prefetched[f] = _upload_payload(f, ext)
+                        except Exception as e:  # noqa: BLE001 - reported per file below
+                            prefetch_errors[f] = e
+
+                prefetch_thread = threading.Thread(target=prefetch_first_group, daemon=True)
+                prefetch_thread.start()
             budget_mb = f"{max_bytes / 1048576:.3g}"
             if parallel == 1 and len(runnable) > 1 and all(len(g) == 1 for g in groups):
                 print(f"note: REUSE_BATCH_MB={budget_mb} starts one container per file - "
@@ -3568,14 +3585,26 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     else:
                         items = []
                         for f in pending:
-                            try:
-                                payload, up_suffix = _upload_payload(f, ext)
-                                items.append((str(f), up_suffix, payload))
-                            except OSError as e:  # one unreadable file must not stop the batch
-                                fail(f, f"unreadable: {e}")
+                            if prefetch_thread is not None and f in first_group:
+                                prefetch_thread.join()
+                                if f in prefetch_errors:
+                                    fail(f, f"unreadable: {prefetch_errors[f]}")
+                                    continue
+                                payload, up_suffix = prefetched[f]
+                            else:
+                                try:
+                                    payload, up_suffix = _upload_payload(f, ext)
+                                except OSError as e:  # one unreadable file must not stop the batch
+                                    fail(f, f"unreadable: {e}")
+                                    continue
+                            items.append((str(f), up_suffix, payload))
                         if not items:
                             continue
                         stream_group(pending, items)
+                        if prefetch_thread is not None:
+                            prefetched.clear()  # first group done: release the payloads
+                            prefetch_errors.clear()
+                            first_group.clear()
                     man.flush()  # a group boundary is a checkpoint
                 retry_pass()  # still inside app.run(): the retry pool is called from here
 
@@ -4151,13 +4180,38 @@ def cmd_enhance(args) -> int:
                 _patch_header(part, ev.get("header"))
 
     try:
-        payload, up_suffix = _upload_payload(src, want)
+        with open(src, "rb"):
+            pass
     except OSError as e:
         print(f"error: cannot read {src}: {e}", file=sys.stderr)
         return 1
 
+    # Transcode the upload payload (WAV -> FLAC) while Modal sets up the app:
+    # the local ffmpeg pass is ~0.5-0.8 s and `app.run()` is ~3 s of network
+    # setup, so overlapping them hides the transcode completely.
+    upload: dict = {}
+
+    def prepare_upload() -> None:
+        try:
+            upload["payload"], upload["suffix"] = _upload_payload(src, want)
+        except OSError as e:
+            upload["error"] = e
+
+    upload_thread = threading.Thread(target=prepare_upload, daemon=True)
+    upload_thread.start()
+
+    def upload_ready() -> tuple[bytes, str] | None:
+        upload_thread.join()
+        if "error" in upload:
+            return None
+        return upload["payload"], upload["suffix"]
+
     def call_ephemeral() -> None:
         with app.run():
+            ready = upload_ready()
+            if ready is None:
+                return
+            payload, up_suffix = ready
             fn = Enhance.with_options(gpu=args.gpu, **retry)()
             stream_kw = {"stream": True} if _accepts_stream(fn.run_stream) else {}
             stream = fn.run_stream.remote_gen(
@@ -4168,6 +4222,10 @@ def cmd_enhance(args) -> int:
             consume(stream)
 
     def call_deployed() -> None:
+        ready = upload_ready()
+        if ready is None:
+            return
+        payload, up_suffix = ready
         handle = _deployed_handle(args.gpu)
         stream_kw = {"stream": True} if _accepts_stream(handle.run_stream) else {}
         attempts = 3  # the ephemeral path gets Retries(max_retries=2); match it here
@@ -4209,6 +4267,9 @@ def cmd_enhance(args) -> int:
         print(_explain(e), file=sys.stderr)
         return 1
 
+    if "error" in upload:
+        print(f"error: cannot read {src}: {upload['error']}", file=sys.stderr)
+        return 1
     print(file=sys.stderr)
     if err:
         print(f"error: {err}", file=sys.stderr)
@@ -4632,13 +4693,37 @@ def cmd_quick_action(args) -> int:
     return 0
 
 
+def cmd_youtube_setup(args) -> int:
+    """Build the native blood-yt downloader into ~/.cache/reuse/blood-yt (no sudo, no prompts)."""
+    if args.json:
+        def log(msg: str) -> None:
+            print(msg, file=sys.stderr)
+    else:
+        def log(msg: str) -> None:
+            print(msg, flush=True)
+    res = yt.setup_blood(force=bool(getattr(args, "force", False)), log=log)
+    if args.json:
+        print(json.dumps(res))
+    elif res.get("ok"):
+        if res.get("already"):
+            print(f"native YouTube downloader already installed: {res['path']}")
+        else:
+            print(f"native YouTube downloader installed: {res['path']}")
+        print("YouTube bot checks now fall back to it automatically; no cookies or passwords needed.")
+    else:
+        print(f"error: {res.get('error') or 'setup failed'}", file=sys.stderr)
+        if res.get("log"):
+            print(res["log"], file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
 _COMPLETION_BASH = r'''# bash completion for reuse
 _reuse_complete() {
     local cur prev cmd
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action completion" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup completion" -- "${cur}") )
         return 0
     fi
     cmd="${COMP_WORDS[1]}"
@@ -4694,6 +4779,9 @@ _reuse_complete() {
         quick-action)
             COMPREPLY=( $(compgen -W "install uninstall -h --help" -- "${cur}") )
             ;;
+        youtube-setup)
+            COMPREPLY=( $(compgen -W "--force --json -h --help" -- "${cur}") )
+            ;;
         completion)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
             ;;
@@ -4715,6 +4803,7 @@ _reuse() {
         'web:serve the local web console'
         'watch:watch a folder and enhance new files'
         'quick-action:install or remove the macOS Finder Quick Action'
+        'youtube-setup:build the native YouTube downloader (blood-yt) for bot-check fallback'
         'completion:print a shell completion script'
     )
     if (( CURRENT == 2 )); then
@@ -4786,6 +4875,9 @@ _reuse() {
         quick-action)
             _values 'action' install uninstall
             ;;
+        youtube-setup)
+            _arguments '--force[rebuild even if installed]' '--json[machine-readable output]'
+            ;;
         completion)
             _values 'shell' bash zsh fish
             ;;
@@ -4805,6 +4897,7 @@ complete -c reuse -n "__fish_use_subcommand" -a deploy -d "deploy or stop the Mo
 complete -c reuse -n "__fish_use_subcommand" -a web -d "serve the local web console"
 complete -c reuse -n "__fish_use_subcommand" -a watch -d "watch a folder and enhance new files"
 complete -c reuse -n "__fish_use_subcommand" -a quick-action -d "install or remove the macOS Finder Quick Action"
+complete -c reuse -n "__fish_use_subcommand" -a youtube-setup -d "build the native YouTube downloader (blood-yt) for bot-check fallback"
 complete -c reuse -n "__fish_use_subcommand" -a completion -d "print a shell completion script"
 
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preset -xa "quality fast" -d "preset"
@@ -4865,6 +4958,8 @@ complete -c reuse -n "__fish_seen_subcommand_from web" -l port -x -d "port on 12
 complete -c reuse -n "__fish_seen_subcommand_from web" -l stub -d "fake backend"
 complete -c reuse -n "__fish_seen_subcommand_from web" -l passthrough -r -F -d "file returned for every job"
 complete -c reuse -n "__fish_seen_subcommand_from quick-action" -a "install uninstall" -d "action"
+complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l force -d "rebuild even if installed"
+complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l json -d "machine-readable output"
 complete -c reuse -n "__fish_seen_subcommand_from completion" -a "bash zsh fish" -d "shell"
 '''
 
@@ -5022,6 +5117,13 @@ def main(argv=None) -> int:
     qa.add_argument("action", choices=["install", "uninstall"],
                     help="install or remove the Finder Quick Action")
     qa.set_defaults(func=cmd_quick_action)
+
+    ys = sub.add_parser("youtube-setup",
+                        help="build the native YouTube downloader (blood-yt) for bot-check fallback")
+    ys.add_argument("--force", action="store_true",
+                    help="rebuild even if blood-yt is already installed")
+    ys.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    ys.set_defaults(func=cmd_youtube_setup)
 
     comp = sub.add_parser("completion", help="print a shell completion script (bash, zsh or fish)")
     comp.add_argument("shell", choices=["bash", "zsh", "fish"],

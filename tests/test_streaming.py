@@ -495,3 +495,21 @@ def test_emit_file_chunks_uses_the_chunk_size(tmp_path):
     assert total == 3
     assert [(c[1], c[2], c[3]) for c in got] == [(0, 3, b"abcd"), (1, 3, b"efgh"),
                                                   (2, 3, b"ij")]
+
+
+def test_streaming_context_skips_the_window_sum_temp_file(tmp_path, monkeypatch):
+    src = make_wav(tmp_path / "in.wav", seconds=4.0)
+    data = src.read_bytes()
+    seen = []
+    real_mkstemp = pipeline.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("prefix"))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline.tempfile, "mkstemp", spy)
+    stream_result(FakeEnh(), data, ".wav", tmp_path / "ctx.flac", window=1.0, hop=0.0)
+    assert "reuse_wsum_" not in seen
+    seen.clear()
+    stream_result(FakeEnh(), data, ".wav", tmp_path / "hann.flac", window=1.0, hop=0.5)
+    assert "reuse_wsum_" in seen
