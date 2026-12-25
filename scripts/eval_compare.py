@@ -34,7 +34,7 @@ Modes
 -----
 Run mode (spends Modal GPU time; one CLI batch per config):
 
-    python scripts/eval_compare.py --run --manifest scripts/eval_real_manifest.json \\
+    python scripts/eval_compare.py --run --manifest scripts/eval_suite.json \\
         --prod-flags "--sr 48000" --cand-flags "--sr 48000 --window 30 --hop 30" \\
         --workdir eval-run --report report.md --json
 
@@ -48,7 +48,7 @@ Run mode (spends Modal GPU time; one CLI batch per config):
 Offline mode (free; scores outputs you already produced):
 
     python scripts/eval_compare.py --prod-dir prod_out/ --cand-dir cand_out/ \\
-        --fp32-dir fp32_out/ --manifest scripts/eval_real_manifest.json \\
+        --fp32-dir fp32_out/ --manifest scripts/eval_suite.json \\
         --prod-summary prod.json --cand-summary cand.json \\
         --listening-dir listening/ --report report.md --json
 
@@ -56,7 +56,9 @@ Suite sources: --manifest FILE (JSON list or object with clips/items/entries;
 each entry has path plus optional clean, condition, language, device, notes),
 --clips-dir DIR [--clean-dir DIR] [--condition NAME], or --builtin (the
 deterministic synthetic set from scripts/eval_quality.py). When no suite is
-given, a real-suite manifest is auto-discovered if present, else --builtin.
+given, a real-suite manifest is auto-discovered if present (the candidates in
+MANIFEST_CANDIDATES), else --builtin; the repo's scripts/eval_suite.json is
+not in that list, so pass --manifest scripts/eval_suite.json explicitly.
 """
 from __future__ import annotations
 

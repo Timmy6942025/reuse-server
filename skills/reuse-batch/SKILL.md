@@ -42,7 +42,7 @@ the narration. Identical channels at any channel count cost one pass (the same
 reported unreadable rather than priced as 0 s. Previous outputs (`*.enhanced.*`,
 or anything inside a folder holding `.reuse-batch.json`) are skipped unless
 `--include-enhanced` is passed. `--json` gives the same data for scripting.
-`--sr` defaults to 0 (native rate; band-limited speech runs at 32 kHz = 0.71x,
+`--sr` defaults to 0 (native rate; band-limited speech runs at 32 kHz = 0.73x,
 so the estimate is an upper bound until `--sr` is pinned).
 
 Optionally run `reuse analyze` on one or two representative files per bucket
@@ -400,11 +400,12 @@ the rest continues; if every download fails the command exits 2 without
 launching a container. yt-dlp is an optional extra:
 `pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); when it is
 missing or YouTube asks for a bot check, the native `blood-yt` downloader
-takes over automatically (build it once with `reuse youtube-setup`; no sudo,
-keychain or password prompts). The shared `youtube.py` adapter gives the CLI
-the same bounded retry, readable errors, `REUSE_YT_BACKEND=blood` option and
-advanced `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` session as the
-console.
+takes over automatically (build it once from a repo checkout with `reuse
+youtube-setup`; no sudo, keychain or password prompts; `blood/yt` is not in
+the wheel, so uvx/uv tool installs need a clone for this step). The shared
+`youtube.py` adapter gives the CLI the same bounded retry, readable errors,
+`REUSE_YT_BACKEND=blood` option and advanced `REUSE_YT_COOKIES` /
+`REUSE_YT_COOKIES_FROM_BROWSER` session as the console.
 
 ## Web console batch and YouTube
 
@@ -477,9 +478,13 @@ an optional extra: `pip install "reuse-server[youtube]"` (or `pip install
 yt-dlp`). When yt-dlp is missing or YouTube asks for a bot check, resolve and
 download fall back automatically to the native `blood-yt` downloader with no
 cookies and no password prompts; the YouTube panel offers a one-click **Set up
-native YouTube downloader** button (or run `reuse youtube-setup`), which
-installs the Blood toolchain into `~/.blood` if absent and builds
-`~/.cache/reuse/blood-yt` with no sudo, keychain or prompts.
+native YouTube downloader** button (or run `reuse youtube-setup` from a repo
+checkout), which installs the Blood toolchain into `~/.blood` if absent and
+builds `~/.cache/reuse/blood-yt` with no sudo, keychain or prompts; `blood/yt`
+is not in the wheel, so uvx/uv tool installs need a clone for this step. The
+deployed image has no Blood downloader or `/youtube/setup` route; its
+`/youtube/status` returns only `available`, `backend`, `version`, `hint`,
+`mp4` and `download_available`.
 `REUSE_YT_BACKEND=blood` tries blood-yt first (`REUSE_BLOOD_YT` or `blood-yt`
 on PATH, then the cached build); any blood-yt failure falls back to yt-dlp.
 The downloader is fragile (one undocumented InnerTube client, no kids/live/
