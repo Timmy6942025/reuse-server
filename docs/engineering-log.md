@@ -654,4 +654,4 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   start pad, crop + dual mono), `tests/test_streaming.py` (context byte
   identity mono/stereo/overshoot/fallback/single-window/silence) and
   `tests/test_estimate.py` (pinned default overlap 30/26/2, context pass
-  count, explicit hop pricing). Full suite: 967 passed, 30 skipped.
+  count, explicit hop pricing). Full suite: 967 passed, 34 skipped.
