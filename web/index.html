@@ -2071,6 +2071,7 @@
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
   const STARTUP_S = 16;                          // fitted cold start of `modal run`
   const FIXED_FILE_S = 2.5;                       // measured per-file decode/encode overhead (60 s stereo runs)
+  const LOSSY_TAIL_S = 5.5;                      // streaming mp3/m4a encoder tail after the GPU pass (616 s stereo measured 5.8 s)
   const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.7, 48000: 1.0, 0: 1.0 };  // 32 k measured at 0.71
   const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
   const FP32_SCALE = 1.12;                       // measured fp32 vs bf16
@@ -4592,7 +4593,8 @@
     const ampScale = ampSel.value === 'bf16' ? 1 : FP32_SCALE;
     const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
     const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : AUTO_COVERAGE;
-    return Math.max(3, STARTUP_S + FIXED_FILE_S + secs * GPU_RTF[gpu] * rateScale * chScale * ampScale * coverage / BASE_COVERAGE);
+    const lossy = outfmtSel.value === 'mp3' || outfmtSel.value === 'm4a';
+    return Math.max(3, STARTUP_S + FIXED_FILE_S + (lossy ? LOSSY_TAIL_S : 0) + secs * GPU_RTF[gpu] * rateScale * chScale * ampScale * coverage / BASE_COVERAGE);
   }
 
   function updateEstimate() {
