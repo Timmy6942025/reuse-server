@@ -24,6 +24,7 @@ from reuse_core.stft import mag_phase_istft, mag_phase_stft
 
 PATCHED_SCAN_SO = "/kernel/ship/selective_scan_cuda_patched.so"
 FUSED_LN_SO = "/kernel/ship/reuse_fused_ln.so"
+FUSED_CONV_SO = "/kernel/ship/reuse_fused_conv.so"
 
 _STOCK_SCAN_CUDA = None
 
@@ -127,6 +128,36 @@ def _load_fused_ln(device: torch.device | None = None):
         return None
 
 
+def _load_fused_conv(device: torch.device | None = None):
+    """Load the fused InstanceNorm2d+PReLU(+cat) extension, if usable.
+
+    The extension (experiments/kernel_speedup/fused_conv.cu) fuses the bf16
+    conv stacks' norm + PReLU + DenseBlock concat passes. It is built for
+    sm_89 (L40S) and mounted at FUSED_CONV_SO (override:
+    REUSE_FUSED_CONV_SO). Returns a CudaFusedConv wrapper, or None so the
+    stock torch path is used.
+    """
+    path = Path(os.environ.get("REUSE_FUSED_CONV_SO") or FUSED_CONV_SO)
+    if not path.is_file():
+        return None
+    if device is not None:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        if torch.cuda.get_device_capability(device) != (8, 9):
+            print(f"[cuda-backend] fused conv-stack kernel is sm_89-only; device is "
+                  f"{torch.cuda.get_device_name(device)}; using stock path", flush=True)
+            return None
+    try:
+        from reuse_core.fused_conv import CudaFusedConv
+        spec = importlib.util.spec_from_file_location("reuse_fused_conv", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return CudaFusedConv(mod)
+    except Exception as e:  # ImportError / OSError / undefined symbol
+        print(f"[cuda-backend] fused conv-stack kernel unavailable ({type(e).__name__}: {e}); using stock path", flush=True)
+        return None
+
+
 def _weights_dir() -> Path:
     env = os.environ.get("REUSE_WEIGHTS")
     for c in ([Path(env)] if env else []) + [Path.cwd() / "weights"]:
@@ -189,10 +220,15 @@ class CudaEnhancer:
         self.model = model.to(torch.device(device)).eval()
         self.device = torch.device(device)
         self.fused_ln = None
+        self.fused_conv = None
         if use_fused and self.device.type == "cuda":
             self.fused_ln = _load_fused_ln(self.device)
             if self.fused_ln is not None:
                 print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
+            self.fused_conv = _load_fused_conv(self.device)
+            if self.fused_conv is not None:
+                print("[cuda-backend] using fused InstanceNorm+PReLU conv-stack kernels", flush=True)
+                self._apply_conv_fused()
         if self.device.type == "cuda":
             if torch.cuda.is_available():
                 torch.backends.cudnn.benchmark = True
@@ -201,6 +237,10 @@ class CudaEnhancer:
                 mod.to(memory_format=torch.channels_last)
         self.n_chunks = 0
         self.seconds_done = 0.0
+
+    def _apply_conv_fused(self) -> None:
+        for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):
+            mod.set_fused(self.fused_conv)
 
     def _autocast(self):
         if self.amp == "bf16":
@@ -230,6 +270,12 @@ class CudaEnhancer:
             self.fused_ln = _load_fused_ln(self.device)
             if self.fused_ln is not None:
                 print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
+        if self.use_fused and self.fused_conv is None and self.device.type == "cuda":
+            self.fused_conv = _load_fused_conv(self.device)
+            if self.fused_conv is not None:
+                print("[cuda-backend] using fused InstanceNorm+PReLU conv-stack kernels", flush=True)
+        if self.fused_conv is not None:
+            self._apply_conv_fused()
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True
             for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):

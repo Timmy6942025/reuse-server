@@ -128,7 +128,7 @@ def _encoder_input(mag, pha):
 def _revert_to_base(enh) -> None:
     """Restore the pre-change conv-stack path (old norm/SP/decoder layout)."""
     import types
-    from reuse_core.pytorch_model import InstanceNorm2d
+    from reuse_core.pytorch_model import DenseBlock, InstanceNorm2d, SPConvTranspose2d, _NormConv2d
 
     m = enh.model
 
@@ -145,23 +145,42 @@ def _revert_to_base(enh) -> None:
     swap(m)
 
     def sp_forward(self, x):
-        x = self.pad1(x)
-        out = self.conv(x)
+        x = torch.nn.functional.pad(x, (1, 1, 0, 0))
+        out = torch.nn.functional.conv2d(x, self.conv.weight, self.conv.bias)
         bs, nch, H, W = out.shape
         out = out.reshape(bs, self.r, nch // self.r, H, W)
         out = out.permute(0, 2, 3, 4, 1).contiguous().reshape(bs, nch // self.r, H, -1)
         return out
 
-    for dec in (m.mask_decoder, m.phase_decoder):
-        for seq in (dec.up_conv1, dec.up_conv2):
-            seq[0].forward = types.MethodType(sp_forward, seq[0])
+    def old_dense_forward(self, x):
+        skip = x
+        for i in range(self.depth):
+            x = self.dense_block[i](skip)
+            skip = torch.cat([x, skip], dim=1)
+        return x
+
+    def old_enc_forward(self, x):
+        x = self.dense_conv_1(x)
+        x = self.dense_block(x)
+        return self.dense_conv_2(x)
 
     def old_up(self, x):
         x = self.dense_block(x)
         x = self.up_conv1(x)
-        return self.up_conv2(x.permute(0, 1, 3, 2)).permute(0, 1, 3, 2)
+        return x.permute(0, 1, 3, 2)
 
+    for mod in m.modules():
+        if isinstance(mod, _NormConv2d):
+            mod.forward = types.MethodType(torch.nn.Conv2d.forward, mod)
+        elif isinstance(mod, SPConvTranspose2d):
+            mod.forward = types.MethodType(sp_forward, mod)
+        elif isinstance(mod, DenseBlock):
+            mod.fused = None
+            mod.forward = types.MethodType(old_dense_forward, mod)
+    m.dense_encoder.fused = None
+    m.dense_encoder.forward = types.MethodType(old_enc_forward, m.dense_encoder)
     for dec in (m.mask_decoder, m.phase_decoder):
+        dec.fused = None
         dec._up = types.MethodType(old_up, dec)
 
     def old_forward(self, noisy_mag, noisy_pha, fused=None):

@@ -1797,6 +1797,10 @@ class Enhance:
         # fp32 residual stream and fuses the fp32 elementwise passes: 1.54 s
         # per 30 s window on top of the patched kernel (1.31x), SI-SDR 44.3 dB
         # vs fp32; it falls back to the stock torch path when missing.
+        # The fused conv-stack extension (also /kernel/ship) fuses the encoder/
+        # decoder InstanceNorm2d + PReLU + DenseBlock concat passes and the
+        # decoder final 1x1 convs: 1.17 -> 0.985 s per 30 s window (1.19x),
+        # SI-SDR 44.9 dB vs fp32; it also falls back to the stock torch path.
         # The padding is exact in the math: each scan branch is padded on its
         # causal-neutral side (trailing zeros for the forward scan; trailing
         # zeros after the flip for the backward scan, so conv1d's bias cannot
