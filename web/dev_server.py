@@ -19,11 +19,13 @@ Two job shapes:
   invocation for the whole queue: one container, one startup, warmed across
   files - the same economics as `reuse enhance a b c --out-dir DIR`.
 
-YouTube links come in through web/youtube.py (yt-dlp): POST /youtube/resolve
-turns one link into a video or a playlist listing, POST /youtube/download
-fetches it server-side into a staging folder (GET/DELETE /youtube/download/{id}
-poll and cancel), and POST /batch/{id}/ingest hands that file to a batch slot,
-so a YouTube queue runs through the same one-container batch as uploads.
+YouTube links come in through web/youtube.py (yt-dlp, with blood-yt as the
+automatic fallback when YouTube asks for a bot check or yt-dlp is missing):
+POST /youtube/resolve turns one link into a video or a playlist listing,
+POST /youtube/download fetches it server-side into a staging folder
+(GET/DELETE /youtube/download/{id} poll and cancel), POST /youtube/setup builds
+the native downloader, and POST /batch/{id}/ingest hands that file to a batch
+slot, so a YouTube queue runs through the same one-container batch as uploads.
 
 With --stub both shapes work against a fake walker that echoes the input, so
 the console can be exercised end to end without spending GPU credits. --stub
@@ -888,16 +890,92 @@ def _mp4_batch() -> bool:
     return "mp4" in _cli_out_exts()
 
 
+YT_SETUP = {"stage": "idle", "error": "", "log": "", "path": "",
+            "started": 0.0, "finished": 0.0}
+
+
+def _youtube_setup_state() -> dict:
+    with LOCK:
+        return dict(YT_SETUP)
+
+
+def youtube_setup_start() -> dict:
+    """Build blood-yt into ~/.cache/reuse/blood-yt in the background (no sudo, no prompts)."""
+    with LOCK:
+        if YT_SETUP["stage"] == "running":
+            return dict(YT_SETUP)
+        cmd = yt.blood_command()
+        if cmd is not None:
+            YT_SETUP.update(stage="done", error="", path=cmd[0], finished=time.time())
+            return dict(YT_SETUP)
+        if not yt.setup_available():
+            YT_SETUP.update(stage="error", error="blood/yt is not in this checkout - "
+                                                  "run from a repo checkout")
+            return dict(YT_SETUP)
+        YT_SETUP.update(stage="running", error="", log="", path="",
+                        started=time.time(), finished=0.0)
+
+    def run() -> None:
+        def log(msg: str) -> None:
+            with LOCK:
+                YT_SETUP["log"] = (str(YT_SETUP.get("log") or "") + "\n" + msg).strip()[-4000:]
+
+        try:
+            res = yt.setup_blood(log=log)
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}", "path": "", "log": ""}
+        with LOCK:
+            if res.get("ok"):
+                YT_SETUP.update(stage="done", error="", path=str(res.get("path") or ""),
+                                log=(str(res.get("log") or YT_SETUP.get("log") or ""))[-4000:],
+                                finished=time.time())
+            else:
+                YT_SETUP.update(stage="error",
+                                error=str(res.get("error") or "setup failed")[:300],
+                                log=(str(res.get("log") or YT_SETUP.get("log") or ""))[-4000:],
+                                finished=time.time())
+
+    threading.Thread(target=run, daemon=True).start()
+    return _youtube_setup_state()
+
+
 def youtube_status() -> dict:
-    """What the console can offer: is yt-dlp here, which downloader, can a batch write MP4."""
+    """What the console can offer: yt-dlp, the native fallback, MP4 batches, setup state."""
     if STUB_YOUTUBE:
         return {"available": True, "backend": "stub", "version": "stub", "hint": "",
-                "mp4": _mp4_batch(), "download_available": True}
+                "mp4": _mp4_batch(), "download_available": True, "ready": True,
+                "blood_available": False, "blood_path": "", "setup_available": False,
+                "setup_stage": "idle", "setup_error": "", "setup_command": "reuse youtube-setup"}
     ok = yt.available()
     backend = yt.effective_backend()
-    return {"available": ok, "backend": backend, "version": yt.version() if ok else "",
-            "hint": "" if ok else yt.INSTALL_HINT, "mp4": _mp4_batch(),
-            "download_available": ok or backend == "blood"}
+    blood_cmd = yt.blood_command()
+    blood_ok = blood_cmd is not None
+    setup = _youtube_setup_state()
+    return {
+        "available": ok,
+        "backend": backend,
+        "version": yt.version() if ok else "",
+        "hint": "" if ok else yt.INSTALL_HINT,
+        "mp4": _mp4_batch(),
+        "download_available": ok or backend == "blood" or blood_ok,
+        "ready": ok or blood_ok,
+        "blood_available": blood_ok,
+        "blood_path": blood_cmd[0] if blood_cmd else "",
+        "setup_available": yt.setup_available(),
+        "setup_stage": "done" if blood_ok else setup["stage"],
+        "setup_error": setup["error"],
+        "setup_command": "reuse youtube-setup",
+    }
+
+
+def _youtube_error_payload(e: yt.YouTubeError) -> dict:
+    """A resolve/download error, flagging the native-downloader setup on a bot check."""
+    payload = {"detail": str(e), "kind": e.kind}
+    if e.reason == "bot_check" and yt.blood_command() is None:
+        payload["needs_setup"] = True
+        payload["setup_available"] = yt.setup_available()
+        payload["setup_command"] = "reuse youtube-setup"
+    return payload
 
 
 def _stub_resolve(link: str) -> dict:
@@ -1000,6 +1078,7 @@ def _ingest_view(rec: dict) -> dict:
             "title": rec.get("title", ""), "duration": round(rec.get("duration", 0.0), 2),
             "size": rec.get("size", 0), "error": rec.get("error", ""),
             "quality": rec.get("quality", "audio"), "backend": rec.get("backend", ""),
+            "needs_setup": bool(rec.get("needs_setup")),
             "ext": Path(rec["path"]).suffix.lower().lstrip(".") if rec.get("path") else ""}
 
 
@@ -1036,13 +1115,13 @@ def _ingest_touch(ingest_id: str, **fields) -> None:
             rec.update(fields)
 
 
-def _ingest_fail(ingest_id: str, message: str) -> None:
+def _ingest_fail(ingest_id: str, message: str, needs_setup: bool = False) -> None:
     with LOCK:
         rec = INGESTS.get(ingest_id)
         if rec is None or rec["stage"] == "cancelled":
             return
         rec.update(stage="error", error=(message or "the download failed")[:300],
-                   finished=time.time())
+                   needs_setup=bool(needs_setup), finished=time.time())
 
 
 def _cancel_ingest(ingest_id: str) -> bool:
@@ -1111,7 +1190,8 @@ def _youtube_download(ingest_id: str) -> None:
             shutil.rmtree(d, ignore_errors=True)
             raise yt.YouTubeError(cap_error, "error")
     except yt.YouTubeError as e:
-        _ingest_fail(ingest_id, str(e))
+        _ingest_fail(ingest_id, str(e),
+                     needs_setup=(e.reason == "bot_check" and yt.blood_command() is None))
     except Exception as e:
         _ingest_fail(ingest_id, f"{type(e).__name__}: {e}")
     finally:
@@ -2229,6 +2309,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"connected": False, "detail": str(e)[:300]}, 400)
             return self._json(st)
+        if path == "/youtube/setup":
+            raw = self._body()
+            if raw is None:
+                return
+            if STUB_YOUTUBE:
+                return self._json({"stage": "done", "error": "", "path": "", "log": "",
+                                   "setup_command": "reuse youtube-setup"})
+            return self._json(youtube_setup_start())
         if path in ("/youtube/resolve", "/youtube/download"):
             raw = self._body()
             if raw is None:
@@ -2240,24 +2328,29 @@ class Handler(BaseHTTPRequestHandler):
             url = body.get("url") if isinstance(body, dict) else None
             if not isinstance(url, str) or not url.strip():
                 return self._json({"detail": "a YouTube url is required"}, 400)
-            if path == "/youtube/resolve":
-                # blood-yt has no listing mode: links always resolve through yt-dlp
-                if not STUB_YOUTUBE and not yt.available():
-                    return self._json({"detail": "yt-dlp is needed to list playlists and channels",
-                                       "hint": yt.INSTALL_HINT}, 503)
-            elif not STUB_YOUTUBE and yt.effective_backend() == "yt-dlp" and not yt.available():
-                return self._json({"detail": "yt-dlp is not installed", "hint": yt.INSTALL_HINT}, 503)
+            if not STUB_YOUTUBE and not yt.ready():
+                return self._json({"detail": "YouTube input needs yt-dlp or the native downloader",
+                                   "hint": yt.INSTALL_HINT, "setup": "reuse youtube-setup",
+                                   "setup_available": yt.setup_available()}, 503)
             try:
                 link = yt.normalize(url)
             except yt.YouTubeError as e:
                 return self._json({"detail": str(e), "kind": e.kind}, 400)
             if path == "/youtube/resolve":
                 if STUB_YOUTUBE:
+                    if "botcheck" in link.lower():
+                        return self._json({
+                            "detail": "YouTube asked this machine to prove it is human - the "
+                                      "native downloader handles this without cookies: run "
+                                      "`reuse youtube-setup` (or click Set up native YouTube "
+                                      "downloader in the console).",
+                            "kind": "error", "needs_setup": True, "setup_available": True,
+                            "setup_command": "reuse youtube-setup"}, 400)
                     return self._json(_stub_resolve(link))
                 try:
                     return self._json(yt.resolve(link))
                 except yt.YouTubeError as e:
-                    return self._json({"detail": str(e), "kind": e.kind}, 400)
+                    return self._json(_youtube_error_payload(e), 400)
                 except Exception as e:
                     return self._json({"detail": f"{type(e).__name__}: {e}"[:300]}, 500)
             quality = body.get("quality") if body.get("quality") in ("audio", "video") else "audio"

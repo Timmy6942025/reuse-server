@@ -1139,6 +1139,7 @@ def fake_ytdlp(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_CFG", str(cfg))
     monkeypatch.setenv("FAKE_YTDLP_LOG", str(log))
     monkeypatch.setattr(yt, "command", lambda: [sys.executable, str(script)])
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
     monkeypatch.setattr(yt, "_VERSION", None)
 
     class Fake:
@@ -1265,7 +1266,8 @@ def test_youtube_status_reports_the_backend_and_mp4_support(http_server, monkeyp
     assert code == 200
     st = json.loads(body)
     assert st["mp4"] is True and "hint" in st and st["backend"] == "yt-dlp"
-    assert st["download_available"] == (st["available"] or st["backend"] == "blood")
+    assert st["download_available"] == (st["available"] or st["backend"] == "blood"
+                                        or st["blood_available"])
 
 
 def test_cli_out_exts_reads_the_help_choices(monkeypatch):
@@ -1311,10 +1313,14 @@ def test_youtube_resolve_rejects_a_non_youtube_link(http_server, fake_ytdlp):
 
 def test_youtube_endpoints_explain_a_missing_backend(http_server, monkeypatch):
     monkeypatch.setattr(yt, "available", lambda: False)
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
     body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode()
-    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
-                            headers={"Content-Type": "application/json"})
-    assert code == 503 and "pip install" in json.loads(raw)["hint"]
+    for path in ("/youtube/download", "/youtube/resolve"):
+        code, raw, _ = _request(f"{http_server}{path}", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        body_json = json.loads(raw)
+        assert code == 503 and "pip install" in body_json["hint"]
+        assert body_json["setup"] == "reuse youtube-setup"
 
 
 def test_youtube_download_lifecycle(http_server, fake_ytdlp):
@@ -1528,11 +1534,28 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-out = Path(args[args.index("--out") + 1])
-mode = args[args.index("--mode") + 1]
 cfg = json.loads(Path(os.environ["FAKE_BLOOD_CFG"]).read_text())
 with open(os.environ["FAKE_BLOOD_LOG"], "a") as fh:
     fh.write(json.dumps(args) + "\n")
+if "--list" in args:
+    if cfg.get("list_exit"):
+        print("blood-yt: playability UNPLAYABLE: This video is not available", file=sys.stderr)
+        sys.exit(cfg["list_exit"])
+    listing = cfg.get("listing")
+    if listing is None:
+        listing = {"ok": True, "kind": "playlist", "id": "PL1", "url": args[0],
+                   "title": "Blood playlist", "duration": 0, "channel": "Some Church",
+                   "thumbnail": "", "count": 2, "truncated": False,
+                   "entries": [
+                       {"id": "aaaaaaaaaaa", "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                        "title": "Part 1", "duration": 60, "channel": "Some Church", "thumbnail": ""},
+                       {"id": "bbbbbbbbbbb", "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                        "title": "Part 2", "duration": 120, "channel": "Some Church", "thumbnail": ""},
+                   ]}
+    print(json.dumps(listing))
+    sys.exit(0)
+out = Path(args[args.index("--out") + 1])
+mode = args[args.index("--mode") + 1]
 if cfg.get("exit"):
     print("blood-yt: UNPLAYABLE: This video is not available", file=sys.stderr)
     sys.exit(cfg["exit"])
@@ -1585,6 +1608,7 @@ def test_youtube_backend_defaults_to_ytdlp_and_switches_with_env(monkeypatch):
 def test_youtube_blood_command_prefers_the_env_path_then_path(monkeypatch, tmp_path):
     exe = tmp_path / "blood-yt"
     exe.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(yt, "blood_cache_path", lambda: tmp_path / "cache" / "blood-yt")
     monkeypatch.setenv("REUSE_BLOOD_YT", str(exe))
     assert yt.blood_command() == [str(exe)]
     monkeypatch.delenv("REUSE_BLOOD_YT")
@@ -1592,7 +1616,14 @@ def test_youtube_blood_command_prefers_the_env_path_then_path(monkeypatch, tmp_p
     assert yt.blood_command() == ["/opt/bin/blood-yt"]
     monkeypatch.setattr(yt.shutil, "which", lambda name: None)
     assert yt.blood_command() is None
+    cached = tmp_path / "cache" / "blood-yt"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("#!/bin/sh\n")
+    cached.chmod(0o755)
+    assert yt.blood_command() == [str(cached)]
     monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    assert yt.effective_backend() == "blood"
+    cached.unlink()
     assert yt.effective_backend() == "yt-dlp"  # asked for blood, but no binary: yt-dlp
 
 
@@ -1673,14 +1704,16 @@ def test_youtube_download_runs_on_blood_without_ytdlp(http_server, fake_blood, m
     assert st["stage"] == "done" and st["backend"] == "blood" and st["ext"] == "m4a"
 
 
-def test_youtube_resolve_needs_ytdlp_even_with_blood(http_server, fake_blood, monkeypatch):
+def test_youtube_resolve_works_with_blood_without_ytdlp(http_server, fake_blood, monkeypatch):
     monkeypatch.setattr(yt, "available", lambda: False)
     code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
                             json.dumps({"url": "https://www.youtube.com/playlist?list=PL1"}).encode(),
                             headers={"Content-Type": "application/json"})
     body = json.loads(raw)
-    assert code == 503 and "list playlists and channels" in body["detail"]
-    assert "pip install" in body["hint"]
+    assert code == 200, raw
+    assert body["kind"] == "playlist" and body["count"] == 2
+    assert [e["title"] for e in body["entries"]] == ["Part 1", "Part 2"]
+    assert fake_blood.calls()[0][-2:] == ["--list", "--json"]
 
 
 def test_youtube_status_marks_downloads_available_with_blood_only(http_server, fake_blood,
@@ -1696,10 +1729,117 @@ def test_youtube_status_marks_downloads_available_with_blood_only(http_server, f
 def test_youtube_status_downloads_unavailable_without_ytdlp_or_blood(http_server, monkeypatch):
     monkeypatch.setattr(yt, "available", lambda: False)
     monkeypatch.setattr(yt, "effective_backend", lambda: "yt-dlp")
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
     code, body, _ = _request(f"{http_server}/youtube/status")
     st = json.loads(body)
     assert code == 200 and st["available"] is False
-    assert st["download_available"] is False
+    assert st["download_available"] is False and st["ready"] is False
+    assert st["blood_available"] is False and st["setup_command"] == "reuse youtube-setup"
+
+def test_youtube_status_reports_blood_and_setup_fields(http_server, monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: True)
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    monkeypatch.setattr(yt, "setup_available", lambda: True)
+    code, body, _ = _request(f"{http_server}/youtube/status")
+    st = json.loads(body)
+    assert code == 200 and st["ready"] is True and st["blood_available"] is False
+    assert st["setup_available"] is True and st["setup_command"] == "reuse youtube-setup"
+    assert st["setup_stage"] == "idle"
+
+
+def test_youtube_setup_endpoint_builds_in_the_background(http_server, monkeypatch):
+    state = {"built": False}
+    monkeypatch.setattr(yt, "blood_command",
+                        lambda: ["/tmp/blood-yt"] if state["built"] else None)
+    monkeypatch.setattr(yt, "setup_available", lambda: True)
+
+    def fake_setup(force=False, log=None):
+        if log:
+            log("building")
+        state["built"] = True
+        return {"ok": True, "path": "/tmp/blood-yt", "already": False, "error": "", "log": "built"}
+
+    monkeypatch.setattr(yt, "setup_blood", fake_setup)
+    with ds.LOCK:
+        ds.YT_SETUP.update(stage="idle", error="", log="", path="", started=0.0, finished=0.0)
+    code, raw, _ = _request(f"{http_server}/youtube/setup", "POST", b"{}",
+                            headers={"Content-Type": "application/json"})
+    assert code == 200
+    deadline = time.monotonic() + 5
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http_server}/youtube/status")[1])
+        if st["setup_stage"] == "done":
+            break
+        time.sleep(0.02)
+    assert st["setup_stage"] == "done" and st["blood_available"] is True
+    assert st["blood_path"] == "/tmp/blood-yt"
+    assert "built" in ds.YT_SETUP["log"]
+
+
+def test_youtube_setup_endpoint_reports_an_error(http_server, monkeypatch):
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    monkeypatch.setattr(yt, "setup_available", lambda: True)
+    monkeypatch.setattr(yt, "setup_blood", lambda force=False, log=None: {
+        "ok": False, "path": "", "already": False, "error": "blood build failed", "log": "boom"})
+    with ds.LOCK:
+        ds.YT_SETUP.update(stage="idle", error="", log="", path="", started=0.0, finished=0.0)
+    code, raw, _ = _request(f"{http_server}/youtube/setup", "POST", b"{}",
+                            headers={"Content-Type": "application/json"})
+    assert code == 200
+    deadline = time.monotonic() + 5
+    st = {}
+    while time.monotonic() < deadline:
+        st = json.loads(_request(f"{http_server}/youtube/status")[1])
+        if st["setup_stage"] == "error":
+            break
+        time.sleep(0.02)
+    assert st["setup_stage"] == "error" and "blood build failed" in st["setup_error"]
+
+
+def test_youtube_resolve_endpoint_falls_back_to_blood_on_bot_check(http_server, fake_ytdlp,
+                                                                   fake_blood, monkeypatch):
+    monkeypatch.delenv("REUSE_YT_BACKEND", raising=False)
+    fake_ytdlp.configure(resolve_error="Sign in to confirm you're not a bot")
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
+                            json.dumps({"url": "https://www.youtube.com/playlist?list=PL1"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    assert code == 200, raw
+    body = json.loads(raw)
+    assert body["kind"] == "playlist" and body["count"] == 2
+    assert [e["title"] for e in body["entries"]] == ["Part 1", "Part 2"]
+
+
+def test_youtube_resolve_bot_check_without_blood_flags_setup(http_server, fake_ytdlp, monkeypatch):
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    fake_ytdlp.configure(resolve_error="Sign in to confirm you're not a bot")
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST",
+                            json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ"}).encode(),
+                            headers={"Content-Type": "application/json"})
+    body = json.loads(raw)
+    assert code == 400 and body["needs_setup"] is True
+    assert body["setup_command"] == "reuse youtube-setup"
+    assert "reuse youtube-setup" in body["detail"]
+
+
+def test_youtube_download_bot_check_without_blood_flags_setup(monkeypatch, tmp_path):
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+
+    def bot(*a, **k):
+        raise yt.YouTubeError("YouTube asked this machine to prove it is human - "
+                              "run `reuse youtube-setup`", "error", reason="bot_check")
+
+    monkeypatch.setattr(yt, "download", bot)
+    with ds.LOCK:
+        ds.INGESTS["i2"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(), "finished": None,
+                            "dir": str(tmp_path / "i2")}
+    ds._youtube_download("i2")
+    rec = ds.INGESTS["i2"]
+    assert rec["stage"] == "error" and rec["needs_setup"] is True
+    assert ds._ingest_view(rec)["needs_setup"] is True
+
 
 # ---------------------------------------------------------------- audit fixes (web queue)
 def test_batch_start_malformed_body_does_not_start(http_server):
@@ -4575,3 +4715,79 @@ def test_playlist_of_120_downloads_ingests_and_batches(http_server, monkeypatch)
     assert len(st["files"]) == 120 and all(f["status"] == "done" for f in st["files"])
     status, data, _ = _request(f"{http_server}/batch/{batch}/file/119/result")
     assert status == 200 and data.startswith(b"RIFF")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_youtube_bot_check_offers_native_setup_and_builds_it():
+    out = _run_youtube_console(r"""
+let setupDone = false;
+const status = () => setupDone
+  ? { available: true, ready: true, mp4: true, blood_available: true, setup_available: true,
+      setup_stage: 'done', setup_error: '', hint: '', setup_command: 'reuse youtube-setup' }
+  : { available: true, ready: true, mp4: true, blood_available: false, setup_available: true,
+      setup_stage: 'idle', setup_error: '', hint: '', setup_command: 'reuse youtube-setup' };
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/status') {
+    return { ok: true, status: 200, json: async () => status(), text: async () => '' };
+  }
+  if (url === '/youtube/resolve') {
+    return { ok: false, status: 400, json: async () => ({
+      detail: 'YouTube asked this machine to prove it is human - run `reuse youtube-setup`',
+      kind: 'error', needs_setup: true, setup_available: true,
+      setup_command: 'reuse youtube-setup' }), text: async () => '' };
+  }
+  if (url === '/youtube/setup') {
+    setupDone = true;
+    return { ok: true, status: 200, json: async () => ({ stage: 'done', error: '', path: '/tmp/blood-yt' }),
+             text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) };
+};
+const out = {};
+ytOpen(true);
+await new Promise((r) => globalThis.setTimeout(r, 10));
+out.before = { setupHidden: $('#ytSetup').hidden };
+$('#ytUrl').value = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+ytSubmit();
+ytChoose('audio');
+await new Promise((r) => globalThis.setTimeout(r, 20));
+out.afterError = { setupHidden: $('#ytSetup').hidden, note: $('#ytSetupNote').textContent,
+  status: $('#ytStatus').innerHTML, err: $('#ytStatus').classList.contains('err') };
+$('#ytSetupBtn').click();
+await new Promise((r) => globalThis.setTimeout(r, 20));
+out.afterSetup = { setupHidden: $('#ytSetup').hidden, status: $('#ytStatus').innerHTML,
+  setupPosts: __log.fetches.filter((f) => f.url === '/youtube/setup').length };
+process.stdout.write(JSON.stringify(out));
+""")
+    assert out["before"]["setupHidden"] is True
+    assert out["afterError"]["setupHidden"] is False
+    assert "one click" in out["afterError"]["note"]
+    assert "prove it is human" in out["afterError"]["status"]
+    assert out["afterError"]["err"] is True
+    assert out["afterSetup"]["setupHidden"] is True
+    assert out["afterSetup"]["setupPosts"] == 1
+    assert "native YouTube downloader ready" in out["afterSetup"]["status"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_youtube_missing_backend_offers_native_setup():
+    out = _run_youtube_console(r"""
+__fetchHandler = async (url, opts = {}) => {
+  if (url === '/youtube/status') {
+    return { ok: true, status: 200, json: async () => ({
+      available: false, ready: false, mp4: true, blood_available: false, setup_available: true,
+      setup_stage: 'idle', setup_error: '', hint: 'pip install yt-dlp',
+      setup_command: 'reuse youtube-setup' }), text: async () => '' };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+};
+await checkYouTube();
+process.stdout.write(JSON.stringify({
+  setupHidden: $('#ytSetup').hidden, note: $('#ytSetupNote').textContent,
+  urlDisabled: $('#ytUrl').disabled, status: $('#ytStatus').innerHTML,
+}));
+""")
+    assert out["setupHidden"] is False
+    assert "one click" in out["note"]
+    assert out["urlDisabled"] is True
+    assert "native downloader" in out["status"]

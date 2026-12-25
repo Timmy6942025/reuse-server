@@ -128,10 +128,14 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
      the video's canonical URL before downloading, so finished videos are not
      downloaded again. `--dry-run` resolves metadata only (no download) and
      estimates from the reported durations. yt-dlp is an optional extra
-     (`pip install "reuse-server[youtube]"` or `pip install yt-dlp`); without
-     it the command exits 2 with that install hint. `REUSE_YT_COOKIES` /
-     `REUSE_YT_COOKIES_FROM_BROWSER` and `REUSE_YT_BACKEND=blood` work the same
-     as in the web console. A failed download in a playlist is reported and
+     (`pip install "reuse-server[youtube]"` or `pip install yt-dlp`); when it
+     is missing or YouTube asks for a bot check, the native `blood-yt`
+     downloader takes over automatically with no cookies or password prompts.
+     Build it once with `reuse youtube-setup` (installs the Blood toolchain
+     into `~/.blood` if absent and writes `~/.cache/reuse/blood-yt`; no sudo,
+     keychain or prompts). `REUSE_YT_BACKEND=blood` tries blood-yt first;
+     `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` remain an advanced
+     yt-dlp session option. A failed download in a playlist is reported and
      counted in `failed`/`failed_files` (keyed by the video URL) while the rest
      continues; if every download fails the command exits 2 without launching a
      container.
@@ -362,22 +366,25 @@ and channels resolve first with select-all/per-item checkboxes; downloads run
 server-side and join the same batch. The CLI takes the same links with
 `reuse enhance <url>`. Resolution and downloading use the shared `youtube.py`
 adapter and yt-dlp, an optional extra: `pip install "reuse-server[youtube]"`
-(or `pip install yt-dlp`); without it the console and CLI show the install
-hint. `REUSE_YT_BACKEND=blood`
-opts into the native `blood-yt` prototype (`REUSE_BLOOD_YT` or `blood-yt` on
-PATH; build from `blood/yt/` with `blood build -o blood-yt`); links still
-resolve through yt-dlp and any blood-yt failure falls back to yt-dlp, which
-stays the default (the prototype is fragile: one undocumented InnerTube
-client, no kids/live/members-only/age-restricted, first page only, no Windows
-target). `REUSE_YT_COOKIES=/path/to/cookies.txt` or
+(or `pip install yt-dlp`). When yt-dlp is missing or YouTube answers with its
+"confirm you're not a bot" check, both resolve and download fall back
+automatically to the native `blood-yt` downloader with no cookies and no
+password prompts; the YouTube panel offers a one-click **Set up native YouTube
+downloader** button (or run `reuse youtube-setup`), which installs the Blood
+toolchain into `~/.blood` if absent and builds `~/.cache/reuse/blood-yt` with
+no sudo, keychain or prompts. `REUSE_YT_BACKEND=blood` tries blood-yt first
+(`REUSE_BLOOD_YT` or `blood-yt` on PATH, then the cached build); any blood-yt
+failure falls back to yt-dlp. The downloader is fragile: one undocumented
+InnerTube client, no kids/live/members-only/age-restricted, first page only,
+no Windows target. `REUSE_YT_COOKIES=/path/to/cookies.txt` or
 `REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` hands yt-dlp a
-signed-in session for age-restricted or bot-checked videos (the file wins if
-both are set; a missing or unreadable file is a clear error; cookie contents
-are never logged). Transient bot-check/429/5xx/network failures retry once
-after 1.5 s (resolve within its 120 s budget; downloads only before progress
-starts); private/unavailable/age-restricted/members-only/region-locked/
-not-found errors do not retry. Playlists skip unavailable entries and report a
-clear error when none are playable.
+signed-in session for age-restricted videos or as an advanced alternative
+(the file wins if both are set; a missing or unreadable file is a clear error;
+cookie contents are never logged). Transient bot-check/429/5xx/network failures
+retry once after 1.5 s (resolve within its 120 s budget; downloads only before
+progress starts); private/unavailable/age-restricted/members-only/
+region-locked/not-found errors do not retry. Playlists skip unavailable
+entries and report a clear error when none are playable.
 
 **Deployed console (disabled by default; do not deploy):** reuse-server is
 local-only and never meant to be deployed. `reuse deploy` and `reuse deploy

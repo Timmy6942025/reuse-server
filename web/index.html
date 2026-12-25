@@ -535,6 +535,10 @@
   .yt-status:empty { display: none; }
   .yt-status.err { color: var(--red); }
   .yt-status b { color: var(--text-2); font-weight: 500; }
+  .yt-setup { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .yt-setup[hidden] { display: none; }
+  .yt-setup .btn { min-height: 30px; padding: 0 10px; font-size: 10.5px; }
+  .yt-setup-note { font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em; color: var(--muted); }
   .yt-list-wrap {
     display: grid; gap: 6px;
     padding: 10px;
@@ -1698,6 +1702,10 @@
               </div>
             </div>
             <div class="yt-status" id="ytStatus" role="status" aria-live="polite"></div>
+            <div class="yt-setup" id="ytSetup" hidden>
+              <button class="btn" id="ytSetupBtn" type="button">Set up native YouTube downloader</button>
+              <span class="yt-setup-note" id="ytSetupNote"></span>
+            </div>
             <div class="yt-list-wrap" id="ytListWrap" hidden>
               <div class="yt-list-head">
                 <label class="yt-check"><input type="checkbox" id="ytAll" checked><span>Select all</span></label>
@@ -2753,7 +2761,9 @@
   let queuePaused = false;   // pause after the current file: remaining items stay queued
   let otherTabBusy = null;   // {tab, label, at}: another tab is running a batch/job
   let pendingDrive = false;  // Enhance was pressed while another tab was busy
-  let ytInfo = { available: null, hint: '', mp4: false, version: '' };
+  let ytInfo = { available: null, hint: '', mp4: false, version: '', ready: null,
+    blood_available: false, setup_available: false, setup_stage: 'idle', setup_error: '',
+    setup_command: 'reuse youtube-setup' };
 
   const qName = (q) => (q.yt ? q.yt.title : (q.file ? q.file.name : (q.name || 'audio')));
   const qFileName = (q) => (q.file ? q.file.name
@@ -3926,6 +3936,8 @@
   let ytBusy = false;
   let ytStage = 'input';   // input -> choice -> list
   let ytGen = 0;           // bumps on close so a late resolve cannot reopen the panel
+  let ytNeedsSetup = false;  // a bot check asked for the native downloader
+  let ytSetupTimer = null;   // polls /youtube/status while the setup builds
 
   const YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
     'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
@@ -3967,9 +3979,79 @@
     $('#ytListWrap').hidden = ytStage !== 'list';
   }
 
+  const ytReady = () => (ytInfo.ready !== null && ytInfo.ready !== undefined)
+    ? !!ytInfo.ready : ytInfo.available !== false;
+
+  function ytSetupRow(show, note = '', busy = false) {
+    const row = $('#ytSetup');
+    if (!row) return;
+    row.hidden = !show;
+    const btn = $('#ytSetupBtn');
+    if (btn) {
+      btn.disabled = !!busy;
+      btn.textContent = busy ? 'Setting up…' : 'Set up native YouTube downloader';
+    }
+    const el = $('#ytSetupNote');
+    if (el) el.textContent = note || '';
+  }
+
+  function ytSetupPoll() {
+    clearTimeout(ytSetupTimer);
+    ytSetupTimer = setTimeout(async () => {
+      try {
+        const r = await fetch('/youtube/status');
+        if (r.ok) ytInfo = await r.json();
+      } catch { /* keep polling */ }
+      if (ytInfo.setup_stage === 'running') {
+        ytSetupRow(true, 'building blood-yt (no password needed)…', true);
+        ytSetupPoll();
+      } else if (ytInfo.setup_stage === 'done' || ytInfo.blood_available) {
+        ytNeedsSetup = false;
+        ytSetupRow(false);
+        mp4Batch = !!ytInfo.mp4;
+        ytSetBusy(ytBusy);
+        ytStatus('native YouTube downloader ready - paste a link again');
+      } else if (ytInfo.setup_stage === 'error') {
+        ytSetupRow(true, ytInfo.setup_error || 'setup failed', false);
+        ytStatus(esc(ytInfo.setup_error || 'setup failed'), true);
+      } else {
+        ytSetupRow(false);
+      }
+    }, 1000);
+  }
+
+  async function ytStartSetup() {
+    ytSetupRow(true, 'starting…', true);
+    try {
+      const r = await fetch('/youtube/setup', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      const st = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(st.detail || `HTTP ${r.status}`);
+      if (st.stage === 'done') {
+        ytNeedsSetup = false;
+        ytSetupRow(false);
+        await checkYouTube();
+        ytStatus('native YouTube downloader ready - paste a link again');
+        return;
+      }
+      if (st.stage === 'error') {
+        ytSetupRow(true, st.error || 'setup failed', false);
+        ytStatus(esc(st.error || 'setup failed'), true);
+        return;
+      }
+      ytSetupRow(true, 'building blood-yt (no password needed)…', true);
+      ytSetupPoll();
+    } catch (err) {
+      const msg = errText(err, 'could not start the setup');
+      ytSetupRow(true, msg, false);
+      ytStatus(esc(msg), true);
+    }
+  }
+
   function ytSetBusy(on) {
     ytBusy = on;
-    const missing = ytInfo.available === false;
+    const missing = !ytReady();
     $('#ytUrl').disabled = missing;
     $('#ytVideo').disabled = missing || on;
     $('#ytAudio').disabled = missing || on;
@@ -4003,10 +4085,25 @@
       ytInfo = await r.json();
     } catch { return; }
     mp4Batch = !!ytInfo.mp4;
-    const missing = ytInfo.available === false;
+    if (ytInfo.blood_available) ytNeedsSetup = false;
+    const missing = !ytReady();
     ytSetBusy(ytBusy);
-    if (missing) ytStatus(`YouTube input needs yt-dlp - ${esc(ytInfo.hint || 'pip install yt-dlp')}`, true);
-    else if ($('#ytStatus').classList.contains('err')) ytStatus('');
+    if (missing) {
+      ytStatus(`YouTube input needs yt-dlp or the native downloader - ${esc(ytInfo.hint || 'pip install yt-dlp')}`, true);
+      if (ytInfo.setup_stage === 'running') {
+        ytSetupRow(true, 'building blood-yt (no password needed)…', true);
+        ytSetupPoll();
+      } else if (ytInfo.setup_stage === 'error') {
+        ytSetupRow(true, ytInfo.setup_error || 'setup failed', false);
+      } else {
+        const canSetup = ytInfo.setup_available !== false;
+        ytSetupRow(canSetup, canSetup ? 'one click, no password or cookies' : '');
+      }
+    } else {
+      const showSetup = ytNeedsSetup && !ytInfo.blood_available && ytInfo.setup_available !== false;
+      ytSetupRow(showSetup, showSetup ? 'one click, no password or cookies' : '');
+      if ($('#ytStatus').classList.contains('err') && !showSetup) ytStatus('');
+    }
   }
 
   function ytSubmit() {
@@ -4079,7 +4176,10 @@
       }, { tries: 3, baseMs: 500 });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
-        throw new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
+        const err = new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
+        err.needsSetup = !!d.needs_setup;
+        err.setupAvailable = d.setup_available !== false;
+        throw err;
       }
       const view = await r.json();
       if (gen !== ytGen) return;
@@ -4099,6 +4199,11 @@
       recordError('youtube', 'resolve', url, msg);
       $('#ytUrl').setAttribute('aria-invalid', 'true');
       ytStatus(esc(msg), true);
+      if (err.needsSetup) {
+        ytNeedsSetup = true;
+        ytSetupRow(err.setupAvailable !== false,
+          err.setupAvailable !== false ? 'one click, no password or cookies' : '');
+      }
       setYtStage('input');
       $('#ytUrl').focus();
     } finally {
@@ -4178,7 +4283,11 @@
         q.progress = Math.round((st.progress || 0) * 100);
         renderQueue();
       }
-      if (st.stage !== 'done') throw new Error(st.error || 'the download failed');
+      if (st.stage !== 'done') {
+        const err = new Error(st.error || 'the download failed');
+        err.needsSetup = !!st.needs_setup;
+        throw err;
+      }
       const src = await fetchWithRetry(`/youtube/download/${id}/source`, {}, { tries: 3, baseMs: 300 });
       if (!src.ok) throw new Error(await serverError(src));
       const blob = await src.blob();
@@ -4207,6 +4316,10 @@
       q.error = errText(err, 'the download failed');
       q._errLogged = true;
       recordError('download', 'download', qName(q), q.error);
+      if (err.needsSetup) {
+        ytNeedsSetup = true;
+        ytSetupRow(true, 'one click, no password or cookies');
+      }
       renderQueue();
       saveQueue();
     } finally {
@@ -4215,6 +4328,7 @@
     }
   }
 
+  $('#ytSetupBtn').addEventListener('click', ytStartSetup);
   $('#ytToggle').addEventListener('click', () => {
     const open = $('#ytWrap').dataset.open !== 'true';
     ytOpen(open);

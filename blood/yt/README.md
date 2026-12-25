@@ -5,9 +5,10 @@ A native YouTube downloader prototype written in [Blood](https://github.com/anom
 into an output directory. Video mode downloads best video + best audio and muxes them with
 `ffmpeg -c copy`.
 
-This is an exploratory prototype, not the default backend. `yt-dlp` remains the default
+This is an exploratory prototype, not the first-choice backend: `yt-dlp` is tried first
 because YouTube's defenses change often and Blood is pre-alpha (its TLS and crypto are
-unaudited).
+unaudited). It is the automatic fallback when yt-dlp is missing or YouTube answers with its
+"confirm you're not a bot" check, and it needs no cookies or password prompts.
 
 ## Requirements
 
@@ -35,7 +36,7 @@ and locked packages under `<cache>/v1/pkgs/`; `.blood/` is no longer used.
 ## Usage
 
 ```sh
-blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height N] [--json] [--keep-parts]
+blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height N] [--list] [--json] [--keep-parts]
 ```
 
 - `<url>`: `watch?v=...`, `youtu.be/...`, `/shorts/...`, `/embed/...`, `/live/...`, a bare
@@ -45,6 +46,10 @@ blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height 
 - `--mode video`: saves best video at or below `--max-height` (default 1080) plus best audio,
   muxed into `.mp4` (H.264 + AAC), `.webm` (VP9 + Opus), or `.mkv` for mixed codecs.
 - `--items`: 1-based selection for playlists/channels (default: all entries on the first page).
+- `--list` (alias `--probe`): list the video, playlist or channel without downloading. With
+  `--json` it prints `{"ok":true,"kind":"video|playlist","id","url","title","duration","channel","thumbnail","count","truncated","entries":[{id,url,title,duration,channel,thumbnail}]}`
+  (the same shape the console's `/youtube/resolve` returns); on failure it prints
+  `{"ok":false,"error":"..."}` and exits `1`.
 - `--json`: prints `{"ok":bool,"mode":"audio|video","out_dir":"...","downloaded":[{id,title,path,kind,itag,audio_itag,bytes,duration_s}],"failed":[{id,error}]}`.
 - Exit code: `0` all downloaded, `1` one or more failed, `2` usage error.
 
@@ -55,6 +60,7 @@ blood-yt "https://www.youtube.com/watch?v=jNQXAC9IVRw" --mode audio --out ./out
 blood-yt "https://www.youtube.com/watch?v=dQw4w9WgXcQ" --mode video --max-height 720 --out ./out
 blood-yt "https://www.youtube.com/playlist?list=PLIgpwT-VVWvs" --mode audio --items 1,3 --out ./out
 blood-yt "https://www.youtube.com/@jawed" --mode audio --out ./out --json
+blood-yt "https://www.youtube.com/playlist?list=PLIgpwT-VVWvs" --list --json
 ```
 
 ## How it works
@@ -89,6 +95,12 @@ Verified against live YouTube (December 2026):
 
 ## Integration
 
-Behind `web/youtube.py`'s adapter, select the backend with `REUSE_YT_BACKEND=blood|yt-dlp`
-(default `yt-dlp`). The Blood backend shells out to `blood-yt <url> --mode audio --out DIR --json`
-and reads the JSON summary; fall back to `yt-dlp` when `blood-yt` is missing or exits non-zero.
+`youtube.py` (shared by the CLI and the web console) tries `yt-dlp` first and falls back to
+`blood-yt` automatically when yt-dlp is missing or YouTube answers with its "confirm you're not
+a bot" check: `blood-yt <url> --list --json` for listings and
+`blood-yt <url> --mode audio|video --out DIR --json` for downloads. No cookies or password
+prompts are involved. `reuse youtube-setup` (or the console's **Set up native YouTube
+downloader** button) installs the Blood 0.0.23 toolchain into `~/.blood` if absent and builds
+`~/.cache/reuse/blood-yt`; `REUSE_BLOOD_YT` points at a specific binary, and
+`REUSE_YT_BACKEND=blood` tries blood-yt first with yt-dlp as the backstop. Any blood-yt failure
+falls back to yt-dlp.

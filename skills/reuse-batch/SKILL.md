@@ -398,10 +398,12 @@ metadata only (no download) and estimates from the reported durations
 reported and counted in `failed`/`failed_files` (keyed by the video URL) while
 the rest continues; if every download fails the command exits 2 without
 launching a container. yt-dlp is an optional extra:
-`pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); without it the
-command exits 2 with that install hint. The shared `youtube.py` adapter gives
-the CLI the same `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` session,
-bounded retry, readable errors and `REUSE_YT_BACKEND=blood` fallback as the
+`pip install "reuse-server[youtube]"` (or `pip install yt-dlp`); when it is
+missing or YouTube asks for a bot check, the native `blood-yt` downloader
+takes over automatically (build it once with `reuse youtube-setup`; no sudo,
+keychain or password prompts). The shared `youtube.py` adapter gives the CLI
+the same bounded retry, readable errors, `REUSE_YT_BACKEND=blood` option and
+advanced `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` session as the
 console.
 
 ## Web console batch and YouTube
@@ -472,19 +474,23 @@ downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
 `GET /youtube/status`) and join the same batch. The CLI takes the same links
 with `reuse enhance <url>` through the shared `youtube.py` adapter. yt-dlp is
 an optional extra: `pip install "reuse-server[youtube]"` (or `pip install
-yt-dlp`); without it the console and CLI show the install hint.
-`REUSE_YT_BACKEND=blood` opts into the native
-`blood-yt` prototype (`REUSE_BLOOD_YT` or `blood-yt` on PATH; build from
-`blood/yt/` with `blood build -o blood-yt`); links still resolve through
-yt-dlp, and any blood-yt failure falls back to yt-dlp, which stays the default.
-The prototype is fragile (one undocumented InnerTube client, no kids/live/
+yt-dlp`). When yt-dlp is missing or YouTube asks for a bot check, resolve and
+download fall back automatically to the native `blood-yt` downloader with no
+cookies and no password prompts; the YouTube panel offers a one-click **Set up
+native YouTube downloader** button (or run `reuse youtube-setup`), which
+installs the Blood toolchain into `~/.blood` if absent and builds
+`~/.cache/reuse/blood-yt` with no sudo, keychain or prompts.
+`REUSE_YT_BACKEND=blood` tries blood-yt first (`REUSE_BLOOD_YT` or `blood-yt`
+on PATH, then the cached build); any blood-yt failure falls back to yt-dlp.
+The downloader is fragile (one undocumented InnerTube client, no kids/live/
 members-only/age-restricted videos, first playlist/channel page only, no
-Windows target) - keep yt-dlp as the default. `REUSE_YT_COOKIES=/path/to/cookies.txt`
-or `REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` gives yt-dlp a
-signed-in session for age-restricted or bot-checked videos (the file wins if
-both are set; a missing or unreadable file errors clearly; cookie contents are
-never logged). Transient bot-check/429/5xx/network failures retry once after
-1.5 s (resolve within its 120 s budget; downloads only before progress starts);
+Windows target). `REUSE_YT_COOKIES=/path/to/cookies.txt` or
+`REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` gives yt-dlp a
+signed-in session for age-restricted videos or as an advanced alternative (the
+file wins if both are set; a missing or unreadable file errors clearly; cookie
+contents are never logged). Transient bot-check/429/5xx/network failures retry
+once after 1.5 s (resolve within its 120 s budget; downloads only before
+progress starts);
 private/unavailable/age-restricted/members-only/region-locked/not-found errors
 do not retry. Playlists skip unavailable entries and report a clear error when
 none are playable.

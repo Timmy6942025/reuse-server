@@ -5,6 +5,7 @@ network. Each fake invocation appends its argv to a log and pops the next
 canned resolve/download step from a small state file.
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -119,6 +120,7 @@ def fake_ytdlp(tmp_path, monkeypatch):
     monkeypatch.delenv(yt.BACKEND_ENV, raising=False)
     monkeypatch.delenv(yt.BLOOD_ENV, raising=False)
     monkeypatch.setattr(yt, "command", lambda: [sys.executable, str(script)])
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
     monkeypatch.setattr(yt, "_VERSION", None)
     monkeypatch.setattr(yt, "RETRY_BACKOFF_S", 0.05)
 
@@ -463,3 +465,361 @@ def test_summarize_truncates_above_200_entries():
     entries = [{"id": f"v{i}", "title": f"Part {i}"} for i in range(201)]
     view = yt.summarize({"_type": "playlist", "id": "PL201", "title": "Huge", "entries": entries})
     assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
+
+
+_FAKE_BLOOD = r"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+cfg = json.loads(Path(os.environ["FAKE_BLOOD_CFG"]).read_text())
+with open(os.environ["FAKE_BLOOD_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\n")
+if "--list" in args:
+    if cfg.get("list_exit"):
+        print("blood-yt: playability UNPLAYABLE: This video is not available", file=sys.stderr)
+        sys.exit(cfg["list_exit"])
+    listing = cfg.get("listing")
+    if listing is None:
+        listing = {"ok": True, "kind": "playlist", "id": "PL1", "url": args[0],
+                   "title": "Blood playlist", "duration": 0, "channel": "Some Church",
+                   "thumbnail": "", "count": 2, "truncated": False,
+                   "entries": [
+                       {"id": "aaaaaaaaaaa", "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                        "title": "Part 1", "duration": 60, "channel": "Some Church",
+                        "thumbnail": "https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg"},
+                       {"id": "bbbbbbbbbbb", "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                        "title": "Part 2", "duration": 120, "channel": "Some Church",
+                        "thumbnail": ""},
+                   ]}
+    print(json.dumps(listing))
+    sys.exit(0)
+out = Path(args[args.index("--out") + 1])
+mode = args[args.index("--mode") + 1]
+if cfg.get("exit"):
+    print("blood-yt: playability UNPLAYABLE: This video is not available", file=sys.stderr)
+    sys.exit(cfg["exit"])
+ext = "mp4" if mode == "video" else "m4a"
+p = out / ("clip [dQw4w9WgXcQ]." + ext)
+p.write_bytes(b"BLOOD" + ext.encode())
+print(json.dumps({"ok": True, "mode": mode, "out_dir": str(out),
+                  "downloaded": [{"id": "dQw4w9WgXcQ", "title": "Clip", "path": str(p),
+                                  "kind": ext, "bytes": p.stat().st_size, "duration_s": 2.0}],
+                  "failed": []}))
+"""
+
+
+@pytest.fixture
+def fake_blood(tmp_path, monkeypatch, fake_ytdlp):
+    """A stand-in blood-yt: --list prints a listing, download writes a file and a summary."""
+    script = tmp_path / "blood-yt-fake.py"
+    script.write_text(_FAKE_BLOOD)
+    cfg = tmp_path / "blood.json"
+    log = tmp_path / "blood.log"
+    cfg.write_text("{}")
+    log.write_text("")
+    monkeypatch.setenv("FAKE_BLOOD_CFG", str(cfg))
+    monkeypatch.setenv("FAKE_BLOOD_LOG", str(log))
+    monkeypatch.setattr(yt, "blood_command", lambda: [sys.executable, str(script)])
+
+    class Fake:
+        def configure(self, **kw):
+            cfg.write_text(json.dumps(kw))
+
+        def calls(self):
+            return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+    return Fake()
+
+
+def test_resolve_falls_back_to_blood_on_bot_check(fake_ytdlp, fake_blood):
+    fake_ytdlp.configure(resolve=[{"error": "Sign in to confirm you're not a bot"}])
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL1")
+    assert view["kind"] == "playlist" and view["count"] == 2
+    assert [e["title"] for e in view["entries"]] == ["Part 1", "Part 2"]
+    assert view["entries"][0]["thumbnail"] == "https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg"
+    assert view["url"] == "https://www.youtube.com/playlist?list=PL1"
+    assert len(fake_ytdlp.calls()) == 2  # yt-dlp tried, retried once, then blood-yt
+    blood = fake_blood.calls()
+    assert len(blood) == 1
+    assert blood[0][0] == "https://www.youtube.com/playlist?list=PL1"
+    assert "--list" in blood[0] and "--json" in blood[0]
+    assert "--cookies" not in blood[0] and "--cookies-from-browser" not in blood[0]
+
+
+def test_resolve_falls_back_to_blood_when_ytdlp_is_missing(fake_ytdlp, fake_blood, monkeypatch):
+    def missing():
+        raise yt.YouTubeError("yt-dlp is not installed - pip install yt-dlp", "missing")
+
+    monkeypatch.setattr(yt, "command", missing)
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL1")
+    assert view["kind"] == "playlist" and view["count"] == 2
+    assert fake_ytdlp.calls() == []
+
+
+def test_download_falls_back_to_blood_on_bot_check(fake_ytdlp, fake_blood, tmp_path):
+    fake_ytdlp.configure(download=[{"error": "Sign in to confirm you're not a bot"}])
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
+    assert path.name == "clip [dQw4w9WgXcQ].m4a" and path.read_bytes() == b"BLOODm4a"
+    assert info == {"backend": "blood"}
+    assert len(fake_ytdlp.calls()) == 2
+    blood = fake_blood.calls()
+    assert len(blood) == 1 and blood[0][0] == "https://youtu.be/dQw4w9WgXcQ"
+    assert blood[0][blood[0].index("--mode") + 1] == "audio"
+    assert "--json" in blood[0]
+
+
+def test_download_falls_back_to_blood_when_ytdlp_is_missing(fake_ytdlp, fake_blood, tmp_path,
+                                                              monkeypatch):
+    def missing():
+        raise yt.YouTubeError("yt-dlp is not installed - pip install yt-dlp", "missing")
+
+    monkeypatch.setattr(yt, "command", missing)
+    info = {}
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "video", info=info)
+    assert path.suffix == ".mp4" and info == {"backend": "blood"}
+
+
+def test_blood_listing_json_is_parsed(fake_ytdlp, fake_blood):
+    fake_ytdlp.configure(resolve=[{"error": "Sign in to confirm you're not a bot"}])
+    fake_blood.configure(listing={
+        "ok": True, "kind": "video", "id": "dQw4w9WgXcQ",
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "A single sermon",
+        "duration": 212, "channel": "Some Church", "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg",
+        "count": 1, "truncated": False,
+        "entries": [{"id": "dQw4w9WgXcQ", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                     "title": "A single sermon", "duration": 212, "channel": "Some Church",
+                     "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg"}],
+    })
+    view = yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    assert view["kind"] == "video" and view["count"] == 1
+    assert view["title"] == "A single sermon" and view["duration"] == 212.0
+    assert view["channel"] == "Some Church"
+    assert view["thumbnail"] == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg"
+    assert view["entries"][0]["id"] == "dQw4w9WgXcQ"
+
+
+def test_blood_listing_view_synthesizes_a_video_entry_and_truncates():
+    view = yt._blood_listing_view({"ok": True, "kind": "video", "id": "abc", "title": "T",
+                                   "duration": 5, "channel": "C", "entries": []}, "u")
+    assert view["count"] == 1 and view["entries"][0]["id"] == "abc"
+    entries = [{"id": f"v{i:010d}", "title": f"Part {i}", "duration": i} for i in range(201)]
+    view = yt._blood_listing_view({"ok": True, "kind": "playlist", "id": "PL", "title": "Big",
+                                   "entries": entries}, "u")
+    assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
+    with pytest.raises(yt.YouTubeError, match="no playable"):
+        yt._blood_listing_view({"ok": True, "kind": "playlist", "id": "PL", "entries": []}, "u")
+
+
+def test_blood_failure_keeps_the_ytdlp_error(fake_ytdlp, fake_blood, tmp_path):
+    fake_ytdlp.configure(resolve=[{"error": "Sign in to confirm you're not a bot"}])
+    fake_blood.configure(list_exit=1)
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    assert "prove it is human" in str(e.value) and "reuse youtube-setup" in str(e.value)
+    fake_ytdlp.configure(download=[{"error": "Sign in to confirm you're not a bot"}])
+    fake_blood.configure(exit=1)
+    with pytest.raises(yt.YouTubeError) as e2:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert "prove it is human" in str(e2.value)
+
+
+def test_missing_blood_yt_gives_a_clear_setup_message(fake_ytdlp, monkeypatch, tmp_path):
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    fake_ytdlp.configure(resolve=[{"error": "Sign in to confirm you're not a bot"}])
+    with pytest.raises(yt.YouTubeError) as e:
+        yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    msg = str(e.value)
+    assert "prove it is human" in msg and "reuse youtube-setup" in msg
+    assert "REUSE_YT_COOKIES" in msg and "REUSE_YT_COOKIES_FROM_BROWSER" in msg
+    fake_ytdlp.configure(download=[{"error": "Sign in to confirm you're not a bot"}])
+    with pytest.raises(yt.YouTubeError) as e2:
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
+    assert "reuse youtube-setup" in str(e2.value)
+
+
+def test_blood_backend_tries_blood_first_for_resolve(fake_ytdlp, fake_blood, monkeypatch):
+    monkeypatch.setenv("REUSE_YT_BACKEND", "blood")
+    view = yt.resolve("https://www.youtube.com/playlist?list=PL1")
+    assert view["count"] == 2 and fake_ytdlp.calls() == []
+    fake_blood.configure(list_exit=1)
+    fake_ytdlp.configure(info=_VIDEO_INFO)
+    view = yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    assert view["id"] == "dQw4w9WgXcQ" and len(fake_ytdlp.calls()) == 1
+
+
+def test_failure_message_bot_check_primary_hint_is_native_setup():
+    msg = yt.failure_message("ERROR: [youtube] x: Sign in to confirm you're not a bot")
+    assert "prove it is human" in msg
+    assert "reuse youtube-setup" in msg
+    assert msg.index("reuse youtube-setup") < msg.index("REUSE_YT_COOKIES")
+    assert "REUSE_YT_COOKIES_FROM_BROWSER" in msg
+
+
+def test_ready_reports_either_backend(monkeypatch):
+    monkeypatch.setattr(yt, "available", lambda: False)
+    monkeypatch.setattr(yt, "blood_command", lambda: None)
+    assert yt.ready() is False
+    monkeypatch.setattr(yt, "blood_command", lambda: ["/opt/bin/blood-yt"])
+    assert yt.ready() is True
+
+
+def test_blood_command_finds_the_cached_build(tmp_path, monkeypatch):
+    cache = tmp_path / "cache" / "blood-yt"
+    cache.parent.mkdir(parents=True)
+    cache.write_text("#!/bin/sh\n")
+    cache.chmod(0o755)
+    monkeypatch.setattr(yt, "blood_cache_path", lambda: cache)
+    monkeypatch.delenv(yt.BLOOD_ENV, raising=False)
+    monkeypatch.setattr(yt.shutil, "which", lambda name: None)
+    assert yt.blood_command() == [str(cache)]
+
+
+def _fake_toolchain(tmp_path: Path, body: str) -> Path:
+    """A cross-platform fake Blood compiler: a Python script behind a shim."""
+    script = tmp_path / "fake_blood.py"
+    script.write_text(body)
+    if os.name == "nt":
+        shim = tmp_path / "blood-bin.cmd"
+        shim.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        shim = tmp_path / "blood-bin"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        shim.chmod(0o755)
+    return shim
+
+
+_FAKE_TOOLCHAIN_OK = r"""
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log = os.environ.get("FAKE_TOOLCHAIN_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(" ".join(args) + "\n")
+if args and args[0] == "pkg":
+    sys.exit(0)
+if args and args[0] == "build":
+    out = Path(args[args.index("-o") + 1])
+    if os.name == "nt":
+        out.write_text("@echo off\r\nexit /b 0\r\n")
+    else:
+        out.write_text("#!/bin/sh\nexit 0\n")
+        out.chmod(0o755)
+    sys.exit(0)
+sys.exit(1)
+"""
+
+_FAKE_TOOLCHAIN_FAIL = r"""
+import sys
+print("boom", file=sys.stderr)
+sys.exit(1)
+"""
+
+
+def test_setup_blood_builds_with_a_fake_toolchain(tmp_path, monkeypatch):
+    repo = tmp_path / "blood" / "yt"
+    repo.mkdir(parents=True)
+    (repo / "package.blood").write_text("Package { name: \"blood_yt\" }\n")
+    cache = tmp_path / "cache" / ("blood-yt.cmd" if os.name == "nt" else "blood-yt")
+    log = tmp_path / "toolchain.log"
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_OK)
+    monkeypatch.setenv("FAKE_TOOLCHAIN_LOG", str(log))
+    monkeypatch.setattr(yt, "blood_repo", lambda: repo)
+    monkeypatch.setattr(yt, "blood_cache_path", lambda: cache)
+    monkeypatch.setattr(yt, "find_blood_toolchain", lambda: str(toolchain))
+    logs = []
+    res = yt.setup_blood(log=logs.append)
+    assert res["ok"] is True and res["already"] is False and res["path"] == str(cache)
+    assert cache.is_file() and os.access(cache, os.X_OK)
+    calls = log.read_text().splitlines()
+    assert calls[0] == "pkg fetch"
+    assert calls[1].startswith("build -o ")
+    assert any("building blood-yt" in m for m in logs)
+    # a second run reuses the cached build without calling the toolchain
+    before = log.read_text()
+    res2 = yt.setup_blood()
+    assert res2["ok"] is True and res2["already"] is True
+    assert log.read_text() == before
+    # --force rebuilds
+    res3 = yt.setup_blood(force=True)
+    assert res3["ok"] is True and res3["already"] is False
+    assert log.read_text() != before
+
+
+def test_setup_blood_reports_missing_sources_and_build_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(yt, "blood_repo", lambda: tmp_path / "missing")
+    monkeypatch.setattr(yt, "blood_cache_path", lambda: tmp_path / "cache" / "blood-yt")
+    res = yt.setup_blood()
+    assert res["ok"] is False and "checkout" in res["error"]
+    repo = tmp_path / "blood" / "yt"
+    repo.mkdir(parents=True)
+    (repo / "package.blood").write_text("Package {}\n")
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_FAIL)
+    monkeypatch.setattr(yt, "blood_repo", lambda: repo)
+    monkeypatch.setattr(yt, "find_blood_toolchain", lambda: str(toolchain))
+    res = yt.setup_blood()
+    assert res["ok"] is False and "blood build failed" in res["error"]
+    assert "boom" in res["log"]
+
+
+def test_setup_blood_installs_the_toolchain_when_missing(tmp_path, monkeypatch):
+    repo = tmp_path / "blood" / "yt"
+    repo.mkdir(parents=True)
+    (repo / "package.blood").write_text("Package {}\n")
+    cache = tmp_path / "cache" / ("blood-yt.cmd" if os.name == "nt" else "blood-yt")
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_OK)
+    state = {"installed": False, "calls": 0}
+
+    def find():
+        return str(toolchain) if state["installed"] else None
+
+    def install(note):
+        state["calls"] += 1
+        state["installed"] = True
+        note("installed fake toolchain")
+        return True, ""
+
+    monkeypatch.setattr(yt, "blood_repo", lambda: repo)
+    monkeypatch.setattr(yt, "blood_cache_path", lambda: cache)
+    monkeypatch.setattr(yt, "find_blood_toolchain", find)
+    monkeypatch.setattr(yt, "_install_blood_toolchain", install)
+    res = yt.setup_blood()
+    assert res["ok"] is True and state["calls"] == 1
+    assert "installed fake toolchain" in res["log"]
+    # an installer failure is reported clearly
+    cache.unlink()
+    state["installed"] = False
+    monkeypatch.setattr(yt, "_install_blood_toolchain", lambda note: (False, "no curl"))
+    res2 = yt.setup_blood()
+    assert res2["ok"] is False and res2["error"] == "no curl"
+
+
+def test_cli_youtube_setup_prints_json_and_exit_code(monkeypatch, capsys):
+    import cli
+    seen = {}
+
+    def fake_setup(force=False, log=None):
+        seen["force"] = force
+        if log:
+            log("building")
+        return {"ok": True, "path": "/tmp/blood-yt", "already": False, "error": "", "log": "built"}
+
+    monkeypatch.setattr(yt, "setup_blood", fake_setup)
+    rc = cli.main(["youtube-setup", "--json", "--force"])
+    out = capsys.readouterr()
+    assert rc == 0 and seen["force"] is True
+    data = json.loads(out.out)
+    assert data["ok"] is True and data["path"] == "/tmp/blood-yt"
+    assert "building" in out.err
+
+
+def test_cli_youtube_setup_reports_failure(monkeypatch, capsys):
+    import cli
+    monkeypatch.setattr(yt, "setup_blood", lambda force=False, log=None: {
+        "ok": False, "path": "", "already": False, "error": "blood build failed", "log": "boom"})
+    rc = cli.main(["youtube-setup"])
+    out = capsys.readouterr()
+    assert rc == 1 and "blood build failed" in out.err

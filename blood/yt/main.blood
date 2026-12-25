@@ -1,7 +1,7 @@
 /// blood-yt: native YouTube downloader prototype (audio/video, single video, playlist, channel).
 namespace blood_yt
 
-pub const USAGE: str = "usage: blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height N] [--json] [--keep-parts]\n\nDownloads a YouTube video, playlist, or channel (first page of entries).\n  --mode audio|video   audio (default) saves the best audio stream; video muxes best video + audio with ffmpeg\n  --out DIR            output directory (default: .)\n  --items SPEC         1-based selection for playlists/channels, e.g. 1,3,5-7 (default: all)\n  --max-height N       max video height for --mode video (default: 1080)\n  --json               print a JSON summary\n  --keep-parts         keep intermediate video/audio files after muxing\n"
+pub const USAGE: str = "usage: blood-yt <url> [--mode audio|video] [--out DIR] [--items 1,3,5-7] [--max-height N] [--list] [--json] [--keep-parts]\n\nDownloads a YouTube video, playlist, or channel (first page of entries).\n  --mode audio|video   audio (default) saves the best audio stream; video muxes best video + audio with ffmpeg\n  --out DIR            output directory (default: .)\n  --items SPEC         1-based selection for playlists/channels, e.g. 1,3,5-7 (default: all)\n  --max-height N       max video height for --mode video (default: 1080)\n  --list               list the video, playlist or channel without downloading (alias: --probe)\n  --json               print a JSON summary\n  --keep-parts         keep intermediate video/audio files after muxing\n"
 
 @derive(Copy)
 pub enum Mode { Audio, Video }
@@ -14,6 +14,7 @@ pub struct Options {
     pub max_height: u64 = 1080,
     pub json: bool = false,
     pub keep_parts: bool = false,
+    pub list: bool = false,
     pub help: bool = false,
 }
 
@@ -42,6 +43,8 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
             opts.help = true
         } else if a == "--json" {
             opts.json = true
+        } else if a == "--list" || a == "--probe" {
+            opts.list = true
         } else if a == "--keep-parts" {
             opts.keep_parts = true
         } else if a == "--mode" {
@@ -224,7 +227,79 @@ pub fn print_summary(opts: Options, rows: Vec<Row>, failures: Vec<FailureRow>) n
     }
 }
 
+pub fn print_listing(opts: Options, listing: Listing) needs { std.sys.Stdio } {
+    if opts.json {
+        let out = std.text.with_capacity(512)
+        out.push("{\"ok\":true,\"kind\":\"")
+        out.push(json_escape(listing.kind))
+        out.push("\",\"id\":\"")
+        out.push(json_escape(listing.id))
+        out.push("\",\"url\":\"")
+        out.push(json_escape(listing.url))
+        out.push("\",\"title\":\"")
+        out.push(json_escape(listing.title))
+        out.push("\",\"duration\":")
+        std.text.push_u64(mut out, listing.duration_s)
+        out.push(",\"channel\":\"")
+        out.push(json_escape(listing.channel))
+        out.push("\",\"thumbnail\":\"")
+        out.push(json_escape(listing.thumbnail))
+        out.push("\",\"count\":")
+        std.text.push_u64(mut out, listing.entries.len())
+        out.push(",\"truncated\":false,\"entries\":[")
+        let first = true
+        for e in listing.entries {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"id\":\"")
+            out.push(json_escape(e.id))
+            out.push("\",\"url\":\"https://www.youtube.com/watch?v=")
+            out.push(json_escape(e.id))
+            out.push("\",\"title\":\"")
+            out.push(json_escape(e.title))
+            out.push("\",\"duration\":")
+            std.text.push_u64(mut out, e.duration_s)
+            out.push(",\"channel\":\"")
+            out.push(json_escape(e.channel))
+            out.push("\",\"thumbnail\":\"")
+            out.push(json_escape(e.thumbnail))
+            out.push("\"}")
+        }
+        out.push("]}\n")
+        std.sys.Stdio.write_out(out) ?? ()
+    } else {
+        let head = "${listing.kind} ${listing.id}: ${listing.title} (${listing.entries.len()} entries)\n"
+        std.sys.Stdio.write_out(head) ?? ()
+        for e in listing.entries {
+            let row = "  ${e.id}  ${e.title}\n"
+            std.sys.Stdio.write_out(row) ?? ()
+        }
+    }
+}
+
+pub fn run_listing(opts: Options) -> u8 needs { http.Client, std.sys.Stdio } {
+    match try { list_target(opts.url)? } {
+        .Ok(listing) => {
+            print_listing(opts, listing)
+            0
+        }
+        .Err(e) => {
+            let msg = e.describe()
+            if opts.json {
+                let out = "{\"ok\":false,\"error\":\"${json_escape(msg)}\"}\n"
+                std.sys.Stdio.write_out(out) ?? ()
+            } else {
+                std.sys.Stdio.eprintln("blood-yt: $msg")
+            }
+            1
+        }
+    }
+}
+
 pub fn run(opts: Options) -> u8 needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    if opts.list {
+        return run_listing(opts)
+    }
     let target = parse_target(opts.url)?
     let entries = match target {
         Target.Video { id } => {

@@ -51,6 +51,7 @@ TRACKED_SUBCOMMANDS = [
     "web",
     "watch",
     "quick-action",
+    "youtube-setup",
     "completion",
 ]
 SUBCOMMAND_DOCS = {
@@ -63,6 +64,7 @@ SUBCOMMAND_DOCS = {
     "web": ["README.md", "skills/reuse/SKILL.md"],
     "watch": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
     "quick-action": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "youtube-setup": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
     "completion": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
 }
 FORMAT_TOKENS = ("flac", "wav", "mp3", "m4a", "mp4", "ogg", "opus", "aac", "alac", "aiff")
@@ -74,6 +76,7 @@ ENDPOINTS = [
     "/batch/{id}/cancel",
     "/batch/{id}/ingest",
     "/youtube/status",
+    "/youtube/setup",
     "/youtube/resolve",
     "/youtube/download",
     "/store",
@@ -811,6 +814,7 @@ def code_route_line(src: str, endpoint: str) -> int | None:
                                r'parts\[2\] not in \("upload", "ingest", "start", "cancel"\)'],
         "/batch/{id}/ingest": [r'path\.startswith\("/batch/"\)', r'action == "ingest"'],
         "/youtube/status": [r'path == "/youtube/status"'],
+        "/youtube/setup": [r'path == "/youtube/setup"'],
         "/youtube/resolve": [r'"/youtube/resolve"'],
         "/youtube/download": [r'"/youtube/download"'],
         "/store": [r'path == "/store"'],
