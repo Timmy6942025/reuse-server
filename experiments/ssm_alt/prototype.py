@@ -124,19 +124,39 @@ _alt_ext = None
 
 
 def _load_alt_ext():
-    """Load the channel-last loop-scan extension (reuse_ssm_alt.so)."""
+    """Load the channel-last loop-scan extensions.
+
+    Two modules built with the same flags as the shipped kernels they replace:
+    reuse_ssm_alt_pre.so (mamba_pre_cl, no --use_fast_math, matching
+    reuse_fused_ln.so) and reuse_ssm_alt_scan.so (fwd_dt_cl, --use_fast_math,
+    matching the shipped scan extension). A legacy single-module
+    reuse_ssm_alt.so is still accepted.
+    """
     global _alt_ext
     if _alt_ext is not None:
         return _alt_ext
     import importlib.util
+    import types
+
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    d = os.environ.get("REUSE_SSM_ALT_DIR", "/kernel/ssmalt")
+    pre_p = os.path.join(d, "reuse_ssm_alt_pre.so")
+    scan_p = os.path.join(d, "reuse_ssm_alt_scan.so")
+    if os.path.isfile(pre_p) and os.path.isfile(scan_p):
+        pre = load("reuse_ssm_alt_pre", pre_p)
+        scan = load("reuse_ssm_alt_scan", scan_p)
+        _alt_ext = types.SimpleNamespace(mamba_pre_cl=pre.mamba_pre_cl, fwd_dt_cl=scan.fwd_dt_cl)
+        return _alt_ext
     path = os.environ.get("REUSE_SSM_ALT_SO", "/kernel/ssmalt/reuse_ssm_alt.so")
-    if not os.path.isfile(path):
-        return None
-    spec = importlib.util.spec_from_file_location("reuse_ssm_alt", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _alt_ext = mod
-    return mod
+    if os.path.isfile(path):
+        _alt_ext = load("reuse_ssm_alt", path)
+        return _alt_ext
+    return None
 
 
 def _branch_out_z_cl(fw, x: torch.Tensor, fused, alt):

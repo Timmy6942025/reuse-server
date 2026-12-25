@@ -245,3 +245,55 @@ def bench_e2e(clips: dict[str, bytes], modes: list[str], out_dir: str = "/out/e2
                   f"windows {timed.calls} out {size}B", flush=True)
     _set_mode(enh, "production")
     return res
+
+
+def bench_real(clips: dict[str, bytes]) -> dict:
+    """Same-container production vs cl vs fp32 through process_audio (48 kHz).
+
+    Mirrors the CLI path (decode/resample to 48 kHz, 30 s window / 15 s hop,
+    16-bit WAV output) so the candidate-vs-production difference is measured
+    without cross-container cuDNN autotune noise.
+    """
+    import subprocess
+    import tempfile
+
+    from pipeline import process_audio
+    from server_cuda import CudaEnhancer
+
+    def decode_ff(path):
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                            "-show_entries", "stream=channels", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, check=True)
+        ch = int(r.stdout.strip().splitlines()[0])
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-"],
+                             capture_output=True, check=True).stdout
+        return np.frombuffer(raw, np.float32).reshape(-1, ch).astype(np.float32)
+
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    ref = CudaEnhancer(weights_dir="/root/weights", amp="none", pad_mode=3)
+    res = {"clips": {}}
+    with tempfile.TemporaryDirectory() as td:
+        for name, raw in clips.items():
+            outs = {}
+            for v in ("production", "cl", "fp32"):
+                if v == "fp32":
+                    e = ref
+                else:
+                    _set_mode(enh, v)
+                    e = enh
+                p = os.path.join(td, f"{name}.{v}.wav")
+                process_audio(e, raw, ".wav", 48000, 30.0, 15.0, True,
+                              out_fmt="wav", out_path=p)
+                outs[v] = decode_ff(p)
+            _set_mode(enh, "production")
+            prod, cl, fp32 = outs["production"], outs["cl"], outs["fp32"]
+            res["clips"][name] = {
+                "prod_vs_fp32": {"si_sdr": round(si_sdr(prod, fp32), 2), "lsd": round(lsd(prod, fp32), 3)},
+                "cl_vs_fp32": {"si_sdr": round(si_sdr(cl, fp32), 2), "lsd": round(lsd(cl, fp32), 3)},
+                "cl_vs_prod": {"si_sdr": round(si_sdr(cl, prod), 2), "lsd": round(lsd(cl, prod), 3),
+                               "max_abs": float(np.max(np.abs(cl - prod)))},
+            }
+            print(f"[real] {name}: prod {res['clips'][name]['prod_vs_fp32']['si_sdr']:.2f} "
+                  f"cl {res['clips'][name]['cl_vs_fp32']['si_sdr']:.2f} "
+                  f"cl_vs_prod {res['clips'][name]['cl_vs_prod']['si_sdr']:.2f}", flush=True)
+    return res

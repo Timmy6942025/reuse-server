@@ -42,7 +42,8 @@ BUILD_IMAGE = (
     .apt_install("git", "ninja-build")
     .pip_install("torch==" + TORCH_VERSION, index_url="https://download.pytorch.org/whl/cu124")
     .pip_install("ninja", "packaging", "setuptools", "wheel")
-    .add_local_file(HERE / "ssm_alt_kernels.cu", remote_path="/root/ssm_alt_kernels.cu")
+    .add_local_file(HERE / "ssm_alt_pre.cu", remote_path="/root/ssm_alt_pre.cu")
+    .add_local_file(HERE / "ssm_alt_scan.cu", remote_path="/root/ssm_alt_scan.cu")
 )
 
 GPU_IMAGE = (
@@ -82,31 +83,36 @@ def build_alt() -> str:
     os.environ.setdefault("MAX_JOBS", str(os.cpu_count() or 4))
     if Path("/usr/local/cuda/bin/nvcc").exists():
         os.environ.setdefault("CUDA_HOME", "/usr/local/cuda")
+    base_flags = [
+        "-O3", "-std=c++17",
+        "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
+        "-U__CUDA_NO_BFLOAT16_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+        "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
+        "--expt-relaxed-constexpr", "--expt-extended-lambda",
+        "--ptxas-options=-v", "-lineinfo", "--threads", "2",
+    ]
     t0 = time.time()
-    load(
-        name="reuse_ssm_alt",
-        sources=["/root/ssm_alt_kernels.cu"],
-        extra_cflags=["-O3", "-std=c++17"],
-        extra_cuda_cflags=[
-            "-O3", "-std=c++17",
-            "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
-            "-U__CUDA_NO_BFLOAT16_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-            "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
-            "--expt-relaxed-constexpr", "--expt-extended-lambda", "--use_fast_math",
-            "--ptxas-options=-v", "-lineinfo", "--threads", "2",
-        ],
-        build_directory=str(work),
-        verbose=True,
-        with_cuda=True,
-    )
-    so = work / "reuse_ssm_alt.so"
-    if not so.is_file():
-        raise SystemExit(f"build produced no {so}")
+    # mamba_pre_cl must match the shipped reuse_fused_ln.so build (no
+    # --use_fast_math: precise expf/div in the silu); fwd_dt_cl must match the
+    # shipped scan extension build (--use_fast_math: fast exp2f/logf).
+    built = []
+    for name, src, fast in (("reuse_ssm_alt_pre", "/root/ssm_alt_pre.cu", False),
+                            ("reuse_ssm_alt_scan", "/root/ssm_alt_scan.cu", True)):
+        bdir = work / name
+        bdir.mkdir(parents=True)
+        flags = list(base_flags) + (["--use_fast_math"] if fast else [])
+        load(name=name, sources=[src], extra_cflags=["-O3", "-std=c++17"],
+             extra_cuda_cflags=flags, build_directory=str(bdir), verbose=True, with_cuda=True)
+        so = bdir / f"{name}.so"
+        if not so.is_file():
+            raise SystemExit(f"build produced no {so}")
+        built.append((so, name))
     dst = Path("/builds/ssmalt")
     dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(so, dst / so.name)
+    for so, name in built:
+        shutil.copy2(so, dst / so.name)
     builds.commit()
-    return f"built {so.name} ({so.stat().st_size / 1e6:.2f} MB) in {time.time() - t0:.0f}s"
+    return f"built {', '.join(f'{so.name} ({so.stat().st_size / 1e6:.2f} MB)' for so, _ in built)} in {time.time() - t0:.0f}s"
 
 
 @app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
@@ -124,7 +130,8 @@ def verify_alt() -> str:
 
     ship_scan = load("selective_scan_cuda_patched", "/kernel/ship/selective_scan_cuda_patched.so")
     ship_ln = load("reuse_fused_ln", "/kernel/ship/reuse_fused_ln.so")
-    alt = load("reuse_ssm_alt", "/kernel/ssmalt/reuse_ssm_alt.so")
+    alt_pre = load("reuse_ssm_alt_pre", "/kernel/ssmalt/reuse_ssm_alt_pre.so")
+    alt_scan = load("reuse_ssm_alt_scan", "/kernel/ssmalt/reuse_ssm_alt_scan.so")
     out = {}
     D, N, R = 256, 16, 4
     for (B, L) in [(481, 1536), (1501, 512), (481, 1501), (1501, 481), (4, 512), (4, 1536)]:
@@ -136,7 +143,7 @@ def verify_alt() -> str:
         xp_w = torch.randn(36, D, device="cuda", dtype=torch.bfloat16, generator=g) * 0.05
         # mamba_pre comparison
         c0, z0, xd0 = ship_ln.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L)
-        c1, z1, xd1 = alt.mamba_pre_cl(x, in_w, conv_w, conv_b, xp_w, B, L)
+        c1, z1, xd1 = alt_pre.mamba_pre_cl(x, in_w, conv_w, conv_b, xp_w, B, L)
         rec = {
             "pre_conv_max_abs": float((c1.float() - c0.transpose(1, 2).float()).abs().max()),
             "pre_z_max_abs": float((z1.float() - z0.transpose(1, 2).float()).abs().max()),
@@ -149,7 +156,7 @@ def verify_alt() -> str:
         db = torch.randn(D, device="cuda", generator=g) * 0.1
         o_ship = ship_scan.fwd_dt(c0, xd0[:, :4], dt_w, A, xd0[:, 4:20].unsqueeze(1),
                                   xd0[:, 20:36].unsqueeze(1), Dv, z0, db, True)[0]
-        o_alt = alt.fwd_dt_cl(c1, xd1, dt_w, A, Dv, z1, db, True)
+        o_alt = alt_scan.fwd_dt_cl(c1, xd1, dt_w, A, Dv, z1, db, True)
         d = (o_alt.float() - o_ship.transpose(1, 2).float()).abs()
         rec["scan_max_abs"] = float(d.max())
         rec["scan_mean_abs"] = float(d.mean())
@@ -169,10 +176,10 @@ def verify_alt() -> str:
             return round(s.elapsed_time(e) / iters, 3)
 
         rec["pre_ship_ms"] = t(lambda: ship_ln.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L))
-        rec["pre_cl_ms"] = t(lambda: alt.mamba_pre_cl(x, in_w, conv_w, conv_b, xp_w, B, L))
+        rec["pre_cl_ms"] = t(lambda: alt_pre.mamba_pre_cl(x, in_w, conv_w, conv_b, xp_w, B, L))
         rec["scan_ship_ms"] = t(lambda: ship_scan.fwd_dt(c0, xd0[:, :4], dt_w, A, xd0[:, 4:20].unsqueeze(1),
                                                          xd0[:, 20:36].unsqueeze(1), Dv, z0, db, True))
-        rec["scan_cl_ms"] = t(lambda: alt.fwd_dt_cl(c1, xd1, dt_w, A, Dv, z1, db, True))
+        rec["scan_cl_ms"] = t(lambda: alt_scan.fwd_dt_cl(c1, xd1, dt_w, A, Dv, z1, db, True))
         out[f"B{B}_L{L}"] = rec
         print(f"[alt] B{B}_L{L}: {rec}", flush=True)
         del x, in_w, conv_w, conv_b, xp_w, c0, z0, xd0, c1, z1, xd1, o_ship, o_alt
