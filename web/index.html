@@ -4094,6 +4094,7 @@
   let ytStage = 'input';   // input -> choice -> list
   let ytGen = 0;           // bumps on close so a late resolve cannot reopen the panel
   let ytNeedsSetup = false;  // a bot check asked for the native downloader
+  let ytCheckSeq = 0;        // a stale /youtube/status reply must not undo a resolve error
   let ytSetupTimer = null;   // polls /youtube/status while the setup builds
 
   const YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
@@ -4236,10 +4237,13 @@
   }
 
   async function checkYouTube() {
+    const seq = ++ytCheckSeq;
     try {
       const r = await fetch('/youtube/status');
       if (!r.ok) return;
-      ytInfo = await r.json();
+      const info = await r.json();
+      if (seq !== ytCheckSeq) return;  // a newer check or a resolve error won
+      ytInfo = info;
     } catch { return; }
     mp4Batch = !!ytInfo.mp4;
     if (ytInfo.blood_available) ytNeedsSetup = false;
@@ -4358,6 +4362,7 @@
       ytStatus(esc(msg), true);
       if (err.needsSetup) {
         ytNeedsSetup = true;
+        ytCheckSeq++;  // a status check that started earlier must not hide this row
         ytSetupRow(err.setupAvailable !== false,
           err.setupAvailable !== false ? 'one click, no password or cookies' : '');
       }
@@ -4480,6 +4485,7 @@
       recordError('download', 'download', qName(q), q.error);
       if (err.needsSetup) {
         ytNeedsSetup = true;
+        ytCheckSeq++;  // a status check that started earlier must not hide this row
         ytSetupRow(true, 'one click, no password or cookies');
       }
       renderQueue();

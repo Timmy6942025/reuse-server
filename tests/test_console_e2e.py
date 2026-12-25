@@ -2293,7 +2293,13 @@ def test_reload_mid_batch_with_pending_download_resumes_it(console):
     console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
     console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
     # wait until the batch is actually running (not still collecting uploads)
-    console.wait("document.querySelector('#batchMeta').textContent.includes('/6 done')", timeout=15)
+    console.wait("""(async () => {
+      const q = JSON.parse(localStorage.getItem('reuseQueue') || '{}');
+      if (!q.batch || !q.batch.id) return false;
+      const r = await fetch('/batch/' + q.batch.id);
+      if (!r.ok) return false;
+      return (await r.json()).stage === 'running';
+    })()""", timeout=20)
     console.click("#ytToggle")
     console.fill("#ytUrl", "https://youtu.be/ovfdl001")
     press_key(console.cdp, "Enter")
