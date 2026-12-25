@@ -2843,6 +2843,21 @@
     }
   }
 
+  function releaseBatchRuns(b) {
+    // the batch is no longer in flight: runs it pushed out of the 8-run history
+    // have no way back, so their stored audio can go too
+    if (!b || !b.id) return;
+    const prefix = `${b.id}:`;
+    for (const id of [...protectedRuns]) {
+      if (!id.startsWith(prefix)) continue;
+      protectedRuns.delete(id);
+      if (runs.some((x) => x.id === id)) continue;
+      idbDel(`in:${id}`).catch(() => {});
+      idbDel(`out:${id}`).catch(() => {});
+      idbDel(`bout:${id}`).catch(() => {});
+    }
+  }
+
   async function restoreQueue() {
     let saved = null;
     try { saved = JSON.parse(lsGet(QUEUE_KEY) || 'null'); } catch { saved = null; }
@@ -3092,8 +3107,9 @@
 
   function renderQueue() {
     const activeEl = document.activeElement;
-    const activeRow = activeEl && $('#queueList').contains(activeEl) ? activeEl.closest('.q-item') : null;
-    const focusLabel = activeRow ? activeEl.getAttribute('aria-label') : null;
+    const inQueue = activeEl && $('#queueList').contains(activeEl);
+    const activeRow = inQueue && activeEl.closest ? activeEl.closest('.q-item') : null;
+    const focusLabel = inQueue ? activeEl.getAttribute('aria-label') : null;
     const focusQid = activeRow ? activeRow.dataset.qid : null;
     const panel = $('#queuePanel');
     const wasHidden = panel.hidden;
@@ -3321,7 +3337,8 @@
     retry.hidden = !failed;
     if (failed) retry.textContent = `Retry failed (${failed})`;
     downloadAllBtn.setAttribute('aria-disabled',
-      String(batch.results.size === 0 && downloadableRuns().length < 2));
+      String(batch.results.size === 0
+        && runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url))).length < 2));
   }
 
   async function enqueue(files) {
@@ -3770,7 +3787,7 @@
         changed = true;
         collectBatchResult(i, f, b).catch((e) => {
           if (e && e.name === 'AbortError') return;  // stopped or cleared: not a failed file
-          if (batch !== b || b.gen !== runGen) return;
+          if (batch !== b || b.stopped) return;
           q.status = 'error';
           q.error = `result: ${e.message}`;
           if (!q._errLogged) { q._errLogged = true; recordError('enhance', 'result', qName(q), q.error); }
@@ -3862,7 +3879,7 @@
     const b = batch;
     if (!b) return;
     while (b.fetching.size) await new Promise((r) => setTimeout(r, 100));
-    if (batch !== b || b.gen !== runGen) return;  // stopped or cleared while results were arriving
+    if (batch !== b || b.stopped) return;  // stopped or cleared while results were arriving
     releaseBatchRuns(b);
     for (const q of b.items) {
       if (q.status === 'error' && q.error && !q._errLogged) {
@@ -3881,6 +3898,7 @@
     const through = audio > 0 && elapsed > 0 ? `${(audio / elapsed).toFixed(1)}× realtime` : '';
     const lastIndex = [...b.items.keys()].filter((i) => b.results.has(b.items[i].id)).pop();
     if (lastIndex != null) await showBatchResult(lastIndex);  // the newest result drives the A/B scope
+    if (batch !== b || b.stopped) return;  // stopped while the result was decoding
     if (stopped && b.paused) {
       // paused after the current file: finished results stay, the rest go back to the queue
       queue.forEach((q) => {
@@ -3947,7 +3965,7 @@
 
   async function failBatch(err, b = batch) {
     if (!err || err.name === 'AbortError') return;
-    if (!b || batch !== b || b.gen !== runGen) return;  // cleared or superseded while failing
+    if (!b || batch !== b || b.stopped) return;  // cleared or superseded while failing
     const msg = errText(err, 'The batch failed. Is the server running? `reuse web --stub` for UI work.');
     queue.forEach((q) => {
       if (q.status === 'running') { q.status = 'error'; q.error = err.message || 'batch failed'; q._errLogged = true; }
@@ -5170,6 +5188,7 @@
     if (batch && batch.id) {  // a batch stops on the server, not one file at a time
       fetch(`${batch.apiBase}/batch/${batch.id}/cancel`, { method: 'POST' }).catch(() => {});
       batch.summary = 'stopped';
+      batch.stopped = true;
       releaseBatchRuns(batch);
     }
     cancelRemote();
@@ -5282,9 +5301,6 @@
     chunks.push(new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(central.length), ...u16(central.length),
       ...u32(offset - cdStart), ...u32(cdStart), ...u16(0)]));
     return new Blob(chunks, { type: 'application/zip' });
-  }
-  function downloadableRuns() {
-    return runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url)));
   }
   async function downloadAll() {
     if (batch && batch.results.size) return downloadBatch();  // this batch, not history
@@ -5775,18 +5791,6 @@
     dropRunFiles(id);
     protectedRuns.delete(id);
   }
-  function releaseBatchRuns(b) {
-    // the batch is no longer in flight: runs it pushed out of the 8-run history
-    // have no way back, so their stored audio can go too
-    if (!b || !b.id) return;
-    const prefix = `${b.id}:`;
-    for (const id of [...protectedRuns]) {
-      if (!id.startsWith(prefix)) continue;
-      protectedRuns.delete(id);
-      if (!runs.some((x) => x.id === id)) dropRunFiles(id);
-    }
-  }
-
   function deleteRun(id) {
     const i = runs.findIndex((x) => x.id === id);
     deletedRuns.add(id);
@@ -5815,6 +5819,10 @@
   }
 
   let savedRunsFocus = -1;
+  function downloadableRuns() {
+    return runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url)));
+  }
+
   function renderRuns() {
     const activeEl = document.activeElement;
     const focusRun = activeEl && $('#runList').contains(activeEl)
