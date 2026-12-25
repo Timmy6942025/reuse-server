@@ -77,6 +77,10 @@ def _load_enhancer_env(monkeypatch, capability=(8, 9), cuda_available=True, mamb
             self.d_state = 4
             self.d_conv = 4
             self.d_inner = 16
+            self.fused = None
+
+        def set_fused(self, fused):
+            self.fused = fused
 
         def to(self, *a, **k):
             return self
@@ -350,6 +354,22 @@ def test_enhancer_fallback_restores_stock_kernel(tmp_path, monkeypatch):
     assert ssi.selective_scan_cuda is stock
 
 
+def test_enhancer_to_revalidates_fused_extensions(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch)
+    (tmp_path / "config.json").write_text("{}")
+    enh = mod.CudaEnhancer(weights_dir=str(tmp_path), amp="bf16", pad_mode=3, device="cuda")
+    enh.fused_ln = object()
+    enh.fused_conv = object()
+    enh.to("cpu")
+    assert enh.fused_ln is None and enh.fused_conv is None
+    enh.fused_ln = object()
+    enh.fused_conv = object()
+    torch.cuda.get_device_capability = lambda d=None: (9, 0)
+    enh.to("cuda")
+    assert enh.fused_ln is None and enh.fused_conv is None
+    assert all(blk.fused is None for blk in (enh.model.dense_encoder, enh.model.mask_decoder, enh.model.phase_decoder))
+
+
 # ---------------------------------------------------------- patch script tests
 def test_warp_patch_updates_fwd_and_bwd_chunks(tmp_path):
     tree = _make_mamba_tree(tmp_path)
@@ -563,17 +583,26 @@ def test_fused_scan_can_fuse_conditions(monkeypatch):
     mod, ms, ssi, torch, stock = _load_fused_scan(monkeypatch)
 
     class T:
-        def __init__(self, shape, dtype="bfloat16", cuda=True, complex_=False):
+        def __init__(self, shape, dtype="bfloat16", cuda=True, complex_=False, stride=None):
             self.shape = shape
             self.dtype = dtype
             self.is_cuda = cuda
             self._complex = complex_
+            self._stride = stride
 
         def dim(self):
             return len(self.shape)
 
         def is_complex(self):
             return self._complex
+
+        def stride(self, dim=None):
+            if self._stride is not None:
+                return self._stride if dim is None else self._stride[dim]
+            return (1,) * len(self.shape) if dim is None else 1
+
+        def is_contiguous(self):
+            return True
 
     ext = types.SimpleNamespace(fwd_dt=lambda *a: None)
     xz = T((2, 512, 1536))
@@ -592,6 +621,16 @@ def test_fused_scan_can_fuse_conditions(monkeypatch):
     assert mod._can_fuse(ext, T((2, 510, 1536)), xp, dp, op, A, None, None, D, db) is False
     assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, None) is False
     assert mod._can_fuse(types.SimpleNamespace(), xz, xp, dp, op, A, None, None, D, db) is False
+    # contiguity / device / dtype / shape guards
+    assert mod._can_fuse(ext, T((2, 512, 1536), stride=(512 * 1536, 1536, 2)), xp, dp, op, A, None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, T((256, 16), dtype="float32", cuda=False), None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, T((128, 16), dtype="float32"), None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, T((256, 512), dtype="float32"), None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, T((256, 16), dtype="float32", complex_=True), None, None, D, db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, T((256,), dtype="bfloat16"), db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, T((256,), dtype="float32", cuda=False), db) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, T((256,), dtype="bfloat16")) is False
+    assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, T((256,), dtype="float32", cuda=False)) is False
     torch.is_grad_enabled = lambda: True
     assert mod._can_fuse(ext, xz, xp, dp, op, A, None, None, D, db) is False
 

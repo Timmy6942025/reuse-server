@@ -370,7 +370,10 @@ __global__ void norm_residual_plain_generic_kernel(
 // the compact layout the patched scan's fwd_dt entry consumes directly
 // (delta = x_dbl[:, :4] @ dt_proj_w^T and B/C are read inside the scan
 // kernel, so neither delta [B, 256, L] nor B/C copies are materialized).
-// Same fp32 accumulation + bf16 rounding points as the stock ops.
+// Same fp32 accumulation + bf16 rounding points as the stock ops: in_proj and
+// x_proj use bf16 weights with fp32 accumulate and one bf16 output rounding;
+// the causal conv + silu uses fp32 conv weights/bias with fp32 accumulate and
+// one bf16 output rounding, matching stock causal_conv1d.
 constexpr int kPreD = 256;
 constexpr int kPreN = 16;
 constexpr int kPreR = 4;
@@ -420,8 +423,8 @@ __device__ __forceinline__ void pre_xproj_rows(
 __global__ void mamba_pre_kernel(
     const __nv_bfloat16* __restrict__ x,       // [B, L, 64] contiguous
     const __nv_bfloat16* __restrict__ in_w,    // [512, 64] bf16
-    const __nv_bfloat16* __restrict__ conv_w,  // [256, 4]
-    const __nv_bfloat16* __restrict__ conv_b,  // [256]
+    const float* __restrict__ conv_w,          // [256, 4] fp32
+    const float* __restrict__ conv_b,          // [256] fp32
     const __nv_bfloat16* __restrict__ xp_w,    // [36, 256]
     __nv_bfloat16* __restrict__ conv_out,      // [256, B, L] storage
     __nv_bfloat16* __restrict__ z_out,         // [256, B, L] storage
@@ -529,11 +532,11 @@ __global__ void mamba_pre_kernel(
                 x2 = __bfloat162float(__float2bfloat16(x2));
                 x3 = __bfloat162float(__float2bfloat16(x3));
                 const int dg_ = d_begin + d;
-                const float w0 = __bfloat162float(conv_w[dg_ * 4 + 0]);
-                const float w1 = __bfloat162float(conv_w[dg_ * 4 + 1]);
-                const float w2 = __bfloat162float(conv_w[dg_ * 4 + 2]);
-                const float w3 = __bfloat162float(conv_w[dg_ * 4 + 3]);
-                const float bias = __bfloat162float(conv_b[dg_]);
+                const float w0 = conv_w[dg_ * 4 + 0];
+                const float w1 = conv_w[dg_ * 4 + 1];
+                const float w2 = conv_w[dg_ * 4 + 2];
+                const float w3 = conv_w[dg_ * 4 + 3];
+                const float bias = conv_b[dg_];
                 float a = bias + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
                 float y = a / (1.f + expf(-a));
                 __nv_bfloat16 yb = (gl < L) ? __float2bfloat16(y) : __float2bfloat16(0.f);
@@ -709,9 +712,9 @@ std::vector<torch::Tensor> mamba_pre(
                 "mamba_pre: x shape mismatch");
     TORCH_CHECK(in_w.is_cuda() && in_w.scalar_type() == torch::kBFloat16 && in_w.is_contiguous()
                 && in_w.numel() == 512 * 64, "mamba_pre: in_w shape");
-    TORCH_CHECK(conv_w.is_cuda() && conv_w.scalar_type() == torch::kBFloat16 && conv_w.is_contiguous()
+    TORCH_CHECK(conv_w.is_cuda() && conv_w.scalar_type() == torch::kFloat32 && conv_w.is_contiguous()
                 && conv_w.numel() == kPreD * 4, "mamba_pre: conv_w shape");
-    TORCH_CHECK(conv_b.is_cuda() && conv_b.scalar_type() == torch::kBFloat16 && conv_b.is_contiguous()
+    TORCH_CHECK(conv_b.is_cuda() && conv_b.scalar_type() == torch::kFloat32 && conv_b.is_contiguous()
                 && conv_b.numel() == kPreD, "mamba_pre: conv_b shape");
     TORCH_CHECK(xp_w.is_cuda() && xp_w.scalar_type() == torch::kBFloat16 && xp_w.is_contiguous()
                 && xp_w.numel() == kPreO * kPreD, "mamba_pre: xp_w shape");
@@ -724,8 +727,8 @@ std::vector<torch::Tensor> mamba_pre(
     mamba_pre_kernel<<<grid, 256, smem, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<const __nv_bfloat16*>(in_w.data_ptr<at::BFloat16>()),
-        reinterpret_cast<const __nv_bfloat16*>(conv_w.data_ptr<at::BFloat16>()),
-        reinterpret_cast<const __nv_bfloat16*>(conv_b.data_ptr<at::BFloat16>()),
+        conv_w.data_ptr<float>(),
+        conv_b.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(xp_w.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(conv_out.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(z_out.data_ptr<at::BFloat16>()),

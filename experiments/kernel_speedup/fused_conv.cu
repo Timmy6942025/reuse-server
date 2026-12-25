@@ -12,10 +12,14 @@
 // tensor into the rest. The decoder's final 1x1 convs (and the phase
 // decoder's atan2) are folded into the same pass.
 //
-// Rounding matches the stock bf16 path: the conv bias (SPConvTranspose2d
-// only; plain convs drop it because InstanceNorm2d cancels it), the norm
-// scale/shift, the PReLU slope and the final conv weight/bias are rounded to
-// bf16 before use, and each stage rounds to bf16 like the separate kernels.
+// Rounding matches the stock CUDA bf16 path: cuDNN rounds the conv output to
+// bf16 and PyTorch adds the bf16 bias in a separate add_ (fp32 opmath, one
+// more bf16 rounding), so the conv bias (SPConvTranspose2d only; plain convs
+// drop it because InstanceNorm2d cancels it), the norm scale/shift, the PReLU
+// slope and the final conv weight/bias are rounded to bf16 before use and
+// each stage rounds to bf16 like the separate kernels. (CPU autocast conv
+// fuses bias in fp32 before the single output rounding, so CPU references
+// differ by up to ~1 bf16 ulp.)
 //
 // Layouts are channels_last: [B, H, W, C] contiguous with C even and <= 64.
 #include <torch/extension.h>

@@ -274,16 +274,17 @@ def verify_mamba_pre(wav_raw: bytes, repeats: int = 4) -> dict:
     # isolated kernel timing on the real shapes
     shapes = {"time_481x1536": (481, 1536), "freq_1501x512": (1501, 512)}
     torch.manual_seed(0)
-    in_w = (torch.randn(512, 64, device="cuda") * 0.1).to(torch.bfloat16)
-    conv_w = (torch.randn(256, 4, device="cuda") * 0.2).to(torch.bfloat16)
-    conv_b = (torch.randn(256, device="cuda") * 0.1).to(torch.bfloat16)
-    xp_w = (torch.randn(36, 256, device="cuda") * 0.1).to(torch.bfloat16)
+    in_w = torch.randn(512, 64, device="cuda") * 0.1
+    conv_w = torch.randn(256, 4, device="cuda") * 0.2
+    conv_b = torch.randn(256, device="cuda") * 0.1
+    xp_w = torch.randn(36, 256, device="cuda") * 0.1
+    in_w_bf16 = in_w.to(torch.bfloat16)
     out["kernel_ms"] = {}
     for name, (B, L) in shapes.items():
         x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
         out["kernel_ms"][name] = {
             "mamba_pre": time_cuda(lambda: fused.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L), n=5, warmup=2),
-            "in_proj": time_cuda(lambda: in_w @ x.view(B * L, 64).t(), n=5, warmup=2),
+            "in_proj": time_cuda(lambda: in_w_bf16 @ x.view(B * L, 64).t(), n=5, warmup=2),
         }
         del x
         torch.cuda.empty_cache()
@@ -303,6 +304,26 @@ def verify_mamba_pre(wav_raw: bytes, repeats: int = 4) -> dict:
                          "shape": list(a.shape), "stride": list(a.stride())}
         checks[f"B{B}_L{L}"] = rec
     out["kernel_checks"] = checks
+
+    # 1b) real fp32 checkpoint weights vs the stock ops (causal_conv1d + linear)
+    from causal_conv1d import causal_conv1d_fn
+    fw = enh.model.TSMamba[0].time_mamba.forward_blocks
+    torch.manual_seed(7)
+    B, L = 2, 70
+    xr = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+    c, z, xd = fused.mamba_pre(xr, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                               fw.conv1d.bias, fw.x_proj.weight, B, L)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        xz = torch.nn.functional.linear(xr, fw.in_proj.weight).transpose(1, 2).contiguous()
+        xp, zp = xz[:, :256], xz[:, 256:]
+        co = causal_conv1d_fn(xp, fw.conv1d.weight.view(256, 4), fw.conv1d.bias, activation="silu")
+        xdb = torch.nn.functional.linear(co.transpose(1, 2), fw.x_proj.weight).transpose(1, 2).contiguous()
+    rec = {}
+    for name, a, b in zip(("conv_out", "z", "x_dbl"), (c, z, xd), (co, zp, xdb)):
+        d = (a.float() - b.float()).abs()
+        rec[name] = {"max_abs": float(d.max()), "mean_abs": float(d.mean()),
+                     "num_diff": int((a != b).sum()), "numel": a.numel()}
+    out["checkpoint_weights_check"] = rec
 
     # 2) one real mamba branch: stock mamba_ssm.Mamba.forward vs fused
     m = enh.model

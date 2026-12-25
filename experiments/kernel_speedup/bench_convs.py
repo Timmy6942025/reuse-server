@@ -201,8 +201,8 @@ def _revert_to_base(enh) -> None:
                 x = block(x)
         mag = self.mask_decoder(x).squeeze(1)
         pha = self.phase_decoder(x).squeeze(1)
-        mag = mag[:, :T, :F].permute(0, 2, 1)
-        pha = pha[:, :T, :F].permute(0, 2, 1)
+        mag = mag[:, :F, :T]
+        pha = pha[:, :F, :T]
         com = torch.stack([mag * torch.cos(pha), mag * torch.sin(pha)], dim=-1)
         return mag, pha, com
 
@@ -470,11 +470,7 @@ def ab(wav_raw: bytes) -> dict:
                 stage[n]["decoders"].append(round(time.perf_counter() - t0, 4))
                 _sync()
                 t0 = time.perf_counter()
-                if n == "new_fused":
-                    amp_o, ph_o = mo.squeeze(1)[:, :F_in, :T_in], po.squeeze(1)[:, :F_in, :T_in]
-                else:
-                    amp_o = mo.squeeze(1)[:, :T_in, :F_in].permute(0, 2, 1)
-                    ph_o = po.squeeze(1)[:, :T_in, :F_in].permute(0, 2, 1)
+                amp_o, ph_o = mo.squeeze(1)[:, :F_in, :T_in], po.squeeze(1)[:, :F_in, :T_in]
                 enhs[n]._post(amp_o, ph_o, SR, t.shape[1])
                 _sync()
                 stage[n]["post"].append(round(time.perf_counter() - t0, 4))

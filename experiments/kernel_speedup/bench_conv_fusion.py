@@ -215,6 +215,93 @@ def kernel_checks() -> dict:
     return out
 
 
+def stock_rounding_check() -> dict:
+    """Extension vs stock CUDA bf16 conv rounding with real fp32 checkpoint weights.
+
+    Stock CUDA conv2d under autocast = cuDNN conv output rounded to bf16, then
+    the bf16 bias added in a separate add_ (fp32 opmath, one more bf16
+    rounding). The fused kernels reproduce that double rounding.
+    """
+    from safetensors.torch import load_file
+    from reuse_core.fused_conv import CudaFusedConv, TorchFusedConv
+
+    spec = importlib.util.spec_from_file_location("reuse_fused_conv", "/kernel/ship/reuse_fused_conv.so")
+    ext = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext)
+    cuda_ref, torch_ref = CudaFusedConv(ext), TorchFusedConv()
+    sd = load_file("/root/weights/model.safetensors")
+    out = {}
+
+    def reshape(o, r):
+        bs, nch, H, W = o.shape
+        return o.reshape(bs, r, nch // r, H, W).permute(0, 2, 3, 4, 1).reshape(bs, nch // r, H, -1)
+
+    key = "mask_decoder.up_conv2.0.conv"
+    w, b = sd[key + ".weight"].cuda(), sd[key + ".bias"].cuda()
+    torch.manual_seed(0)
+    x = (torch.randn(1, 64, 20, 30, device="cuda") * 2.0).to(torch.bfloat16).to(memory_format=torch.channels_last)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        conv_bias = F.conv2d(x, w, b, padding=(0, 1))
+        conv_nb = F.conv2d(x, w, None, padding=(0, 1))
+    r, C = 4, 64
+    stock_conv = reshape(conv_bias, r)
+    nb = reshape(conv_nb, r)
+    bmap = b.view(r, C)
+    add = bmap.to(torch.bfloat16).float()[torch.arange(stock_conv.shape[-1]) % r].t().reshape(1, C, 1, -1)
+    stock_from_nb = (nb.float() + add).to(torch.bfloat16)
+    norm_w = torch.randn(C, device="cuda") * 0.5 + 1.0
+    norm_b = torch.randn(C, device="cuda") * 0.2
+    prelu_w = torch.randn(C, device="cuda") * 0.3 + 0.25
+    eps = 1e-5
+    ref = torch_ref.norm_prelu(stock_from_nb, norm_w, norm_b, prelu_w, eps)
+    y = cuda_ref.norm_prelu(nb, norm_w, norm_b, prelu_w, eps, bmap, r)
+    out["sp_conv_bias"] = {
+        "stock_conv_vs_double_round": float((stock_conv.float() - stock_from_nb.float()).abs().max()),
+        "stock_conv_num_diff": int((stock_conv != stock_from_nb).sum()),
+        "fused_vs_stock_ref": float((y.float() - ref.float()).abs().max()),
+        "fused_vs_stock_ref_num_diff": int((y != ref).sum()),
+    }
+
+    def conv1(y_in, cw, cb):
+        y2 = y_in.permute(0, 2, 3, 1).reshape(-1, C).float()
+        wb = cw.reshape(-1).to(torch.bfloat16).float()
+        dot = (y2 * wb).sum(dim=1).to(torch.bfloat16).float()
+        bb = cb.reshape(-1)[0].to(torch.bfloat16).float()
+        return (dot + bb).to(torch.bfloat16).view(2, 20, 30)
+
+    for key in ("mask_decoder.final_conv", "phase_decoder.phase_conv_r", "phase_decoder.phase_conv_i"):
+        w, b = sd[key + ".weight"].cuda(), sd[key + ".bias"].cuda()
+        torch.manual_seed(0)
+        yin = (torch.randn(2, 64, 20, 30, device="cuda") * 2.0).to(torch.bfloat16).to(memory_format=torch.channels_last)
+        y_norm = torch_ref.norm_prelu(yin, norm_w, norm_b, prelu_w, eps)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            ref_conv = F.conv2d(y_norm, w, b)
+        ref_from_norm = conv1(y_norm, w, b).unsqueeze(1)
+        fused_out = cuda_ref.norm_prelu_conv(yin, norm_w, norm_b, prelu_w, eps, None, 1, w, b)
+        out[key] = {
+            "stock_conv_vs_double_round": float((ref_conv.float() - ref_from_norm.float()).abs().max()),
+            "stock_conv_num_diff": int((ref_conv != ref_from_norm).sum()),
+            "fused_vs_stock_ref": float((fused_out.float() - ref_from_norm.float()).abs().max()),
+            "fused_vs_stock_ref_num_diff": int((fused_out != ref_from_norm).sum()),
+        }
+
+    wr, br = sd["phase_decoder.phase_conv_r.weight"].cuda(), sd["phase_decoder.phase_conv_r.bias"].cuda()
+    wi, bi = sd["phase_decoder.phase_conv_i.weight"].cuda(), sd["phase_decoder.phase_conv_i.bias"].cuda()
+    torch.manual_seed(0)
+    yin = (torch.randn(2, 64, 20, 30, device="cuda") * 2.0).to(torch.bfloat16).to(memory_format=torch.channels_last)
+    y_norm = torch_ref.norm_prelu(yin, norm_w, norm_b, prelu_w, eps)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        ref_phase = torch.atan2(F.conv2d(y_norm, wi, bi), F.conv2d(y_norm, wr, br))
+    ref_phase_from_norm = torch.atan2(conv1(y_norm, wi, bi).float(), conv1(y_norm, wr, br).float()).to(torch.bfloat16).unsqueeze(1)
+    fused_phase = cuda_ref.norm_prelu_phase(yin, norm_w, norm_b, prelu_w, eps, None, 1, wr, br, wi, bi)
+    out["phase_atan2"] = {
+        "stock_phase_vs_double_round": float((torch.cos(ref_phase.float()) - torch.cos(ref_phase_from_norm.float())).abs().max()),
+        "fused_vs_stock_ref_cos": float((torch.cos(fused_phase.float()) - torch.cos(ref_phase_from_norm.float())).abs().max()),
+        "fused_vs_stock_ref_sin": float((torch.sin(fused_phase.float()) - torch.sin(ref_phase_from_norm.float())).abs().max()),
+    }
+    return out
+
+
 def _prof_entries(fn, ac, limit: int = 16) -> list[dict]:
     with torch.no_grad(), ac():
         fn()
@@ -424,14 +511,21 @@ def _run_clip(enh, x: np.ndarray) -> np.ndarray:
 
 
 def eval_clips_check(mono_raw: bytes, stereo_raw: bytes) -> dict:
-    """Base vs torch vs fused on the eval_quality reference clips (per channel)."""
+    """Base vs torch vs fused (and fused with bf16-rounded conv weights) on the eval clips."""
     clips = {"mono": _decode_wav_any(mono_raw), "stereo": _decode_wav_any(stereo_raw)}
     out: dict = {}
-    ref = build_enh("base", amp="none", pad_mode=0)
+    ref = build_enh("fused", amp="none", pad_mode=0)
     refs = {k: _run_clip(ref, v) for k, v in clips.items()}
     del ref
     torch.cuda.empty_cache()
     enhs = {n: build_enh(n) for n in ("base", "torch", "fused")}
+    enhs["fused_bf16conv"] = build_enh("fused")
+    orig = enhs["fused_bf16conv"].fused_ln.mamba_pre
+
+    def wrapped(x, in_w, conv_w, conv_b, xp_w, B, L):
+        return orig(x, in_w, conv_w.to(torch.bfloat16).float(), conv_b.to(torch.bfloat16).float(), xp_w, B, L)
+
+    enhs["fused_bf16conv"].fused_ln.mamba_pre = wrapped
     for n, e in enhs.items():
         out[n] = {}
         for k, v in clips.items():
@@ -439,6 +533,8 @@ def eval_clips_check(mono_raw: bytes, stereo_raw: bytes) -> dict:
             yc = y.mean(axis=1) if y.ndim > 1 else y
             rc = refs[k].mean(axis=1) if refs[k].ndim > 1 else refs[k]
             out[n][k] = round(si_sdr(yc, rc), 2)
+            if y.ndim > 1:
+                out[n][k + "_full"] = round(si_sdr(y, refs[k]), 2)
     return out
 
 

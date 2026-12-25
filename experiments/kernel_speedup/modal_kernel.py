@@ -280,6 +280,59 @@ def bwd_main():
     print(verify_bwd.remote())
 
 
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def verify_fwd_dt() -> str:
+    """Direct numeric check: shipped fwd_dt vs the patched and stock fwd scan."""
+    sys.path.insert(0, "/root")
+    import importlib.util
+
+    import torch
+    from mamba_ssm.ops import selective_scan_interface as ssi
+
+    stock = ssi.selective_scan_cuda
+    spec = importlib.util.spec_from_file_location(
+        "selective_scan_cuda_patched", "/kernel/ship/selective_scan_cuda_patched.so")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = {}
+    for (B, D, L, N, R) in [(1, 256, 481, 16, 4), (1, 256, 512, 16, 4),
+                            (2, 256, 1501, 16, 4), (2, 256, 1536, 16, 4)]:
+        torch.manual_seed(0)
+        dtype = torch.bfloat16
+        x = torch.randn(B, D, L, device="cuda", dtype=dtype)
+        xp_w = (torch.randn(R + 2 * N, D, device="cuda") * 0.1).to(dtype)
+        dt_w = (torch.randn(D, R, device="cuda") * 0.1).to(dtype)
+        A = -torch.exp(torch.randn(D, N, device="cuda") * 0.1)
+        Dv = torch.randn(D, device="cuda")
+        db = torch.randn(D, device="cuda") * 0.1
+        z = torch.randn(B, D, L, device="cuda", dtype=dtype)
+        x_dbl = torch.matmul(xp_w, x)
+        dt_x = x_dbl[:, :R]
+        Bv = x_dbl[:, R:R + N].unsqueeze(1)
+        Cv = x_dbl[:, -N:].unsqueeze(1)
+        o_fused = mod.fwd_dt(x, dt_x, dt_w, A, Bv, Cv, Dv, z, db, True)[0]
+        delta = torch.matmul(dt_w, dt_x)
+        o_patched = mod.fwd(x, delta, A, Bv.contiguous(), Cv.contiguous(), Dv, z, db, True)[-1]
+        o_stock = stock.fwd(x, delta, A, Bv.contiguous(), Cv.contiguous(), Dv, z, db, True)[-1]
+        rec = {}
+        for tag, a, b in (("fused_vs_patched", o_fused, o_patched),
+                          ("fused_vs_stock", o_fused, o_stock),
+                          ("patched_vs_stock", o_patched, o_stock)):
+            d = (a.float() - b.float()).abs()
+            rec[tag] = {"max_abs": float(d.max()), "mean_abs": float(d.mean()),
+                        "num_diff": int((a != b).sum()), "numel": a.numel()}
+        rec["shape"] = list(o_fused.shape)
+        out[f"B{B}_D{D}_L{L}_N{N}"] = rec
+        del x, xp_w, dt_w, A, Dv, db, z, x_dbl, dt_x, Bv, Cv, o_fused, delta, o_patched, o_stock
+        torch.cuda.empty_cache()
+    return json.dumps(out)
+
+
+@app.local_entrypoint()
+def fwd_dt_main():
+    print(verify_fwd_dt.remote())
+
+
 @app.function(image=BUILD_IMAGE, cpu=8, timeout=1800, volumes={"/builds": builds})
 def build_fused() -> str:
     """Build the fused LayerNorm+residual extension into /builds/ship."""
@@ -454,6 +507,7 @@ def verify_conv(wav_raw: bytes, repeats: int = 4) -> str:
 
     out = {
         "kernel_checks": bench_conv_fusion.kernel_checks(),
+        "stock_rounding": bench_conv_fusion.stock_rounding_check(),
         "ab": bench_conv_fusion.ab(wav_raw, repeats=repeats),
         "profile": bench_conv_fusion.profile(wav_raw),
         "graphs": bench_conv_fusion.graphs_check(wav_raw),
