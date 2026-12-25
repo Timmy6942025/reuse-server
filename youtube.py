@@ -302,7 +302,10 @@ def setup_blood(force: bool = False, log=None) -> dict:
 
 def effective_backend() -> str:
     """The backend a download would actually use right now."""
-    return "blood" if backend() == "blood" and blood_command() is not None else "yt-dlp"
+    blood = blood_command()
+    if blood is not None and (backend() == "blood" or not available()):
+        return "blood"
+    return "yt-dlp"
 
 
 def cookies_args() -> list[str]:
@@ -357,8 +360,12 @@ def normalize(url: str) -> str:
     if not re.match(r"^https?://", url, re.I):
         if VIDEO_ID_RE.fullmatch(url):  # a bare video id is still unambiguous
             return f"https://www.youtube.com/watch?v={url}"
-        raise YouTubeError("that is not a link - paste a YouTube video, playlist or channel URL",
-                           "invalid")
+        if re.match(r"^(?:www\.|m\.|music\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)"
+                    r"(?:[/?#:]|$)", url, re.I):
+            url = "https://" + url
+        else:
+            raise YouTubeError("that is not a link - paste a YouTube video, playlist or channel URL",
+                               "invalid")
     from urllib.parse import urlsplit
 
     try:
@@ -384,11 +391,11 @@ _COOKIE_HINT = ("set REUSE_YT_COOKIES to a cookies.txt file or "
                 "REUSE_YT_COOKIES_FROM_BROWSER=chrome (or safari, firefox, edge)")
 
 _NON_RETRYABLE = (
-    "private video", "is a private", "age-restricted", "confirm your age",
+    "private video", "is a private", "video is private", "age-restricted", "confirm your age",
     "inappropriate for some users", "members-only", "join this channel",
     "available in your country", "blocked it in your country",
     "playlist does not exist", "does not exist",
-    "video unavailable", "video is not available", "no longer available",
+    "video unavailable", "video is not available", "video is unavailable", "no longer available",
     "has been removed", "removed by the uploader", "incomplete youtube id",
     "unsupported url", "is not a valid url", "unable to extract",
     "requested format is not available",
@@ -430,7 +437,7 @@ def failure_message(text: str) -> str:
     """One readable sentence: the refusals YouTube actually gives, then the raw line."""
     plain = ANSI_RE.sub("", text or "")
     low = plain.lower()
-    if "private video" in low or "is a private" in low:
+    if "private video" in low or "is a private" in low or "video is private" in low:
         return "This video is private - only its owner can play it."
     if "age-restricted" in low or "confirm your age" in low or "inappropriate for some users" in low:
         return ("This video is age-restricted; YouTube will not serve it to yt-dlp without "
@@ -447,6 +454,7 @@ def failure_message(text: str) -> str:
     if "playlist does not exist" in low or "does not exist" in low:
         return "That playlist or channel does not exist, or is not public."
     if ("video unavailable" in low or "video is not available" in low
+            or "video is unavailable" in low
             or "no longer available" in low or "has been removed" in low
             or "removed by the uploader" in low):
         return "This video is unavailable - removed, or not allowed to be embedded."
@@ -521,6 +529,8 @@ def _ytdlp_resolve(url: str, deadline: float) -> dict:
                 time.sleep(RETRY_BACKOFF_S)
                 continue
             raise last_timeout from None
+        except OSError as e:
+            raise YouTubeError(f"yt-dlp could not run: {e}", "missing") from None
         payload = (r.stdout or "").strip()
         if r.returncode == 0 and payload:
             try:
@@ -640,6 +650,27 @@ def _json_summary(text: str) -> dict | None:
     return None
 
 
+def _blood_error(data, stderr: str, stdout: str, returncode: int, fallback: str = "") -> str:
+    """The most useful reason blood-yt gave for a failed run."""
+    if isinstance(data, dict):
+        failed = data.get("failed")
+        if isinstance(failed, list) and failed and isinstance(failed[0], dict):
+            err = str(failed[0].get("error") or "").strip()
+            if err:
+                return err
+        err = str(data.get("error") or "").strip()
+        if err:
+            return err
+    for text in (stderr, stdout):
+        lines = [ln.strip() for ln in (text or "").splitlines()
+                 if ln.strip() and not ln.strip().startswith("{")]
+        if lines:
+            return lines[-1]
+    if fallback:
+        return fallback
+    return f"blood-yt exited {returncode}" if returncode else "blood-yt returned no summary"
+
+
 def _blood_listing_view(data: dict, url: str) -> dict:
     """The console's view of a blood-yt `--list --json` payload."""
     kind = str(data.get("kind") or "video")
@@ -706,13 +737,8 @@ def _blood_list(url: str, timeout: int = 120) -> dict:
         raise _BloodFallback(f"blood-yt could not run: {e}") from None
     data = _json_summary(r.stdout or "")
     if r.returncode != 0 or not isinstance(data, dict) or not data.get("ok"):
-        err = ""
-        if isinstance(data, dict):
-            err = str(data.get("error") or "")
-        if not err:
-            lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
-            err = lines[-1] if lines else f"blood-yt exited {r.returncode}"
-        raise _BloodFallback(err)
+        raise _BloodFallback(_blood_error(data, r.stderr or "", r.stdout or "", r.returncode,
+                                          "blood-yt returned no listing"))
     return _blood_listing_view(data, url)
 
 
@@ -729,12 +755,15 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     dest.mkdir(parents=True, exist_ok=True)
     args = [*cmd, url, "--mode", "video" if quality == "video" else "audio",
             "--out", str(dest), "--json"]
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            errors="replace", stdin=subprocess.DEVNULL)
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                errors="replace", stdin=subprocess.DEVNULL)
+    except OSError as e:
+        raise _BloodFallback(f"blood-yt could not run: {e}") from None
     if register is not None:
         register(proc)
     try:
-        out, _err = proc.communicate(timeout=BLOOD_TIMEOUT_S)
+        out, err = proc.communicate(timeout=BLOOD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
@@ -742,13 +771,18 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     finally:
         if proc.poll() is None:
             proc.kill()
-    if proc.returncode != 0:
-        raise _BloodFallback(f"blood-yt exited {proc.returncode}")
     data = _json_summary(out)
-    rows = data.get("downloaded") if isinstance(data, dict) else None
-    if (not isinstance(data, dict) or data.get("failed")
-            or not isinstance(rows, list) or not rows or not isinstance(rows[0], dict)):
-        raise _BloodFallback("blood-yt reported a failed entry")
+    if proc.returncode != 0:
+        raise _BloodFallback(_blood_error(data, err or "", out or "", proc.returncode))
+    if not isinstance(data, dict):
+        raise _BloodFallback(_blood_error(None, err or "", out or "", proc.returncode,
+                                          "blood-yt returned no summary"))
+    if data.get("failed") or data.get("error") or data.get("ok") is False:
+        raise _BloodFallback(_blood_error(data, err or "", out or "", proc.returncode,
+                                          "blood-yt reported a failed entry"))
+    rows = data.get("downloaded")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise _BloodFallback("blood-yt reported no downloaded file")
     row = rows[0]
     path = Path(str(row.get("path") or ""))
     if not path.is_absolute():
@@ -776,6 +810,7 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
     download; `on_progress(fraction)` is called as the transfer advances;
     `info`, when given, receives {"backend": "blood" | "yt-dlp"}.
     """
+    url = normalize(url)
     blood_err = ""
     tried_blood = False
     if backend() == "blood":
@@ -819,8 +854,11 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -
         cmd += ["-f", "bestaudio/best", "-x", "--audio-format", AUDIO_FORMAT]
     dest.mkdir(parents=True, exist_ok=True)
     for attempt in range(2):
-        proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace", bufsize=1)
+        try:
+            proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace", bufsize=1)
+        except OSError as e:
+            raise YouTubeError(f"yt-dlp could not run: {e}", "missing") from None
         if register is not None:
             register(proc)
         log: list[str] = []

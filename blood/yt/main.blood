@@ -246,7 +246,9 @@ pub fn print_listing(opts: Options, listing: Listing) needs { std.sys.Stdio } {
         out.push(json_escape(listing.thumbnail))
         out.push("\",\"count\":")
         std.text.push_u64(mut out, listing.entries.len())
-        out.push(",\"truncated\":false,\"entries\":[")
+        out.push(",\"truncated\":")
+        out.push(if listing.truncated { "true" } else { "false" })
+        out.push(",\"entries\":[")
         let first = true
         for e in listing.entries {
             if !first { out.push(",") }
@@ -268,7 +270,8 @@ pub fn print_listing(opts: Options, listing: Listing) needs { std.sys.Stdio } {
         out.push("]}\n")
         std.sys.Stdio.write_out(out) ?? ()
     } else {
-        let head = "${listing.kind} ${listing.id}: ${listing.title} (${listing.entries.len()} entries)\n"
+        let more = if listing.truncated { ", more available" } else { "" }
+        let head = "${listing.kind} ${listing.id}: ${listing.title} (${listing.entries.len()} entries${more})\n"
         std.sys.Stdio.write_out(head) ?? ()
         for e in listing.entries {
             let row = "  ${e.id}  ${e.title}\n"
