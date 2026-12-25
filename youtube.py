@@ -100,7 +100,8 @@ def backend() -> str:
 
 def blood_cache_path() -> Path:
     """Where `reuse youtube-setup` installs the native downloader."""
-    return Path.home() / ".cache" / "reuse" / "blood-yt"
+    name = "blood-yt.exe" if os.name == "nt" else "blood-yt"
+    return Path.home() / ".cache" / "reuse" / name
 
 
 def blood_repo() -> Path:
@@ -161,11 +162,18 @@ def find_blood_toolchain() -> str | None:
     return None
 
 
+def _toolchain_cmd(toolchain: str, args: list[str]) -> list[str]:
+    """Run a .cmd/.bat shim through cmd.exe on Windows; everything else directly."""
+    if os.name == "nt" and toolchain.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", toolchain, *args]
+    return [toolchain, *args]
+
+
 def _blood_works(path: Path) -> bool:
     """Whether a blood-yt binary runs (its --help exits 0)."""
     try:
-        r = subprocess.run([str(path), "--help"], capture_output=True, text=True,
-                           errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+        r = subprocess.run(_toolchain_cmd(str(path), ["--help"]), capture_output=True,
+                           text=True, errors="replace", timeout=30, stdin=subprocess.DEVNULL)
         return r.returncode == 0
     except Exception:
         return False
@@ -243,7 +251,7 @@ def setup_blood(force: bool = False, log=None) -> dict:
     except OSError as e:
         return {"ok": False, "path": "", "already": False,
                 "error": f"cannot create {cache.parent}: {e}", "log": "\n".join(logs)}
-    tmp = cache.parent / f".blood-yt.{os.getpid()}.tmp"
+    tmp = cache.parent / f".blood-yt.{os.getpid()}.tmp{cache.suffix}"
     try:
         if tmp.exists():
             tmp.unlink()
@@ -251,13 +259,14 @@ def setup_blood(force: bool = False, log=None) -> dict:
         pass
     try:
         note("fetching locked Blood packages ...")
-        r = subprocess.run([toolchain, "pkg", "fetch"], cwd=str(repo), capture_output=True,
-                           text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+        r = subprocess.run(_toolchain_cmd(toolchain, ["pkg", "fetch"]), cwd=str(repo),
+                           capture_output=True, text=True, errors="replace", timeout=300,
+                           stdin=subprocess.DEVNULL)
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         if out:
             note(out[-1000:])
         note("building blood-yt ...")
-        r = subprocess.run([toolchain, "build", "-o", str(tmp)], cwd=str(repo),
+        r = subprocess.run(_toolchain_cmd(toolchain, ["build", "-o", str(tmp)]), cwd=str(repo),
                            capture_output=True, text=True, errors="replace", timeout=600,
                            stdin=subprocess.DEVNULL)
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()

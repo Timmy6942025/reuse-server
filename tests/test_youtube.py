@@ -676,25 +676,56 @@ def test_blood_command_finds_the_cached_build(tmp_path, monkeypatch):
     assert yt.blood_command() == [str(cache)]
 
 
+def _fake_toolchain(tmp_path: Path, body: str) -> Path:
+    """A cross-platform fake Blood compiler: a Python script behind a shim."""
+    script = tmp_path / "fake_blood.py"
+    script.write_text(body)
+    if os.name == "nt":
+        shim = tmp_path / "blood-bin.cmd"
+        shim.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        shim = tmp_path / "blood-bin"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        shim.chmod(0o755)
+    return shim
+
+
+_FAKE_TOOLCHAIN_OK = r"""
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log = os.environ.get("FAKE_TOOLCHAIN_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(" ".join(args) + "\n")
+if args and args[0] == "pkg":
+    sys.exit(0)
+if args and args[0] == "build":
+    out = Path(args[args.index("-o") + 1])
+    if os.name == "nt":
+        out.write_text("@echo off\r\nexit /b 0\r\n")
+    else:
+        out.write_text("#!/bin/sh\nexit 0\n")
+        out.chmod(0o755)
+    sys.exit(0)
+sys.exit(1)
+"""
+
+_FAKE_TOOLCHAIN_FAIL = r"""
+import sys
+print("boom", file=sys.stderr)
+sys.exit(1)
+"""
+
+
 def test_setup_blood_builds_with_a_fake_toolchain(tmp_path, monkeypatch):
     repo = tmp_path / "blood" / "yt"
     repo.mkdir(parents=True)
     (repo / "package.blood").write_text("Package { name: \"blood_yt\" }\n")
-    cache = tmp_path / "cache" / "blood-yt"
+    cache = tmp_path / "cache" / ("blood-yt.cmd" if os.name == "nt" else "blood-yt")
     log = tmp_path / "toolchain.log"
-    toolchain = tmp_path / "blood-bin"
-    toolchain.write_text(
-        "#!/bin/sh\n"
-        "echo \"$@\" >> \"$FAKE_TOOLCHAIN_LOG\"\n"
-        "if [ \"$1\" = \"pkg\" ]; then exit 0; fi\n"
-        "if [ \"$1\" = \"build\" ]; then\n"
-        "  out=\"$3\"\n"
-        "  printf '#!/bin/sh\\nexit 0\\n' > \"$out\"\n"
-        "  chmod +x \"$out\"\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n")
-    toolchain.chmod(0o755)
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_OK)
     monkeypatch.setenv("FAKE_TOOLCHAIN_LOG", str(log))
     monkeypatch.setattr(yt, "blood_repo", lambda: repo)
     monkeypatch.setattr(yt, "blood_cache_path", lambda: cache)
@@ -726,9 +757,7 @@ def test_setup_blood_reports_missing_sources_and_build_failures(tmp_path, monkey
     repo = tmp_path / "blood" / "yt"
     repo.mkdir(parents=True)
     (repo / "package.blood").write_text("Package {}\n")
-    toolchain = tmp_path / "blood-bin"
-    toolchain.write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
-    toolchain.chmod(0o755)
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_FAIL)
     monkeypatch.setattr(yt, "blood_repo", lambda: repo)
     monkeypatch.setattr(yt, "find_blood_toolchain", lambda: str(toolchain))
     res = yt.setup_blood()
@@ -740,18 +769,8 @@ def test_setup_blood_installs_the_toolchain_when_missing(tmp_path, monkeypatch):
     repo = tmp_path / "blood" / "yt"
     repo.mkdir(parents=True)
     (repo / "package.blood").write_text("Package {}\n")
-    cache = tmp_path / "cache" / "blood-yt"
-    toolchain = tmp_path / "blood-bin"
-    toolchain.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1\" = \"pkg\" ]; then exit 0; fi\n"
-        "if [ \"$1\" = \"build\" ]; then\n"
-        "  printf '#!/bin/sh\\nexit 0\\n' > \"$3\"\n"
-        "  chmod +x \"$3\"\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n")
-    toolchain.chmod(0o755)
+    cache = tmp_path / "cache" / ("blood-yt.cmd" if os.name == "nt" else "blood-yt")
+    toolchain = _fake_toolchain(tmp_path, _FAKE_TOOLCHAIN_OK)
     state = {"installed": False, "calls": 0}
 
     def find():
