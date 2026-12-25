@@ -78,7 +78,7 @@ and report:
 
 ```bash
 python scripts/eval_compare.py --run \
-  --manifest scripts/eval_real_manifest.json \
+  --manifest scripts/eval_suite.json \
   --prod-flags "--sr 48000" \
   --cand-flags "--sr 48000 --window 30 --hop 30" \
   --workdir eval-run \
@@ -104,7 +104,7 @@ worktree):
 
 ```bash
 python scripts/eval_compare.py \
-  --manifest scripts/eval_real_manifest.json \
+  --manifest scripts/eval_suite.json \
   --prod-dir prod_out/ --cand-dir cand_out/ --fp32-dir fp32_out/ \
   --prod-summary prod.json --cand-summary cand.json \
   --listening-dir listening/ --report report.md --out result.json --json
@@ -131,11 +131,16 @@ JSON string) so the performance/cost section works offline too.
   (`scripts/eval_real_manifest.json`, `scripts/eval_real/manifest.json`,
   `scripts/eval_suite_manifest.json`, `scripts/real_suite_manifest.json`,
   `eval_real/manifest.json`, `eval_real_manifest.json`), else `--builtin`.
+  The repo's real-recording suite manifest is `scripts/eval_suite.json`; it is
+  not in that auto-discovery list, so pass it explicitly with `--manifest
+  scripts/eval_suite.json` (fetch the clips first with `python
+  scripts/fetch_eval_suite.py`).
 
 The real-recording suite built by REUS-64 (`scripts/eval_quality.py --suite
-real` and its manifest) plugs in through `--manifest`; this harness does not
-edit `scripts/eval_quality.py` or that manifest. Clip filename stems must be
-unique because the CLI names outputs `<stem>.enhanced.wav`.
+real` and `scripts/eval_suite.json`) plugs in through `--manifest`; this
+harness does not edit `scripts/eval_quality.py` or that manifest. Clip
+filename stems must be unique because the CLI names outputs
+`<stem>.enhanced.wav`.
 
 ### Parity verdict
 
