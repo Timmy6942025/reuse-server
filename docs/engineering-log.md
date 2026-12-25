@@ -686,3 +686,84 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   restart) and `tests/test_estimate.py` (pinned default overlap 30/26/2,
   context pass count, explicit hop pricing). Full suite: 970 passed, 34
   skipped.
+
+## Fused post-scan Mamba kernel (REUS-76)
+
+- **Kernel (`experiments/kernel_speedup/fused_ln.cu`, shipped in
+  `reuse_fused_ln.so` as `mamba_post`).** One kernel per Mamba block replaces
+  `out_proj` of both branches (WMMA bf16, fp32 accumulate, 64×64 tiles), the
+  branch residual adds + flip + concat, `output_proj` (WMMA), LayerNorm +
+  residual and the layout transpose/pad/flip. Block tile: one scan batch row
+  `j` x a 64-step sequence tile; 256 threads, 128 regs, 0 spills, 44032 B
+  smem; handles plain mode (last block) and zero-padding rows `jp` in
+  `[J, Lp_next)`. Rounding matches stock autocast `F.linear` per layout:
+  `out_proj`'s strided transposed input double-rounds the bias (bf16 GEMM
+  result rounded to bf16, then the bf16 bias added in fp32 opmath and rounded
+  again), `output_proj`'s contiguous input fuses the bf16 bias into the fp32
+  epilogue (single rounding); `out_proj` bias None is supported. The old glue
+  was 7.12 ms/block = 213 ms per 30 s window (out_proj 2.62 + branch_add_cat
+  1.55 + output_proj 0.87 + norm_residual 2.08); `mamba_post` measures 2.05
+  ms/call = 120.7 ms/window (2 calls per block: time + freq).
+- **Python path (`reuse_core/fused_ln.py`, `reuse_core/pytorch_model.py`).**
+  `TorchFusedLN.mamba_post` is the pure-torch reference (same interface and
+  rounding); `CudaFusedLN.mamba_post` caches bf16 weights, passes fp32 norm
+  weights and an empty tensor for a None bias, and maps empty outputs to
+  None. `MambaBlock._mamba_scan` returns the raw scan output (shared by
+  `_mamba_fused` and the new `_mamba_scan_pair`); `TFMambaBlock.forward_fused`
+  takes the `mamba_post` path when `has_mamba_post`/`use_mamba_post`, `c ==
+  64` and fp32 residual, and falls back to the previous `norm_residual` +
+  `forward_fused` path (`_freq_tail`) when the scan pair is unavailable.
+  `REUSE_MAMBA_POST=0` disables only `mamba_post`; all existing gates
+  (`REUSE_FUSED_SCAN`, `REUSE_MAMBA_PRE`, `REUSE_FUSED_LN_SO`, `REUSE_SCAN_SO`,
+  `REUSE_FUSED_CONV_SO`) are preserved.
+- **Kernel checks (L40S SM89).** y_bf16 vs stock: 765 / 49M diffs (0.0016%,
+  max abs 0.015625 = 1 ulp, mean abs 1.8e-8); y_fp32 max abs 9.5e-7 (fp32
+  accumulation order only); small case bit-identical; all shapes (time
+  1501×481, freq 481×1501, plain, small) pass. Backward compatibility: the new
+  `.so` with `REUSE_MAMBA_POST=0` is bit-identical to the previous `.so`
+  (SI-SDR 165.28 dB, max abs 0.0).
+- **Performance (L40S SM89, shipped config).** 30 s / 48 kHz probe
+  (`speech30.wav`): same-container interleaved A/B 0.8863 -> 0.8284 s
+  (1.070x); fresh-process A/B (2 runs each) base mean 0.8891 s (0.8874 /
+  0.8909) vs candidate mean 0.8286 s (0.8229 / 0.8344) = 1.073x (-60.5 ms); a
+  second fresh-process profile run 0.886 -> 0.8141 s (-72 ms, 1.088x). Part of
+  the ~90 ms glue saving is eaten by `mamba_pre` address sensitivity: the
+  candidate holds 4 live ~378 MB buffers vs 3, and `mamba_pre` is ~+21 ms
+  slower (302 -> 323 ms/window). 600 s e2e (real CLI, default context-padded,
+  `--sr 48000 --amp bf16 --out-ext flac`, 2 runs each, main `83ad7e63` vs
+  candidate): mono GPU pass 23.4 / 23.4 s -> 22.9 / 21.9 s (mean 23.4 -> 22.4,
+  -1.0 s, -4.3%; `gpu_only` 22.65 -> 21.65 s); stereo GPU pass 45.7 / 46.6 s
+  -> 43.4 / 43.1 s (mean 46.15 -> 43.25, -2.9 s, -6.3%; `gpu_only` 44.85 ->
+  41.95 s), stereo wall 70.3 -> 64.05 s mean and cost $0.0378 -> $0.0344
+  (-9.0%); mono wall is startup-dominated (44.5 / 52.2 s base vs 42.4 / 88.2 s
+  candidate, one container-startup outlier). 9-condition suite isolated GPU
+  31.50 -> 28.90 s (1.09x), GPU-only RTF 0.0583 -> 0.0535, s per 30 s window
+  1.750 -> 1.606 s.
+- **Quality (bit-identical to production).** Real-recording suite (20 clips,
+  `scripts/eval_quality.py --suite real --run`): gate PASS, worst-clip SI-SDR
+  42.69 dB vs the fp32 reference (`reverb-librispeech-large`), worst LSD 0.26
+  (`noisy-real-car`), mean 44.3 dB; production on main `83ad7e63` gives the
+  same 42.69 / 0.26, and candidate vs production max abs diff is 0.0 on all 20
+  clips (fp32 reference outputs identical too). 9-condition clean-GT suite
+  (`scripts/eval_compare.py --run --control`, 60 s clips): candidate vs
+  production max abs 0.000 on all 9 clips, all metric deltas 0.000 (SI-SDR
+  ~160 dB), measured container noise floor 0.0000; objective parity vs
+  production passes (the harness overall verdict is `fail` only because the
+  40 dB SI-SDR floor vs fp32 is not met by production itself on this suite -
+  worst 14.21 dB on `reverb` - and listening sign-off is pending). 600 s
+  mono/stereo CLI outputs byte-identical (FLAC md5 equal, max abs 0.0).
+- **Tests.** New coverage in `tests/test_reuse_core.py`:
+  `test_fused_mamba_post_matches_stock_ops` (TorchFusedLN reference vs the
+  stock out_proj/branch_add_cat/output_proj/norm_residual composition, bias
+  and None-bias, transposed + plain, padding rows zero),
+  `test_cuda_fused_ln_mamba_post_wrapper_and_flags` (has/use flags,
+  `REUSE_MAMBA_POST=0`, bf16 weight cache, None bias -> empty, fp32 norm
+  weights, empty outputs -> None),
+  `test_tfmamba_block_forward_fused_mamba_post_path` (time + freq calls,
+  shapes, plain last-block call) and
+  `test_tfmamba_block_forward_fused_mamba_post_fallback` (scan pair
+  unavailable and `use_mamba_post=False` fall back to the previous path).
+  Local suite (no torch): 975 passed, 38 skipped; on the GPU image all 48
+  torch tests in `tests/test_reuse_core.py` pass (the only failure is the
+  repo-file `test_pyproject_ships_reuse_core`, which needs `pyproject.toml`
+  not copied into the image). `scripts/check_docs.py`: 17 checks pass.

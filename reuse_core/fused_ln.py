@@ -19,6 +19,15 @@ CUDA kernels (``experiments/kernel_speedup/fused_ln.cu``):
                   the scan kernel, so delta and B/C copies are not materialized).
                   The conv weights/bias are fp32 and the conv + silu accumulate
                   in fp32 with one bf16 rounding, matching stock causal_conv1d
+  mamba_post      post-scan block: out_proj of both branches (WMMA bf16, fp32
+                  accumulate) + branch residual adds + concat + output_proj +
+                  LayerNorm + residual + layout transpose/pad/flip in one
+                  kernel, replacing the out_fw/out_bw/cat/out round-trips.
+                  The GEMM biases reproduce stock autocast F.linear's
+                  rounding per layout: double rounding for out_proj (strided
+                  transposed input: bf16 GEMM result rounded to bf16, then the
+                  bf16 bias added in fp32 opmath and rounded again) and single
+                  epilogue rounding for output_proj (contiguous input)
 
 ``TorchFusedLN`` is a pure-torch reference with the same interface (used by the
 CPU tests and to check the layout math); ``CudaFusedLN`` wraps the compiled
@@ -113,6 +122,66 @@ class TorchFusedLN:
         return (-torch.exp(fw.A_log.float()), fw.D.float(), fw.dt_proj.bias.float(),
                 fw.dt_proj.weight.to(torch.bfloat16).contiguous())
 
+    has_mamba_post = True
+    use_mamba_post = True
+
+    def mamba_post(self, z_fw: torch.Tensor, z_bw: torch.Tensor, residual: torch.Tensor,
+                   mb, B: int, L: int, J: int, Lp: int, Lp_next: int,
+                   transpose_out: bool, write_fp32: bool, write_bf16: bool,
+                   write_flip: bool):
+        """Reference for the fused post-scan kernel.
+
+        z_fw/z_bw: [B*J, 256, Lp] bf16 scan outputs (strides (Lp, B*J*Lp, 1));
+        residual: [B*J, L, 64] fp32; mb: MambaBlock (out_proj of both branches,
+        output_proj, norm). Same rounding as the CUDA kernel: bf16 weights
+        with fp32 accumulation; out_proj double-rounds the bias (strided
+        transposed input) and output_proj fuses it in the epilogue
+        (contiguous input), matching stock autocast F.linear; fp32 residual
+        adds, fp32 LayerNorm.
+        """
+        dt = z_fw.dtype
+        D = 64
+
+        def lin(z, w, b):
+            # stock autocast F.linear: bf16 GEMM rounded to bf16, then the bf16
+            # bias added in a separate fp32-opmath add (one more bf16 rounding)
+            y = (z.float().transpose(1, 2) @ w.to(dt).float().t()).to(dt)
+            if b is None:
+                return y
+            return (y.float() + b.to(dt).float()).to(dt)
+
+        fw, bw = mb.forward_blocks.out_proj, mb.backward_blocks.out_proj
+        y_fw = lin(z_fw, fw.weight, fw.bias).view(B, J, Lp, D)[:, :, :L, :]
+        y_bw = torch.flip(lin(z_bw, bw.weight, bw.bias).view(B, J, Lp, D)[:, :, :L, :], dims=[2])
+        res = residual.view(B, J, L, D)
+        cat = torch.cat([y_fw.float() + res, y_bw.float() + res], dim=-1).to(dt)
+        # contiguous input: cuBLASLt fuses the bf16 bias into the fp32
+        # epilogue, so the bias is added before the single bf16 rounding
+        out = cat.float() @ mb.output_proj.weight.to(dt).float().t()
+        if mb.output_proj.bias is not None:
+            out = out + mb.output_proj.bias.to(dt).float()
+        out = out.to(dt)
+        y = F.layer_norm(out.float(), (D,), mb.norm.weight, mb.norm.bias, mb.norm.eps) + res
+        empty_f = torch.empty(0, device=z_fw.device, dtype=torch.float32)
+        empty_b = torch.empty(0, device=z_fw.device, dtype=dt)
+        if not transpose_out:
+            return empty_f, y.to(dt).reshape(B * J * L, D), empty_b
+        yt = y.transpose(1, 2).contiguous()
+        y_fp32 = yt.reshape(B * L * J, D) if write_fp32 else empty_f
+        y_bf16 = empty_b
+        y_flip = empty_b
+        if write_bf16:
+            yb = yt.to(dt)
+            if Lp_next > J:
+                yb = F.pad(yb, (0, 0, 0, Lp_next - J))
+            y_bf16 = yb.reshape(B * L, Lp_next, D)
+        if write_flip:
+            yf = torch.flip(yt, dims=[2]).to(dt)
+            if Lp_next > J:
+                yf = F.pad(yf, (0, 0, 0, Lp_next - J))
+            y_flip = yf.reshape(B * L, Lp_next, D)
+        return y_fp32, y_bf16, y_flip
+
 
 class CudaFusedLN:
     """Wraps the compiled ``reuse_fused_ln`` extension with the same interface."""
@@ -121,6 +190,8 @@ class CudaFusedLN:
         self.mod = mod
         self.has_mamba_pre = hasattr(mod, "mamba_pre")
         self.use_mamba_pre = os.environ.get("REUSE_MAMBA_PRE", "1") != "0"
+        self.has_mamba_post = hasattr(mod, "mamba_post")
+        self.use_mamba_post = os.environ.get("REUSE_MAMBA_POST", "1") != "0"
         self._cache: dict = {}
 
     def _bf16(self, t: torch.Tensor) -> torch.Tensor:
@@ -171,3 +242,24 @@ class CudaFusedLN:
         return tuple(self.mod.mamba_pre(
             x, self._bf16(in_w), conv_w.float().contiguous(), conv_b.float().contiguous(),
             self._bf16(xp_w), B, L))
+
+    def mamba_post(self, z_fw: torch.Tensor, z_bw: torch.Tensor, residual: torch.Tensor,
+                   mb, B: int, L: int, J: int, Lp: int, Lp_next: int,
+                   transpose_out: bool, write_fp32: bool, write_bf16: bool,
+                   write_flip: bool):
+        fw, bw = mb.forward_blocks.out_proj, mb.backward_blocks.out_proj
+        out = mb.output_proj
+        if z_bw.stride(0) != z_fw.stride(0) or z_bw.stride(1) != z_fw.stride(1):
+            raise ValueError("mamba_post: z_fw and z_bw strides differ")
+        empty = torch.empty(0, device=fw.weight.device, dtype=torch.bfloat16)
+        y_fp32, y_bf16, y_flip = self.mod.mamba_post(
+            z_fw, z_bw, residual,
+            self._bf16(fw.weight), self._bf16(fw.bias) if fw.bias is not None else empty,
+            self._bf16(bw.weight), self._bf16(bw.bias) if bw.bias is not None else empty,
+            self._bf16(out.weight), self._bf16(out.bias) if out.bias is not None else empty,
+            mb.norm.weight.float().contiguous(), mb.norm.bias.float().contiguous(),
+            float(mb.norm.eps), B, L, J, Lp, Lp_next,
+            transpose_out, write_fp32, write_bf16, write_flip)
+        return (y_fp32 if y_fp32.numel() else None,
+                y_bf16 if y_bf16.numel() else None,
+                y_flip if y_flip.numel() else None)
