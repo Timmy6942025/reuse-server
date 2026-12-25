@@ -1,10 +1,10 @@
-"""YouTube links -> local media, behind one small adapter to yt-dlp.
+"""YouTube links -> local media, behind one small adapter to yt-dlp and blood-yt.
 
 The browser cannot fetch YouTube itself (signature deciphering, nsig and PO
 tokens, format churn), so resolution and download happen server-side. yt-dlp
-does that work: maintained, Unlicense, and the same tool you would reach for
-by hand. Only this module knows yt-dlp exists, so a lighter backend can
-replace it without touching the server, the page or the CLI.
+does that work by default: maintained, Unlicense, and the same tool you would
+reach for by hand. Only this module knows the downloaders exist, so a lighter
+backend can replace it without touching the server, the page or the CLI.
 
 Both the web console (`web/dev_server.py`, which imports it through the
 `web/youtube.py` shim) and `reuse enhance <url>` use this module.
@@ -13,18 +13,20 @@ yt-dlp is an optional dependency (pip install "reuse-server[youtube]"): when
 it is missing the console and the CLI show the install hint instead of a
 traceback.
 
-Downloads can opt into the native Blood prototype instead: set
-REUSE_YT_BACKEND=blood and point REUSE_BLOOD_YT at the `blood-yt` binary (or
-leave it on PATH). blood-yt has no listing mode, so links still resolve through
-yt-dlp; any blood-yt failure (missing binary, non-zero exit, a failed row)
-falls back to yt-dlp, which stays the default.
+The native Blood downloader (`blood-yt`, built from `blood/yt/` by
+`reuse youtube-setup` into ~/.cache/reuse/blood-yt) is the automatic fallback:
+when yt-dlp is missing or YouTube answers with its "confirm you're not a bot"
+check, the same link is resolved or downloaded through blood-yt with no
+cookies and no password prompts. Set REUSE_YT_BACKEND=blood to try blood-yt
+first (REUSE_BLOOD_YT points at a specific binary; otherwise blood-yt on PATH
+or the cached build is used). Any blood-yt failure falls back to yt-dlp.
 
-A signed-in session can be handed to yt-dlp with REUSE_YT_COOKIES (a Netscape
-cookies.txt path) or REUSE_YT_COOKIES_FROM_BROWSER (chrome, safari, firefox,
-edge, ...); the file wins when both are set. Transient failures (bot-check,
-HTTP 429, 5xx, network) are retried once after a short backoff, while private,
-unavailable, age-restricted, members-only, region-locked and not-found errors
-fail immediately.
+A signed-in session can still be handed to yt-dlp with REUSE_YT_COOKIES (a
+Netscape cookies.txt path) or REUSE_YT_COOKIES_FROM_BROWSER (chrome, safari,
+firefox, edge, ...); the file wins when both are set. Transient failures
+(bot-check, HTTP 429, 5xx, network) are retried once after a short backoff,
+while private, unavailable, age-restricted, members-only, region-locked and
+not-found errors fail immediately.
 """
 from __future__ import annotations
 
@@ -36,14 +38,19 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 INSTALL_HINT = 'pip install "reuse-server[youtube]"   (or: pip install yt-dlp)'
+SETUP_HINT = "run `reuse youtube-setup` (or click Set up native YouTube downloader in the console)"
 MAX_ENTRIES = 200
 AUDIO_FORMAT = "wav"  # lossless hand-off to the enhancer; ffmpeg is already required
 BACKEND_ENV = "REUSE_YT_BACKEND"  # blood | yt-dlp (default)
 BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
+BLOOD_TOOLCHAIN_ENV = "REUSE_BLOOD"  # path to the blood compiler
+BLOOD_TOOLCHAIN_VERSION = "v0.0.23"
+BLOOD_INSTALL_URL = "https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh"
 BLOOD_TIMEOUT_S = 3600
 COOKIES_ENV = "REUSE_YT_COOKIES"  # path to a Netscape cookies.txt
 COOKIES_FROM_BROWSER_ENV = "REUSE_YT_COOKIES_FROM_BROWSER"  # chrome | safari | firefox | edge
@@ -59,9 +66,10 @@ VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 class YouTubeError(RuntimeError):
     """A failed look-up or download, with a message fit for the console."""
 
-    def __init__(self, message: str, kind: str = "error"):
+    def __init__(self, message: str, kind: str = "error", reason: str = ""):
         super().__init__(message)
         self.kind = kind  # "missing" | "invalid" | "timeout" | "error"
+        self.reason = reason  # "bot_check" when YouTube asked for a human
 
 
 def command() -> list[str]:
@@ -74,7 +82,7 @@ def command() -> list[str]:
             return [sys.executable, "-m", "yt_dlp"]
     except (ImportError, ValueError):
         pass
-    raise YouTubeError(f"yt-dlp is not installed - {INSTALL_HINT}", "missing")
+    raise YouTubeError(f"yt-dlp is not installed - {INSTALL_HINT} (or {SETUP_HINT})", "missing")
 
 
 def available() -> bool:
@@ -90,13 +98,197 @@ def backend() -> str:
     return "blood" if (os.environ.get(BACKEND_ENV) or "").strip().lower() == "blood" else "yt-dlp"
 
 
+def blood_cache_path() -> Path:
+    """Where `reuse youtube-setup` installs the native downloader."""
+    return Path.home() / ".cache" / "reuse" / "blood-yt"
+
+
+def blood_repo() -> Path:
+    """The blood/yt source tree in this checkout."""
+    return Path(__file__).resolve().parent / "blood" / "yt"
+
+
 def blood_command() -> list[str] | None:
-    """The blood-yt binary: REUSE_BLOOD_YT, else blood-yt on PATH; None when absent."""
+    """The blood-yt binary: REUSE_BLOOD_YT, else blood-yt on PATH, else the cached build."""
     exe = (os.environ.get(BLOOD_ENV) or "").strip()
     if exe and Path(exe).is_file():
         return [exe]
     found = shutil.which("blood-yt")
-    return [found] if found else None
+    if found:
+        return [found]
+    cached = blood_cache_path()
+    if cached.is_file() and os.access(cached, os.X_OK):
+        return [str(cached)]
+    return None
+
+
+def blood_available() -> bool:
+    return blood_command() is not None
+
+
+def ready() -> bool:
+    """Whether YouTube links can be resolved or downloaded at all (yt-dlp or blood-yt)."""
+    return available() or blood_available()
+
+
+def setup_available() -> bool:
+    """Whether this checkout can build blood-yt (the blood/yt sources are present)."""
+    return (blood_repo() / "package.blood").is_file()
+
+
+def find_blood_toolchain() -> str | None:
+    """The Blood compiler to build with: REUSE_BLOOD, the pinned toolchain, PATH, ~/.blood."""
+    env = (os.environ.get(BLOOD_TOOLCHAIN_ENV) or "").strip()
+    if env and Path(env).is_file():
+        return env
+    home = Path.home()
+    candidates = [
+        home / ".blood" / "toolchains" / BLOOD_TOOLCHAIN_VERSION / "blood",
+    ]
+    found = shutil.which("blood")
+    if found:
+        candidates.append(Path(found))
+    candidates.append(home / ".blood" / "bin" / "blood")
+    toolchains = home / ".blood" / "toolchains"
+    if toolchains.is_dir():
+        def _ver(path: Path) -> tuple[int, ...]:
+            return tuple(int(x) for x in re.findall(r"\d+", path.name))
+        for d in sorted(toolchains.glob("v*"), key=_ver, reverse=True):
+            candidates.append(d / "blood")
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return None
+
+
+def _blood_works(path: Path) -> bool:
+    """Whether a blood-yt binary runs (its --help exits 0)."""
+    try:
+        r = subprocess.run([str(path), "--help"], capture_output=True, text=True,
+                           errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _install_blood_toolchain(note) -> tuple[bool, str]:
+    """Install the pinned Blood toolchain into ~/.blood with the official script."""
+    curl = shutil.which("curl")
+    if not curl:
+        return False, ("curl is not on PATH - install the Blood toolchain from "
+                       "https://github.com/anomalyco/blood")
+    with tempfile.TemporaryDirectory(prefix="reuse-blood-install-") as td:
+        script = Path(td) / "install.sh"
+        try:
+            r = subprocess.run([curl, "-fsSL", "-o", str(script), BLOOD_INSTALL_URL],
+                               capture_output=True, text=True, errors="replace", timeout=120,
+                               stdin=subprocess.DEVNULL)
+        except Exception as e:
+            return False, f"could not download the Blood installer: {e}"
+        if r.returncode != 0 or not script.is_file():
+            return False, f"could not download the Blood installer: {(r.stderr or '').strip()[:200]}"
+        try:
+            r = subprocess.run(["sh", str(script), "--version", BLOOD_TOOLCHAIN_VERSION.lstrip("v")],
+                               capture_output=True, text=True, errors="replace", timeout=600,
+                               stdin=subprocess.DEVNULL)
+        except Exception as e:
+            return False, f"the Blood installer failed: {e}"
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        if out:
+            note(out[-1000:])
+        if r.returncode != 0:
+            return False, f"the Blood installer failed (exit {r.returncode})"
+    return True, ""
+
+
+def setup_blood(force: bool = False, log=None) -> dict:
+    """Build blood-yt into ~/.cache/reuse/blood-yt; no sudo, keychain or password prompts.
+
+    Installs the pinned Blood toolchain into ~/.blood with the official script
+    when no compiler is found, fetches the locked packages and builds
+    `blood/yt/`. Returns {"ok", "path", "already", "error", "log"}.
+    """
+    def say(msg: str) -> None:
+        if log is not None:
+            log(msg)
+
+    cache = blood_cache_path()
+    if not force and cache.is_file() and os.access(cache, os.X_OK) and _blood_works(cache):
+        return {"ok": True, "path": str(cache), "already": True, "error": "", "log": ""}
+    repo = blood_repo()
+    if not (repo / "package.blood").is_file():
+        return {"ok": False, "path": "", "already": False,
+                "error": "blood/yt is not in this checkout - run from a repo checkout", "log": ""}
+    logs: list[str] = []
+
+    def note(msg: str) -> None:
+        logs.append(msg)
+        say(msg)
+
+    toolchain = find_blood_toolchain()
+    if toolchain is None:
+        note("installing the Blood toolchain into ~/.blood ...")
+        ok, err = _install_blood_toolchain(note)
+        if not ok:
+            return {"ok": False, "path": "", "already": False, "error": err,
+                    "log": "\n".join(logs)}
+        toolchain = find_blood_toolchain()
+        if toolchain is None:
+            return {"ok": False, "path": "", "already": False,
+                    "error": "the Blood installer finished but no blood binary was found",
+                    "log": "\n".join(logs)}
+    note(f"using Blood toolchain: {toolchain}")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return {"ok": False, "path": "", "already": False,
+                "error": f"cannot create {cache.parent}: {e}", "log": "\n".join(logs)}
+    tmp = cache.parent / f".blood-yt.{os.getpid()}.tmp"
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    try:
+        note("fetching locked Blood packages ...")
+        r = subprocess.run([toolchain, "pkg", "fetch"], cwd=str(repo), capture_output=True,
+                           text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        if out:
+            note(out[-1000:])
+        note("building blood-yt ...")
+        r = subprocess.run([toolchain, "build", "-o", str(tmp)], cwd=str(repo),
+                           capture_output=True, text=True, errors="replace", timeout=600,
+                           stdin=subprocess.DEVNULL)
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        if out:
+            note(out[-2000:])
+        if r.returncode != 0 or not tmp.is_file():
+            return {"ok": False, "path": "", "already": False,
+                    "error": "blood build failed - see the log", "log": "\n".join(logs)}
+        try:
+            tmp.chmod(0o755)
+        except OSError:
+            pass
+        if not _blood_works(tmp):
+            return {"ok": False, "path": "", "already": False,
+                    "error": "the built blood-yt did not run", "log": "\n".join(logs)}
+        os.replace(tmp, cache)
+    except subprocess.TimeoutExpired as e:
+        return {"ok": False, "path": "", "already": False, "error": f"timed out: {e}",
+                "log": "\n".join(logs)}
+    except OSError as e:
+        return {"ok": False, "path": "", "already": False,
+                "error": f"{type(e).__name__}: {e}", "log": "\n".join(logs)}
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    note(f"installed {cache}")
+    return {"ok": True, "path": str(cache), "already": False, "error": "",
+            "log": "\n".join(logs)}
 
 
 def effective_backend() -> str:
@@ -219,6 +411,12 @@ def _is_transient(text: str) -> bool:
     return any(m in low for m in _TRANSIENT) or bool(_HTTP_5XX_RE.search(low))
 
 
+def _is_bot_check(text: str) -> bool:
+    """Whether YouTube answered with its "confirm you're not a bot" check."""
+    low = ANSI_RE.sub("", text or "").lower()
+    return any(m in low for m in _BOT_CHECK)
+
+
 def failure_message(text: str) -> str:
     """One readable sentence: the refusals YouTube actually gives, then the raw line."""
     plain = ANSI_RE.sub("", text or "")
@@ -229,8 +427,9 @@ def failure_message(text: str) -> str:
         return ("This video is age-restricted; YouTube will not serve it to yt-dlp without "
                 f"a signed-in session - {_COOKIE_HINT}.")
     if "confirm you're not a bot" in low or "confirm you’re not a bot" in low or "sign in to confirm" in low:
-        return ("YouTube asked this machine to prove it is human - retry in a moment, or give "
-                f"yt-dlp a signed-in session: {_COOKIE_HINT}.")
+        return ("YouTube asked this machine to prove it is human - the native downloader handles "
+                f"this without cookies: {SETUP_HINT}. Advanced: give yt-dlp a signed-in session: "
+                f"{_COOKIE_HINT}.")
     if "members-only" in low or "join this channel" in low:
         return "This video is members-only."
     if ("available in your country" in low or "blocked it in your country" in low
@@ -260,15 +459,41 @@ def failure_message(text: str) -> str:
 def resolve(url: str, timeout: int = 120) -> dict:
     """What a link points at: one video, or the (flat) list of a playlist or channel.
 
-    `--flat-playlist` keeps a 500-video channel to one cheap request: no per
-    entry extraction, so titles and durations only (which is all the console
-    needs to draw a selection list). Transient failures (bot-check, 429, 5xx,
-    network) are retried once within the overall `timeout` budget.
+    yt-dlp is tried first (`--flat-playlist` keeps a 500-video channel to one
+    cheap request: no per entry extraction, so titles and durations only).
+    Transient failures (bot-check, 429, 5xx, network) are retried once within
+    the overall `timeout` budget. When yt-dlp is missing or still blocked by
+    YouTube's bot check, blood-yt's `--list` mode takes over with no cookies.
     """
     url = normalize(url)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    blood_err = ""
+    tried_blood = False
+    if backend() == "blood" and blood_command() is not None:
+        tried_blood = True
+        try:
+            return _blood_list(url, timeout=timeout)
+        except _BloodFallback as e:
+            blood_err = str(e)
+    try:
+        return _ytdlp_resolve(url, deadline)
+    except YouTubeError as e:
+        if (e.kind == "missing" or e.reason == "bot_check") and not tried_blood \
+                and blood_command() is not None:
+            remaining = max(10.0, deadline - time.monotonic())
+            try:
+                return _blood_list(url, timeout=remaining)
+            except _BloodFallback as be:
+                blood_err = str(be)
+        if e.kind == "missing" and blood_err:
+            raise YouTubeError(failure_message(blood_err), "error") from None
+        raise
+
+
+def _ytdlp_resolve(url: str, deadline: float) -> dict:
+    """yt-dlp's flat listing, retried once on a transient failure."""
     args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
             "--no-warnings", "--no-progress", *cookies_args(), url]
-    deadline = time.monotonic() + max(1.0, float(timeout))
     last_timeout: YouTubeError | None = None
     for attempt in range(2):
         remaining = deadline - time.monotonic()
@@ -300,7 +525,8 @@ def resolve(url: str, timeout: int = 120) -> dict:
         if attempt == 0 and _is_transient(text) and deadline - time.monotonic() > RETRY_BACKOFF_S:
             time.sleep(RETRY_BACKOFF_S)
             continue
-        raise YouTubeError(failure_message(text), "error")
+        reason = "bot_check" if _is_bot_check(text) else ""
+        raise YouTubeError(failure_message(text), "error", reason=reason)
     raise last_timeout or YouTubeError("YouTube took too long to answer - try again", "timeout")
 
 
@@ -372,6 +598,7 @@ def summarize(data: dict, url: str = "") -> dict:
         "title": str(data.get("title") or "YouTube").strip(),
         "duration": _finite_float(data.get("duration")),
         "channel": str(data.get("channel") or data.get("uploader") or ""),
+        "thumbnail": _thumbnail(data),
         "entries": entries[:MAX_ENTRIES],
         "count": len(entries),
         "truncated": len(entries) > MAX_ENTRIES,
@@ -404,6 +631,82 @@ def _json_summary(text: str) -> dict | None:
     return None
 
 
+def _blood_listing_view(data: dict, url: str) -> dict:
+    """The console's view of a blood-yt `--list --json` payload."""
+    kind = str(data.get("kind") or "video")
+    if kind not in ("video", "playlist"):
+        kind = "video"
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, list):
+        raw_entries = []
+    entries = []
+    for e in raw_entries:
+        if not isinstance(e, dict) or not e.get("id"):
+            continue
+        vid = str(e["id"])
+        title = str(e.get("title") or vid).strip()
+        if title.lower() in _UNAVAILABLE_TITLES:
+            continue
+        entries.append({
+            "id": vid,
+            "url": str(e.get("url") or f"https://www.youtube.com/watch?v={vid}"),
+            "title": title,
+            "duration": _finite_float(e.get("duration")),
+            "channel": str(e.get("channel") or ""),
+            "thumbnail": str(e.get("thumbnail") or ""),
+        })
+    if kind == "playlist" and not entries:
+        raise YouTubeError("This playlist or channel has no playable videos - its entries "
+                           "are private, deleted or unavailable.", "error")
+    view = {
+        "kind": kind,
+        "id": str(data.get("id") or ""),
+        "url": str(data.get("url") or url),
+        "title": str(data.get("title") or "YouTube").strip(),
+        "duration": _finite_float(data.get("duration")),
+        "channel": str(data.get("channel") or ""),
+        "thumbnail": str(data.get("thumbnail") or ""),
+        "entries": entries[:MAX_ENTRIES],
+        "count": len(entries),
+        "truncated": bool(data.get("truncated")) or len(entries) > MAX_ENTRIES,
+    }
+    if view["kind"] == "video" and not view["entries"]:
+        view["entries"] = [{"id": view["id"], "url": view["url"], "title": view["title"],
+                            "duration": view["duration"], "channel": view["channel"],
+                            "thumbnail": view["thumbnail"]}]
+        view["count"] = 1
+    return view
+
+
+def _blood_list(url: str, timeout: int = 120) -> dict:
+    """One `blood-yt <url> --list --json` run (no download, no cookies).
+
+    Raises _BloodFallback for anything that should be retried with yt-dlp: no
+    binary, a non-zero exit or an unreadable summary.
+    """
+    cmd = blood_command()
+    if cmd is None:
+        raise _BloodFallback("blood-yt is not installed")
+    args = [*cmd, url, "--list", "--json"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace",
+                           timeout=max(1.0, float(timeout)), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise YouTubeError("YouTube took too long to answer - try again", "timeout") from None
+    except OSError as e:
+        raise _BloodFallback(f"blood-yt could not run: {e}") from None
+    data = _json_summary(r.stdout or "")
+    if r.returncode != 0 or not isinstance(data, dict) or not data.get("ok"):
+        err = ""
+        if isinstance(data, dict):
+            err = str(data.get("error") or "")
+        if not err:
+            lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+            err = lines[-1] if lines else f"blood-yt exited {r.returncode}"
+        raise _BloodFallback(err)
+    return _blood_listing_view(data, url)
+
+
 def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
     """One `blood-yt <url> --mode audio|video --out DIR --json` run.
 
@@ -418,7 +721,7 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     args = [*cmd, url, "--mode", "video" if quality == "video" else "audio",
             "--out", str(dest), "--json"]
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            errors="replace")
+                            errors="replace", stdin=subprocess.DEVNULL)
     if register is not None:
         register(proc)
     try:
@@ -464,18 +767,35 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
     download; `on_progress(fraction)` is called as the transfer advances;
     `info`, when given, receives {"backend": "blood" | "yt-dlp"}.
     """
+    blood_err = ""
+    tried_blood = False
     if backend() == "blood":
+        tried_blood = True
         try:
             path = _blood_download(url, dest, quality, on_progress, register)
             if info is not None:
                 info["backend"] = "blood"
             return path
-        except _BloodFallback:
-            pass  # missing binary, a non-zero exit or a failed row: yt-dlp is the backstop
-    path = _ytdlp_download(url, dest, quality, on_progress, register)
-    if info is not None:
-        info["backend"] = "yt-dlp"
-    return path
+        except _BloodFallback as e:
+            blood_err = str(e)  # missing binary, a non-zero exit or a failed row: yt-dlp is the backstop
+    try:
+        path = _ytdlp_download(url, dest, quality, on_progress, register)
+        if info is not None:
+            info["backend"] = "yt-dlp"
+        return path
+    except YouTubeError as e:
+        if (e.kind == "missing" or e.reason == "bot_check") and not tried_blood \
+                and blood_command() is not None:
+            try:
+                path = _blood_download(url, dest, quality, on_progress, register)
+                if info is not None:
+                    info["backend"] = "blood"
+                return path
+            except _BloodFallback as be:
+                blood_err = str(be)
+        if e.kind == "missing" and blood_err:
+            raise YouTubeError(failure_message(blood_err), "error") from None
+        raise
 
 
 def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
@@ -517,7 +837,8 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -
         if attempt == 0 and not saw_progress and _is_transient(text):
             time.sleep(RETRY_BACKOFF_S)
             continue
-        raise YouTubeError(failure_message(text), "error")
+        reason = "bot_check" if _is_bot_check(text) else ""
+        raise YouTubeError(failure_message(text), "error", reason=reason)
     try:
         entries = list(dest.iterdir())
     except OSError:

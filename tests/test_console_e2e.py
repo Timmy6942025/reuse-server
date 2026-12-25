@@ -671,6 +671,22 @@ def test_youtube_playlist_select_entries_add_to_queue_and_batch_ingest(console):
     console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
 
 
+def test_youtube_bot_check_offers_native_setup_and_builds_it(console):
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.fill("#ytUrl", "https://www.youtube.com/watch?v=botcheck")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytSetup').hidden === false", timeout=10)
+    assert "one click" in console.eval("document.querySelector('#ytSetupNote').textContent")
+    assert "prove it is human" in console.eval("document.querySelector('#ytStatus').textContent")
+    console.click("#ytSetupBtn")
+    console.wait("document.querySelector('#ytSetup').hidden === true", timeout=10)
+    assert "native YouTube downloader ready" in console.eval(
+        "document.querySelector('#ytStatus').textContent")
+
+
 def test_reload_mid_batch_reattaches(console):
     files = [console.wav("r1.wav"), console.wav("r2.wav"), console.wav("r3.wav")]
     console.upload(*files)

@@ -4632,13 +4632,37 @@ def cmd_quick_action(args) -> int:
     return 0
 
 
+def cmd_youtube_setup(args) -> int:
+    """Build the native blood-yt downloader into ~/.cache/reuse/blood-yt (no sudo, no prompts)."""
+    if args.json:
+        def log(msg: str) -> None:
+            print(msg, file=sys.stderr)
+    else:
+        def log(msg: str) -> None:
+            print(msg, flush=True)
+    res = yt.setup_blood(force=bool(getattr(args, "force", False)), log=log)
+    if args.json:
+        print(json.dumps(res))
+    elif res.get("ok"):
+        if res.get("already"):
+            print(f"native YouTube downloader already installed: {res['path']}")
+        else:
+            print(f"native YouTube downloader installed: {res['path']}")
+        print("YouTube bot checks now fall back to it automatically; no cookies or passwords needed.")
+    else:
+        print(f"error: {res.get('error') or 'setup failed'}", file=sys.stderr)
+        if res.get("log"):
+            print(res["log"], file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
 _COMPLETION_BASH = r'''# bash completion for reuse
 _reuse_complete() {
     local cur prev cmd
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action completion" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup completion" -- "${cur}") )
         return 0
     fi
     cmd="${COMP_WORDS[1]}"
@@ -4694,6 +4718,9 @@ _reuse_complete() {
         quick-action)
             COMPREPLY=( $(compgen -W "install uninstall -h --help" -- "${cur}") )
             ;;
+        youtube-setup)
+            COMPREPLY=( $(compgen -W "--force --json -h --help" -- "${cur}") )
+            ;;
         completion)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
             ;;
@@ -4715,6 +4742,7 @@ _reuse() {
         'web:serve the local web console'
         'watch:watch a folder and enhance new files'
         'quick-action:install or remove the macOS Finder Quick Action'
+        'youtube-setup:build the native YouTube downloader (blood-yt) for bot-check fallback'
         'completion:print a shell completion script'
     )
     if (( CURRENT == 2 )); then
@@ -4786,6 +4814,9 @@ _reuse() {
         quick-action)
             _values 'action' install uninstall
             ;;
+        youtube-setup)
+            _arguments '--force[rebuild even if installed]' '--json[machine-readable output]'
+            ;;
         completion)
             _values 'shell' bash zsh fish
             ;;
@@ -4805,6 +4836,7 @@ complete -c reuse -n "__fish_use_subcommand" -a deploy -d "deploy or stop the Mo
 complete -c reuse -n "__fish_use_subcommand" -a web -d "serve the local web console"
 complete -c reuse -n "__fish_use_subcommand" -a watch -d "watch a folder and enhance new files"
 complete -c reuse -n "__fish_use_subcommand" -a quick-action -d "install or remove the macOS Finder Quick Action"
+complete -c reuse -n "__fish_use_subcommand" -a youtube-setup -d "build the native YouTube downloader (blood-yt) for bot-check fallback"
 complete -c reuse -n "__fish_use_subcommand" -a completion -d "print a shell completion script"
 
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preset -xa "quality fast" -d "preset"
@@ -4865,6 +4897,8 @@ complete -c reuse -n "__fish_seen_subcommand_from web" -l port -x -d "port on 12
 complete -c reuse -n "__fish_seen_subcommand_from web" -l stub -d "fake backend"
 complete -c reuse -n "__fish_seen_subcommand_from web" -l passthrough -r -F -d "file returned for every job"
 complete -c reuse -n "__fish_seen_subcommand_from quick-action" -a "install uninstall" -d "action"
+complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l force -d "rebuild even if installed"
+complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l json -d "machine-readable output"
 complete -c reuse -n "__fish_seen_subcommand_from completion" -a "bash zsh fish" -d "shell"
 '''
 
@@ -5022,6 +5056,13 @@ def main(argv=None) -> int:
     qa.add_argument("action", choices=["install", "uninstall"],
                     help="install or remove the Finder Quick Action")
     qa.set_defaults(func=cmd_quick_action)
+
+    ys = sub.add_parser("youtube-setup",
+                        help="build the native YouTube downloader (blood-yt) for bot-check fallback")
+    ys.add_argument("--force", action="store_true",
+                    help="rebuild even if blood-yt is already installed")
+    ys.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    ys.set_defaults(func=cmd_youtube_setup)
 
     comp = sub.add_parser("completion", help="print a shell completion script (bash, zsh or fish)")
     comp.add_argument("shell", choices=["bash", "zsh", "fish"],

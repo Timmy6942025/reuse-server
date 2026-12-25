@@ -95,6 +95,7 @@ reuse doctor                                      # check ffmpeg, Modal sign-in,
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
 reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
+reuse youtube-setup                                # build the native YouTube downloader (no password prompts)
 reuse completion bash                              # shell completions: bash | zsh | fish
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
@@ -470,18 +471,23 @@ to a temporary folder that is removed when the command exits, including on
 failure or Ctrl-C.
 
 The adapter is the shared `youtube.py` module (the web console imports it
-through `web/youtube.py`), so the same `REUSE_YT_COOKIES` /
-`REUSE_YT_COOKIES_FROM_BROWSER` session, bounded retry (bot-check, HTTP 429,
-5xx, network; one retry after 1.5 s) and readable errors apply in the CLI.
-`REUSE_YT_BACKEND=blood` opts into the native prototype with automatic
-fallback to yt-dlp. yt-dlp is an optional extra:
+through `web/youtube.py`), so the same bounded retry (bot-check, HTTP 429,
+5xx, network; one retry after 1.5 s), readable errors and automatic fallback
+apply in the CLI. yt-dlp is tried first; when it is missing or YouTube answers
+with its "confirm you're not a bot" check, the native `blood-yt` downloader
+takes over with no cookies and no password prompts. Build it once with
+`reuse youtube-setup` (installs the Blood toolchain into `~/.blood` if absent
+and writes `~/.cache/reuse/blood-yt`; no sudo, keychain or prompts).
+`REUSE_YT_BACKEND=blood` tries blood-yt first and falls back to yt-dlp;
+`REUSE_BLOOD_YT` points at a specific binary. yt-dlp is an optional extra:
 
 ```bash
 pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 ```
 
-Without it the command exits 2 with that install hint (and `--json` carries it
-in `error`). A failed download inside a playlist is reported and counted in
+Without either backend the command exits 2 with the install hint (and `--json`
+carries it in `error`). A signed-in yt-dlp session is still available as an
+advanced option with `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER`. A failed download inside a playlist is reported and counted in
 `failed` / `failed_files` (keyed by the video URL) while the rest of the batch
 continues; if every download fails the command exits 2 without launching a
 container. `--skip-existing` checks the manifest by the video's canonical URL
@@ -756,10 +762,19 @@ optional extra:
 pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 ```
 
-Without it the console shows that install hint instead of a traceback. For
-age-restricted videos or YouTube's "confirm you're not a bot" check, give
-yt-dlp a signed-in session with either a Netscape `cookies.txt` file or a
-browser profile:
+When yt-dlp is missing or YouTube answers with its "confirm you're not a bot"
+check, the console falls back automatically to the native `blood-yt`
+downloader for both listing and downloading - no cookies, no password prompts.
+One click on **Set up native YouTube downloader** in the YouTube panel (or
+`reuse youtube-setup` in a terminal) installs the Blood toolchain into
+`~/.blood` if absent and builds `~/.cache/reuse/blood-yt`; it needs no sudo,
+keychain access or passwords. `GET /youtube/status` reports
+`blood_available`, `setup_available`, `setup_stage` and `setup_error`, and
+`POST /youtube/setup` starts the build in the background.
+
+For age-restricted videos, or as an advanced alternative to the native
+downloader, give yt-dlp a signed-in session with either a Netscape
+`cookies.txt` file or a browser profile:
 
 ```bash
 REUSE_YT_COOKIES=/path/to/cookies.txt reuse web
@@ -776,22 +791,21 @@ unavailable, age-restricted, members-only, region-locked and not-found errors
 are not retried. Playlists skip deleted, private or missing entries; a playlist
 with no playable entries reports a clear error instead of an empty list.
 
-The native Blood prototype can take over downloads (links still resolve through
-yt-dlp, which has the listing mode):
+The native Blood downloader can also be selected first:
 
 ```bash
 REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
 ```
 
-`REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
-missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
-stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~1,000-line
-Blood 0.0.23 downloader (build with `blood build -o blood-yt` there) that uses
-the VISIONOS InnerTube client and 10 MiB range requests, handles single videos,
-Shorts, playlists and channels (first page), and muxes video with `ffmpeg -c
-copy`. It does not work on "made for kids", live, members-only or
-age-restricted videos, has no Windows target, and depends on one undocumented
-YouTube client, so it stays opt-in; see [`blood/yt/README.md`](blood/yt/README.md).
+`REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`, then the cached build at
+`~/.cache/reuse/blood-yt`. Any blood-yt failure - a missing binary, a non-zero
+exit, a failed entry - falls back to yt-dlp. The downloader lives in
+[`blood/yt/`](blood/yt/): a Blood 0.0.23 binary that uses the VISIONOS
+InnerTube client and 10 MiB range requests, lists single videos, Shorts,
+playlists and channels (`--list --json`, first page), downloads audio or video
+and muxes video with `ffmpeg -c copy`. It does not work on "made for kids",
+live, members-only or age-restricted videos, has no Windows target, and depends
+on one undocumented YouTube client; see [`blood/yt/README.md`](blood/yt/README.md).
 
 > **A Modal web endpoint is public.** Anyone with the URL reaches the server;
 > the console token is the only gate. reuse-server is local-only and never meant
@@ -839,8 +853,9 @@ The deployed console also serves the batch, YouTube and store API below
 | `GET /batch/{id}/file/{i}/result` (and `/source`) | result (range supported) / the input file |
 | `POST /batch/{id}/cancel` | SIGINT a live run (unfinished files settle as `cancelled`) |
 | `DELETE /batch/{id}` | drop a batch (cancels a live run) |
-| `GET /youtube/status` | yt-dlp availability/version, effective backend, whether MP4 batches are supported |
-| `POST /youtube/resolve` | body `{"url"}` -> video or playlist/channel listing |
+| `GET /youtube/status` | yt-dlp availability/version, effective backend, native downloader availability and setup state, whether MP4 batches are supported |
+| `POST /youtube/setup` | build the native `blood-yt` downloader into `~/.cache/reuse/blood-yt` in the background (no sudo, no prompts) |
+| `POST /youtube/resolve` | body `{"url"}` -> video or playlist/channel listing (yt-dlp, falling back to blood-yt on a bot check) |
 | `POST /youtube/download` | body `{"url", "quality": "audio"\|"video", "title"}` -> `{"ingest": id}` |
 | `GET /youtube/download/{id}` (and `/source`), `DELETE /youtube/download/{id}` | poll, fetch, cancel a download |
 | `POST /enhance`, `GET /jobs/{id}`, `GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}` | single-file jobs |
@@ -1186,9 +1201,9 @@ batch_cost.py     shared batch cost model (estimate, batch summary, audit script
 modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> context-padded / Hann OLA -> encode (shared by CLI and web)
-youtube.py        shared YouTube adapter (yt-dlp; CLI and web console)
+youtube.py        shared YouTube adapter (yt-dlp + automatic blood-yt fallback; CLI and web console)
 web/              console frontend + local dev server (web/youtube.py shim)
-blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
+blood/yt/         native YouTube downloader (Blood; bot-check fallback, --list mode)
 blood/audio-eval/ native audio eval/front-end prototype (Blood; metrics, listening, bench)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 scripts/          docs/attribution guardrails, quality eval gate and real-suite fetch
