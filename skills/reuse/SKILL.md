@@ -132,9 +132,9 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
      processing each channel. Dual-mono files (the same signal in every
      channel) are detected and processed once automatically with the layout
      kept - so `--mono` only matters when you want mono output.
-   - **GPU**: `--gpu H100` exists, but the workload is not GPU-bound at this
-     model size - H100 measured no faster at ~2x the price. Stay on the L40S
-     default.
+   - **GPU**: `--gpu H100` exists, but the custom sm_89 kernels only load on
+     L40S (SM89; L4 is SM89 too); H100 (SM90) falls back to the stock path
+     and costs ~2x as much. Stay on the L40S default.
    - Near-silent stretches (windows under -55 dBFS) pass through untouched
      instead of hitting the model; `--no-silence-skip` disables that.
    - **Output format follows the output extension**: flac (default), wav, mp3,
@@ -241,17 +241,21 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 
 ## Cost
 
-L40S is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
+L40S (SM89) is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
 including container startup, a 10-minute stereo file is ~$0.12 at 48 kHz
 (~$0.09 at 32 kHz - where band-limited speech runs by default), and a mono
 source is 0.5x that (channels run sequentially). `--amp none` adds ~12 %.
-These come from the shared `batch_cost.py` model: RTF 0.31 at 48 kHz, 0.22 at
-32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap, measured
-0.317 steady state / 0.327 incl. decode + FLAC encode); per-file CPU 1.2 s +
-2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative upper
-bound: measured 8.8 s call -> first event ephemeral with a small upload, 21.3 s
-in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
-snapshot-restored deployed app) dominates very short clips. With `--deployed` /
+These come from the shared `batch_cost.py` model, measured on L40S (SM89)
+before the Dec 24-25 sm_89-only kernels (stock path): RTF 0.31 at 48 kHz, 0.22
+at 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap,
+measured 0.317 steady state / 0.327 incl. decode + FLAC encode); per-file CPU
+1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
+upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
+21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
+snapshot-restored deployed app) dominates very short clips. With the sm_89-only
+kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
+(L40S, Dec 25: 37.4 s GPU pass, 69.0 s end-to-end wall, ~$0.04 for a 600 s
+file; see `docs/performance.md`). With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.

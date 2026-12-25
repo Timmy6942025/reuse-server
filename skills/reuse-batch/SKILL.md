@@ -113,9 +113,11 @@ carries `file`, the speech metrics, `suggested_crop` and `message`.
 The model is `batch_cost.py`, shared by the dry run, the batch summary and the
 audit script:
 
-- GPU seconds per stereo audio-second at L40S, bf16, 50 % overlap: 48 kHz
-  **0.31**, 32 kHz **0.22**, 24 kHz **0.16**, 16 kHz **0.105** (measured 0.317
-  steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
+- GPU seconds per stereo audio-second at L40S (SM89), bf16, 50 % overlap
+  (pre-kernel stock path; the Dec 24-25 sm_89-only kernels are faster - see
+  `docs/performance.md`): 48 kHz **0.31**, 32 kHz **0.22**, 24 kHz **0.16**,
+  16 kHz **0.105** (measured 0.317 steady state and 0.327 including decode +
+  FLAC encode at 48 kHz stereo).
 - Channels run sequentially: mono output, mono files and identical channels
   cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
   passes (the table is stereo). `--amp none` costs **1.12x**. Overlap scales
@@ -160,8 +162,12 @@ These come from the measured RTF table in `docs/performance.md` and
 `batch_cost.py`: 32 kHz is 0.71x of 48 kHz, fp32 is 1.12x, and mono is 0.5x
 (channels run sequentially). `--sr 0` is the default - the rate comes from the
 content, so wideband files run at their own rate (the estimate assumes 48 kHz)
-and band-limited ones at 32 kHz. H100 is not faster for this model and costs
-about twice as much, so stay on the L40S default.
+and band-limited ones at 32 kHz. These are pre-kernel L40S (SM89) model
+numbers; the Dec 24-25 sm_89-only kernels are faster (measured mono 48 kHz
+bf16 25 % overlap: 0.062 GPU-only, 69.0 s end-to-end wall for a 600 s file,
+~$0.04; see `docs/performance.md`). H100 (SM90) falls back to the stock path
+(the sm_89-only kernels do not load there) and costs about twice as much, so
+stay on the L40S default.
 
 Every finished manifest entry also records the measured `gpu_s` and `audio_s`
 with its bucket (`rate`, effective `channels`, `amp`, `overlap`, `cpu_s`), plus

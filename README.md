@@ -206,7 +206,8 @@ init and kernel JIT are paid once for the files the container holds, not once
 per file - that is where the savings come from, and they matter most for short
 files (startup is 16 s in the cost model; measured 8.8 s call -> first event
 ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed; a
-10-minute stereo 48 kHz file is ~190 s of GPU time). `REUSE_BATCH_MB` (default
+10-minute stereo 48 kHz file is ~190 s of GPU time in the pre-kernel L40S
+model). `REUSE_BATCH_MB` (default
 256, a float; `0` = one file
 per call) is the **per-container input budget**: files are packed in order
 into groups whose total input bytes stay within it, and each group goes to one
@@ -498,7 +499,9 @@ from one module, `batch_cost.py`:
   `scaledown_window=10` idle billing is not in the model: a deployed app stays
   billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
   billed L40S-equivalent 52.6 s).
-- GPU seconds per stereo audio-second (`RTF_48K`, L40S, bf16, 50 % overlap):
+- GPU seconds per stereo audio-second (`RTF_48K`, L40S SM89, bf16, 50 %
+  overlap, pre-kernel stock path; the Dec 24-25 sm_89-only kernels are faster,
+  see [Performance](#performance)):
   `48000: 0.31`, `32000: 0.22`, `24000: 0.16`, `16000: 0.105` (measured 0.317
   steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
   Channels run sequentially, so a mono output, a mono file or identical
@@ -835,27 +838,56 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Han
 
 ## Performance
 
-Measured on this project at 48 kHz (see [docs/performance.md](docs/performance.md)):
+**Hardware: NVIDIA L40S (SM89).** The headline numbers use the sm_89-only
+custom kernels (patched selective-scan, fused LayerNorm+residual/`mamba_pre`,
+fused conv-stack) when the `.so` files are present; other GPUs fall back to
+the stock `mamba_ssm` wheel kernel + `pad_mode=1` and stock torch conv/norm
+path - see [Hardware portability](docs/performance.md#hardware-portability).
 
-| GPU | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
-|---|---|---|---|---|
-| L40S | 30 s windows, 25 % overlap, bf16 | 0.062 | 37 s | ~$0.021 |
-| L40S | 30 s windows, no overlap, bf16 | 0.032 | 19 s | ~$0.011 |
-| H100 | 30 s windows, no overlap, bf16 | 0.130 | 80 s | ~$0.09 |
-| L4 | 24 s windows, 50 % overlap | 1.68 | ~17 min | ~$0.21 |
-| A100 40 GB | single pass | 0.564 | ~6 min | ~$0.21 |
+**GPU-only / per-window (isolated model work):** one 30 s / 48 kHz bf16 window
+takes **0.907 s** on current main (`e186a4c1`, L40S SM89; blocks ~0.82 s).
+GPU-only RTF for the 600 s mono file at 25 % overlap is **0.062** (37.4 s GPU
+pass).
 
-The two L40S rows are the Dec 25 2026 measurement (600 s mono 48 kHz WAV,
-30 s windows, bf16, main bcb68882): end-to-end wall on ephemeral `modal run`
-is 69.0 s (RTF 0.115) with 25 % overlap and 49.8 s (RTF 0.083) with no
-overlap, including ~22.7-23.0 s startup + upload and ~7-9 s encode/transfer;
-the GPU pass is 37.4 s / 19.4 s. The H100, L4 and A100 rows predate the kernel
-work and were not re-measured.
+**End-to-end (real CLI wall time and cost):** 10-minute file (600 s mono
+48 kHz WAV, 30 s windows / hop 15 s = 25 % overlap, bf16, FLAC output) on
+L40S (SM89): **69.0 s end-to-end wall (RTF 0.115), ~$0.04** (Dec 25 2026,
+main `bcb68882`; $0.0400 end-to-end with the 1.05 CPU/RAM factor = ~$0.004
+per audio-minute ≈ $0.24/audio-hour end-to-end; the 600 s run was measured at
+0.915 s per window and has not been re-measured after the fp32 conv-weight
+rebuild in #50). The GPU pass is 37.4 s of that (GPU-only RTF 0.062,
+$0.124/audio-hour ≈ £0.097/audio-hour, $0.0021/audio-minute, 10-min GPU-only
+$0.021); the rest is ephemeral
+`modal run` startup + 57.6 MB upload (~22.7 s), decode/peak (~0.5 s) and FLAC
+encode + 53.6 MB result transfer (~8.6 s) - ~46 % of the wall is
+startup/CPU/transfer, not GPU. With no overlap (hop = window): 49.8 s wall
+(RTF 0.083), 19.4 s GPU pass (GPU-only RTF 0.032), ~$0.029 end-to-end
+(~$0.011 GPU-only).
+
+| GPU | kernels | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
+|---|---|---|---|---|---|
+| L40S (SM89) | sm_89 custom | 30 s windows, 25 % overlap, bf16 | 0.062 | 37 s | ~$0.021 |
+| L40S (SM89) | sm_89 custom | 30 s windows, no overlap, bf16 | 0.032 | 19 s | ~$0.011 |
+| H100 | pre-kernel, not re-measured | 30 s windows, no overlap, bf16 | 0.130 | 80 s | ~$0.09 |
+| L4 (SM89) | pre-kernel, not re-measured | 24 s windows, 50 % overlap | 1.68 | ~17 min | ~$0.21 |
+| A100 40 GB | pre-kernel, not re-measured | single pass | 0.564 | ~6 min | ~$0.21 |
+
+The two L40S (SM89) rows are the Dec 25 2026 measurement (600 s mono 48 kHz
+WAV, 30 s windows, bf16, main bcb68882): end-to-end wall on ephemeral
+`modal run` is 69.0 s (RTF 0.115) with 25 % overlap and 49.8 s (RTF 0.083)
+with no overlap, including ~22.7-23.0 s startup + upload and ~7-9 s
+encode/transfer; the GPU pass is 37.4 s / 19.4 s. The H100, L4 and A100 rows
+predate the kernel work and were not re-measured: H100 (SM90) and A100 (SM80)
+fall back to the stock path (the sm_89-only kernels do not load there); L4 is
+also SM89 and loads the same custom kernels when the `.so` files are present,
+but has not been re-measured with them. A100 40 GB fallback measured on
+current main: 2.475 s per 30 s window, 101.6 s in-container / 135.7 s
+ephemeral wall for the 600 s mono file (see Hardware portability).
 
 The default settings (stereo, bf16, 50 % overlap) measured on a warm L40S
-container at 48 kHz: **RTF 0.317 steady state (0.327 including decode + FLAC
-encode)** (pre-kernel measurement; the Dec 24-25 kernels cut the GPU time by
-more than half) -
+(SM89) container at 48 kHz: **RTF 0.317 steady state (0.327 including decode +
+FLAC encode)** (pre-kernel measurement, stock path; the Dec 24-25 sm_89-only
+kernels cut the GPU time by more than half) -
 a 10-min stereo file is ~190 s of GPU time, ~210 s wall including
 startup and encode, for ~$0.12. Band-limited input at 32 kHz is 0.22 (~2.2 min
 GPU, ~2.5 min wall, ~$0.09), 24 kHz 0.16, 16 kHz 0.105. Channels run
@@ -924,11 +956,12 @@ python scripts/eval_quality.py --run        # enhance on Modal, score vs fp32, p
 
 `eval_quality.py` enhances a small fixed reference set twice on Modal - once
 with the fp32 reference config and once with the candidate config (default
-`48 kHz bf16`) - scores each output against the reference with SI-SDR and
-log-spectral distance (LSD), prints the REX table from
-`experiments/hillclimb/rex.py`, and exits non-zero when the worst clip is
-below the 40 dB SI-SDR gate. `--clips` scores real speech files instead of the
-built-in generated set; see
+`48 kHz bf16`) - scores each output against the **fp32 reference output**
+(48 kHz, 50 % overlap) with SI-SDR and log-spectral distance (LSD), prints the
+REX table from `experiments/hillclimb/rex.py`, and exits non-zero when the
+worst clip is below the 40 dB SI-SDR gate (a floor, not proof of quality
+parity). `--clips` scores real speech files instead of the built-in generated
+set; see
 [docs/performance.md](docs/performance.md#quality-eval-harness-scriptseval_qualitypy).
 
 ## Repo layout
