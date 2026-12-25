@@ -557,7 +557,12 @@ def test_store_view_reports_the_budget(monkeypatch, http_server):
 
     st = json.loads(_request(f"{http_server}/store")[1])
 
-    assert st == {"bytes": 10, "max": 1234, "jobs": 0, "batches": 0}
+    assert st == {"bytes": 10, "max": 1234, "jobs": 0, "batches": 0,
+                  "batch_bytes": 256 * 1048576}
+    monkeypatch.setenv("REUSE_BATCH_MB", "0")
+    assert json.loads(_request(f"{http_server}/store")[1])["batch_bytes"] == 0
+    monkeypatch.setenv("REUSE_BATCH_MB", "64")
+    assert json.loads(_request(f"{http_server}/store")[1])["batch_bytes"] == 64 * 1048576
 
 
 def test_batch_upload_over_the_store_budget_is_507(monkeypatch, http_server):

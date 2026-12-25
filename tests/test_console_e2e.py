@@ -509,12 +509,56 @@ def browser(tmp_path):
         b.close()
 
 
+@pytest.fixture(scope="module")
+def split_stub_server(tmp_path_factory):
+    """A server with a tiny group budget: every file needs its own container."""
+    port = _free_port()
+    log_path = tmp_path_factory.mktemp("splitstub") / "server.log"
+    log = open(log_path, "wb")
+    proc = subprocess.Popen(
+        [sys.executable, str(WEB / "dev_server.py"), "--stub", "--port", str(port),
+         "--stub-tick", "0.001"],
+        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=log,
+        env={**os.environ, "REUSE_BATCH_MB": "0.001"})
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            log.flush()
+            raise RuntimeError(f"split stub server exited: {log_path.read_text(errors='replace')[-2000:]}")
+        try:
+            with urllib.request.urlopen(base + "/store", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        proc.kill()
+        log.flush()
+        raise RuntimeError(f"split stub server never came up: {log_path.read_text(errors='replace')[-2000:]}")
+    yield base
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+    log.close()
+
+
 @pytest.fixture
 def console(stub_server, browser, tmp_path):
     cdp = open_page(browser, stub_server + "/")
     wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
     return Console(stub_server, browser, cdp, tmp_path)
+
+
+@pytest.fixture
+def split_console(split_stub_server, browser, tmp_path):
+    cdp = open_page(browser, split_stub_server + "/")
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+    return Console(split_stub_server, browser, cdp, tmp_path)
 
 
 @pytest.fixture
@@ -2479,3 +2523,114 @@ def test_large_stereo_files_keep_full_range_spectrogram_and_label_stereo_lanes(c
     console.wait("document.querySelector('#wave').dataset.lanes === 'L,R'", timeout=10)
     check_wave_lanes()
     check_spec_full_range()
+
+
+# ---------------------------------------------------------------- large playlists
+def test_batch_estimate_counts_one_container_per_reuse_batch_mb(split_console):
+    console = split_console
+    files = [console.wav(f"split-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.wait("document.querySelector('#estimate').textContent.includes('3 files')", timeout=10)
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "3 containers" in est, est
+    assert "one container" not in est, est
+    # each container pays its own startup: the total is well above one startup
+    console.wait("document.querySelector('#estimate').textContent.includes('s total')", timeout=5)
+
+
+def test_two_small_files_still_estimate_one_container(fast_console):
+    console = fast_console
+    files = [console.wav(f"pair-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelector('#estimate').textContent.includes('2 files')", timeout=10)
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "one container" in est, est
+
+
+def test_large_youtube_playlist_keeps_sources_and_results_on_server(fast_console):
+    n = 30
+    console = fast_console
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.fill("#ytUrl", f"https://www.youtube.com/playlist?list=PL30&count={n}")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=10)
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'", timeout=10)
+    console.wait(f"document.querySelectorAll('#ytList input[type=checkbox]').length === {n}", timeout=10)
+    console.eval(r"""(() => {
+      window.__net = { source: 0, ingest: 0, result: 0 };
+      const orig = window.fetch.bind(window);
+      window.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        const method = (opts.method || 'GET').toUpperCase();
+        if (/^\/youtube\/download\/[^/]+\/source$/.test(u) && method === 'GET') window.__net.source++;
+        if (/^\/batch\/[^/]+\/ingest\?/.test(u) && method === 'POST') window.__net.ingest++;
+        if (/^\/batch\/[^/]+\/file\/\d+\/result$/.test(u) && method === 'GET') window.__net.result++;
+        return orig(url, opts);
+      };
+    })()""")
+    console.click("#ytQueue")
+    console.wait(f"document.querySelectorAll('#queueList .q-item').length === {n}", timeout=10)
+    console.wait(f"[...document.querySelectorAll('#queueList .q-state')].length === {n} && "
+                 "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=40)
+    # downloads stay on the server: the browser never fetches the source bytes
+    assert console.eval("window.__net.source") == 0
+    console.start()
+    console.wait(f"document.querySelectorAll('#queueList .q-item.done').length === {n}", timeout=60)
+    console.wait(f"document.querySelectorAll('#queueList .q-dl').length === {n}", timeout=15)
+    console.wait(f"document.querySelector('#receipt').textContent.includes('{n} enhanced')", timeout=10)
+    net = console.eval("window.__net")
+    assert net["source"] == 0, net
+    assert net["ingest"] == n, net
+    assert net["result"] == 1, net  # only the last result drives the A/B scope
+    keys = _idb_keys(console)
+    assert [k for k in keys if k.startswith(("bout:", "in:", "q:"))] == [], keys
+    assert len([k for k in keys if k.startswith("out:")]) <= 1, keys
+    hrefs = console.eval("[...document.querySelectorAll('#queueList .q-dl')].map(a => a.getAttribute('href'))")
+    assert all(re.match(r"^/batch/[0-9a-f]+/file/\d+/result$", u) for u in hrefs), hrefs
+    # zipping the batch fetches its results on demand, once
+    console.eval("""(() => {
+      window.__zipBlob = null;
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
+      HTMLAnchorElement.prototype.click = function () {};
+    })()""")
+    console.click("#batchDownload")
+    console.wait("window.__zipBlob !== null", timeout=30)
+    assert console.eval("window.__net.result") == n + 1
+    assert len(_zip_names(console)) == n
+    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:", "q:"))] == []
+
+
+def test_out_of_order_results_keep_history_and_blobs_in_index_order(fast_console):
+    """A slow result fetch on an early index must not push the last index out of history."""
+    console = fast_console
+    files = [console.wav(f"order-{i:02d}.wav") for i in range(1, 11)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 10")
+    console.eval(r"""(() => {
+      const orig = window.fetch.bind(window);
+      window.fetch = (url, opts = {}) => {
+        const m = /^\/batch\/([^/]+)\/file\/(\d+)\/result$/.exec(String(url));
+        if (m && Number(m[2]) < 9) {
+          return new Promise((resolve) => setTimeout(() => resolve(orig(url, opts)), 350));
+        }
+        return orig(url, opts);
+      };
+    })()""")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 10", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=10)
+    console.wait("document.querySelector('#batchMeta').textContent.includes('10 enhanced')", timeout=10)
+    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).map(r => ({id: r.id, savedAt: r.savedAt}))")
+    assert len(runs) == 8, runs
+    assert runs[0]["id"].endswith(":9"), runs  # highest index is the newest, whatever finished last
+    keys = _idb_keys(console)
+    ids = {r["id"] for r in runs}
+    stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout")
+             and k.split(":", 1)[1] not in ids]
+    assert stale == [], stale

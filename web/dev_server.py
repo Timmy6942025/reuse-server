@@ -690,9 +690,23 @@ def _evict_memory_locked(need: int) -> None:
         JOBS.pop(k, None)
 
 
+def _batch_group_bytes() -> int:
+    """Input bytes per container call (REUSE_BATCH_MB), mirroring cli._max_group_bytes."""
+    raw = os.environ.get("REUSE_BATCH_MB")
+    if raw is None or not str(raw).strip():
+        return 256 * 1048576
+    try:
+        mb = float(raw)
+    except ValueError:
+        return 256 * 1048576
+    if not math.isfinite(mb) or mb < 0:
+        return 256 * 1048576
+    return int(mb * 1048576)
+
+
 def _store_view() -> dict:
     return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": len(JOBS),
-            "batches": len(BATCHES)}
+            "batches": len(BATCHES), "batch_bytes": _batch_group_bytes()}
 
 
 def _probe_duration(payload: bytes) -> float:
