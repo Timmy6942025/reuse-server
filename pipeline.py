@@ -434,3 +434,432 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Streaming encode/transfer (REUS-69/73)
+# ---------------------------------------------------------------------------
+
+STREAM_CHUNK = 2 * 1048576
+STREAM_HEADER_PATCH = 4096
+_STREAM_BLK = 1 << 20
+
+
+class _StreamEncoder:
+    """ffmpeg reading float32 from stdin, writing the encoded file; a reader
+    thread tails the file and emits chunks as they appear."""
+
+    def __init__(self, out_path: str, sr: int, channels: int, out_fmt: str,
+                 chunk_sink, chunk_size: int | None = None):
+        import threading
+
+        self.out_path = out_path
+        self.chunk_sink = chunk_sink
+        self.chunk_size = STREAM_CHUNK if chunk_size is None else chunk_size
+        self.chunks = 0
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._aborted = False
+        self._failed = False
+        self._sink_error: str | None = None
+        self._err = tempfile.TemporaryFile()
+        codec = {"flac": "flac", "wav": "pcm_f32le"}[out_fmt]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ac", str(channels),
+               "-ar", str(sr), "-i", "pipe:0", "-c:a", codec, out_path]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=self._err)
+        self._reader = threading.Thread(target=self._tail, daemon=True)
+        self._reader.start()
+
+    def _tail(self):
+        import time
+
+        path = self.out_path
+        while not os.path.exists(path) and not self._stop.is_set():
+            time.sleep(0.005)
+        if not os.path.exists(path):
+            return
+        buf = bytearray()
+        idx = 0
+        try:
+            with open(path, "rb") as fh:
+                while True:
+                    data = fh.read(self.chunk_size - len(buf))
+                    if data:
+                        buf.extend(data)
+                        while len(buf) >= self.chunk_size:
+                            self.chunk_sink(("chunk", idx, 0, bytes(buf[:self.chunk_size])))
+                            del buf[:self.chunk_size]
+                            idx += 1
+                        continue
+                    if self._stop.is_set():
+                        data = fh.read()
+                        if data:
+                            buf.extend(data)
+                        break
+                    time.sleep(0.01)
+            if buf:
+                self.chunk_sink(("chunk", idx, 0, bytes(buf)))
+                idx += 1
+        except Exception as e:  # noqa: BLE001 - surfaced by finish()
+            self._sink_error = f"{type(e).__name__}: {e}"
+        self.chunks = idx
+
+    def write(self, arr):
+        with self._lock:
+            if self._aborted:
+                return
+            try:
+                self.proc.stdin.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+            except (BrokenPipeError, OSError):
+                self._failed = True
+                self._aborted = True
+            except ValueError:
+                self._aborted = True
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    def error_text(self) -> str:
+        try:
+            self._err.seek(0)
+            return self._err.read()[-500:].decode(errors="replace")
+        except Exception:
+            return ""
+
+    def abort(self):
+        with self._lock:
+            first = not self._aborted
+            self._aborted = True
+            if first:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+        self._stop.set()
+        self._reader.join(timeout=5)
+        try:
+            self._err.close()
+        except Exception:
+            pass
+
+    def finish(self) -> bytes:
+        with self._lock:
+            if not self._aborted:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+        rc = self.proc.wait()
+        err = self.error_text()
+        self._stop.set()
+        self._reader.join()
+        try:
+            self._err.close()
+        except Exception:
+            pass
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg encode failed: {err}")
+        if self._aborted:
+            raise RuntimeError("ffmpeg encoder stopped early")
+        if self._sink_error:
+            raise RuntimeError(f"chunk sink failed: {self._sink_error}")
+        with open(self.out_path, "rb") as fh:
+            return fh.read(STREAM_HEADER_PATCH)
+
+
+def _emit_file_chunks(path: str, chunk_sink, chunk_size: int | None = None) -> int:
+    """Emit an already-encoded file as ("chunk", i, total, data) tuples."""
+    chunk_size = STREAM_CHUNK if chunk_size is None else chunk_size
+    size = os.path.getsize(path)
+    total = max(1, -(-size // chunk_size))
+    with open(path, "rb") as fh:
+        for i in range(total):
+            chunk_sink(("chunk", i, total, fh.read(chunk_size)))
+    return total
+
+
+def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
+                         hop: float, silence_skip: bool, report=None,
+                         out_fmt: str = "flac", mono: bool = False,
+                         start: float = 0.0, end: float = 0.0,
+                         out_path: str | None = None, cancel=None,
+                         chunk_sink=None):
+    """Streaming variant of process_audio.
+
+    Finalizes OLA regions as soon as no future window can touch them, feeds
+    them to a streaming ffmpeg encoder, and emits ("chunk", i, 0, data) tuples
+    through `chunk_sink` while the GPU pass is still running. Returns a dict
+    {"path", "header", "chunks", "restarted", "size", "gpu_pass_s"}; the caller
+    sends the final header in a done event so the client can patch the first
+    bytes (ffmpeg writes total-samples/MD5/RIFF sizes when it closes the file).
+    `gpu_pass_s` is the GPU-pass time (None on the non-streaming fallback).
+
+    Falls back to the non-streaming process_audio for formats/inputs that do
+    not stream (lossy outputs, resampling, dual mono, tagged sources) and
+    emits the finished file's chunks with a known total. Pass `out_path` when
+    the encoded file should outlive the call (otherwise it lives in the temp
+    directory and is removed on return).
+    """
+    import shutil
+    import time
+
+    if chunk_sink is None:
+        raise ValueError("chunk_sink is required")
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("cancelled")
+
+    if out_fmt not in OUTPUT_FORMATS:
+        raise ValueError(f"unknown output format {out_fmt!r} "
+                         f"(choose from {', '.join(OUTPUT_FORMATS)})")
+
+    d = tempfile.mkdtemp(prefix="reuse_")
+    try:
+        src = os.path.join(d, "input" + suffix)
+        Path(src).write_bytes(audio)
+        info = probe(src)
+        nch_in = 1 if mono else info.channels
+        max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
+        if max_ch and nch_in > max_ch:
+            raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
+                             "use --mono, flac or m4a")
+        if out_fmt == "mp4":
+            if not _has_video(src):
+                raise ValueError("MP4 output needs a video input - this file has no video stream")
+            off, vdur = _av_timing(src)
+            if vdur and start >= vdur:
+                raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
+                                 f"video ({vdur:.2f} s)")
+        if sr <= 0:
+            sr, why = recommend_sr(analyze(src))
+            if report:
+                report("analyzing", sample_rate=sr, reason=why)
+        if not 8000 <= sr <= 48000:
+            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
+        if window > 30:
+            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
+        if hop > 0 and window > 0 and hop > window:
+            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
+        if report:
+            report("decoding", sample_rate=sr, channels=nch_in)
+        raw = os.path.join(d, "in.raw")
+        _, env, n = decode_to_raw(src, raw, sr, channels=nch_in)
+        if n == 0:
+            raise ValueError("empty audio input")
+        nch = 1 if (nch_in > 1 and not mono and _dual_mono_raw(raw, n, nch_in)) else nch_in
+        if nch != nch_in and report:
+            report("analyzing", dual_mono=True, channels=nch)
+        n0, n1 = 0, n
+        if start > 0 or end > 0:
+            n0 = max(0, min(n, int(round(start * sr))))
+            n1 = n if end <= 0 else max(n0, min(n, int(round(end * sr))))
+            if n1 - n0 < 1:
+                raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
+            if report:
+                report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
+        n_region = n1 - n0
+        if window <= 0:
+            window, auto_hop = auto_window(n_region / sr)
+            if hop <= 0:
+                hop = auto_hop
+        if hop <= 0:
+            hop = window / 2
+        if not 0 < window <= 30:
+            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
+        if hop > window:
+            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
+        if not 8000 <= sr <= 48000:
+            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
+        f = max(1, int(round(0.1 * sr)))
+        if len(env):
+            env = env[n0 // f: max(n0 // f + 1, -(-n1 // f))]
+        else:
+            m = n_region // f
+            if m:
+                x = np.memmap(raw, dtype=np.float32, mode="r")
+                x = x.reshape(n, nch_in)[n0:n0 + m * f] if nch_in > 1 else x[n0:n0 + m * f]
+                if nch_in > 1:
+                    x = x.mean(axis=1)
+                env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
+        windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
+                               silence_dbfs=-55.0 if silence_skip else -math.inf)
+        if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
+            windows = windows[1:]
+        start_pad = _start_pad(env, sr, windows, n_region)
+        total_work = max(len(windows) * nch, 1)
+        if report:
+            report("enhancing", windows_total=len(windows) * nch, windows_done=0,
+                   window=window, hop=hop, duration=round(n_region / sr, 1),
+                   channels=nch, sample_rate=sr, progress=0.0)
+        step = max(1, total_work // 50)
+
+        out_rate = _out_rate(out_fmt, info.sample_rate)
+        tags = _source_tags(src)
+        can_stream = (out_fmt in ("flac", "wav") and out_rate == sr
+                      and nch == nch_in and not tags)
+        if not can_stream:
+            # fall back to the existing encoder and stream the finished file
+            dst = out_path or os.path.join(d, f"out.{out_fmt}")
+            process_audio(enh, audio, suffix, sr, window, hop, silence_skip, report,
+                          out_fmt, mono=mono, start=start, end=end, out_path=dst,
+                          cancel=cancel)
+            with open(dst, "rb") as fh:
+                header = fh.read(STREAM_HEADER_PATCH)
+            chunks = _emit_file_chunks(dst, chunk_sink)
+            return {"path": dst, "header": header, "chunks": chunks,
+                    "restarted": False, "size": os.path.getsize(dst),
+                    "gpu_pass_s": None}
+
+        raw_out = os.path.join(d, "out.raw")
+        raw_in = np.memmap(raw, dtype=np.float32, mode="r")
+        if nch > 1:
+            inp = raw_in.reshape(n, nch_in)[n0:n1]
+            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
+        else:
+            inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
+            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
+        dst = out_path or os.path.join(d, f"out.{out_fmt}")
+        encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink)
+        overshoot = [False]
+
+        W = windows[0].end - windows[0].start if windows else 0
+        if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
+            hann_full = np.ones(W, dtype=np.float32)
+        else:
+            hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
+        fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
+        os.close(fd)
+        wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
+
+        def finalize(s0, s1):
+            for b0 in range(s0, s1, _STREAM_BLK):
+                b1 = min(s1, b0 + _STREAM_BLK)
+                ws = np.asarray(wsum[b0:b1])
+                seg = np.asarray(out[b0:b1])
+                zero = ws < 1e-8
+                if zero.any():
+                    seg = seg.copy()
+                    ws = ws.copy()
+                    seg[zero] = np.asarray(inp[b0:b1])[zero]
+                    ws[zero] = 1.0
+                if nch > 1:
+                    seg = (seg / ws[:, None]).astype(np.float32)
+                else:
+                    seg = (seg / ws).astype(np.float32)
+                out[b0:b1] = seg
+                if not overshoot[0]:
+                    if float(np.abs(seg).max()) > 1.0:
+                        overshoot[0] = True
+                        encoder.abort()
+                    else:
+                        encoder.write(seg)
+                        if encoder.failed:
+                            raise RuntimeError(
+                                f"ffmpeg encode failed: {encoder.error_text()}")
+
+        try:
+            out[:] = 0
+            enhs = [_StartPadEnhancer(enh, start_pad) if start_pad else enh
+                    for _ in range(nch)]
+            done_work = 0
+            finalized = 0
+            t_gpu = time.monotonic()
+            for idx, win in enumerate(windows):
+                check_cancel()
+                a, b = max(win.start, 0), min(win.end, n_region)
+                if b <= a:
+                    continue
+                off = a - win.start
+                w = hann_full[off:off + (b - a)]
+                for c in range(nch):
+                    check_cancel()
+                    if nch > 1:
+                        chunk = np.asarray(inp[a:b, c], dtype=np.float32)
+                    else:
+                        chunk = np.asarray(inp[a:b], dtype=np.float32)
+                    if win.skip:
+                        enhanced = chunk
+                    else:
+                        enhanced = np.asarray(enhs[c](chunk, sr), dtype=np.float32)
+                        if len(enhanced) < len(chunk):
+                            enhanced = np.pad(enhanced, (0, len(chunk) - len(enhanced)))
+                        elif len(enhanced) > len(chunk):
+                            enhanced = enhanced[:len(chunk)]
+                    if nch > 1:
+                        out[a:b, c] += enhanced * w
+                    else:
+                        out[a:b] += enhanced * w
+                    done_work += 1
+                    if report and (done_work % step == 0 or done_work == total_work):
+                        info = dict(windows_total=total_work, windows_done=done_work,
+                                    window=window, hop=hop,
+                                    duration=round(n_region / sr, 1),
+                                    channels=nch, sample_rate=sr,
+                                    progress=round(done_work / total_work, 4),
+                                    processed=round(done_work / total_work * n_region / sr, 1))
+                        if nch > 1:
+                            info["channel"] = c + 1
+                        report("enhancing", **info)
+                wsum[a:b] += w
+                nxt = windows[idx + 1].start if idx + 1 < len(windows) else n_region
+                end_f = min(n_region, max(0, nxt))
+                if end_f > finalized:
+                    finalize(finalized, end_f)
+                    finalized = end_f
+            if finalized < n_region:
+                finalize(finalized, n_region)
+            gpu_pass_s = time.monotonic() - t_gpu
+            out.flush()
+        except BaseException:
+            encoder.abort()
+            raise
+        finally:
+            del wsum
+            try:
+                os.unlink(wsum_path)
+            except OSError:
+                pass
+            del inp
+            del out
+            del raw_in
+        try:
+            check_cancel()
+            if report:
+                report("encoding", channels=nch_in, sample_rate=out_rate)
+            if overshoot[0]:
+                _limit_peak(raw_out, n_region, nch_in)
+                encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in,
+                                n_frames=n_region, out_sample_rate=out_rate)
+                if report:
+                    report("restart")
+                with open(dst, "rb") as fh:
+                    header = fh.read(STREAM_HEADER_PATCH)
+                chunks = _emit_file_chunks(dst, chunk_sink)
+                return {"path": dst, "header": header, "chunks": chunks,
+                        "restarted": True, "size": os.path.getsize(dst),
+                        "gpu_pass_s": round(gpu_pass_s, 3)}
+            header = encoder.finish()
+            return {"path": dst, "header": header, "chunks": encoder.chunks,
+                    "restarted": False, "size": os.path.getsize(dst),
+                    "gpu_pass_s": round(gpu_pass_s, 3)}
+        except BaseException:
+            encoder.abort()
+            raise
+    finally:
+        shutil.rmtree(d, ignore_errors=True)

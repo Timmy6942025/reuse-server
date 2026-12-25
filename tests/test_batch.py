@@ -5,6 +5,7 @@ every transport path (run_batch, run_stream) can be made to fail, truncate or
 hang without a GPU.
 """
 import argparse
+import base64
 import contextlib
 import json
 import os
@@ -70,7 +71,8 @@ def _folder(tmp_path: Path, *names: str, seconds: float = 1.0) -> Path:
     return folder
 
 
-def _backend(monkeypatch, payload: bytes, accepts_cancel: bool = False):
+def _backend(monkeypatch, payload: bytes, accepts_cancel: bool = False,
+             accepts_stream: bool = False):
     """A `modal_app` stand-in whose every entry point a test can script."""
 
     class Handle:
@@ -101,25 +103,35 @@ def _backend(monkeypatch, payload: bytes, accepts_cancel: bool = False):
         def run_sync(self):
             return self
 
-        if accepts_cancel:
+        def _remote_gen(self, *a, **kw):
+            if "items" in kw:  # the batch path
+                backend.batch_calls.append(kw)
+                return iter(backend.batch(kw))
+            backend.stream_calls.append((a, kw))  # parallel / retry pass
+            if backend.stream_with_audio is not None:
+                return iter(backend.stream_with_audio(a, kw))
+            return iter(backend.stream(kw))
+
+        if accepts_cancel and accepts_stream:
+            def remote_gen(self, *a, cancel=None, stream=False, **kw):
+                if stream:
+                    kw["stream"] = True
+                if "items" not in kw:
+                    kw = {**kw, "cancel": cancel}
+                return self._remote_gen(*a, **kw)
+        elif accepts_cancel:
             def remote_gen(self, *a, cancel=None, **kw):
-                if "items" in kw:  # the batch path
-                    backend.batch_calls.append(kw)
-                    return iter(backend.batch(kw))
-                kw = {**kw, "cancel": cancel}
-                backend.stream_calls.append((a, kw))  # parallel / retry pass
-                if backend.stream_with_audio is not None:
-                    return iter(backend.stream_with_audio(a, kw))
-                return iter(backend.stream(kw))
+                if "items" not in kw:
+                    kw = {**kw, "cancel": cancel}
+                return self._remote_gen(*a, **kw)
+        elif accepts_stream:
+            def remote_gen(self, *a, stream=False, **kw):
+                if stream:
+                    kw["stream"] = True
+                return self._remote_gen(*a, **kw)
         else:
             def remote_gen(self, *a, **kw):
-                if "items" in kw:  # the batch path
-                    backend.batch_calls.append(kw)
-                    return iter(backend.batch(kw))
-                backend.stream_calls.append((a, kw))  # parallel / retry pass
-                if backend.stream_with_audio is not None:
-                    return iter(backend.stream_with_audio(a, kw))
-                return iter(backend.stream(kw))
+                return self._remote_gen(*a, **kw)
 
         def spawn(self, data, suffix, **kw):
             backend.sync_calls.append((data, suffix, kw))
@@ -1224,6 +1236,27 @@ def test_single_file_json_cost_comes_from_the_priced_seconds(tmp_path, monkeypat
     assert data["audio_seconds"] == 2.0
 
 
+def test_single_file_streaming_protocol_patches_header_and_reports_gpu_pass(
+        tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav", 2.0)
+    dst = tmp_path / "out.flac"
+    backend = _backend(monkeypatch, b"x", accepts_stream=True)
+    hdr = b"HDR!"
+
+    def stream(kw):
+        assert kw.get("stream") is True
+        yield ("chunk", 0, 0, b"abc")
+        yield ("chunk", 1, 0, b"def")
+        yield json.dumps({"stage": "done", "chunks": 2, "gpu_s": 1.5, "gpu_pass_s": 1.2,
+                          "header": base64.b64encode(hdr).decode()})
+
+    backend.stream = stream
+    assert cli.main(["enhance", str(src), str(dst), "--json"]) == 0
+    assert dst.read_bytes() == b"HDR!ef"
+    data = _json(capsys)
+    assert data["gpu_pass_s"] == 1.2
+
+
 # ---------------------------------------------------------------- audit edge fixes
 def test_hop_larger_than_the_auto_window_costs_no_container(tmp_path, monkeypatch, capsys):
     folder = tmp_path / "in"
@@ -1920,3 +1953,136 @@ def test_skip_existing_manifest_write_error_warns_without_a_traceback(
     assert rc == 0
     err = capsys.readouterr().err
     assert "cannot write the manifest" in err and "Traceback" not in err
+
+
+# ---------------------------------------------------------------- streaming protocol
+def test_batch_streaming_protocol_patches_header_and_restarts(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_stream=True)
+    name = str(folder / "a.wav")
+    hdr = b"HDR!"
+
+    def batch(kw):
+        assert kw.get("stream") is True
+        yield ("chunk", name, 0, 0, b"old0")
+        yield ("chunk", name, 1, 0, b"old1")
+        yield json.dumps({"stage": "restart", "file": name, "index": 0, "files": 1})
+        yield ("chunk", name, 0, 0, b"new0")
+        yield ("chunk", name, 1, 0, b"new1")
+        yield json.dumps({"stage": "done", "file": name, "index": 0, "files": 1,
+                          "chunks": 2, "size": 9, "format": "flac",
+                          "header": base64.b64encode(hdr).decode(),
+                          "gpu_s": 2.0, "gpu_pass_s": 1.5, "elapsed": 2.0})
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    assert (out / "a.enhanced.flac").read_bytes() == b"HDR!new1"
+    data = _json(capsys)
+    assert data["done"] == 1
+    assert data["gpu_seconds"] == 2.0
+    assert data["gpu_only_seconds"] == pytest.approx(1.5, abs=0.01)
+    ent = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
+    assert ent["gpu_pass_s"] == pytest.approx(1.5, abs=0.01)
+    assert ent["gpu_only_s"] == pytest.approx(1.5, abs=0.01)
+
+
+def test_batch_streaming_done_event_finishes_and_patches_header(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_stream=True)
+    name = str(folder / "a.wav")
+    hdr = b"HDR!"
+
+    def batch(kw):
+        yield ("chunk", name, 0, 0, b"abc")
+        yield ("chunk", name, 1, 0, b"def")
+        yield json.dumps({"stage": "done", "file": name, "index": 0, "files": 1,
+                          "chunks": 2, "size": 6,
+                          "header": base64.b64encode(hdr).decode(),
+                          "gpu_s": 1.0, "gpu_pass_s": 0.8, "elapsed": 1.0})
+
+    backend.batch = batch
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    assert (out / "a.enhanced.flac").read_bytes() == b"HDR!ef"
+    assert _json(capsys)["done"] == 1
+
+
+def test_batch_streaming_incomplete_chunks_fail_and_retry(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_stream=True)
+    name = str(folder / "a.wav")
+
+    def batch(kw):
+        yield ("chunk", name, 0, 0, b"abc")
+        yield json.dumps({"stage": "done", "file": name, "index": 0, "files": 1,
+                          "chunks": 2, "size": 6, "header": "", "gpu_s": 1.0})
+
+    backend.batch = batch
+    backend.stream = lambda kw: [("chunk", 0, 1, payload)]
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    assert (out / "a.enhanced.flac").read_bytes() == payload
+    data = _json(capsys)
+    assert data["retried"] == 1 and data["done"] == 1
+
+
+def test_parallel_streaming_passes_stream_and_uses_gpu_pass(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_stream=True)
+    hdr = b"HDR!"
+
+    def stream(kw):
+        assert kw.get("stream") is True
+        yield ("chunk", 0, 0, b"abc")
+        yield ("chunk", 1, 0, b"def")
+        yield json.dumps({"stage": "done", "chunks": 2, "size": 6,
+                          "header": base64.b64encode(hdr).decode(),
+                          "gpu_s": 2.0, "gpu_pass_s": 1.5, "elapsed": 2.0})
+
+    backend.stream = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out),
+                   "--parallel", "2", "--json"])
+    assert rc == 0
+    for n in ("a", "b"):
+        assert (out / f"{n}.enhanced.flac").read_bytes() == b"HDR!ef"
+    data = _json(capsys)
+    assert data["done"] == 2
+    assert data["gpu_only_seconds"] == pytest.approx(3.0, abs=0.2)
+
+
+def test_retry_pass_streams_and_uses_gpu_pass(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload, accepts_stream=True)
+
+    def batch(kw):
+        raise RuntimeError("container died")
+
+    backend.batch = batch
+    hdr = b"HDR!"
+
+    def stream(kw):
+        assert kw.get("stream") is True
+        yield ("chunk", 0, 0, b"abc")
+        yield ("chunk", 1, 0, b"def")
+        yield json.dumps({"stage": "done", "chunks": 2, "size": 6,
+                          "header": base64.b64encode(hdr).decode(),
+                          "gpu_s": 2.0, "gpu_pass_s": 1.5, "elapsed": 2.0})
+
+    backend.stream = stream
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    assert rc == 0
+    assert (out / "a.enhanced.flac").read_bytes() == b"HDR!ef"
+    data = _json(capsys)
+    assert data["retried"] == 1
+    assert data["gpu_only_seconds"] == pytest.approx(1.5, abs=0.1)

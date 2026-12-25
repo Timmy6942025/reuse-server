@@ -416,3 +416,198 @@ def test_batch_end_to_end_with_the_real_pipeline(ma, tmp_path, monkeypatch):
         data = b"".join(c[4] for c in chunks if c[1] == f"{name}.wav")
         assert len(data) == d["size"]
         assert data[:4] == b"fLaC"
+
+
+# ------------------------------------------------------- streaming protocol
+class StubProcessStream:
+    """Stand-in for process_audio_stream: emits chunks, writes the file, returns a result."""
+
+    def __init__(self, payload=b"", header=b"", fail=None, chunks=1, gpu_pass_s=1.26,
+                 restarted=False):
+        self.payload = payload
+        self.header = header
+        self.fail = fail
+        self.chunks = chunks
+        self.gpu_pass_s = gpu_pass_s
+        self.restarted = restarted
+        self.calls = []
+
+    def __call__(self, enh, audio, suffix, sr, window, hop, silence_skip, report=None,
+                 out_fmt="flac", mono=False, start=0.0, end=0.0, out_path=None, cancel=None,
+                 chunk_sink=None):
+        self.calls.append({"audio": audio, "suffix": suffix, "out_path": out_path,
+                           "out_fmt": out_fmt, "enh": enh})
+        if report:
+            report("enhancing", duration=1.0, progress=1.0)
+        if self.fail is not None:
+            raise self.fail
+        Path(out_path).write_bytes(self.header + self.payload)
+        if self.chunks:
+            size = max(1, len(self.payload) // self.chunks)
+            for i in range(self.chunks):
+                piece = (self.payload[i * size:(i + 1) * size] if i < self.chunks - 1
+                         else self.payload[(self.chunks - 1) * size:])
+                chunk_sink(("chunk", i, 0, piece))
+        return {"path": out_path, "header": self.header, "chunks": self.chunks,
+                "restarted": self.restarted,
+                "size": len(self.header) + len(self.payload),
+                "gpu_pass_s": self.gpu_pass_s}
+
+
+def test_batch_stream_mode_emits_chunks_then_done_with_header(ma):
+    import base64
+
+    stub = StubProcessStream(payload=b"abcdef", header=b"HDR!", chunks=2, gpu_pass_s=1.26)
+    stream = _run_events(ma, [("a.wav", ".wav", b"x")], None, stream=True,
+                         process_stream=stub)
+    events = _events(stream)
+    chunks = _chunked(stream)
+    assert [c[:4] for c in chunks] == [("chunk", "a.wav", 0, 0), ("chunk", "a.wav", 1, 0)]
+    assert b"".join(c[4] for c in chunks) == b"abcdef"
+    done = [e for e in events if e["stage"] == "done"][0]
+    assert done["chunks"] == 2 and done["size"] == 10 and done["format"] == "flac"
+    assert done["restarted"] is False and done["gpu_pass_s"] == 1.3
+    assert base64.b64decode(done["header"]) == b"HDR!"
+    assert not Path(stub.calls[0]["out_path"]).exists()  # the container file is removed
+
+
+def test_batch_stream_mode_reports_worker_errors_and_continues(ma):
+    class Stub(StubProcessStream):
+        def __call__(self, *a, **kw):
+            if a[1] == b"bad":
+                raise ValueError("decoder exploded")
+            return super().__call__(*a, **kw)
+
+    stub = Stub(payload=b"ok", header=b"HDR!", chunks=1)
+    stream = _run_events(ma, [("bad.wav", ".wav", b"bad"), ("good.wav", ".wav", b"ok")],
+                         None, stream=True, process_stream=stub)
+    events = _events(stream)
+    errors = [e for e in events if e["stage"] == "error"]
+    done = [e for e in events if e["stage"] == "done"]
+    assert len(errors) == 1 and len(done) == 1
+    assert errors[0]["file"] == "bad.wav" and "decoder exploded" in errors[0]["message"]
+    assert done[0]["file"] == "good.wav"
+
+
+def test_batch_stream_mode_reports_an_empty_result_as_an_error(ma):
+    stub = StubProcessStream(payload=b"", header=b"", chunks=0, gpu_pass_s=None)
+    stream = _run_events(ma, [("a.wav", ".wav", b"x")], None, stream=True,
+                         process_stream=stub)
+    events = _events(stream)
+    errors = [e for e in events if e["stage"] == "error"]
+    assert len(errors) == 1 and "no output" in errors[0]["message"]
+
+
+def test_run_stream_stream_mode_emits_chunks_then_done_with_header(ma):
+    import base64
+
+    stub = StubProcessStream(payload=b"abcdef", header=b"HDR!", chunks=2, gpu_pass_s=2.04)
+    ma.process_audio_stream = stub
+    try:
+        out = list(_raw_run_stream(ma)(FakeEnhanceSelf(), audio=b"x", suffix=".wav",
+                                       sr=48000, window=0.0, hop=0.0, stream=True))
+    finally:
+        del ma.process_audio_stream
+    chunks = [e for e in out if isinstance(e, tuple)]
+    events = [json.loads(e) for e in out if not isinstance(e, tuple)]
+    assert [c[:3] for c in chunks] == [("chunk", 0, 0), ("chunk", 1, 0)]
+    assert b"".join(c[3] for c in chunks) == b"abcdef"
+    done = [e for e in events if e["stage"] == "done"][0]
+    assert done["chunks"] == 2 and done["size"] == 10 and done["gpu_pass_s"] == 2.0
+    assert base64.b64decode(done["header"]) == b"HDR!"
+    assert stub.calls[0]["out_path"]
+
+
+def test_run_stream_stream_mode_reports_errors_and_empty_results(ma):
+    stub = StubProcessStream(fail=ValueError("decoder exploded"))
+    ma.process_audio_stream = stub
+    try:
+        out = list(_raw_run_stream(ma)(FakeEnhanceSelf(), audio=b"x", suffix=".wav",
+                                       sr=48000, window=0.0, hop=0.0, stream=True))
+    finally:
+        del ma.process_audio_stream
+    errs = [json.loads(e) for e in out if not isinstance(e, tuple)]
+    err = [e for e in errs if e["stage"] == "error"][0]
+    assert "decoder exploded" in err["message"]
+
+    stub = StubProcessStream(payload=b"", header=b"", chunks=0, gpu_pass_s=None)
+    ma.process_audio_stream = stub
+    try:
+        out = list(_raw_run_stream(ma)(FakeEnhanceSelf(), audio=b"x", suffix=".wav",
+                                       sr=48000, window=0.0, hop=0.0, stream=True))
+    finally:
+        del ma.process_audio_stream
+    errs = [json.loads(e) for e in out if not isinstance(e, tuple)]
+    err = [e for e in errs if e["stage"] == "error"][0]
+    assert "no output" in err["message"]
+
+
+def test_run_batch_method_passes_stream_through(ma):
+    stub = StubProcessStream(payload=b"hi", header=b"HDR!", chunks=1)
+    ma.process_audio_stream = stub
+    try:
+        out = list(_raw_run_batch(ma)(FakeEnhanceSelf(), [("a.wav", ".wav", b"x")],
+                                      sr=48000, window=0.0, hop=0.0, stream=True))
+    finally:
+        del ma.process_audio_stream
+    events = [json.loads(e) for e in out if not isinstance(e, tuple)]
+    assert [e["stage"] for e in events] == ["enhancing", "done"]
+    assert events[-1]["chunks"] == 1 and events[-1]["header"]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+                    reason="ffmpeg/ffprobe not installed")
+def test_batch_stream_mode_matches_the_non_streaming_output(ma, tmp_path, monkeypatch):
+    """The real pipeline: streaming chunks + patched header == non-streaming bytes."""
+    import base64
+    import wave
+
+    import numpy as np
+
+    def make(name, seconds=1.0):
+        path = tmp_path / name
+        x = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(16000 * seconds)) / 16000)).astype(np.float32)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(np.clip(np.round(x * 32767), -32768, 32767).astype("<i2").tobytes())
+        return path
+
+    class Passthrough:
+        def __call__(self, wav, sr):
+            return wav
+
+    items = [(f"{n}.wav", ".wav", make(f"{n}.wav").read_bytes()) for n in "ab"]
+    ref = list(ma._batch_events(lambda amp: Passthrough(), list(items), 16000, 0.5, 0.25,
+                                out_fmt="flac"))
+    ref_bytes = {}
+    for e in ref:
+        if isinstance(e, tuple):
+            _, name, ci, _total, data = e
+            ref_bytes.setdefault(name, bytearray())
+            if ci == 0:
+                ref_bytes[name].clear()
+            ref_bytes[name].extend(data)
+
+    stream = list(ma._batch_events(lambda amp: Passthrough(), list(items), 16000, 0.5, 0.25,
+                                   out_fmt="flac", stream=True))
+    events = [json.loads(e) for e in stream if not isinstance(e, tuple)]
+    chunks = [e for e in stream if isinstance(e, tuple)]
+    done = {e["file"]: e for e in events if e["stage"] == "done"}
+    assert set(done) == {"a.wav", "b.wav"}
+    for name in ("a.wav", "b.wav"):
+        data = bytearray()
+        for c in chunks:
+            if c[1] == name:
+                assert c[3] == 0  # streaming total unknown until done
+                if c[2] == 0:
+                    data.clear()
+                data.extend(c[4])
+        hdr = base64.b64decode(done[name]["header"])
+        data[:len(hdr)] = hdr
+        assert bytes(data) == bytes(ref_bytes[name]), name
+        assert done[name]["chunks"] == sum(1 for c in chunks if c[1] == name)
+        assert done[name]["size"] == len(ref_bytes[name])
+        assert "gpu_pass_s" in done[name] and done[name]["gpu_pass_s"] >= 0
+        assert done[name]["restarted"] is False

@@ -847,22 +847,62 @@ path - see [Hardware portability](docs/performance.md#hardware-portability).
 **GPU-only / per-window (isolated model work):** one 30 s / 48 kHz bf16 window
 takes **0.907 s** on current main (`e186a4c1`, L40S SM89; blocks ~0.82 s).
 GPU-only RTF for the 600 s mono file at 25 % overlap is **0.062** (37.4 s GPU
-pass).
+pass). Re-measured on current main `bc0351d1` with the integrated pipeline
+(same-container A/B, L40S SM89): per-window median 0.899 s (production) vs
+0.918 s (streaming) mono and 0.899 vs 0.910 s stereo; GPU pass 38.0 s
+(streaming) vs 38.5 s (production incl. OLA) mono, 74.8 vs 75.4 s stereo -
+unchanged within run-to-run noise.
 
 **End-to-end (real CLI wall time and cost):** 10-minute file (600 s mono
 48 kHz WAV, 30 s windows / hop 15 s = 25 % overlap, bf16, FLAC output) on
-L40S (SM89): **69.0 s end-to-end wall (RTF 0.115), ~$0.04** (Dec 25 2026,
-main `bcb68882`; $0.0400 end-to-end with the 1.05 CPU/RAM factor = ~$0.004
-per audio-minute ≈ $0.24/audio-hour end-to-end; the 600 s run was measured at
-0.915 s per window and has not been re-measured after the fp32 conv-weight
-rebuild in #50). The GPU pass is 37.4 s of that (GPU-only RTF 0.062,
-$0.124/audio-hour ≈ £0.097/audio-hour, $0.0021/audio-minute, 10-min GPU-only
-$0.021); the rest is ephemeral
-`modal run` startup + 57.6 MB upload (~22.7 s), decode/peak (~0.5 s) and FLAC
-encode + 53.6 MB result transfer (~8.6 s) - ~46 % of the wall is
-startup/CPU/transfer, not GPU. With no overlap (hop = window): 49.8 s wall
-(RTF 0.083), 19.4 s GPU pass (GPU-only RTF 0.032), ~$0.029 end-to-end
-(~$0.011 GPU-only).
+L40S (SM89), ephemeral `modal run`. Production on current main `bc0351d1`
+measures **77.0 s wall (RTF 0.128), $0.0447** per 10-min file ($0.268/audio-hour
+end-to-end, 1.05 CPU/RAM factor included). With the pipeline-efficiency
+integration (lossless local upload compression + streaming the result during
+the GPU pass) the same file measures **57.4 s mean (58.1 / 56.7 s), RTF 0.096,
+$0.0333** per 10-min file ($0.200/audio-hour end-to-end) - **19.6 s (25.5%)
+faster and 25.5% cheaper** than production on current main; against the
+REUS-69 production baseline (69.0 s / $0.0400 / $0.240 per audio-hour; A/B
+runs 70.5 / 84.0 s) the integrated mean is 11.6 s (16.8%) faster. The GPU
+pass is 38.6 s of the integrated wall (`gpu_pass_s` 38.5 / 38.7 s; GPU-only
+RTF 0.064, the documented 0.062 / 37.4 s unchanged within noise). The rest is
+ephemeral `modal run` startup + the 20.45 MB FLAC upload (57.6 MB WAV
+transcoded locally in 0.47 s; decoded PCM md5 identical), decode (~0.4 s), and
+the overlapped FLAC encode + 53.6 MB result transfer (chunks start arriving
+~3.2 s into the pass; post-GPU tail ~0.04 s in the same-container A/B).
+
+**Default stereo 10-minute file** (600 s stereo 48 kHz WAV, 115.2 MB, 30 s
+windows / hop 15 s, bf16, FLAC, L40S SM89, ephemeral): production on current
+main `bc0351d1` **119.6 s (RTF 0.199), $0.0694** per 10-min file
+($0.416/audio-hour); integrated **99.3 s mean (99.0 / 99.7 s), RTF 0.166,
+$0.0577** per 10-min file ($0.346/audio-hour) - **20.2 s (16.9%) faster and
+16.9% cheaper**. Upload 115.2 MB → 40.91 MB FLAC (2.82x, lossless); GPU pass
+76.3 s mean (`gpu_pass_s` 75.3 / 77.2 s; GPU-only RTF 0.127).
+
+**Quality:** same-container A/B on current main is **byte-identical**: mono
+53,620,718 bytes (SI-SDR 178.33 dB, max abs 0.0), stereo 107,209,971 bytes
+(SI-SDR 178.32 dB, max abs 0.0). Separate-container CLI outputs differ from
+production by SI-SDR 48.15-48.58 dB / max abs 0.0050-0.0056, the same as
+production run-to-run (48.29-48.38 dB / 0.0050) - GPU nondeterminism, not the
+pipeline. The 8-clip held-out suite (REUS-71 `eval_compare.py`) is objective
+parity `pass`; listening sign-off is pending.
+
+**What changed:** (1) **lossless local upload compression** - PCM WAV/AIFF
+(16/24-bit) and video audio tracks are transcoded locally to FLAC before
+upload (`_upload_payload`); already-compressed audio, float/32-bit PCM,
+MP4-muxing inputs and files under 1 MB are sent raw. (2) **streaming the result
+during the GPU pass** - OLA regions are finalized as soon as no future window
+can touch them, fed to a streaming ffmpeg encoder, and the growing output file
+is tailed so chunks reach the client while the pass is still running
+(`process_audio_stream`); the client patches the final FLAC/WAV header (total
+samples, MD5, RIFF sizes) from the `done` event. An overshoot (> 1.0) aborts
+the encoder, finishes the pass, applies `_limit_peak` and re-encodes with a
+`restart` event; mp3/m4a/mp4, resampling, dual mono and tagged sources fall
+back to the existing encoder and stream the finished file. `stream=False`
+defaults and the `_accepts_stream` probe keep older deployed apps and clients
+working. With no overlap (hop = window): 49.8 s wall (RTF 0.083), 19.4 s GPU
+pass (GPU-only RTF 0.032), ~$0.029 end-to-end (~$0.011 GPU-only)
+(pre-integration measurement).
 
 | GPU | kernels | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
 |---|---|---|---|---|---|
@@ -872,17 +912,19 @@ startup/CPU/transfer, not GPU. With no overlap (hop = window): 49.8 s wall
 | L4 (SM89) | pre-kernel, not re-measured | 24 s windows, 50 % overlap | 1.68 | ~17 min | ~$0.21 |
 | A100 40 GB | pre-kernel, not re-measured | single pass | 0.564 | ~6 min | ~$0.21 |
 
-The two L40S (SM89) rows are the Dec 25 2026 measurement (600 s mono 48 kHz
-WAV, 30 s windows, bf16, main bcb68882): end-to-end wall on ephemeral
-`modal run` is 69.0 s (RTF 0.115) with 25 % overlap and 49.8 s (RTF 0.083)
-with no overlap, including ~22.7-23.0 s startup + upload and ~7-9 s
-encode/transfer; the GPU pass is 37.4 s / 19.4 s. The H100, L4 and A100 rows
-predate the kernel work and were not re-measured: H100 (SM90) and A100 (SM80)
-fall back to the stock path (the sm_89-only kernels do not load there); L4 is
-also SM89 and loads the same custom kernels when the `.so` files are present,
-but has not been re-measured with them. A100 40 GB fallback measured on
-current main: 2.475 s per 30 s window, 101.6 s in-container / 135.7 s
-ephemeral wall for the 600 s mono file (see Hardware portability).
+The two L40S (SM89) rows are the Dec 25 2026 GPU-only measurement (600 s mono
+48 kHz WAV, 30 s windows, bf16, main bcb68882): the GPU pass is 37.4 s / 19.4 s
+and the pre-integration end-to-end wall on ephemeral `modal run` was 69.0 s
+(RTF 0.115) with 25 % overlap and 49.8 s (RTF 0.083) with no overlap. On
+current main `bc0351d1` the integrated pipeline measures 57.4 s mean (RTF
+0.096) with 25 % overlap and 99.3 s mean (RTF 0.166) for the default stereo
+file (see above). The H100, L4 and A100 rows predate the kernel work and were
+not re-measured: H100 (SM90) and A100 (SM80) fall back to the stock path (the
+sm_89-only kernels do not load there); L4 is also SM89 and loads the same
+custom kernels when the `.so` files are present, but has not been re-measured
+with them. A100 40 GB fallback measured on current main: 2.475 s per 30 s
+window, 101.6 s in-container / 135.7 s ephemeral wall for the 600 s mono file
+(see Hardware portability).
 
 The default settings (stereo, bf16, 50 % overlap) measured on a warm L40S
 (SM89) container at 48 kHz: **RTF 0.317 steady state (0.327 including decode +

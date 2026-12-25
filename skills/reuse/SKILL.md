@@ -254,8 +254,9 @@ upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
 snapshot-restored deployed app) dominates very short clips. With the sm_89-only
 kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
-(L40S, Dec 25: 37.4 s GPU pass, 69.0 s end-to-end wall, ~$0.04 for a 600 s
-file; see `docs/performance.md`). With `--deployed` /
+(L40S, Dec 25: 37.4 s GPU pass, 57.4 s end-to-end wall, ~$0.033 for a 600 s
+file with the pipeline-efficiency integration; production 77.0 s / $0.045 on
+current main; see `docs/performance.md`). With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.

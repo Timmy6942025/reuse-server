@@ -14,6 +14,7 @@ Jobs run on the GPU through your account and stop when the command exits.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
 import functools
@@ -1316,13 +1317,17 @@ def _calibrate(root: Path) -> dict:
             try:
                 overlap = float(ent.get("overlap") or 1.0)
                 cpu_s = float(ent.get("cpu_s") or 0.0)
+                gpu_only_rec = float(ent.get("gpu_only_s") or 0.0)
             except (TypeError, ValueError):
-                overlap, cpu_s = 1.0, 0.0
+                overlap, cpu_s, gpu_only_rec = 1.0, 0.0, 0.0
             if not (math.isfinite(overlap) and overlap > 0):
                 overlap = 1.0
             if not (math.isfinite(cpu_s) and cpu_s >= 0):
                 cpu_s = 0.0
-            gpu_only = gpu - cpu_s if cpu_s and gpu > cpu_s else gpu
+            if math.isfinite(gpu_only_rec) and gpu_only_rec > 0:
+                gpu_only = gpu_only_rec  # recorded directly (streaming GPU pass)
+            else:
+                gpu_only = gpu - cpu_s if cpu_s and gpu > cpu_s else gpu
             passes = MONO_FACTOR if channels <= 1 else channels / 2.0
             amp_factor = AMP_FACTOR_NONE if amp == "none" else 1.0
             b = buckets.setdefault((rate, channels, amp),
@@ -1795,12 +1800,12 @@ class _ManifestWriter:
              audio_s: float | None = None, rate: int | None = None,
              channels: int | None = None, amp: str | None = None,
              overlap: float | None = None, cpu_s: float | None = None,
-             gpu_only_s: float | None = None,
+             gpu_only_s: float | None = None, gpu_pass_s: float | None = None,
              loudness: dict | None = None) -> None:
         self._write(f, "done", "", out_size, gpu_s=gpu_s, audio_s=audio_s,
                     rate=rate, channels=channels, amp=amp,
                     overlap=overlap, cpu_s=cpu_s, gpu_only_s=gpu_only_s,
-                    loudness=loudness)
+                    gpu_pass_s=gpu_pass_s, loudness=loudness)
 
     def failed(self, f: Path, error: str) -> None:
         self._write(f, "failed", error, 0)
@@ -1810,6 +1815,7 @@ class _ManifestWriter:
                rate: int | None = None, channels: int | None = None,
                amp: str | None = None, overlap: float | None = None,
                cpu_s: float | None = None, gpu_only_s: float | None = None,
+               gpu_pass_s: float | None = None,
                loudness: dict | None = None) -> None:
         try:
             st = f.stat()
@@ -1846,6 +1852,8 @@ class _ManifestWriter:
             entry["cpu_s"] = round(float(cpu_s), 3)
         if gpu_only_s is not None:
             entry["gpu_only_s"] = round(float(gpu_only_s), 3)
+        if gpu_pass_s is not None:
+            entry["gpu_pass_s"] = round(float(gpu_pass_s), 3)
         if loudness:
             for lk in _LOUDNESS_ENTRY_KEYS:
                 if lk in loudness:
@@ -2232,19 +2240,45 @@ class _CancelFlag(threading.Event):
         return self.is_set()
 
 
+def _patch_header(part: Path | None, hdr: str | None) -> None:
+    """Overwrite the part file's first bytes with the final header (base64).
+
+    Streaming FLAC/WAV output is written with placeholder header fields
+    (total samples, MD5, RIFF sizes) and patched by ffmpeg when it closes the
+    file; the server sends those final bytes in the `done` event so the client
+    can patch the already-written part file.
+    """
+    if not hdr or part is None:
+        return
+    try:
+        data = base64.b64decode(hdr)
+    except Exception:
+        return
+    if not data:
+        return
+    try:
+        if not part.exists():
+            return
+        with open(part, "r+b") as fh:
+            fh.write(data)
+    except OSError:
+        pass
+
+
 def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None,
                     on_event=None) -> dict:
     """Write one `run_stream` result to `part` chunk by chunk and account for it.
 
     Chunk tuples are ("chunk", index, total, data) (a 5-tuple with a name is
     accepted too, so the helper stays compatible with `run_batch`). JSON events
-    are parsed for duration/elapsed/gpu_s; `stage: "error"` raises `_StreamError`.
-    `on_event(ev)` sees each parsed event (used for live progress) and `cancel`
-    stops the loop between items. Memory stays bounded by one chunk.
+    are parsed for duration/elapsed/gpu_s/gpu_pass_s; `stage: "error"` raises
+    `_StreamError`. `on_event(ev)` sees each parsed event (used for live
+    progress) and `cancel` stops the loop between items. Memory stays bounded
+    by one chunk.
     """
     expected = 0
     indices: set[int] = set()
-    audio = gpu = elapsed = 0.0
+    audio = gpu = gpu_pass = elapsed = 0.0
     rate = channels = 0
     for item in stream:
         if cancel is not None and cancel.is_set():
@@ -2254,7 +2288,8 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
                 _, _name, ci, ctotal, chunk = item
             else:
                 _, ci, ctotal, chunk = item
-            expected = max(expected, int(ctotal))
+            if int(ctotal) > 0:
+                expected = max(expected, int(ctotal))
             with open(part, "wb" if int(ci) == 0 else "ab") as fh:
                 fh.write(chunk)
             indices.add(int(ci))
@@ -2263,11 +2298,20 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
         stage = ev.get("stage")
         if stage == "error":
             raise _StreamError(str(ev.get("message") or "unknown error"))
+        if stage == "restart":
+            indices.clear()
+            expected = 0
+        if stage == "done":
+            if ev.get("chunks"):
+                expected = max(expected, int(ev["chunks"]))
+            _patch_header(part, ev.get("header"))
         if stage in ("enhancing", "done"):
             if ev.get("duration"):
                 audio = max(audio, float(ev["duration"]))
             if ev.get("gpu_s"):
                 gpu = float(ev["gpu_s"])
+            if ev.get("gpu_pass_s"):
+                gpu_pass = float(ev["gpu_pass_s"])
             if ev.get("elapsed"):
                 elapsed = max(elapsed, float(ev["elapsed"]))
             if ev.get("sample_rate"):
@@ -2279,24 +2323,24 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
     complete = (expected > 0 and len(indices) == expected
                 and all(0 <= i < expected for i in indices))
     return {"seen": len(indices), "expected": expected, "complete": complete,
-            "audio": audio, "gpu": gpu, "elapsed": elapsed,
+            "audio": audio, "gpu": gpu, "gpu_pass": gpu_pass, "elapsed": elapsed,
             "rate": rate, "channels": channels}
 
 
-def _accepts_cancel(fn) -> bool:
-    """Does the server's run_stream accept a `cancel` Event (a future server may)?"""
+def _accepts_kwarg(fn, name: str) -> bool:
+    """Does the server's method accept keyword `name` (a future server may)?"""
     checked: list = []
 
-    def has_cancel(obj) -> bool:
+    def has(obj) -> bool:
         if obj is None or any(obj is x for x in checked):
             return False
         checked.append(obj)
         try:
-            return "cancel" in inspect.signature(obj).parameters
+            return name in inspect.signature(obj).parameters
         except (TypeError, ValueError):
             return False
 
-    if has_cancel(fn) or has_cancel(getattr(fn, "remote_gen", None)):
+    if has(fn) or has(getattr(fn, "remote_gen", None)):
         return True
     get_info = getattr(fn, "_get_source_info", None)
     if callable(get_info):
@@ -2304,9 +2348,93 @@ def _accepts_cancel(fn) -> bool:
             raw = getattr(get_info(), "raw_f", None)
         except Exception:
             raw = None
-        if has_cancel(raw):
+        if has(raw):
             return True
     return False
+
+
+def _accepts_cancel(fn) -> bool:
+    """Does the server's run_stream accept a `cancel` Event (a future server may)?"""
+    return _accepts_kwarg(fn, "cancel")
+
+
+def _accepts_stream(fn) -> bool:
+    return _accepts_kwarg(fn, "stream")
+
+
+_PCM_CODECS = {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_u8", "pcm_s8"}
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".3gp",
+               ".flv", ".wmv", ".mpg", ".mpeg"}
+_COMPRESSED_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma",
+                    ".wv", ".ape", ".alac"}
+_UPLOAD_MIN_BYTES = 1024 * 1024
+
+
+def _upload_payload(path: Path, out_ext: str = "flac") -> tuple[bytes, str]:
+    """Bytes + suffix to send to the GPU: lossless FLAC for PCM/video inputs.
+
+    WAV/AIFF/... PCM and video containers are transcoded locally to FLAC
+    (lossless for 16/24-bit PCM and for the decoded audio track) so the upload
+    is ~2-3x smaller; already-compressed audio and MP4 muxing inputs (which
+    need the picture) are sent as-is. Small files skip the transcode.
+    """
+    suffix = path.suffix.lower() or ".wav"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return path.read_bytes(), suffix
+    if size < _UPLOAD_MIN_BYTES:
+        return path.read_bytes(), suffix
+    is_video = suffix in _VIDEO_EXTS
+    if is_video and out_ext == "mp4":
+        return path.read_bytes(), suffix
+    if not is_video and suffix in _COMPRESSED_EXTS:
+        return path.read_bytes(), suffix
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_name,sample_fmt,channels,bits_per_sample", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30)
+        st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+    except Exception:
+        return path.read_bytes(), suffix
+    codec = str(st.get("codec_name") or "")
+    fmt = str(st.get("sample_fmt") or "")
+    try:
+        channels = int(st.get("channels") or 0)
+        bits = int(st.get("bits_per_sample") or 0)
+    except (TypeError, ValueError):
+        return path.read_bytes(), suffix
+    if channels > 8:
+        return path.read_bytes(), suffix
+    if not is_video:
+        if codec not in _PCM_CODECS or fmt not in ("s16", "s32", "u8", "s8"):
+            return path.read_bytes(), suffix
+        if bits > 24:
+            return path.read_bytes(), suffix
+    fd, tmp = tempfile.mkstemp(prefix="reuse_up_", suffix=".flac")
+    os.close(fd)
+    try:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-map", "0:a:0",
+               "-map_metadata", "0", "-c:a", "flac", "-compression_level", "5", tmp]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        except Exception:  # ffmpeg missing, timed out, ...: send the original bytes
+            return path.read_bytes(), suffix
+        if r.returncode != 0:
+            return path.read_bytes(), suffix
+        try:
+            data = Path(tmp).read_bytes()
+        except OSError:
+            return path.read_bytes(), suffix
+        if len(data) >= size:
+            return path.read_bytes(), suffix
+        return data, ".flac"
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 class _OutDirBusy(RuntimeError):
@@ -2649,18 +2777,25 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
 
     def record_done(f: Path, audio: float, gpu_file: float,
                     rate: int | None = None, channels: int | None = None,
-                    loudness_report: dict | None = None) -> None:
+                    loudness_report: dict | None = None, gpu_pass: float = 0.0) -> None:
         nonlocal gpu_only_s, cpu_s_total
         meta = plan_files.get(f) or {}
         cpu_file = meta.get("cpu_s")
-        gpu_only_file = (max(0.0, gpu_file - float(cpu_file))
-                         if cpu_file is not None else gpu_file)
+        if gpu_pass and gpu_pass > 0:
+            # streaming reports the GPU-pass time directly: its encode runs
+            # overlapped with the pass, so gpu_file no longer includes it
+            gpu_only_file = float(gpu_pass)
+        else:
+            gpu_only_file = (max(0.0, gpu_file - float(cpu_file))
+                             if cpu_file is not None else gpu_file)
         extra = dict(gpu_s=gpu_file, audio_s=audio,
                      rate=rate or meta.get("rate"),
                      channels=channels or meta.get("channels"),
                      amp=getattr(args, "amp", "bf16"),
                      overlap=meta.get("overlap"), cpu_s=cpu_file,
-                     gpu_only_s=gpu_only_file, loudness=loudness_report)
+                     gpu_only_s=gpu_only_file,
+                     gpu_pass_s=float(gpu_pass) if gpu_pass and gpu_pass > 0 else None,
+                     loudness=loudness_report)
         with state_lock:
             gpu_only_s += gpu_only_file
             if cpu_file is not None:
@@ -2782,6 +2917,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         by_name = {str(f): f for f in group}
         ev_audio: dict[Path, float] = {}
         ev_gpu: dict[Path, float] = {}
+        ev_gpu_pass: dict[Path, float] = {}
         ev_rate: dict[Path, int] = {}
         ev_channels: dict[Path, int] = {}
         cur_elapsed: dict[Path, float] = {}
@@ -2835,13 +2971,15 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             gpu_s += gpu_file
             prior_elapsed = max(prior_elapsed, cur_elapsed.get(f, 0.0))
             record_done(f, audio, gpu_file, ev_rate.get(f), ev_channels.get(f),
-                        loudness_report=loud)
+                        loudness_report=loud, gpu_pass=ev_gpu_pass.get(f, 0.0))
 
         try:
-            stream = make_pool(gpu=gpu).run_batch.remote_gen(
+            pool_b = make_pool(gpu=gpu)
+            batch_kw = {"stream": True} if _accepts_stream(pool_b.run_batch) else {}
+            stream = pool_b.run_batch.remote_gen(
                 items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
-                end=args.end, out_fmt=ext)
+                end=args.end, out_fmt=ext, **batch_kw)
             for item in stream:
                 if isinstance(item, tuple) and item and item[0] == "chunk":
                     _, name, ci, ctotal, data = item
@@ -2851,7 +2989,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     if f in completed or str(f) in failed_paths:
                         continue  # already settled: ignore a late or repeated chunk
                     s = st[f]
-                    s["expected"] = max(s["expected"], int(ctotal))
+                    if int(ctotal) > 0:
+                        s["expected"] = max(s["expected"], int(ctotal))
                     if ci == 0 or s["part"] is None:
                         part = _part_path(out_of(f))
                         part.parent.mkdir(parents=True, exist_ok=True)
@@ -2863,7 +3002,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     with open(s["part"], mode) as fh:  # bounded memory: one chunk at a time
                         fh.write(data)
                     s["seen"] = max(s["seen"], int(ci) + 1)
-                    if s["seen"] >= s["expected"]:
+                    if s["expected"] > 0 and s["seen"] >= s["expected"]:
                         finish(f)  # done means complete
                     continue
                 ev = json.loads(item)
@@ -2876,6 +3015,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         drop(f)
                     else:
                         print(f"\n  error: {msg[:160]}", file=sys.stderr)
+                    continue
+                if stage == "restart" and f is not None:
+                    s = st[f]
+                    s["seen"] = 0
+                    s["expected"] = 0
                     continue
                 if f is not None and stage in ("enhancing", "done"):
                     if ev.get("duration"):
@@ -2893,6 +3037,16 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         cur_elapsed[f] = max(cur_elapsed.get(f, 0.0), float(ev["elapsed"]))
                         ev_gpu[f] = max(0.0, cur_elapsed[f] - prior_elapsed)
                         saw_elapsed = max(saw_elapsed, cur_elapsed[f])
+                    if stage == "done":
+                        s = st[f]
+                        if ev.get("chunks"):
+                            s["expected"] = max(s["expected"], int(ev["chunks"]))
+                        if ev.get("gpu_pass_s"):
+                            ev_gpu_pass[f] = float(ev["gpu_pass_s"])
+                        _patch_header(s["part"], ev.get("header"))
+                        if (s["expected"] > 0 and s["seen"] >= s["expected"]
+                                and f not in completed and str(f) not in failed_paths):
+                            finish(f)
                     track_progress(f, ev)
                 if stage != "enhancing" or not live:
                     continue
@@ -2950,6 +3104,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             return
         cancel_event = _CancelFlag()
         accepts_cancel = _accepts_cancel(pool.run_stream)
+        accepts_stream = _accepts_stream(pool.run_stream)
         slots: list[dict] = []  # one per container started in this group
 
         def acquire_slot() -> tuple[int, bool]:
@@ -2982,7 +3137,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
                    "part": None, "loudness": None}
             try:
-                payload = f.read_bytes()  # inside the task: memory is parallel files
+                payload, up_suffix = _upload_payload(f, ext)  # inside the task: memory is parallel files
             except OSError as e:
                 res["error"] = f"unreadable: {e}"
                 return res
@@ -3028,7 +3183,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                               start=args.start, end=args.end, out_fmt=ext)
                 if accepts_cancel:
                     kwargs["cancel"] = cancel_event
-                stream = pool.run_stream.remote_gen(payload, f.suffix.lower(), **kwargs)
+                if accepts_stream:
+                    kwargs["stream"] = True
+                stream = pool.run_stream.remote_gen(payload, up_suffix, **kwargs)
                 info = _consume_stream(stream, part, cancel=cancel_event, on_event=on_event)
                 res.update(info)
                 res["wall"] = max(0.0, time.monotonic() - t_call)
@@ -3153,7 +3310,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     audio_s += audio
                     gpu_s += gpu_file
                 record_done(f, audio, gpu_file, res.get("rate"), res.get("channels"),
-                            loudness_report=res.get("loudness"))
+                            loudness_report=res.get("loudness"),
+                            gpu_pass=res.get("gpu_pass", 0.0))
             if deployed_missing:
                 with state_lock:
                     can_fallback = not completed and not failed_paths
@@ -3184,12 +3342,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         except Exception as e:
             print(f"  {_explain(e)}", file=sys.stderr)
             return
+        accepts_stream1 = _accepts_stream(pool1.run_stream)
         for i, f in enumerate(list(retryable), 1):
             if f in completed:
                 continue
             print(f"  retrying {i}/{len(retryable)}: {f.name}", file=sys.stderr)
             try:
-                payload = f.read_bytes()
+                payload, up_suffix = _upload_payload(f, ext)
             except OSError as e:
                 fail(f, f"unreadable: {e}")
                 continue
@@ -3205,10 +3364,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             distinct_containers += 1  # the retry pool is a separate call: bill a cold start
             stream = None
             try:
+                retry_kw = {"stream": True} if accepts_stream1 else {}
                 stream = pool1.run_stream.remote_gen(
-                    payload, f.suffix.lower(), sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                    payload, up_suffix, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                     silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
-                    end=args.end, out_fmt=ext)
+                    end=args.end, out_fmt=ext, **retry_kw)
                 info = _consume_stream(stream, part)
             except Exception as e:  # one failure must never abandon the rest of the queue
                 if deployed and _is_deployed_missing(e) and not completed and not failed_paths:
@@ -3264,7 +3424,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             audio_s += audio
             gpu_s += gpu_file
             record_done(f, audio, gpu_file, info.get("rate"), info.get("channels"),
-                        loudness_report=loud)
+                        loudness_report=loud, gpu_pass=info.get("gpu_pass", 0.0))
 
     def summary(rc: int, error: str = "") -> int:
         """The human summary and the --json object: always printed, whatever happened."""
@@ -3383,7 +3543,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                         items = []
                         for f in pending:
                             try:
-                                items.append((str(f), f.suffix.lower(), f.read_bytes()))
+                                payload, up_suffix = _upload_payload(f, ext)
+                                items.append((str(f), up_suffix, payload))
                             except OSError as e:  # one unreadable file must not stop the batch
                                 fail(f, f"unreadable: {e}")
                         if not items:
@@ -3917,10 +4078,10 @@ def cmd_enhance(args) -> int:
     tmp_dir = tempfile.TemporaryDirectory(prefix="reuse_")  # cleaned when this returns
     tmp = Path(tmp_dir.name) / f"enhanced.{want}"
     part = tmp.with_suffix(tmp.suffix + ".part")
-    err, dur = None, 0.0
+    err, dur, gpu_pass = None, 0.0, 0.0
 
     def consume(stream) -> None:
-        nonlocal err, dur
+        nonlocal err, dur, gpu_pass
         for item in stream:
             if isinstance(item, tuple) and item and item[0] == "chunk":
                 _, ci, _ct, data = item
@@ -3957,26 +4118,39 @@ def cmd_enhance(args) -> int:
                 status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")
             elif stage == "encoding":
                 status("encoding")
+            elif stage == "done":
+                if ev.get("gpu_pass_s"):
+                    gpu_pass = float(ev["gpu_pass_s"])
+                _patch_header(part, ev.get("header"))
+
+    try:
+        payload, up_suffix = _upload_payload(src, want)
+    except OSError as e:
+        print(f"error: cannot read {src}: {e}", file=sys.stderr)
+        return 1
 
     def call_ephemeral() -> None:
         with app.run():
-            stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
-                audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
+            fn = Enhance.with_options(gpu=args.gpu, **retry)()
+            stream_kw = {"stream": True} if _accepts_stream(fn.run_stream) else {}
+            stream = fn.run_stream.remote_gen(
+                audio=payload, suffix=up_suffix,
                 sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                 silence_skip=not args.no_silence_skip, mono=args.mono,
-                amp=args.amp, start=args.start, end=args.end, out_fmt=want)
+                amp=args.amp, start=args.start, end=args.end, out_fmt=want, **stream_kw)
             consume(stream)
 
     def call_deployed() -> None:
         handle = _deployed_handle(args.gpu)
+        stream_kw = {"stream": True} if _accepts_stream(handle.run_stream) else {}
         attempts = 3  # the ephemeral path gets Retries(max_retries=2); match it here
         for attempt in range(attempts):
             try:
                 stream = handle.run_stream.remote_gen(
-                    audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
+                    audio=payload, suffix=up_suffix,
                     sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
                     silence_skip=not args.no_silence_skip, mono=args.mono,
-                    amp=args.amp, start=args.start, end=args.end, out_fmt=want)
+                    amp=args.amp, start=args.start, end=args.end, out_fmt=want, **stream_kw)
                 consume(stream)
                 return
             except Exception as e:
@@ -4051,6 +4225,8 @@ def cmd_enhance(args) -> int:
                    "audio_seconds": round(dur, 1), "gpu": args.gpu,
                    "deployed": deployed,
                    "cost_usd": round(price_seconds(wall, args.gpu), 4)}
+        if gpu_pass:
+            payload["gpu_pass_s"] = round(gpu_pass, 1)
         if loud_report:
             payload.update(loud_report)
         print(json.dumps(payload))
