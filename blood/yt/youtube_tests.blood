@@ -271,6 +271,7 @@ test "parse_video_listing reads videoDetails without formats" {
     assert listing.thumbnail == "https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg"
     assert listing.entries.len() == 1
     assert listing.entries[0].id == "jNQXAC9IVRw"
+    assert !listing.truncated
     let bad = "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"This video is not available\"}}"
     assert try { let _ = parse_video_listing("XqZsoesa55w", bad)?; false }
         catch { Fault.Playability { status, reason } => status == "UNPLAYABLE" && reason == "This video is not available", _ => ? }
@@ -283,4 +284,116 @@ test "parse_args accepts --list and --probe" {
     assert o2.list && !o2.json
     let o3 = parse_args(["jNQXAC9IVRw"])?
     assert !o3.list
+}
+
+test "text_value joins runs" {
+    let c = std.json.Cursor.new("{\"runs\":[{\"text\":\"Part \"},{\"text\":\"1\"}]}")
+    assert text_value(c) == "Part 1"
+    let legacy = std.json.Cursor.new("{\"videoId\":\"aaaaaaaaaaa\",\"title\":{\"runs\":[{\"text\":\"Part \"},{\"text\":\"1\"}]}}")
+    let e = match parse_legacy_entry(legacy) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert e.title == "Part 1"
+}
+
+test "parse_target normalizes hosts, fragments, trailing slashes, and channel tabs" {
+    let upper = parse_target("HTTPS://WWW.YOUTUBE.COM/watch?v=jNQXAC9IVRw")?
+    assert match upper { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let nocookie = parse_target("https://youtube-nocookie.com/embed/jNQXAC9IVRw")?
+    assert match nocookie { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let slash = parse_target("https://www.youtube.com/watch/?v=jNQXAC9IVRw")?
+    assert match slash { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let frag = parse_target("https://www.youtube.com/watch?v=jNQXAC9IVRw#t=5")?
+    assert match frag { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let short_frag = parse_target("https://youtu.be/jNQXAC9IVRw#t=5")?
+    assert match short_frag { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let port = parse_target("https://www.youtube.com:443/watch?v=jNQXAC9IVRw")?
+    assert match port { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let streams = parse_target("https://www.youtube.com/@jawed/streams")?
+    assert match streams { Target.Channel { url } => url == "https://www.youtube.com/@jawed/streams", _ => false }
+    let shorts = parse_target("https://www.youtube.com/@jawed/shorts/")?
+    assert match shorts { Target.Channel { url } => url == "https://www.youtube.com/@jawed/shorts", _ => false }
+    let videos_slash = parse_target("https://www.youtube.com/@jawed/videos/")?
+    assert match videos_slash { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+    let featured_slash = parse_target("https://www.youtube.com/@jawed/featured/")?
+    assert match featured_slash { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+    let playlists = parse_target("https://www.youtube.com/@jawed/playlists")?
+    assert match playlists { Target.Channel { url } => url == "https://www.youtube.com/@jawed/videos", _ => false }
+    let chan_streams = parse_target("https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/streams")?
+    assert match chan_streams { Target.Channel { url } => url == "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A/streams", _ => false }
+}
+
+test "parse_target handles watch?list and embed videoseries" {
+    let p = parse_target("https://www.youtube.com/watch?list=PL123")?
+    assert match p { Target.Playlist { id } => id == "PL123", _ => false }
+    let e = parse_target("https://www.youtube.com/embed/videoseries?list=PL123")?
+    assert match e { Target.Playlist { id } => id == "PL123", _ => false }
+    let v = parse_target("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123")?
+    assert match v { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    assert try { let _ = parse_target("https://www.youtube.com/embed/videoseries")?; false }
+        catch { Fault.Unsupported { .. } => true, _ => ? }
+}
+
+test "pick_audio prefers AAC over other mp4 audio" {
+    let formats: Vec<Format> = [
+        Format { itag: 328, mime: "audio/mp4; codecs=\"ec-3\"", bitrate: 384000, width: 0, height: 0, quality: "", content_length: 0, url: "https://example.test/ec3" },
+        Format { itag: 140, mime: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 130000, width: 0, height: 0, quality: "", content_length: 0, url: "https://example.test/aac" },
+    ]
+    let a = match pick_audio(formats) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    assert a.itag == 140
+}
+
+test "http_get_text follows redirects" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let loc_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        loc_hdrs.set("Location", "/final")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/start" }, 302u16, move loc_hdrs, b"redirecting".to_vec()))
+        http.ClientStubCtrl.on_get("/final", 200u16, "ok")
+        assert http_get_text("https://example.test/start", 1024u64)? == "ok"
+    }
+}
+
+test "http_get_text reports non-2xx" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/missing", 404u16, "nope")
+        assert try { let _ = http_get_text("https://example.test/missing", 1024u64)?; false }
+            catch { Fault.Http { detail } => detail.contains("404"), _ => ? }
+    }
+}
+
+test "parse_list_target prefers the playlist for watch and youtu.be links with list" {
+    let p1 = parse_list_target("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123")?
+    assert match p1 { Target.Playlist { id } => id == "PL123", _ => false }
+    let p2 = parse_list_target("https://youtu.be/jNQXAC9IVRw?list=PL123")?
+    assert match p2 { Target.Playlist { id } => id == "PL123", _ => false }
+    let v = parse_list_target("https://www.youtube.com/watch?v=jNQXAC9IVRw")?
+    assert match v { Target.Video { id } => id == "jNQXAC9IVRw", _ => false }
+    let p3 = parse_list_target("https://www.youtube.com/playlist?list=PL123")?
+    assert match p3 { Target.Playlist { id } => id == "PL123", _ => false }
+}
+
+test "listing_truncated detects continuation items" {
+    assert listing_truncated("{\"a\":{\"continuationItemRenderer\":{}}}")
+    assert listing_truncated("{\"a\":{\"continuationCommand\":{\"token\":\"x\"}}}")
+    assert !listing_truncated("{\"a\":{\"playlistVideoRenderer\":{\"videoId\":\"aaaaaaaaaaa\"}}}")
+}
+
+test "resolve_location handles protocol-relative redirects" {
+    assert resolve_location("https://www.youtube.com/c/Name/videos", "//www.youtube.com/@Name/videos") == "https://www.youtube.com/@Name/videos"
+    assert resolve_location("https://www.youtube.com/c/Name/videos", "/@Name/videos") == "https://www.youtube.com/@Name/videos"
+    assert resolve_location("https://www.youtube.com/c/Name/videos", "https://other.test/x") == "https://other.test/x"
+}
+
+test "mux maps video and audio streams explicitly" {
+    let args = mux_args("v.mp4", "a.m4a", "out.mp4", true)
+    assert args.contains("-map")
+    assert args.contains("0:v:0")
+    assert args.contains("1:a:0")
+    assert args.contains("+faststart")
+    let plain = mux_args("v.mp4", "a.m4a", "out.webm", false)
+    assert !plain.contains("+faststart")
 }

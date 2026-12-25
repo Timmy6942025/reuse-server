@@ -255,21 +255,23 @@ or result transfer), so the like-for-like GPU time per audio-second is 2.4x
 lower (93.3 s for 616 s → 37.4 s for 600 s), while ~46 % of the pre-integration
 end-to-end wall was startup/CPU/transfer.
 
-**What changed (context-padded default, REUS-74):** the default windowing is
-now context-padded overlap-save (`reuse_core.chunking.plan_context_windows` /
-`run_context_ola`): a 30 s window is fed to the model but only its central
-26 s is kept (2 s of context each side is discarded), adjacent kept regions
-are blended over a 4 s raised-cosine crossfade, and the first/last chunks are
-full-length 30 s windows (`full_edges`). A file that fits in one window is a
-single flat pass, identical to before. An explicit `--hop` selects the legacy
-Hann overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset
-quality` pins 24 s context-padded windows. `batch_cost.overlap_factor` prices
-the context default at 0.577 of the 50 % table (30/26/2), and the streaming
-path (`process_audio_stream`) uses the same planner and weights. Resampled
-output (processing rate != source rate) now streams too: `_StreamEncoder`
-applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
-auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
-instead of transferring after it.
+**What changed (context-padded default, REUS-74; superseded by REUS-78
+below):** the default windowing became context-padded overlap-save
+(`reuse_core.chunking.plan_context_windows` / `run_context_ola`): a 30 s
+window is fed to the model but only its central 26 s is kept (2 s of context
+each side was discarded at the time; REUS-78 raised the default context to
+4 s each side and the crossfade to 8 s), adjacent kept regions are blended
+over a raised-cosine crossfade, and the first/last chunks are full-length
+30 s windows (`full_edges`). A file that fits in one window is a single flat
+pass, identical to before. An explicit `--hop` selects the legacy Hann
+overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset quality`
+pins 24 s context-padded windows. `batch_cost.overlap_factor` priced that
+30/26/2 default at 0.577 of the 50 % table (the current 30/22 default is
+0.682; see REUS-78), and the streaming path (`process_audio_stream`) uses the
+same planner and weights. Resampled output (processing rate != source rate)
+now streams too: `_StreamEncoder` applies the same `aresample`/`atrim`/`apad`
+chain as `process_audio`, so auto-rate runs (32 kHz processing → 48 kHz
+output) stream during the pass instead of transferring after it.
 
 **What changed (balanced context edges, REUS-78):** the default context is now
 4 s each side (`DEFAULT_CONTEXT_S = 4.0`, `context_seconds(window) = min(4 s,
@@ -811,10 +813,10 @@ periods) versus $0.0049 for one ephemeral startup call.
 
 ### Estimate model
 
-The constants below are pre-kernel L40S (SM89) measurements with the stock
-path; the Dec 24-25 sm_89-only kernels cut the GPU time by more than half (see
-the headline table). The dry run, the batch summary and the audit script share
-`batch_cost.py`:
+The constants below are L40S (SM89) measurements calibrated to the Dec 24-25
+sm_89 kernels (see the headline table); the old pre-kernel stock-path numbers
+were more than 2x slower. The dry run, the batch summary and the audit script
+share `batch_cost.py`:
 
     gpu_s  = audio_s * rtf_at(rate) * passes * amp_factor * overlap_factor(window, hop, duration)
     cpu_s  = files * 1.2 + audio_s * CPU_S_PER_AUDIO_S[ext]

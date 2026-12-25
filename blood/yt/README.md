@@ -99,8 +99,9 @@ Verified against live YouTube (December 2026):
 `blood-yt` automatically when yt-dlp is missing or YouTube answers with its "confirm you're not
 a bot" check: `blood-yt <url> --list --json` for listings and
 `blood-yt <url> --mode audio|video --out DIR --json` for downloads. No cookies or password
-prompts are involved. `reuse youtube-setup` (or the console's **Set up native YouTube
-downloader** button) installs the Blood 0.0.23 toolchain into `~/.blood` if absent and builds
-`~/.cache/reuse/blood-yt`; `REUSE_BLOOD_YT` points at a specific binary, and
-`REUSE_YT_BACKEND=blood` tries blood-yt first with yt-dlp as the backstop. Any blood-yt failure
-falls back to yt-dlp.
+prompts are involved. `reuse youtube-setup` from a repo checkout (or the local console's **Set
+up native YouTube downloader** button) installs the Blood 0.0.23 toolchain into `~/.blood` if
+absent and builds `~/.cache/reuse/blood-yt`; `blood/yt` is not shipped in the wheel, so
+uvx/uv tool installs need a clone for this step. `REUSE_BLOOD_YT` points at a
+specific binary, and `REUSE_YT_BACKEND=blood` tries blood-yt first with yt-dlp
+as the backstop. Any blood-yt failure falls back to yt-dlp.

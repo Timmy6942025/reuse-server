@@ -288,11 +288,14 @@ deadline scaled from the batch's audio. `fmt` supports `flac`, `wav`, `mp3`,
 
 ## YouTube
 
-`GET /youtube/status`, `POST /youtube/setup`, `POST /youtube/resolve`,
-`POST /youtube/download`, `GET /youtube/download/{id}` (and `/source`) and
-`DELETE /youtube/download/{id}` work server-side through the shared
-`youtube.py` adapter and yt-dlp in the image. Downloads are staged on
-`/results` and handed to a batch slot with `POST /batch/{id}/ingest`.
+`GET /youtube/status`, `POST /youtube/resolve`, `POST /youtube/download`,
+`GET /youtube/download/{id}` (and `/source`) and `DELETE
+/youtube/download/{id}` work server-side through the shared `youtube.py`
+adapter and yt-dlp in the image. Downloads are staged on `/results` and
+handed to a batch slot with `POST /batch/{id}/ingest`. The deployed image has
+no Blood downloader and no `POST /youtube/setup` route; its
+`GET /youtube/status` returns only `available`, `backend`, `version`, `hint`,
+`mp4` and `download_available`, and resolve/download use yt-dlp only.
 
 Locally, when yt-dlp is missing or YouTube answers with its "confirm you're
 not a bot" check, resolve and download fall back automatically to the native
@@ -300,20 +303,23 @@ not a bot" check, resolve and download fall back automatically to the native
 reports `ready`, `blood_available`, `blood_path`, `setup_available`,
 `setup_stage`, `setup_error` and `setup_command`; the YouTube panel offers a
 one-click **Set up native YouTube downloader** button that calls
-`POST /youtube/setup` (or run `reuse youtube-setup`), which installs the Blood
-toolchain into `~/.blood` if absent and builds `~/.cache/reuse/blood-yt` with
-no sudo, keychain access or prompts. A bot-check error response carries
-`needs_setup: true` when blood-yt is not installed yet. The local-only
-cookies/browser-profile options (`REUSE_YT_COOKIES`,
-`REUSE_YT_COOKIES_FROM_BROWSER`) and the Blood downloader are not available in
-the deployed image; the deployed console uses yt-dlp's default session.
+`POST /youtube/setup` (or run `reuse youtube-setup` from a repo checkout),
+which installs the Blood toolchain into `~/.blood` if absent and builds
+`~/.cache/reuse/blood-yt` with no sudo, keychain access or prompts. `blood/yt`
+is not shipped in the wheel, so uvx/uv tool installs need a clone for this
+step. A bot-check error response carries `needs_setup: true` when blood-yt is
+not installed yet. The local-only cookies/browser-profile options
+(`REUSE_YT_COOKIES`, `REUSE_YT_COOKIES_FROM_BROWSER`), the setup route and the
+Blood downloader are not available in the deployed image; the deployed
+console uses yt-dlp's default session.
 
 ## API summary
 
 All routes except `/health` require the token. The deployed console serves the
 single-file API (`POST /enhance` with optional `callback_url`, `GET /jobs/{id}`,
 `GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}`), the
-batch API above, the YouTube API above, `GET /store`, `POST /store/clear`,
+batch API above, the yt-dlp YouTube routes above (`POST /youtube/setup` is
+local-console only), `GET /store`, `POST /store/clear`,
 `GET /results`, `DELETE /results/{id}`, `GET /modal/status` (reports
 `mode: "deployed"` so the page hides the local Modal sign-in flow),
 `GET /health` and `GET /` (the console page).
@@ -338,10 +344,13 @@ failure kind/action/item and message; **Copy all** copies the list as
 `[YYYY-MM-DD HH:MM:SS] kind[/action] · item: message` lines and **Clear**
 empties it. Failures from downloads, previews, batches and YouTube resolves
 are recorded there instead of only flashing a toast. Long WAV previews decode
-a bounded prefix (up to 120 s) for the waveform/spectrogram, and files the
-browser cannot preview show a non-error `preview skipped` state while still
-recording the reason in the error history. Playlist downloads run at most 3 at
-a time, stay in the queue across reloads, and **Enhance** waits for pending
+a bounded prefix (up to 120 s) for the waveform/spectrogram; large compressed
+files decode at a reduced sample rate (down to 8 kHz) to keep the decoded PCM
+under a 96 MB cap, and files the browser cannot preview show a non-error
+`preview skipped` state while still recording the reason in the error history.
+The cost estimate recomputes when the audio metadata loads, using the real
+duration instead of the compressed-size guess. Playlist downloads run at most
+3 at a time, stay in the queue across reloads, and **Enhance** waits for pending
 downloads before starting the batch.
 
 ## Cost and verification

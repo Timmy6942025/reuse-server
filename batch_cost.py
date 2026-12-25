@@ -44,7 +44,8 @@ OUTPUT_WARN_GB = 20.0     # a laptop folder this large is worth a warning
 
 def price_seconds(container_s: float, gpu: str = "L40S") -> float:
     """Dollar cost of `container_s` of container time on `gpu` (GPU + CPU/RAM)."""
-    return container_s / 3600.0 * GPU_PRICE.get(gpu, 1.99) * CPU_RAM_FACTOR
+    name = str(gpu).strip().upper()  # Modal uppercases GPU names: --gpu h100 runs on H100
+    return container_s / 3600.0 * GPU_PRICE.get(name, 1.99) * CPU_RAM_FACTOR
 
 
 def rtf_at(rate: int) -> float:
