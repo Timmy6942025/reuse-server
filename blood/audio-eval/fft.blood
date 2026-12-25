@@ -1,0 +1,112 @@
+namespace blood_audio_eval
+
+/// Radix-2 complex FFT plan with precomputed bit-reversal and twiddles (f64).
+/// The audio package's `fft_radix2_inplace` recomputes twiddles per frame; this plan
+/// keeps repeated STFT frames fast and matches numpy's float64 FFT closely.
+pub struct FftPlan {
+    pub n: u64
+    priv rev: Vec<u32>
+    priv cos_t: Vec<f64>
+    priv sin_t: Vec<f64>
+}
+
+pub fn FftPlan.new(n: u64) -> FftPlan {
+    let bits: u64 = 0
+    let p: u64 = 1
+    while p < n {
+        p = p * 2
+        bits += 1
+    }
+    let rev: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r: u64 = 0
+        for b in 0..bits {
+            if ((i >> b) & 1) != 0 {
+                r = r | (1u64 << (bits - 1 - b))
+            }
+        }
+        rev.push(r.to_u32())
+    }
+    let half = n / 2
+    let cos_t: Vec<f64> = Vec.with_capacity(half)
+    let sin_t: Vec<f64> = Vec.with_capacity(half)
+    let two_pi = 6.283185307179586476925286766559
+    for k in 0..half {
+        let a = two_pi * k.to_f64() / n.to_f64()
+        cos_t.push(std.f64.cos(a))
+        sin_t.push(std.f64.sin(a))
+    }
+    FftPlan { n, rev, cos_t, sin_t }
+}
+
+/// Forward FFT of `x[off..off+n] * win[0..n]` into `re`/`im` (length n, overwritten).
+pub fn FftPlan.forward_windowed(plan: FftPlan, x: [f32], off: u64, win: [f64], mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = plan.n
+    for i in 0..n {
+        let j = plan.rev[i].to_u64()
+        re[j] = x[off + i].to_f64() * win[i]
+        im[j] = 0.0
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step = n / len
+        for k in 0..half {
+            let wr = plan.cos_t[k * step]
+            let wi = -plan.sin_t[k * step]
+            let base: u64 = 0
+            while base < n {
+                let i0 = base + k
+                let i1 = i0 + half
+                let r0 = re[i0]
+                let m0 = im[i0]
+                let r1 = re[i1]
+                let m1 = im[i1]
+                let tr = wr * r1 - wi * m1
+                let ti = wr * m1 + wi * r1
+                re[i0] = r0 + tr
+                im[i0] = m0 + ti
+                re[i1] = r0 - tr
+                im[i1] = m0 - ti
+                base += len
+            }
+        }
+        len = len << 1
+    }
+}
+
+/// Forward FFT of `x[off..off+n]` (no window) into `re`/`im`.
+pub fn FftPlan.forward(plan: FftPlan, x: [f32], off: u64, mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = plan.n
+    for i in 0..n {
+        let j = plan.rev[i].to_u64()
+        re[j] = x[off + i].to_f64()
+        im[j] = 0.0
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step = n / len
+        for k in 0..half {
+            let wr = plan.cos_t[k * step]
+            let wi = -plan.sin_t[k * step]
+            let base: u64 = 0
+            while base < n {
+                let i0 = base + k
+                let i1 = i0 + half
+                let r0 = re[i0]
+                let m0 = im[i0]
+                let r1 = re[i1]
+                let m1 = im[i1]
+                let tr = wr * r1 - wi * m1
+                let ti = wr * m1 + wi * r1
+                re[i0] = r0 + tr
+                im[i0] = m0 + ti
+                re[i1] = r0 - tr
+                im[i1] = m0 - ti
+                base += len
+            }
+        }
+        len = len << 1
+    }
+}

@@ -1,0 +1,706 @@
+{
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "python": "3.11.15"
+  },
+  "files": {
+    "wav": "~/reus70-bench/clip600-mono16.wav",
+    "wav_bytes": 57600044,
+    "flac": "~/reus70-bench/clip600-mono16.ff.flac",
+    "flac_bytes": 19099662,
+    "ref": "~/reus50-eval/reference/eval-speech-mono.enhanced.wav",
+    "cand": "~/reus50-eval/48-khz-bf16/eval-speech-mono.enhanced.wav",
+    "sample_rate": 48000,
+    "channels": 1,
+    "frames": 28800000,
+    "audio_s": 600.0
+  },
+  "repeat": 3,
+  "blood_bench": {
+    "wav": "~/reus70-bench/clip600-mono16.wav",
+    "flac": "~/reus70-bench/clip600-mono16.ff.flac",
+    "ref": "~/reus70-bench/clip600-mono16.wav",
+    "audio_s": 600.0,
+    "sample_rate": 48000,
+    "channels": 1,
+    "frames": 28800000,
+    "ops": [
+      {
+        "name": "wav_decode",
+        "ms_median": 57.147875,
+        "ms_min": 56.79275,
+        "ms_max": 61.881042,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 9.524645833333334e-05,
+        "mb_per_s": 1007.9122627044312,
+        "bytes_in": 57600044,
+        "bytes_out": 115200000,
+        "note": "our WAV parser -> f32 interleaved"
+      },
+      {
+        "name": "wav_encode_pcm16",
+        "ms_median": 30.264708,
+        "ms_min": 30.187542,
+        "ms_max": 30.29825,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 5.044118e-05,
+        "mb_per_s": 3806.41372783111,
+        "bytes_in": 115200000,
+        "bytes_out": 57600044,
+        "note": "our 16-bit PCM WAV writer"
+      },
+      {
+        "name": "wav_encode_pcm24",
+        "ms_median": 87.225209,
+        "ms_min": 87.107041,
+        "ms_max": 90.275875,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.00014537534833333337,
+        "mb_per_s": 1320.7191054136654,
+        "bytes_in": 115200000,
+        "bytes_out": 86400044,
+        "note": "our 24-bit PCM WAV writer"
+      },
+      {
+        "name": "wav_encode_f32",
+        "ms_median": 54.912792,
+        "ms_min": 54.43325,
+        "ms_max": 60.183041,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 9.152132e-05,
+        "mb_per_s": 2097.871840135173,
+        "bytes_in": 115200000,
+        "bytes_out": 115200044,
+        "note": "our 32-bit float WAV writer"
+      },
+      {
+        "name": "flac_decode",
+        "ms_median": 214.677375,
+        "ms_min": 210.1875,
+        "ms_max": 214.93325,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.000357795625,
+        "mb_per_s": 88.96914264952233,
+        "bytes_in": 19099662,
+        "bytes_out": 115200000,
+        "note": "pkg/flac probe + decode -> f32"
+      },
+      {
+        "name": "flac_encode",
+        "ms_median": 142.248083,
+        "ms_min": 141.931458,
+        "ms_max": 142.439333,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.00023708013833333334,
+        "mb_per_s": 404.9263707827964,
+        "bytes_in": 57600000,
+        "bytes_out": 18764801,
+        "note": "pkg/flac encode (same PCM as input FLAC)"
+      },
+      {
+        "name": "qa_analyze",
+        "ms_median": 1438.257666,
+        "ms_min": 1433.01175,
+        "ms_max": 1444.109416,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.00239709611,
+        "mb_per_s": 80.09691359434062,
+        "bytes_in": 115200000,
+        "bytes_out": 0,
+        "note": "pkg/audio analyze_qa via f32 WAV round-trip"
+      },
+      {
+        "name": "si_sdr",
+        "ms_median": 36.867834,
+        "ms_min": 36.701875,
+        "ms_max": 36.893083,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 6.144639000000001e-05,
+        "mb_per_s": 6249.350043183985,
+        "bytes_in": 230400000,
+        "bytes_out": 0,
+        "note": "cand vs ref, interleaved all channels"
+      },
+      {
+        "name": "lsd",
+        "ms_median": 1756.865417,
+        "ms_min": 1755.211208,
+        "ms_max": 1772.107625,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.0029281090283333334,
+        "mb_per_s": 131.14265769624402,
+        "bytes_in": 230400000,
+        "bytes_out": 0,
+        "note": "cand vs ref mono mix, Hann 2048/512, floor -60 dB"
+      },
+      {
+        "name": "frame_si_sdr",
+        "ms_median": 104.864125,
+        "ms_min": 104.50325,
+        "ms_max": 104.901083,
+        "runs": 3,
+        "audio_s": 600.0,
+        "rtf": 0.00017477354166666668,
+        "mb_per_s": 2197.128903712304,
+        "bytes_in": 230400000,
+        "bytes_out": 0,
+        "note": "1 s frames / 0.5 s hop, cand vs ref"
+      }
+    ]
+  },
+  "production_ops": {
+    "ffmpeg_wav_decode": {
+      "median_s": 0.09689400001661852,
+      "min_s": 0.09260741699836217,
+      "max_s": 0.0969009590044152,
+      "runs": 3
+    },
+    "soundfile_wav_decode": {
+      "median_s": 0.0434451250184793,
+      "min_s": 0.04339183401316404,
+      "max_s": 0.044112457981100306,
+      "runs": 3
+    },
+    "ffmpeg_wav_encode_pcm16": {
+      "median_s": 0.08462216699263081,
+      "min_s": 0.08286666698404588,
+      "max_s": 0.08683662497787736,
+      "runs": 3
+    },
+    "soundfile_wav_encode_pcm16": {
+      "median_s": 0.11399299997719936,
+      "min_s": 0.10733966599218547,
+      "max_s": 0.11991995899006724,
+      "runs": 3
+    },
+    "soundfile_wav_encode_pcm24": {
+      "median_s": 0.14156058398657478,
+      "min_s": 0.1314700419898145,
+      "max_s": 0.14653395899222232,
+      "runs": 3
+    },
+    "soundfile_wav_encode_f32": {
+      "median_s": 0.0339880830142647,
+      "min_s": 0.033559750008862466,
+      "max_s": 0.03828595799859613,
+      "runs": 3
+    },
+    "ffmpeg_flac_decode": {
+      "median_s": 0.12395595802809112,
+      "min_s": 0.1180164999968838,
+      "max_s": 0.12418037501629442,
+      "runs": 3
+    },
+    "soundfile_flac_decode": {
+      "median_s": 0.20752862500376068,
+      "min_s": 0.2064555830147583,
+      "max_s": 0.22117912501562387,
+      "runs": 3
+    },
+    "ffmpeg_flac_encode": {
+      "median_s": 0.42347404098836705,
+      "min_s": 0.42215975001454353,
+      "max_s": 0.44310895798844285,
+      "runs": 3
+    },
+    "soundfile_flac_encode": {
+      "median_s": 0.2979395830188878,
+      "min_s": 0.28722270898288116,
+      "max_s": 0.3294242080010008,
+      "runs": 3
+    },
+    "ffmpeg_ebur128": {
+      "median_s": 1.2007694999920204,
+      "min_s": 1.1958394999965094,
+      "max_s": 1.3593208749953192,
+      "runs": 3
+    },
+    "python_si_sdr": {
+      "median_s": 0.032055625022621825,
+      "min_s": 0.03123191697522998,
+      "max_s": 0.08036504199844785,
+      "runs": 3
+    },
+    "python_lsd": {
+      "median_s": 0.9958780409942847,
+      "min_s": 0.9644784580159467,
+      "max_s": 1.362839791981969,
+      "runs": 3
+    },
+    "python_frame_si_sdr": {
+      "median_s": 0.06859687500400469,
+      "min_s": 0.0666693750245031,
+      "max_s": 0.06869795802049339,
+      "runs": 3
+    }
+  },
+  "cli_transcode": {
+    "blood_wav_to_flac": {
+      "median_s": 0.2871403330063913,
+      "min_s": 0.2836429580056574,
+      "max_s": 0.31052166598965414,
+      "runs": 3
+    },
+    "ffmpeg_wav_to_flac": {
+      "median_s": 0.4352460000081919,
+      "min_s": 0.4089523750008084,
+      "max_s": 0.44264704201486893,
+      "runs": 3
+    },
+    "soundfile_wav_to_flac": {
+      "median_s": 0.4242904589918908,
+      "min_s": 0.3910269999760203,
+      "max_s": 0.42845545802265406,
+      "runs": 3
+    },
+    "blood_flac_to_wav_f32": {
+      "median_s": 0.3326167500053998,
+      "min_s": 0.33090733402059413,
+      "max_s": 0.3748399169999175,
+      "runs": 3
+    },
+    "ffmpeg_flac_to_wav_f32": {
+      "median_s": 0.11221783299697563,
+      "min_s": 0.11219062499003485,
+      "max_s": 0.14171408300171606,
+      "runs": 3
+    },
+    "soundfile_flac_to_wav_f32": {
+      "median_s": 0.3033322500123177,
+      "min_s": 0.30209741700673476,
+      "max_s": 0.32774870897992514,
+      "runs": 3
+    }
+  },
+  "lossless_parity": {
+    "blood_flac_vs_original_pcm16": {
+      "exact": true,
+      "frames": 28800000,
+      "max_abs_diff": 0
+    },
+    "ffmpeg_flac_vs_original_pcm16": {
+      "exact": true,
+      "frames": 28800000,
+      "max_abs_diff": 0
+    },
+    "soundfile_flac_vs_original_pcm16": {
+      "exact": true,
+      "frames": 28800000,
+      "max_abs_diff": 0
+    },
+    "blood_flac_decode_f32_vs_soundfile": {
+      "exact": true,
+      "frames": 28800000,
+      "max_abs_diff": 0.0
+    },
+    "sizes": {
+      "blood_flac_bytes": 18764801,
+      "ffmpeg_flac_bytes": 19099662,
+      "soundfile_flac_bytes": 19112384
+    }
+  },
+  "metrics_agreement": {
+    "ref": "~/reus50-eval/reference/eval-speech-mono.enhanced.wav",
+    "cand": "~/reus50-eval/48-khz-bf16/eval-speech-mono.enhanced.wav",
+    "rows": [
+      {
+        "metric": "SI-SDR (cand vs ref, dB)",
+        "blood": 46.871799716548345,
+        "python": 46.87179971654893,
+        "delta": -5.826450433232822e-13
+      },
+      {
+        "metric": "LSD (cand vs ref, dB)",
+        "blood": 0.05069847350851484,
+        "python": 0.05069847350851478,
+        "delta": 6.245004513516506e-17
+      },
+      {
+        "metric": "worst 1 s frame SI-SDR (cand vs ref, dB)",
+        "blood": 46.74057283443851,
+        "python": 46.74057283443871,
+        "delta": -1.9895196601282805e-13
+      },
+      {
+        "metric": "worst frame at (s)",
+        "blood": 0.0,
+        "python": 0.0,
+        "delta": 0.0
+      },
+      {
+        "metric": "LUFS ref (absolute, BS.1770-4)",
+        "blood": -23.930299956639814,
+        "python": -23.9,
+        "delta": -0.03029995663981566
+      },
+      {
+        "metric": "LUFS cand (absolute, BS.1770-4)",
+        "blood": -23.91029995663981,
+        "python": -23.9,
+        "delta": -0.010299956639812535
+      },
+      {
+        "metric": "true peak ref (dBTP)",
+        "blood": -10.84,
+        "python": -10.8,
+        "delta": -0.03999999999999915
+      },
+      {
+        "metric": "true peak cand (dBTP)",
+        "blood": -10.83,
+        "python": -10.8,
+        "delta": -0.02999999999999936
+      }
+    ],
+    "blood_cli": {
+      "median_s": 0.09791500002029352,
+      "min_s": 0.09678783299750648,
+      "max_s": 0.09998574998462573,
+      "runs": 3
+    },
+    "python_cli": {
+      "median_s": 0.22149183400324546,
+      "min_s": 0.21810854200157337,
+      "max_s": 0.22364712500711903,
+      "runs": 3
+    },
+    "blood_json": {
+      "ref": "~/reus50-eval/reference/eval-speech-mono.enhanced.wav",
+      "cand": "~/reus50-eval/48-khz-bf16/eval-speech-mono.enhanced.wav",
+      "pair": {
+        "label": "cand vs ref",
+        "cand_name": "~/reus50-eval/48-khz-bf16/eval-speech-mono.enhanced.wav",
+        "ref_name": "~/reus50-eval/reference/eval-speech-mono.enhanced.wav",
+        "si_sdr_db": 46.871799716548345,
+        "lsd_db": 0.05069847350851484,
+        "hf_band_diff_db": 0.022123057265048374,
+        "worst_frame_si_sdr_db": 46.74057283443851,
+        "worst_frame_at_s": 0.0,
+        "frames": 5
+      },
+      "qa_enabled": true,
+      "qa_ref": {
+        "integrated_lufs": -23.930299956639814,
+        "max_momentary_lufs": -23.32029995663981,
+        "true_peak_dbtp": -10.84,
+        "lra_lu": 0.0,
+        "rms_dbfs": -23.71,
+        "peak_dbfs": -10.87,
+        "crest_factor_db": 12.84,
+        "sub_db": -78.48,
+        "low_db": -37.98,
+        "mid_db": -23.81,
+        "high_db": -57.09,
+        "stereo_correlation": 1.0,
+        "dc_offset": 0.0,
+        "click_count": 0,
+        "clipped_samples": 0,
+        "mono_adjusted": true
+      },
+      "qa_cand": {
+        "integrated_lufs": -23.91029995663981,
+        "max_momentary_lufs": -23.290299956639814,
+        "true_peak_dbtp": -10.83,
+        "lra_lu": 0.0,
+        "rms_dbfs": -23.69,
+        "peak_dbfs": -10.86,
+        "crest_factor_db": 12.83,
+        "sub_db": -78.5,
+        "low_db": -37.97,
+        "mid_db": -23.79,
+        "high_db": -57.11,
+        "stereo_correlation": 1.0,
+        "dc_offset": 0.0,
+        "click_count": 0,
+        "clipped_samples": 0,
+        "mono_adjusted": true
+      },
+      "delta_lufs": 0.020000000000003126,
+      "delta_true_peak": 0.009999999999999787
+    },
+    "python_json": {
+      "ref": "~/reus50-eval/reference/eval-speech-mono.enhanced.wav",
+      "cand": "~/reus50-eval/48-khz-bf16/eval-speech-mono.enhanced.wav",
+      "si_sdr_db": 46.87179971654893,
+      "lsd_db": 0.05069847350851478,
+      "worst_frame_si_sdr_db": 46.74057283443871,
+      "worst_frame_at_s": 0.0,
+      "lufs_ref": -23.9,
+      "lufs_cand": -23.9,
+      "true_peak_ref": -10.8,
+      "true_peak_cand": -10.8,
+      "ms": 168.81058301078156
+    }
+  },
+  "end_to_end": {
+    "runs": [
+      {
+        "name": "wav-input-1",
+        "input_bytes": 57600044,
+        "output_bytes": 49905096,
+        "wall_s": 70.35,
+        "container_s": 66.2,
+        "gpu_s": 40.0,
+        "gpu_only_s": 37.3,
+        "audio_s": 600.0,
+        "cli_cost_usd": 0.0384,
+        "gpu_only_cost_usd": 0.020618611111111112,
+        "container_cost_usd": 0.03659388888888889,
+        "e2e_cost_usd": 0.03888791666666666,
+        "gpu_only_usd_per_audio_min": 0.002061861111111111,
+        "gpu_only_usd_per_audio_hour": 0.12371166666666668,
+        "container_usd_per_audio_hour": 0.21956333333333336,
+        "e2e_usd_per_audio_min": 0.0038887916666666663,
+        "e2e_usd_per_audio_hour": 0.23332749999999997,
+        "cli_cost_usd_per_audio_hour": 0.2304,
+        "summary": {
+          "out_dir": "~/reus70-bench/e2e-batch/wav1",
+          "done": 1,
+          "failed": 0,
+          "seconds": 70.1,
+          "gpu": "L40S",
+          "cost_usd": 0.0384,
+          "audio_seconds": 600.0,
+          "gpu_seconds": 40.0,
+          "container_seconds": 66.2,
+          "throughput": 8.56,
+          "rtf": 0.067,
+          "gpu_only_seconds": 37.3,
+          "cpu_seconds": 2.7,
+          "rtf_gpu": 0.062,
+          "estimated_gpu_seconds": 95.7,
+          "estimate_ratio": 0.418,
+          "estimated_model_gpu_seconds": 93.0,
+          "estimated_cpu_seconds": 2.7,
+          "loudness_target": null,
+          "true_peak_target": null,
+          "input_lufs": null,
+          "output_lufs": null,
+          "input_tp_dbtp": null,
+          "output_tp_dbtp": null,
+          "loudness_files": 0,
+          "loudness_ok": null,
+          "loudness_warnings": 0,
+          "failed_files": {},
+          "skipped": 0,
+          "retried": 0,
+          "containers": 1,
+          "distinct_containers": 1,
+          "deployed": false,
+          "cancelled": false,
+          "cancelled_files": 0,
+          "youtube": []
+        }
+      },
+      {
+        "name": "ffmpeg-flac-input-1",
+        "input_bytes": 19099662,
+        "output_bytes": 49904403,
+        "wall_s": 62.31,
+        "container_s": 58.1,
+        "gpu_s": 39.3,
+        "gpu_only_s": 36.6,
+        "audio_s": 600.0,
+        "cli_cost_usd": 0.0337,
+        "gpu_only_cost_usd": 0.02023166666666667,
+        "container_cost_usd": 0.03211638888888889,
+        "e2e_cost_usd": 0.03444358333333334,
+        "gpu_only_usd_per_audio_min": 0.002023166666666667,
+        "gpu_only_usd_per_audio_hour": 0.12139000000000001,
+        "container_usd_per_audio_hour": 0.19269833333333333,
+        "e2e_usd_per_audio_min": 0.003444358333333334,
+        "e2e_usd_per_audio_hour": 0.20666150000000005,
+        "cli_cost_usd_per_audio_hour": 0.20220000000000002,
+        "summary": {
+          "out_dir": "~/reus70-bench/e2e-batch/ff1",
+          "done": 1,
+          "failed": 0,
+          "seconds": 62.0,
+          "gpu": "L40S",
+          "cost_usd": 0.0337,
+          "audio_seconds": 600.0,
+          "gpu_seconds": 39.3,
+          "container_seconds": 58.1,
+          "throughput": 9.68,
+          "rtf": 0.065,
+          "gpu_only_seconds": 36.6,
+          "cpu_seconds": 2.7,
+          "rtf_gpu": 0.061,
+          "estimated_gpu_seconds": 95.7,
+          "estimate_ratio": 0.411,
+          "estimated_model_gpu_seconds": 93.0,
+          "estimated_cpu_seconds": 2.7,
+          "loudness_target": null,
+          "true_peak_target": null,
+          "input_lufs": null,
+          "output_lufs": null,
+          "input_tp_dbtp": null,
+          "output_tp_dbtp": null,
+          "loudness_files": 0,
+          "loudness_ok": null,
+          "loudness_warnings": 0,
+          "failed_files": {},
+          "skipped": 0,
+          "retried": 0,
+          "containers": 1,
+          "distinct_containers": 1,
+          "deployed": false,
+          "cancelled": false,
+          "cancelled_files": 0,
+          "youtube": []
+        }
+      },
+      {
+        "name": "wav-input-2",
+        "input_bytes": 57600044,
+        "output_bytes": 49910249,
+        "wall_s": 68.42,
+        "container_s": 63.9,
+        "gpu_s": 39.1,
+        "gpu_only_s": 36.4,
+        "audio_s": 600.0,
+        "cli_cost_usd": 0.0371,
+        "gpu_only_cost_usd": 0.02012111111111111,
+        "container_cost_usd": 0.0353225,
+        "e2e_cost_usd": 0.03782105555555556,
+        "gpu_only_usd_per_audio_min": 0.0020121111111111112,
+        "gpu_only_usd_per_audio_hour": 0.12072666666666666,
+        "container_usd_per_audio_hour": 0.211935,
+        "e2e_usd_per_audio_min": 0.003782105555555556,
+        "e2e_usd_per_audio_hour": 0.22692633333333337,
+        "cli_cost_usd_per_audio_hour": 0.22260000000000002,
+        "summary": {
+          "out_dir": "~/reus70-bench/e2e-batch/wav2",
+          "done": 1,
+          "failed": 0,
+          "seconds": 68.2,
+          "gpu": "L40S",
+          "cost_usd": 0.0371,
+          "audio_seconds": 600.0,
+          "gpu_seconds": 39.1,
+          "container_seconds": 63.9,
+          "throughput": 8.8,
+          "rtf": 0.065,
+          "gpu_only_seconds": 36.4,
+          "cpu_seconds": 2.7,
+          "rtf_gpu": 0.061,
+          "estimated_gpu_seconds": 95.7,
+          "estimate_ratio": 0.409,
+          "estimated_model_gpu_seconds": 93.0,
+          "estimated_cpu_seconds": 2.7,
+          "loudness_target": null,
+          "true_peak_target": null,
+          "input_lufs": null,
+          "output_lufs": null,
+          "input_tp_dbtp": null,
+          "output_tp_dbtp": null,
+          "loudness_files": 0,
+          "loudness_ok": null,
+          "loudness_warnings": 0,
+          "failed_files": {},
+          "skipped": 0,
+          "retried": 0,
+          "containers": 1,
+          "distinct_containers": 1,
+          "deployed": false,
+          "cancelled": false,
+          "cancelled_files": 0,
+          "youtube": []
+        }
+      },
+      {
+        "name": "blood-flac-input-1",
+        "input_bytes": 18764801,
+        "output_bytes": 49904574,
+        "wall_s": 60.25,
+        "container_s": 56.3,
+        "gpu_s": 38.4,
+        "gpu_only_s": 35.7,
+        "audio_s": 600.0,
+        "cli_cost_usd": 0.0327,
+        "gpu_only_cost_usd": 0.019734166666666667,
+        "container_cost_usd": 0.03112138888888889,
+        "e2e_cost_usd": 0.03330486111111111,
+        "gpu_only_usd_per_audio_min": 0.0019734166666666667,
+        "gpu_only_usd_per_audio_hour": 0.11840500000000001,
+        "container_usd_per_audio_hour": 0.18672833333333336,
+        "e2e_usd_per_audio_min": 0.0033304861111111113,
+        "e2e_usd_per_audio_hour": 0.19982916666666667,
+        "cli_cost_usd_per_audio_hour": 0.1962,
+        "summary": {
+          "out_dir": "~/reus70-bench/e2e-batch/blood1",
+          "done": 1,
+          "failed": 0,
+          "seconds": 59.9,
+          "gpu": "L40S",
+          "cost_usd": 0.0327,
+          "audio_seconds": 600.0,
+          "gpu_seconds": 38.4,
+          "container_seconds": 56.3,
+          "throughput": 10.01,
+          "rtf": 0.064,
+          "gpu_only_seconds": 35.7,
+          "cpu_seconds": 2.7,
+          "rtf_gpu": 0.059,
+          "estimated_gpu_seconds": 95.7,
+          "estimate_ratio": 0.401,
+          "estimated_model_gpu_seconds": 93.0,
+          "estimated_cpu_seconds": 2.7,
+          "loudness_target": null,
+          "true_peak_target": null,
+          "input_lufs": null,
+          "output_lufs": null,
+          "input_tp_dbtp": null,
+          "output_tp_dbtp": null,
+          "loudness_files": 0,
+          "loudness_ok": null,
+          "loudness_warnings": 0,
+          "failed_files": {},
+          "skipped": 0,
+          "retried": 0,
+          "containers": 1,
+          "distinct_containers": 1,
+          "deployed": false,
+          "cancelled": false,
+          "cancelled_files": 0,
+          "youtube": []
+        }
+      }
+    ],
+    "delta_wav_vs_flac_input": {
+      "wav_runs": 2,
+      "flac_runs": 2,
+      "wav_wall_median_s": 69.38499999999999,
+      "flac_wall_median_s": 61.28,
+      "wall_s_saved": 8.10499999999999,
+      "wall_pct_saved": 11.681199106435097,
+      "input_bytes_saved": 38667812.5,
+      "input_pct_saved": 67.1315676425525,
+      "gpu_only_s_saved": 0.6999999999999886,
+      "e2e_usd_per_audio_hour_saved": 0.02688158333333332
+    },
+    "price_usd_per_gpu_hour": 1.99
+  },
+  "documented_baseline": {
+    "source": "docs/performance.md baseline (600 s mono 48 kHz WAV, 25% overlap, bf16, L40S)",
+    "wall_s": 69.0,
+    "gpu_s": 37.4,
+    "startup_upload_s": 22.7,
+    "decode_s": 0.4,
+    "peak_check_s": 0.1,
+    "encode_transfer_s": 8.6,
+    "audio_s": 600.0,
+    "gpu_only_usd_per_audio_hour": 0.12404333333333332,
+    "e2e_usd_per_audio_hour": 0.22885
+  }
+}

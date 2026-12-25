@@ -1,0 +1,406 @@
+/// blood-eval: native Blood 0.0.22 audio quality evaluation, listening export and
+/// front-end benchmark prototype for RE-USE.
+namespace blood_audio_eval
+
+pub const USAGE: str = "usage: blood-eval <command> [options]\n\nCommands:\n  metrics  --ref REF --cand CAND [--json] [--no-qa]\n      SI-SDR, LSD, HF band diff and QA metrics of CAND against REF.\n  compare  --ref REF --prod PROD --cand CAND [--json] [--no-qa]\n      Direct candidate-vs-production comparison against the same reference.\n  listen   --prod PROD --cand CAND --out DIR [--ref REF] [--seconds N] [--at worst|start|SEC] [--json]\n      Export aligned production/candidate listening excerpts with NOTES.md and manifest.json.\n  bench    --wav FILE [--flac FILE] [--ref FILE] [--repeat N] [--json]\n      Time native WAV/FLAC decode+encode, QA, SI-SDR, LSD and per-frame SI-SDR.\n  transcode --in FILE --out FILE [--bits 16|24|32] [--json]\n      Native front-end: decode WAV/FLAC and write FLAC or WAV (32 = float WAV).\n  version\n\nEvery metric states its reference: SI-SDR/LSD/HF compare CAND against REF (or PROD);\nQA metrics are absolute (BS.1770-4 LUFS, dBTP, LRA, spectral bands, clicks, clipping).\nThe 40 dB SI-SDR guardrail against fp32 is a floor, not proof of quality parity.\n"
+
+pub struct Options {
+    pub cmd: str = ""
+    pub ref: str = ""
+    pub prod: str = ""
+    pub cand: str = ""
+    pub wav: str = ""
+    pub flac: str = ""
+    pub out: str = ""
+    pub in_path: str = ""
+    pub bits: u64 = 16
+    pub at: str = "worst"
+    pub seconds: f64 = 10.0
+    pub repeat: u64 = 3
+    pub json: bool = false
+    pub no_qa: bool = false
+    pub help: bool = false
+}
+
+priv fn need_value(args: Vec<str>, i: u64, flag: str) -> str fails { Error } {
+    if i + 1 >= args.len() { fail err("$flag needs a value") }
+    args[i + 1].clone()
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
+    let o = Options {}
+    if args.len() == 0 {
+        o.help = true
+        return o
+    }
+    o.cmd = args[0].clone()
+    if o.cmd == "-h" || o.cmd == "--help" || o.cmd == "help" {
+        o.help = true
+        return o
+    }
+    if o.cmd == "--version" || o.cmd == "-V" {
+        o.cmd = "version"
+        return o
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            o.help = true
+        } else if a == "--json" {
+            o.json = true
+        } else if a == "--no-qa" {
+            o.no_qa = true
+        } else if a == "--ref" {
+            o.ref = need_value(args, i, a)?
+            i += 1
+        } else if a == "--prod" {
+            o.prod = need_value(args, i, a)?
+            i += 1
+        } else if a == "--cand" {
+            o.cand = need_value(args, i, a)?
+            i += 1
+        } else if a == "--wav" {
+            o.wav = need_value(args, i, a)?
+            i += 1
+        } else if a == "--flac" {
+            o.flac = need_value(args, i, a)?
+            i += 1
+        } else if a == "--out" {
+            o.out = need_value(args, i, a)?
+            i += 1
+        } else if a == "--in" {
+            o.in_path = need_value(args, i, a)?
+            i += 1
+        } else if a == "--bits" {
+            let v = need_value(args, i, a)?
+            o.bits = try { std.num.parse_u64(v.trim())? } catch {
+                std.Malformed { .. } | std.Overflow {} => fail err("--bits expects 16, 24 or 32"),
+            }
+            i += 1
+        } else if a == "--at" {
+            o.at = need_value(args, i, a)?
+            i += 1
+        } else if a == "--seconds" {
+            let v = need_value(args, i, a)?
+            o.seconds = try { std.num.parse_f64(v.trim())? } catch {
+                std.Malformed { .. } => fail err("--seconds expects a number"),
+            }
+            i += 1
+        } else if a == "--repeat" {
+            let v = need_value(args, i, a)?
+            o.repeat = try { std.num.parse_u64(v.trim())? } catch {
+                std.Malformed { .. } | std.Overflow {} => fail err("--repeat expects a positive integer"),
+            }
+            i += 1
+        } else {
+            fail err("unknown option: $a")
+        }
+        i += 1
+    }
+    o
+}
+
+priv fn empty_qa() -> QaMetrics {
+    QaMetrics {
+        integrated_lufs: 0.0
+        max_momentary_lufs: 0.0
+        true_peak_dbtp: 0.0
+        lra_lu: 0.0
+        rms_dbfs: 0.0
+        peak_dbfs: 0.0
+        crest_factor_db: 0.0
+        sub_db: 0.0
+        low_db: 0.0
+        mid_db: 0.0
+        high_db: 0.0
+        stereo_correlation: 0.0
+        dc_offset: 0.0
+        click_count: 0
+        clipped_samples: 0
+        mono_adjusted: false
+    }
+}
+
+@derive(std.Json)
+pub struct MetricsResult {
+    pub ref: str
+    pub cand: str
+    pub pair: PairMetrics
+    pub qa_enabled: bool
+    pub qa_ref: QaMetrics
+    pub qa_cand: QaMetrics
+    pub delta_lufs: f64
+    pub delta_true_peak: f64
+}
+
+@derive(std.Json)
+pub struct CompareResult {
+    pub ref: str
+    pub prod: str
+    pub cand: str
+    pub prod_vs_ref: PairMetrics
+    pub cand_vs_ref: PairMetrics
+    pub cand_vs_prod: PairMetrics
+    pub delta_si_sdr_db: f64
+    pub delta_lsd_db: f64
+    pub delta_hf_db: f64
+    pub qa_enabled: bool
+    pub qa_ref: QaMetrics
+    pub qa_prod: QaMetrics
+    pub qa_cand: QaMetrics
+    pub worst_case: str
+}
+
+priv fn check_pair(a: Clip, b: Clip, a_name: str, b_name: str) fails { Error } {
+    if a.sample_rate != b.sample_rate {
+        fail err("$a_name and $b_name sample rates differ (${a.sample_rate} vs ${b.sample_rate})")
+    }
+    if a.channels != b.channels {
+        fail err("$a_name and $b_name channel counts differ (${a.channels} vs ${b.channels})")
+    }
+}
+
+priv fn print_pair(pm: PairMetrics) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("  ${pm.label}: SI-SDR ${fmt_num(pm.si_sdr_db, 2)} dB (higher is better) | LSD ${fmt_num(pm.lsd_db, 2)} dB (lower is better) | HF diff ${fmt_num(pm.hf_band_diff_db, 2)} dB | worst 1 s frame SI-SDR ${fmt_num(pm.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(pm.worst_frame_at_s, 2)} s\n") ?? ()
+}
+
+priv fn print_qa(label: str, q: QaMetrics) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("  QA $label (absolute): LUFS ${fmt_num(q.integrated_lufs, 2)} | max momentary ${fmt_num(q.max_momentary_lufs, 2)} | true peak ${fmt_num(q.true_peak_dbtp, 2)} dBTP | LRA ${fmt_num(q.lra_lu, 2)} LU | RMS ${fmt_num(q.rms_dbfs, 2)} dBFS | crest ${fmt_num(q.crest_factor_db, 2)} dB | clicks ${q.click_count} | clipped ${q.clipped_samples} | DC ${fmt_num(q.dc_offset, 4)}\n") ?? ()
+    std.sys.Stdio.write_out("    bands (dBFS): sub ${fmt_num(q.sub_db, 2)} | low ${fmt_num(q.low_db, 2)} | mid ${fmt_num(q.mid_db, 2)} | high ${fmt_num(q.high_db, 2)} | stereo corr ${fmt_num(q.stereo_correlation, 4)}\n") ?? ()
+}
+
+priv fn cmd_metrics(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if o.ref.is_empty() || o.cand.is_empty() { fail err("metrics needs --ref and --cand") }
+    let ref = load_clip(o.ref)?
+    let cand = load_clip(o.cand)?
+    check_pair(cand, ref, "cand", "ref")?
+    let pm = pair_metrics(cand, ref, "cand vs ref", o.cand, o.ref)
+    let qa_ref = if o.no_qa { empty_qa() } else { analyze_qa_clip(ref)? }
+    let qa_cand = if o.no_qa { empty_qa() } else { analyze_qa_clip(cand)? }
+    let res = MetricsResult {
+        ref: o.ref.clone()
+        cand: o.cand.clone()
+        pair: pm
+        qa_enabled: !o.no_qa
+        qa_ref
+        qa_cand
+        delta_lufs: if o.no_qa { 0.0 } else { qa_cand.integrated_lufs - qa_ref.integrated_lufs }
+        delta_true_peak: if o.no_qa { 0.0 } else { qa_cand.true_peak_dbtp - qa_ref.true_peak_dbtp }
+    }
+    if o.json {
+        std.sys.Stdio.write_out(std.json.encode_pretty(res)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("metrics: ref=${o.ref} cand=${o.cand}\n") ?? ()
+        std.sys.Stdio.write_out("  audio: ${ref.sample_rate} Hz, ${ref.channels} ch, ${ref.frames} frames, ${fmt_num(ref.duration_s(), 3)} s\n") ?? ()
+        std.sys.Stdio.write_out("  SI-SDR(cand vs ref) = ${fmt_num(res.pair.si_sdr_db, 2)} dB [interleaved all channels; higher is better]\n") ?? ()
+        std.sys.Stdio.write_out("  LSD(cand vs ref) = ${fmt_num(res.pair.lsd_db, 2)} dB [mono mix, Hann 2048/512, floor -60 dB; lower is better]\n") ?? ()
+        std.sys.Stdio.write_out("  HF band diff(cand - ref, >= 12 kHz) = ${fmt_num(res.pair.hf_band_diff_db, 2)} dB\n") ?? ()
+        std.sys.Stdio.write_out("  worst 1 s frame SI-SDR(cand vs ref) = ${fmt_num(res.pair.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(res.pair.worst_frame_at_s, 2)} s (${res.pair.frames} frames)\n") ?? ()
+        if res.qa_enabled {
+            print_qa("ref", res.qa_ref)
+            print_qa("cand", res.qa_cand)
+            std.sys.Stdio.write_out("  delta(cand - ref): LUFS ${fmt_num(res.delta_lufs, 2)} LU | true peak ${fmt_num(res.delta_true_peak, 2)} dB\n") ?? ()
+        } else {
+            std.sys.Stdio.write_out("  QA: skipped (--no-qa)\n") ?? ()
+        }
+    }
+    0
+}
+
+priv fn cmd_compare(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if o.ref.is_empty() || o.prod.is_empty() || o.cand.is_empty() {
+        fail err("compare needs --ref, --prod and --cand")
+    }
+    let ref = load_clip(o.ref)?
+    let prod = load_clip(o.prod)?
+    let cand = load_clip(o.cand)?
+    check_pair(prod, ref, "prod", "ref")?
+    check_pair(cand, ref, "cand", "ref")?
+    let pm_pr = pair_metrics(prod, ref, "prod vs ref", o.prod, o.ref)
+    let pm_cr = pair_metrics(cand, ref, "cand vs ref", o.cand, o.ref)
+    let pm_cp = pair_metrics(cand, prod, "cand vs prod", o.cand, o.prod)
+    let qa_ref = if o.no_qa { empty_qa() } else { analyze_qa_clip(ref)? }
+    let qa_prod = if o.no_qa { empty_qa() } else { analyze_qa_clip(prod)? }
+    let qa_cand = if o.no_qa { empty_qa() } else { analyze_qa_clip(cand)? }
+    let worst = "cand vs prod worst 1 s frame SI-SDR ${fmt_num(pm_cp.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(pm_cp.worst_frame_at_s, 2)} s; cand vs ref worst frame ${fmt_num(pm_cr.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(pm_cr.worst_frame_at_s, 2)} s; prod vs ref worst frame ${fmt_num(pm_pr.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(pm_pr.worst_frame_at_s, 2)} s"
+    let res = CompareResult {
+        ref: o.ref.clone()
+        prod: o.prod.clone()
+        cand: o.cand.clone()
+        prod_vs_ref: pm_pr
+        cand_vs_ref: pm_cr
+        cand_vs_prod: pm_cp
+        delta_si_sdr_db: pm_cr.si_sdr_db - pm_pr.si_sdr_db
+        delta_lsd_db: pm_cr.lsd_db - pm_pr.lsd_db
+        delta_hf_db: pm_cr.hf_band_diff_db - pm_pr.hf_band_diff_db
+        qa_enabled: !o.no_qa
+        qa_ref
+        qa_prod
+        qa_cand
+        worst_case: worst
+    }
+    if o.json {
+        std.sys.Stdio.write_out(std.json.encode_pretty(res)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("compare: ref=${o.ref} prod=${o.prod} cand=${o.cand}\n") ?? ()
+        std.sys.Stdio.write_out("  audio: ${ref.sample_rate} Hz, ${ref.channels} ch, ${ref.frames} frames, ${fmt_num(ref.duration_s(), 3)} s\n") ?? ()
+        print_pair(res.prod_vs_ref)
+        print_pair(res.cand_vs_ref)
+        print_pair(res.cand_vs_prod)
+        std.sys.Stdio.write_out("  delta(cand - prod, both vs ref): SI-SDR ${fmt_num(res.delta_si_sdr_db, 2)} dB (higher is better) | LSD ${fmt_num(res.delta_lsd_db, 2)} dB (lower is better) | HF ${fmt_num(res.delta_hf_db, 2)} dB\n") ?? ()
+        std.sys.Stdio.write_out("  worst-case: ${res.worst_case}\n") ?? ()
+        if res.qa_enabled {
+            print_qa("ref", res.qa_ref)
+            print_qa("prod", res.qa_prod)
+            print_qa("cand", res.qa_cand)
+        } else {
+            std.sys.Stdio.write_out("  QA: skipped (--no-qa)\n") ?? ()
+        }
+    }
+    0
+}
+
+priv fn cmd_listen(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if o.prod.is_empty() || o.cand.is_empty() || o.out.is_empty() {
+        fail err("listen needs --prod, --cand and --out")
+    }
+    let req = ListenRequest {
+        prod_path: o.prod.clone()
+        cand_path: o.cand.clone()
+        ref_path: o.ref.clone()
+        out_dir: o.out.clone()
+        seconds: o.seconds
+        at: o.at.clone()
+    }
+    let m = export_listening(req)?
+    if o.json {
+        std.sys.Stdio.write_out(std.json.encode_pretty(m)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("listen: wrote ${m.files.len()} excerpt(s) to ${m.out_dir}\n") ?? ()
+        std.sys.Stdio.write_out("  start ${fmt_num(m.start_s, 3)} s, length ${fmt_num(m.seconds, 3)} s, ${m.sample_rate} Hz, ${m.channels} ch, selection=${m.selection}\n") ?? ()
+        std.sys.Stdio.write_out("  worst 1 s frame SI-SDR(cand vs prod) ${fmt_num(m.worst_frame_si_sdr_db, 2)} dB at ${fmt_num(m.worst_frame_at_s, 2)} s\n") ?? ()
+        for f in m.files { std.sys.Stdio.write_out("  wrote $f\n") ?? () }
+        let notes_path = std.path.join(m.out_dir, "NOTES.md")
+        std.sys.Stdio.write_out("  notes: $notes_path\n") ?? ()
+    }
+    0
+}
+
+priv fn cmd_bench(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if o.wav.is_empty() { fail err("bench needs --wav") }
+    let res = bench_clip(o.wav, o.flac, o.ref, o.repeat)?
+    if o.json {
+        std.sys.Stdio.write_out(std.json.encode_pretty(res)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("bench: wav=${o.wav} flac=${o.flac} ref=${o.ref}\n") ?? ()
+        std.sys.Stdio.write_out("  audio: ${res.sample_rate} Hz, ${res.channels} ch, ${res.frames} frames, ${fmt_num(res.audio_s, 3)} s\n") ?? ()
+        std.sys.Stdio.write_out("  op                  median_ms   min_ms   max_ms   RTF     MB/s    out_bytes  note\n") ?? ()
+        for op in res.ops {
+            std.sys.Stdio.write_out("  ${op.name}  ${fmt_num(op.ms_median, 2)}  ${fmt_num(op.ms_min, 2)}  ${fmt_num(op.ms_max, 2)}  ${fmt_num(op.rtf, 4)}  ${fmt_num(op.mb_per_s, 1)}  ${op.bytes_out}  ${op.note}\n") ?? ()
+        }
+    }
+    0
+}
+
+@derive(std.Json)
+pub struct TranscodeResult {
+    pub in_path: str
+    pub out_path: str
+    pub in_bytes: u64
+    pub out_bytes: u64
+    pub sample_rate: u32
+    pub channels: u64
+    pub frames: u64
+    pub bits: u64
+    pub ms: f64
+}
+
+priv fn cmd_transcode(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if o.in_path.is_empty() || o.out.is_empty() { fail err("transcode needs --in and --out") }
+    let t0 = std.sys.Clock.now()
+    let data = std.sys.Fs.read(o.in_path)?
+    let clip = load_clip_bytes(data.view_of())?
+    let out_bytes: Vec<u8> = if o.out.ends_with(".flac") || o.out.ends_with(".FLAC") {
+        if o.bits != 16 && o.bits != 24 { fail err("FLAC output supports --bits 16 or 24") }
+        let pcm = if o.bits == 16 { encode_pcm16_bytes(clip) } else { encode_pcm24_bytes(clip) }
+        let fmt = flac.Format { sample_rate: clip.sample_rate, channels: clip.channels.to_u8(), bits_per_sample: o.bits.to_u8() }
+        match try { flac.encode(fmt, pcm.view_of())? } {
+            .Ok(b) => b,
+            .Err(e) => fail err("FLAC encode failed: $e"),
+        }
+    } else if o.out.ends_with(".wav") || o.out.ends_with(".WAV") {
+        if o.bits == 16 { encode_wav_pcm16(clip)? }
+        else if o.bits == 24 { encode_wav_pcm24(clip)? }
+        else if o.bits == 32 { encode_wav_f32(clip)? }
+        else { fail err("WAV output supports --bits 16, 24 or 32 (float)") }
+    } else {
+        fail err("output must end with .flac or .wav")
+    }
+    let out_len = out_bytes.len()
+    std.sys.Fs.write(o.out, out_bytes)?
+    let t1 = std.sys.Clock.now()
+    let res = TranscodeResult {
+        in_path: o.in_path.clone()
+        out_path: o.out.clone()
+        in_bytes: data.len()
+        out_bytes: out_len
+        sample_rate: clip.sample_rate
+        channels: clip.channels
+        frames: clip.frames
+        bits: o.bits
+        ms: (t1 - t0).to_f64() / 1_000_000.0
+    }
+    if o.json {
+        std.sys.Stdio.write_out(std.json.encode_pretty(res)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("transcode: ${o.in_path} -> ${o.out} (${res.in_bytes} -> ${res.out_bytes} bytes, ${res.sample_rate} Hz, ${res.channels} ch, ${res.frames} frames, ${res.bits}-bit, ${fmt_num(res.ms, 2)} ms)\n") ?? ()
+    }
+    0
+}
+
+pub fn run(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if o.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0
+    }
+    if o.cmd == "version" {
+        std.sys.Stdio.write_out("blood-eval 0.1.0 (Blood 0.0.22 prototype)\n") ?? ()
+        return 0
+    }
+    if o.cmd == "metrics" { return cmd_metrics(o)? }
+    if o.cmd == "compare" { return cmd_compare(o)? }
+    if o.cmd == "listen" { return cmd_listen(o)? }
+    if o.cmd == "bench" { return cmd_bench(o)? }
+    if o.cmd == "transcode" { return cmd_transcode(o)? }
+    fail err("unknown command: ${o.cmd} (try --help)")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    let o = match try { parse_args(args)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-eval: ${e.detail}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    try {
+        run(o)?
+    } catch {
+        Error { detail } => {
+            std.sys.Stdio.eprintln("blood-eval: $detail")
+            1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-eval: I/O error")
+            1
+        },
+    }
+}
