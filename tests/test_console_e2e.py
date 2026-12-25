@@ -2284,25 +2284,29 @@ def test_second_selection_during_decode_does_not_mark_new_row_error(console):
 
 
 def test_reload_mid_batch_with_pending_download_resumes_it(console):
-    files = [console.wav(f"ovf-{i}.wav") for i in range(1, 3)]
+    # six files keep the batch running long enough for the reload to land while
+    # the YouTube download is still pending, even on a slow CI runner
+    files = [console.wav(f"ovf-{i}.wav") for i in range(1, 7)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 6")
     console.start()
     console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
     console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    # wait until the batch is actually running (not still collecting uploads)
+    console.wait("document.querySelector('#batchMeta').textContent.includes('/6 done')", timeout=15)
     console.click("#ytToggle")
     console.fill("#ytUrl", "https://youtu.be/ovfdl001")
     press_key(console.cdp, "Enter")
     console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
-    console.click("#ytAudio")
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
     console.cdp.call("Page.addScriptToEvaluateOnNewDocument", {
         "source": "window.__errs = []; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));"
                   " window.addEventListener('unhandledrejection', (e) => window.__errs.push(String(e.reason && e.reason.message || e.reason)));"})
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 7", timeout=5)
     console.reload()
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     # the batch finishes, then the restored download lands and its row runs to done
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=25)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 7", timeout=45)
     assert console.eval("window.__errs") == []
 
 
@@ -2329,3 +2333,137 @@ def test_batch_finish_keeps_queue_for_leftover_download(console):
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
     console.wait("document.querySelector('#download').getAttribute('href') !== null", timeout=20)
+
+_FFT_STUB_JS = """(() => {
+  window.FFT = class {
+    constructor(n) { this.n = n; }
+    createComplexArray() { return new Float64Array(this.n * 2); }
+    realTransform(out, input) {
+      const n = this.n, bits = Math.log2(n);
+      for (let i = 0; i < n; i++) {
+        let j = 0, x = i;
+        for (let k = 0; k < bits; k++) { j = (j << 1) | (x & 1); x >>= 1; }
+        if (j > i) { const t = input[i]; input[i] = input[j]; input[j] = t; }
+      }
+      for (let i = 0; i < n; i++) { out[2 * i] = input[i]; out[2 * i + 1] = 0; }
+      for (let size = 2; size <= n; size <<= 1) {
+        const half = size >> 1, ang = -2 * Math.PI / size;
+        for (let i = 0; i < n; i += size) {
+          for (let j = 0; j < half; j++) {
+            const wr = Math.cos(ang * j), wi = Math.sin(ang * j);
+            const a = 2 * (i + j), b = 2 * (i + j + half);
+            const tr = out[b] * wr - out[b + 1] * wi;
+            const ti = out[b] * wi + out[b + 1] * wr;
+            out[b] = out[a] - tr; out[b + 1] = out[a + 1] - ti;
+            out[a] += tr; out[a + 1] += ti;
+          }
+        }
+      }
+    }
+  };
+  return true;
+})()"""
+
+_TRACK_CANVAS_TEXT_JS = """(() => {
+  window.__canvasText = {};
+  const proto = CanvasRenderingContext2D.prototype;
+  if (!proto.__reuseTracked) {
+    proto.__reuseTracked = true;
+    const orig = proto.fillText;
+    proto.fillText = function (t, x, y) {
+      if (this.canvas && this.canvas.id) {
+        (window.__canvasText[this.canvas.id] ||= []).push(String(t));
+      }
+      return orig.apply(this, arguments);
+    };
+  }
+  return true;
+})()"""
+
+
+def _track_canvas_text(console) -> None:
+    console.eval(_TRACK_CANVAS_TEXT_JS)
+
+
+def _canvas_text(console, canvas_id: str) -> list[str]:
+    return console.eval(f"window.__canvasText[{json.dumps(canvas_id)}] || []")
+
+
+def _mp3(path: Path, seconds: float) -> Path:
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}",
+         "-ac", "2", "-c:a", "libmp3lame", "-b:a", "32k", str(path)],
+        check=True)
+    return path
+
+
+def test_large_stereo_files_keep_full_range_spectrogram_and_label_stereo_lanes(console):
+    """14-min stereo input and 10-min stereo output both draw the spectrogram
+    on the full 0-24 kHz scale (not the reduced waveform preview rate), and the
+    two waveform lanes are labelled L/R so they read as stereo channels."""
+    inp = _mp3(console.tmp / "input14.mp3", 847.5)
+    enh = _mp3(console.tmp / "enhanced10.mp3", 616.0)
+    console.cdp.call("Page.bringToFront")
+    _track_canvas_text(console)
+
+    def check_wave_lanes():
+        info = console.eval("""(() => {
+          const c = document.querySelector('#wave');
+          const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+          let top = 0, bottom = 0;
+          for (let y = 0; y < c.height; y++) {
+            for (let x = 0; x < c.width; x++) {
+              if (img[(y * c.width + x) * 4 + 3] > 0) { if (y < c.height / 2) top++; else bottom++; }
+            }
+          }
+          return { top, bottom, lanes: c.dataset.lanes, label: c.getAttribute('aria-label') };
+        })()""")
+        assert info["top"] > 100 and info["bottom"] > 100, info
+        assert info["lanes"] == "L,R", info
+        assert "stereo (left / right channels)" in info["label"], info
+        tags = [t for t in _canvas_text(console, "wave") if t in ("L", "R")]
+        assert "L" in tags and "R" in tags, tags
+
+    def check_spec_full_range():
+        console.eval(_FFT_STUB_JS)
+        console.eval("window.__canvasText.spec = []")
+        console.click("#modeSpec")
+        console.wait("document.querySelector('#scope').classList.contains('spec-mode')", timeout=5)
+        console.wait("""(() => {
+          const c = document.querySelector('#spec');
+          if (!c.width || !c.height) return false;
+          const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+          for (let i = 0; i < img.length; i += 4) {
+            if (img[i + 3] > 0 && img[i] > img[i + 1] + 15 && img[i + 1] > img[i + 2] + 5) return true;
+          }
+          return false;
+        })()""", timeout=45)
+        console.wait("""(() => ['4k','8k','12k','16k','20k'].every(
+          (k) => (window.__canvasText.spec || []).includes(k)))()""", timeout=10)
+        labels = _canvas_text(console, "spec")
+        for khz in ("4k", "8k", "12k", "16k", "20k"):
+            assert khz in labels, (khz, labels)
+
+    # input: 847.5 s stereo at 48 kHz, waveform preview is downsampled but the
+    # estimate and the spectrogram must not be
+    console.upload(inp)
+    console.wait("document.querySelector('#fspecs').textContent.includes('847.5 s')", timeout=30)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    console.wait("document.querySelector('#wave').dataset.lanes === 'L,R'", timeout=10)
+    specs = console.eval("document.querySelector('#fspecs').textContent")
+    assert "12 kHz" in specs and "2 ch" in specs, specs
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "83 s" in est and "$0.05" in est, est
+    check_wave_lanes()
+    check_spec_full_range()
+
+    # enhanced output: 616 s stereo at 48 kHz, same full-range axis and lanes
+    console.eval("window.__canvasText = {}")
+    console.upload(enh)
+    console.wait("document.querySelector('#fspecs').textContent.includes('616.0 s')", timeout=30)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    console.click("#modeWave")
+    console.wait("document.querySelector('#wave').dataset.lanes === 'L,R'", timeout=10)
+    check_wave_lanes()
+    check_spec_full_range()

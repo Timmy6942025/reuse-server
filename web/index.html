@@ -2317,6 +2317,22 @@
         ctx.fill();
       }
     });
+    if (big && nLanes === 2) {
+      // stereo lanes are left/right channels, not two takes
+      ctx.font = '600 10px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ['L', 'R'].forEach((ch, li) => {
+        const y = Math.round(laneH * li + 5);
+        const tw = ctx.measureText(ch).width;
+        ctx.globalAlpha = .55;
+        ctx.fillStyle = 'rgba(0, 0, 0, .6)';
+        ctx.fillRect(5, y - 1, tw + 6, 13);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = color;
+        ctx.fillText(ch, 8, y);
+      });
+    }
     ctx.globalAlpha = 1;
   }
 
@@ -2357,13 +2373,18 @@
   const DECODE_CAP = 96 * 1048576;
   const tooBig = (bytes) => bytes > DECODE_CAP;
   const WAV_PREVIEW_S = 120;  // long WAVs decode a bounded prefix for the preview
+  // The spectrogram decodes the file again at full rate in its own pass so long
+  // files keep the same 0-24 kHz axis as short ones, then drops the PCM. Cap
+  // that pass at 384 MB (about 17 min of 48 kHz stereo); larger inputs fall
+  // back to the reduced preview rate.
+  const SPEC_DECODE_CAP = 384 * 1048576;
   // Compressed formats are resampled by decodeAudioData to the AudioContext
   // rate; pick the highest standard rate that keeps the decoded PCM under
-  // DECODE_CAP so long files still get a waveform and spectrogram.
+  // the cap so long files still get a waveform and spectrogram.
   const PREVIEW_RATES = [48000, 44100, 32000, 24000, 16000, 12000, 8000];
-  function previewRateFor(duration, channels) {
+  function previewRateFor(duration, channels, cap = DECODE_CAP) {
     const bytesPerSec = Math.max(1, duration * Math.max(1, channels) * 4);
-    const maxRate = Math.floor(DECODE_CAP / bytesPerSec);
+    const maxRate = Math.floor(cap / bytesPerSec);
     return PREVIEW_RATES.find((r) => r <= maxRate) || 0;
   }
   function previewContext(rate) {
@@ -2436,7 +2457,8 @@
     return { buffer: out.buffer, previewSeconds: take / bytesPerSec, partial: take < dataBytes };
   }
 
-  async function decodeAudio(source) {
+  async function decodeAudio(source, opts = {}) {
+    const cap = opts.cap || DECODE_CAP;
     let blob = source;
     if (typeof source === 'string') {
       try { blob = await (await fetch(source)).blob(); }
@@ -2479,14 +2501,14 @@
         let duration = 0;
         try { duration = await probeDuration(blob); } catch { duration = 0; }
         if (duration > 0) {
-          rate = previewRateFor(duration, 2);
+          rate = previewRateFor(duration, 2, cap);
           if (!rate) return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
-        } else if (blob.size > DECODE_CAP) {
+        } else if (blob.size > cap) {
           return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
         }
         buf = await blob.arrayBuffer();
       }
-      if (!buf || buf.byteLength > DECODE_CAP) {
+      if (!buf || buf.byteLength > cap) {
         return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
       }
       let data = null;
@@ -2495,11 +2517,11 @@
         try { data = await ac.decodeAudioData(buf); }
         catch { return { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' }; }
         finally { ac.close().catch(() => {}); ac = null; }
-        if (data.length * data.numberOfChannels * 4 <= DECODE_CAP) break;
+        if (data.length * data.numberOfChannels * 4 <= cap) break;
         if (wav || attempt >= 3) {
           return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
         }
-        const next = previewRateFor(data.duration, data.numberOfChannels);
+        const next = previewRateFor(data.duration, data.numberOfChannels, cap);
         if (!next || (rate && next >= rate)) {
           return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
         }
@@ -5482,7 +5504,10 @@
       return;
     }
     if (scopeMode === 'wave') {
-      wave.setAttribute('aria-label', `Waveform of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(audio.duration || 0)}`);
+      const nLanes = src.peaks && src.peaks.lanes ? src.peaks.lanes.length : 1;
+      wave.dataset.lanes = nLanes === 2 ? 'L,R' : '';
+      const chHint = nLanes === 2 ? 'stereo (left / right channels), ' : '';
+      wave.setAttribute('aria-label', `Waveform of ${active === 'out' ? 'enhanced' : 'input'} audio, ${chHint}${fmtClock(audio.duration || 0)}`);
       drawWave(wave, src.peaks, active === 'out' ? WAVE_OUT : WAVE_IN, true);
       setZoom();
       return;
@@ -5572,7 +5597,9 @@
 
   async function decodeSamples(url) {
     if (!url) return null;
-    const res = await decodeAudio(url);
+    // separate full-rate pass for the spectrogram: the waveform preview may be
+    // downsampled, but the frequency axis should span the full band
+    const res = await decodeAudio(url, { cap: SPEC_DECODE_CAP });
     return res.ok ? { samples: res.data.getChannelData(0), rate: res.data.sampleRate } : null;
   }
 

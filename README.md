@@ -627,9 +627,13 @@ their download links and deleted through `DELETE /results/{id}`; the local
 dev server keeps the browser-local history. The topbar **Errors** button opens
 a persisted error-history panel (last 200 failures with timestamps, **Copy
 all** and **Clear**); long WAV previews decode a bounded prefix (up to 120 s),
-large compressed files decode at a reduced sample rate to keep the decoded PCM
-under a 96 MB cap (down to 8 kHz; a 14-minute stereo file decodes at 12 kHz),
-and unpreviewable files show a non-error `preview skipped` state. The cost
+large compressed files decode at a reduced sample rate to keep the waveform
+PCM under a 96 MB cap (down to 8 kHz; a 14-minute stereo file decodes at
+12 kHz), the spectrogram is computed from a separate full-rate decode so its
+axis still spans the full 0-24 kHz (capped at 384 MB, ~17 min of 48 kHz
+stereo, before falling back to the reduced rate), two-channel waveforms are
+labelled L/R, and unpreviewable files show a non-error `preview skipped`
+state. The cost
 estimate recomputes when the audio metadata loads, so it uses the real
 duration instead of the compressed-size guess.
 
