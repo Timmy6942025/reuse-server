@@ -1,0 +1,59 @@
+namespace blood_audio_eval
+
+@derive(Eq, Show)
+pub struct Error {
+    pub detail: str
+}
+
+priv fn err(msg: str) -> Error {
+    Error { detail: msg.clone() }
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn u64_le(b: [u8], off: u64) -> u64 {
+    u32_le(b, off).to_u64() | (u32_le(b, off + 4).to_u64() << 32)
+}
+
+priv fn tag_eq(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    b[off] == a && b[off + 1] == c && b[off + 2] == d && b[off + 3] == e
+}
+
+/// Fixed-decimal formatting for report tables (up to 6 places, half-up rounding).
+pub fn fmt_num(x: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(x) {
+        if std.f64.is_nan(x) { return "nan" }
+        if x > 0.0 { return "inf" }
+        return "-inf"
+    }
+    let d = if decimals > 6u32 { 6u32 } else { decimals }
+    let scale: f64 = if d == 0u32 { 1.0 } else if d == 1u32 { 10.0 } else if d == 2u32 { 100.0 } else if d == 3u32 { 1000.0 } else if d == 4u32 { 10000.0 } else if d == 5u32 { 100000.0 } else { 1000000.0 }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = (ax * scale + 0.5).to_u64()
+    let whole = scaled / scale.to_u64()
+    let frac = scaled % scale.to_u64()
+    let out = ""
+    if neg && scaled != 0 { out.push("-") }
+    out.push_u64(whole)
+    if d > 0u32 {
+        out.push(".")
+        let div = scale.to_u64() / 10u64
+        let f = frac
+        while div > 0u64 {
+            out.push_u64(f / div)
+            f = f % div
+            div = div / 10u64
+        }
+    }
+    out
+}

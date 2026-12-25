@@ -1,0 +1,886 @@
+diff --git a/cli.py b/cli.py
+index c7af56da..46e42944 100644
+--- a/cli.py
++++ b/cli.py
+@@ -14,6 +14,7 @@ Jobs run on the GPU through your account and stop when the command exits.
+ from __future__ import annotations
+ 
+ import argparse
++import base64
+ import concurrent.futures
+ import contextlib
+ import functools
+@@ -2254,7 +2255,8 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
+                 _, _name, ci, ctotal, chunk = item
+             else:
+                 _, ci, ctotal, chunk = item
+-            expected = max(expected, int(ctotal))
++            if int(ctotal) > 0:
++                expected = max(expected, int(ctotal))
+             with open(part, "wb" if int(ci) == 0 else "ab") as fh:
+                 fh.write(chunk)
+             indices.add(int(ci))
+@@ -2263,6 +2265,19 @@ def _consume_stream(stream, part: Path, *, cancel: threading.Event | None = None
+         stage = ev.get("stage")
+         if stage == "error":
+             raise _StreamError(str(ev.get("message") or "unknown error"))
++        if stage == "restart":
++            indices.clear()
++            expected = 0
++        if stage == "done":
++            if ev.get("chunks"):
++                expected = max(expected, int(ev["chunks"]))
++            hdr = ev.get("header")
++            if hdr and part.exists():
++                try:
++                    with open(part, "r+b") as fh:
++                        fh.write(base64.b64decode(hdr))
++                except OSError:
++                    pass
+         if stage in ("enhancing", "done"):
+             if ev.get("duration"):
+                 audio = max(audio, float(ev["duration"]))
+@@ -2309,6 +2324,107 @@ def _accepts_cancel(fn) -> bool:
+     return False
+ 
+ 
++def _accepts_kwarg(fn, name: str) -> bool:
++    """Does the server's method accept keyword `name` (a future server may)?"""
++    checked: list = []
++
++    def has(obj) -> bool:
++        if obj is None or any(obj is x for x in checked):
++            return False
++        checked.append(obj)
++        try:
++            return name in inspect.signature(obj).parameters
++        except (TypeError, ValueError):
++            return False
++
++    if has(fn) or has(getattr(fn, "remote_gen", None)):
++        return True
++    get_info = getattr(fn, "_get_source_info", None)
++    if callable(get_info):
++        try:
++            raw = getattr(get_info(), "raw_f", None)
++        except Exception:
++            raw = None
++        if has(raw):
++            return True
++    return False
++
++
++def _accepts_stream(fn) -> bool:
++    return _accepts_kwarg(fn, "stream")
++
++
++_PCM_CODECS = {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_u8", "pcm_s8"}
++_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".3gp",
++               ".flv", ".wmv", ".mpg", ".mpeg"}
++_COMPRESSED_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma",
++                    ".wv", ".ape", ".alac"}
++
++
++def _upload_payload(path: Path, out_ext: str = "flac") -> tuple[bytes, str]:
++    """Bytes + suffix to send to the GPU: lossless FLAC for PCM/video inputs.
++
++    WAV/AIFF/... PCM and video containers are transcoded locally to FLAC
++    (lossless for 16/24-bit PCM and for the decoded audio track) so the upload
++    is ~2-3x smaller; already-compressed audio and MP4 muxing inputs (which
++    need the picture) are sent as-is. Small files skip the transcode.
++    """
++    suffix = path.suffix.lower() or ".wav"
++    try:
++        size = path.stat().st_size
++    except OSError:
++        return path.read_bytes(), suffix
++    if size < 1024 * 1024:
++        return path.read_bytes(), suffix
++    is_video = suffix in _VIDEO_EXTS
++    if is_video and out_ext == "mp4":
++        return path.read_bytes(), suffix
++    if not is_video and suffix in _COMPRESSED_EXTS:
++        return path.read_bytes(), suffix
++    try:
++        r = subprocess.run(
++            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
++             "stream=codec_name,sample_fmt,channels,bits_per_sample", "-of", "json", str(path)],
++            capture_output=True, text=True, timeout=30)
++        st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
++    except Exception:
++        return path.read_bytes(), suffix
++    codec = str(st.get("codec_name") or "")
++    fmt = str(st.get("sample_fmt") or "")
++    try:
++        channels = int(st.get("channels") or 0)
++        bits = int(st.get("bits_per_sample") or 0)
++    except (TypeError, ValueError):
++        return path.read_bytes(), suffix
++    if channels > 8:
++        return path.read_bytes(), suffix
++    if not is_video:
++        if codec not in _PCM_CODECS or fmt not in ("s16", "s32", "u8", "s8"):
++            return path.read_bytes(), suffix
++        if bits > 24:
++            return path.read_bytes(), suffix
++    fd, tmp = tempfile.mkstemp(prefix="reuse_up_", suffix=".flac")
++    os.close(fd)
++    try:
++        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-map", "0:a:0",
++               "-map_metadata", "0", "-c:a", "flac", "-compression_level", "5", tmp]
++        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
++        if r.returncode != 0:
++            return path.read_bytes(), suffix
++        try:
++            data = Path(tmp).read_bytes()
++        except OSError:
++            return path.read_bytes(), suffix
++        if len(data) >= size:
++            return path.read_bytes(), suffix
++        return data, ".flac"
++    finally:
++        try:
++            os.unlink(tmp)
++        except OSError:
++            pass
++
++
+ class _OutDirBusy(RuntimeError):
+     """Another run holds the output folder's lock."""
+ 
+@@ -2838,10 +2954,12 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                         loudness_report=loud)
+ 
+         try:
+-            stream = make_pool(gpu=gpu).run_batch.remote_gen(
++            pool_b = make_pool(gpu=gpu)
++            batch_kw = {"stream": True} if _accepts_stream(pool_b.run_batch) else {}
++            stream = pool_b.run_batch.remote_gen(
+                 items=items, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                 silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
+-                end=args.end, out_fmt=ext)
++                end=args.end, out_fmt=ext, **batch_kw)
+             for item in stream:
+                 if isinstance(item, tuple) and item and item[0] == "chunk":
+                     _, name, ci, ctotal, data = item
+@@ -2851,7 +2969,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                     if f in completed or str(f) in failed_paths:
+                         continue  # already settled: ignore a late or repeated chunk
+                     s = st[f]
+-                    s["expected"] = max(s["expected"], int(ctotal))
++                    if int(ctotal) > 0:
++                        s["expected"] = max(s["expected"], int(ctotal))
+                     if ci == 0 or s["part"] is None:
+                         part = _part_path(out_of(f))
+                         part.parent.mkdir(parents=True, exist_ok=True)
+@@ -2863,7 +2982,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                     with open(s["part"], mode) as fh:  # bounded memory: one chunk at a time
+                         fh.write(data)
+                     s["seen"] = max(s["seen"], int(ci) + 1)
+-                    if s["seen"] >= s["expected"]:
++                    if s["expected"] > 0 and s["seen"] >= s["expected"]:
+                         finish(f)  # done means complete
+                     continue
+                 ev = json.loads(item)
+@@ -2877,6 +2996,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                     else:
+                         print(f"\n  error: {msg[:160]}", file=sys.stderr)
+                     continue
++                if stage == "restart" and f is not None:
++                    s = st[f]
++                    s["seen"] = 0
++                    s["expected"] = 0
++                    continue
+                 if f is not None and stage in ("enhancing", "done"):
+                     if ev.get("duration"):
+                         ev_audio[f] = max(ev_audio.get(f, 0.0), float(ev["duration"]))
+@@ -2893,6 +3017,20 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                         cur_elapsed[f] = max(cur_elapsed.get(f, 0.0), float(ev["elapsed"]))
+                         ev_gpu[f] = max(0.0, cur_elapsed[f] - prior_elapsed)
+                         saw_elapsed = max(saw_elapsed, cur_elapsed[f])
++                    if stage == "done":
++                        s = st[f]
++                        if ev.get("chunks"):
++                            s["expected"] = max(s["expected"], int(ev["chunks"]))
++                        hdr = ev.get("header")
++                        if hdr and s["part"] is not None and s["part"].exists():
++                            try:
++                                with open(s["part"], "r+b") as fh:
++                                    fh.write(base64.b64decode(hdr))
++                            except OSError:
++                                pass
++                        if (s["expected"] > 0 and s["seen"] >= s["expected"]
++                                and f not in completed and str(f) not in failed_paths):
++                            finish(f)
+                     track_progress(f, ev)
+                 if stage != "enhancing" or not live:
+                     continue
+@@ -2950,6 +3088,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+             return
+         cancel_event = _CancelFlag()
+         accepts_cancel = _accepts_cancel(pool.run_stream)
++        accepts_stream = _accepts_stream(pool.run_stream)
+         slots: list[dict] = []  # one per container started in this group
+ 
+         def acquire_slot() -> tuple[int, bool]:
+@@ -2982,7 +3121,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                    "audio": 0.0, "gpu": 0.0, "elapsed": 0.0, "wall": 0.0,
+                    "part": None, "loudness": None}
+             try:
+-                payload = f.read_bytes()  # inside the task: memory is parallel files
++                payload, up_suffix = _upload_payload(f, ext)  # inside the task: memory is parallel files
+             except OSError as e:
+                 res["error"] = f"unreadable: {e}"
+                 return res
+@@ -3028,7 +3167,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                               start=args.start, end=args.end, out_fmt=ext)
+                 if accepts_cancel:
+                     kwargs["cancel"] = cancel_event
+-                stream = pool.run_stream.remote_gen(payload, f.suffix.lower(), **kwargs)
++                if accepts_stream:
++                    kwargs["stream"] = True
++                stream = pool.run_stream.remote_gen(payload, up_suffix, **kwargs)
+                 info = _consume_stream(stream, part, cancel=cancel_event, on_event=on_event)
+                 res.update(info)
+                 res["wall"] = max(0.0, time.monotonic() - t_call)
+@@ -3184,12 +3325,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+         except Exception as e:
+             print(f"  {_explain(e)}", file=sys.stderr)
+             return
++        accepts_stream1 = _accepts_stream(pool1.run_stream)
+         for i, f in enumerate(list(retryable), 1):
+             if f in completed:
+                 continue
+             print(f"  retrying {i}/{len(retryable)}: {f.name}", file=sys.stderr)
+             try:
+-                payload = f.read_bytes()
++                payload, up_suffix = _upload_payload(f, ext)
+             except OSError as e:
+                 fail(f, f"unreadable: {e}")
+                 continue
+@@ -3205,10 +3347,11 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+             distinct_containers += 1  # the retry pool is a separate call: bill a cold start
+             stream = None
+             try:
++                retry_kw = {"stream": True} if accepts_stream1 else {}
+                 stream = pool1.run_stream.remote_gen(
+-                    payload, f.suffix.lower(), sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
++                    payload, up_suffix, sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                     silence_skip=silence, mono=args.mono, amp=args.amp, start=args.start,
+-                    end=args.end, out_fmt=ext)
++                    end=args.end, out_fmt=ext, **retry_kw)
+                 info = _consume_stream(stream, part)
+             except Exception as e:  # one failure must never abandon the rest of the queue
+                 if deployed and _is_deployed_missing(e) and not completed and not failed_paths:
+@@ -3383,7 +3526,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict |
+                         items = []
+                         for f in pending:
+                             try:
+-                                items.append((str(f), f.suffix.lower(), f.read_bytes()))
++                                payload, up_suffix = _upload_payload(f, ext)
++                                items.append((str(f), up_suffix, payload))
+                             except OSError as e:  # one unreadable file must not stop the batch
+                                 fail(f, f"unreadable: {e}")
+                         if not items:
+@@ -3957,26 +4101,39 @@ def cmd_enhance(args) -> int:
+                 status(f"decoding {ch or ''} channel{'s' if (ch or 1) > 1 else ''}")
+             elif stage == "encoding":
+                 status("encoding")
++            elif stage == "done":
++                hdr = ev.get("header")
++                if hdr and part.exists():
++                    try:
++                        with open(part, "r+b") as fh:
++                            fh.write(base64.b64decode(hdr))
++                    except OSError:
++                        pass
++
++    payload, up_suffix = _upload_payload(src, want)
+ 
+     def call_ephemeral() -> None:
+         with app.run():
+-            stream = Enhance.with_options(gpu=args.gpu, **retry)().run_stream.remote_gen(
+-                audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
++            fn = Enhance.with_options(gpu=args.gpu, **retry)()
++            stream_kw = {"stream": True} if _accepts_stream(fn.run_stream) else {}
++            stream = fn.run_stream.remote_gen(
++                audio=payload, suffix=up_suffix,
+                 sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                 silence_skip=not args.no_silence_skip, mono=args.mono,
+-                amp=args.amp, start=args.start, end=args.end, out_fmt=want)
++                amp=args.amp, start=args.start, end=args.end, out_fmt=want, **stream_kw)
+             consume(stream)
+ 
+     def call_deployed() -> None:
+         handle = _deployed_handle(args.gpu)
++        stream_kw = {"stream": True} if _accepts_stream(handle.run_stream) else {}
+         attempts = 3  # the ephemeral path gets Retries(max_retries=2); match it here
+         for attempt in range(attempts):
+             try:
+                 stream = handle.run_stream.remote_gen(
+-                    audio=src.read_bytes(), suffix=src.suffix.lower() or ".wav",
++                    audio=payload, suffix=up_suffix,
+                     sr=cfg["sr"], window=cfg["window"], hop=cfg["hop"],
+                     silence_skip=not args.no_silence_skip, mono=args.mono,
+-                    amp=args.amp, start=args.start, end=args.end, out_fmt=want)
++                    amp=args.amp, start=args.start, end=args.end, out_fmt=want, **stream_kw)
+                 consume(stream)
+                 return
+             except Exception as e:
+diff --git a/modal_app.py b/modal_app.py
+index ef7c42bf..8078fa32 100644
+--- a/modal_app.py
++++ b/modal_app.py
+@@ -30,7 +30,7 @@ import modal
+ 
+ ROOT = Path(__file__).resolve().parent
+ 
+-from pipeline import OUTPUT_FORMATS, process_audio
++from pipeline import OUTPUT_FORMATS, process_audio, process_audio_stream
+ 
+ app = modal.App("reuse-server")
+ 
+@@ -1058,7 +1058,8 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
+                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
+                   index_offset: int = 0, files_total: int = 0, process=None,
+-                  workdir: str | None = None, stall_s: float = STALL_S):
++                  workdir: str | None = None, stall_s: float = STALL_S,
++                  stream: bool = False, process_stream=None):
+     """One batch's event stream: JSON progress events, then chunk tuples.
+ 
+     `items` is a list of (name, suffix, audio bytes); it is emptied as it is
+@@ -1074,7 +1075,10 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
+     import threading
+     import time
+ 
++    import base64
++
+     process = process or process_audio
++    process_stream = process_stream or process_audio_stream
+     total = files_total or len(items)
+     t0 = time.time()
+     own_dir = workdir is None
+@@ -1099,12 +1103,20 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
+                                    "files": total, "elapsed": round(time.time() - t0, 1),
+                                    **info}))
+ 
+-            def work(_audio=audio, _q=q, _box=box, _report=report):
++            def work(_audio=audio, _q=q, _box=box, _report=report, _name=name):
+                 try:
+-                    _box["path"] = process(enh_factory(amp), _audio, suffix, sr, window, hop,
+-                                           silence_skip, _report, out_fmt, mono=mono,
+-                                           start=start, end=end, out_path=out_path,
+-                                           cancel=cancel)
++                    if stream:
++                        _box["res"] = process_stream(
++                            enh_factory(amp), _audio, suffix, sr, window, hop,
++                            silence_skip, _report, out_fmt, mono=mono,
++                            start=start, end=end, out_path=out_path, cancel=cancel,
++                            chunk_sink=lambda item, _q=_q, _name=_name: _q.put(
++                                ("chunk", _name, item[1], item[2], item[3])))
++                    else:
++                        _box["path"] = process(enh_factory(amp), _audio, suffix, sr, window, hop,
++                                               silence_skip, _report, out_fmt, mono=mono,
++                                               start=start, end=end, out_path=out_path,
++                                               cancel=cancel)
+                 except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
+                     _box["error"] = f"{type(e).__name__}: {e}"
+                     _box["type"] = type(e).__name__
+@@ -1118,6 +1130,27 @@ def _batch_events(enh_factory, items: list, sr: int, window: float, hop: float,
+                                                         "index": _i, "files": _files,
+                                                         "quiet_s": quiet}), stall_s=stall_s)
+             items[i] = None  # this file's bytes are not needed again
++            if stream:
++                res = box.get("res")
++                size = int(res.get("size") or 0) if res else 0
++                if "error" in box or not res or not size:
++                    if "error" not in box:
++                        box = {"error": "encoder returned no output", "type": "EncodeError"}
++                    yield _error_event(name, index, total, box, t0)
++                    continue
++                yield json.dumps({
++                    "stage": "done", "file": name, "index": index, "files": total,
++                    "size": size, "format": out_fmt,
++                    "chunks": int(res["chunks"]),
++                    "restarted": bool(res.get("restarted")),
++                    "header": base64.b64encode(res["header"]).decode(),
++                    "elapsed": round(time.time() - t0, 1),
++                    "gpu_s": round(time.time() - file_t0, 1)})
++                try:
++                    os.unlink(res["path"])
++                except OSError:
++                    pass
++                continue
+             path = box.get("path")
+             size = os.path.getsize(path) if path and os.path.exists(path) else 0
+             if "error" in box or not size:
+@@ -1831,7 +1864,8 @@ class Enhance:
+     def run_batch(self, items: list, sr: int, window: float, hop: float,
+                   silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
+-                  index_offset: int = 0, files_total: int = 0):
++                  index_offset: int = 0, files_total: int = 0,
++                  stream: bool = False):
+         """Process many files in one container, streaming results back.
+ 
+         `items` is a list of (name, suffix, audio bytes). Yields JSON progress
+@@ -1845,15 +1879,23 @@ class Enhance:
+         yield from _batch_events(self._enh, items, sr, window, hop,
+                                  silence_skip=silence_skip, mono=mono, amp=amp,
+                                  start=start, end=end, out_fmt=out_fmt,
+-                                 index_offset=index_offset, files_total=files_total)
++                                 index_offset=index_offset, files_total=files_total,
++                                 stream=stream)
+ 
+     @modal.method()
+     def run_stream(self, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+                    silence_skip: bool = True, mono: bool = False, amp: str = "bf16",
+-                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac"):
++                   start: float = 0.0, end: float = 0.0, out_fmt: str = "flac",
++                   stream: bool = False):
+         """Yield JSON progress events, then the encoded file chunk by chunk as
+         ("chunk", index, total, bytes) - bounded memory on both ends, since the
+-        result is written to disk in the container and streamed back from it."""
++        result is written to disk in the container and streamed back from it.
++
++        With `stream=True` the encoder runs while the GPU pass is still going
++        and chunks are yielded as the output file grows (total=0 until the
++        final done event carries the chunk count and the final header bytes).
++        """
++        import base64
+         import queue
+         import shutil
+         import tempfile
+@@ -1875,10 +1917,17 @@ class Enhance:
+ 
+         def work():
+             try:
+-                process_audio(self._enh(amp), audio, suffix, sr, window, hop,
+-                              silence_skip, report, out_fmt, mono=mono,
+-                              start=start, end=end, out_path=out_path, cancel=cancel)
+-                box["path"] = out_path
++                if stream:
++                    box["res"] = process_audio_stream(
++                        self._enh(amp), audio, suffix, sr, window, hop,
++                        silence_skip, report, out_fmt, mono=mono,
++                        start=start, end=end, out_path=out_path, cancel=cancel,
++                        chunk_sink=lambda item: q.put(item))
++                else:
++                    process_audio(self._enh(amp), audio, suffix, sr, window, hop,
++                                  silence_skip, report, out_fmt, mono=mono,
++                                  start=start, end=end, out_path=out_path, cancel=cancel)
++                    box["path"] = out_path
+             except BaseException as e:  # noqa: BLE001 - must become an event, not a crash
+                 box["error"] = f"{type(e).__name__}: {e}"
+                 box["type"] = type(e).__name__
+@@ -1890,6 +1939,20 @@ class Enhance:
+         try:
+             yield from _drain(q, th, cancel, heartbeat=lambda quiet: json.dumps(
+                 {"stage": "waiting", "quiet_s": quiet, "elapsed": round(time.time() - t0, 1)}))
++            if stream:
++                res = box.get("res")
++                size = int(res.get("size") or 0) if res else 0
++                if "error" in box or not res or not size:
++                    if "error" not in box:
++                        box = {"error": "encoder returned no output", "type": "EncodeError"}
++                    yield _error_event("", 0, 1, box, t0)
++                    return
++                yield json.dumps({
++                    "stage": "done", "chunks": int(res["chunks"]), "size": size,
++                    "restarted": bool(res.get("restarted")),
++                    "header": base64.b64encode(res["header"]).decode(),
++                    "elapsed": round(time.time() - t0, 1)})
++                return
+             path = box.get("path")
+             size = os.path.getsize(path) if path and os.path.exists(path) else 0
+             if "error" in box or not size:
+diff --git a/pipeline.py b/pipeline.py
+index 619c6cfe..830b06fe 100644
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -434,3 +434,384 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
+     finally:
+         import shutil
+         shutil.rmtree(d, ignore_errors=True)
++
++
++# ---------------------------------------------------------------------------
++# Streaming encode/transfer candidate (REUS-69)
++# ---------------------------------------------------------------------------
++
++STREAM_CHUNK = 2 * 1048576
++STREAM_HEADER_PATCH = 4096
++_STREAM_BLK = 1 << 20
++
++
++class _StreamEncoder:
++    """ffmpeg reading float32 from stdin, writing the encoded file; a reader
++    thread tails the file and emits chunks as they appear."""
++
++    def __init__(self, out_path: str, sr: int, channels: int, out_fmt: str,
++                 chunk_sink, chunk_size: int = STREAM_CHUNK):
++        import threading
++
++        self.out_path = out_path
++        self.chunk_sink = chunk_sink
++        self.chunk_size = chunk_size
++        self.chunks = 0
++        self._stop = threading.Event()
++        self._lock = threading.Lock()
++        self._aborted = False
++        codec = {"flac": "flac", "wav": "pcm_f32le"}[out_fmt]
++        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ac", str(channels),
++               "-ar", str(sr), "-i", "pipe:0", "-c:a", codec, out_path]
++        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
++                                     stdout=subprocess.DEVNULL,
++                                     stderr=subprocess.PIPE)
++        self._reader = threading.Thread(target=self._tail, daemon=True)
++        self._reader.start()
++
++    def _tail(self):
++        import time
++
++        path = self.out_path
++        while not os.path.exists(path) and not self._stop.is_set():
++            time.sleep(0.005)
++        if not os.path.exists(path):
++            return
++        buf = bytearray()
++        idx = 0
++        with open(path, "rb") as fh:
++            while True:
++                data = fh.read(self.chunk_size - len(buf))
++                if data:
++                    buf.extend(data)
++                    while len(buf) >= self.chunk_size:
++                        self.chunk_sink(("chunk", idx, 0, bytes(buf[:self.chunk_size])))
++                        del buf[:self.chunk_size]
++                        idx += 1
++                    continue
++                if self._stop.is_set():
++                    data = fh.read()
++                    if data:
++                        buf.extend(data)
++                    break
++                time.sleep(0.01)
++        if buf:
++            self.chunk_sink(("chunk", idx, 0, bytes(buf)))
++            idx += 1
++        self.chunks = idx
++
++    def write(self, arr):
++        with self._lock:
++            if self._aborted:
++                return
++            try:
++                self.proc.stdin.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
++            except (BrokenPipeError, ValueError):
++                self._aborted = True
++
++    def abort(self):
++        with self._lock:
++            if self._aborted:
++                return
++            self._aborted = True
++            try:
++                self.proc.stdin.close()
++            except Exception:
++                pass
++            try:
++                self.proc.terminate()
++            except Exception:
++                pass
++        try:
++            self.proc.wait(timeout=5)
++        except Exception:
++            try:
++                self.proc.kill()
++            except Exception:
++                pass
++        self._stop.set()
++        self._reader.join(timeout=5)
++
++    def finish(self) -> bytes:
++        with self._lock:
++            if not self._aborted:
++                try:
++                    self.proc.stdin.close()
++                except Exception:
++                    pass
++        rc = self.proc.wait()
++        err = b""
++        try:
++            err = self.proc.stderr.read() if self.proc.stderr else b""
++        except Exception:
++            pass
++        self._stop.set()
++        self._reader.join()
++        if rc != 0:
++            raise RuntimeError(f"ffmpeg encode failed: {err[-500:].decode(errors='replace')}")
++        with open(self.out_path, "rb") as fh:
++            return fh.read(STREAM_HEADER_PATCH)
++
++
++def _emit_file_chunks(path: str, chunk_sink, chunk_size: int = STREAM_CHUNK) -> int:
++    """Emit an already-encoded file as ("chunk", i, total, data) tuples."""
++    size = os.path.getsize(path)
++    total = max(1, -(-size // chunk_size))
++    with open(path, "rb") as fh:
++        for i in range(total):
++            chunk_sink(("chunk", i, total, fh.read(chunk_size)))
++    return total
++
++
++def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
++                         hop: float, silence_skip: bool, report=None,
++                         out_fmt: str = "flac", mono: bool = False,
++                         start: float = 0.0, end: float = 0.0,
++                         out_path: str | None = None, cancel=None,
++                         chunk_sink=None):
++    """Streaming variant of process_audio.
++
++    Finalizes OLA regions as soon as no future window can touch them, feeds
++    them to a streaming ffmpeg encoder, and emits ("chunk", i, 0, data) tuples
++    through `chunk_sink` while the GPU pass is still running. Returns a dict
++    {"path", "header", "chunks", "restarted", "size"}; the caller sends the
++    final header in a done event so the client can patch the first bytes
++    (ffmpeg writes total-samples/MD5/RIFF sizes when it closes the file).
++
++    Falls back to the non-streaming process_audio for formats/inputs that do
++    not stream (lossy outputs, resampling, dual mono, tagged sources) and
++    emits the finished file's chunks with a known total.
++    """
++    import base64  # noqa: F401  (kept for callers that import it from here)
++    import shutil
++
++    if chunk_sink is None:
++        raise ValueError("chunk_sink is required")
++
++    def check_cancel():
++        if cancel is not None and cancel.is_set():
++            raise RuntimeError("cancelled")
++
++    if out_fmt not in OUTPUT_FORMATS:
++        raise ValueError(f"unknown output format {out_fmt!r} "
++                         f"(choose from {', '.join(OUTPUT_FORMATS)})")
++
++    d = tempfile.mkdtemp(prefix="reuse_")
++    try:
++        src = os.path.join(d, "input" + suffix)
++        Path(src).write_bytes(audio)
++        info = probe(src)
++        nch_in = 1 if mono else info.channels
++        max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
++        if max_ch and nch_in > max_ch:
++            raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
++                             "use --mono, flac or m4a")
++        if out_fmt == "mp4":
++            if not _has_video(src):
++                raise ValueError("MP4 output needs a video input - this file has no video stream")
++            off, vdur = _av_timing(src)
++            if vdur and start >= vdur:
++                raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
++                                 f"video ({vdur:.2f} s)")
++        if sr <= 0:
++            sr, why = recommend_sr(analyze(src))
++            if report:
++                report("analyzing", sample_rate=sr, reason=why)
++        if not 8000 <= sr <= 48000:
++            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
++        if window > 30:
++            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
++        if hop > 0 and window > 0 and hop > window:
++            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
++        if report:
++            report("decoding", sample_rate=sr, channels=nch_in)
++        raw = os.path.join(d, "in.raw")
++        _, env, n = decode_to_raw(src, raw, sr, channels=nch_in)
++        if n == 0:
++            raise ValueError("empty audio input")
++        nch = 1 if (nch_in > 1 and not mono and _dual_mono_raw(raw, n, nch_in)) else nch_in
++        if nch != nch_in and report:
++            report("analyzing", dual_mono=True, channels=nch)
++        n0, n1 = 0, n
++        if start > 0 or end > 0:
++            n0 = max(0, min(n, int(round(start * sr))))
++            n1 = n if end <= 0 else max(n0, min(n, int(round(end * sr))))
++            if n1 - n0 < 1:
++                raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
++            if report:
++                report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
++        n_region = n1 - n0
++        if window <= 0:
++            window, auto_hop = auto_window(n_region / sr)
++            if hop <= 0:
++                hop = auto_hop
++        if hop <= 0:
++            hop = window / 2
++        if not 0 < window <= 30:
++            raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
++        if hop > window:
++            raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
++        if not 8000 <= sr <= 48000:
++            raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
++        f = max(1, int(round(0.1 * sr)))
++        if len(env):
++            env = env[n0 // f: max(n0 // f + 1, -(-n1 // f))]
++        else:
++            m = n_region // f
++            if m:
++                x = np.memmap(raw, dtype=np.float32, mode="r")
++                x = x.reshape(n, nch_in)[n0:n0 + m * f] if nch_in > 1 else x[n0:n0 + m * f]
++                if nch_in > 1:
++                    x = x.mean(axis=1)
++                env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
++        windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
++                               silence_dbfs=-55.0 if silence_skip else -math.inf)
++        if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
++            windows = windows[1:]
++        start_pad = _start_pad(env, sr, windows, n_region)
++        total_work = max(len(windows) * nch, 1)
++        if report:
++            report("enhancing", windows_total=len(windows) * nch, windows_done=0,
++                   window=window, hop=hop, duration=round(n_region / sr, 1),
++                   channels=nch, sample_rate=sr, progress=0.0)
++        step = max(1, total_work // 50)
++
++        out_rate = _out_rate(out_fmt, info.sample_rate)
++        tags = _source_tags(src)
++        can_stream = (out_fmt in ("flac", "wav") and out_rate == sr
++                      and nch == nch_in and not tags)
++        if not can_stream:
++            # fall back to the existing encoder and stream the finished file
++            dst = out_path or os.path.join(d, f"out.{out_fmt}")
++            process_audio(enh, audio, suffix, sr, window, hop, silence_skip, report,
++                          out_fmt, mono=mono, start=start, end=end, out_path=dst,
++                          cancel=cancel)
++            with open(dst, "rb") as fh:
++                header = fh.read(STREAM_HEADER_PATCH)
++            chunks = _emit_file_chunks(dst, chunk_sink)
++            return {"path": dst, "header": header, "chunks": chunks,
++                    "restarted": False, "size": os.path.getsize(dst)}
++
++        raw_out = os.path.join(d, "out.raw")
++        raw_in = np.memmap(raw, dtype=np.float32, mode="r")
++        if nch > 1:
++            inp = raw_in.reshape(n, nch_in)[n0:n1]
++            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=(n_region, nch))
++        else:
++            inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
++            out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
++        dst = out_path or os.path.join(d, f"out.{out_fmt}")
++        encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink)
++        overshoot = [False]
++
++        W = windows[0].end - windows[0].start if windows else 0
++        if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
++            hann_full = np.ones(W, dtype=np.float32)
++        else:
++            hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
++        fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
++        os.close(fd)
++        wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
++
++        def finalize(s0, s1):
++            for b0 in range(s0, s1, _STREAM_BLK):
++                b1 = min(s1, b0 + _STREAM_BLK)
++                ws = np.asarray(wsum[b0:b1])
++                seg = np.asarray(out[b0:b1])
++                zero = ws < 1e-8
++                if zero.any():
++                    seg = seg.copy()
++                    ws = ws.copy()
++                    seg[zero] = np.asarray(inp[b0:b1])[zero]
++                    ws[zero] = 1.0
++                if nch > 1:
++                    seg = (seg / ws[:, None]).astype(np.float32)
++                else:
++                    seg = (seg / ws).astype(np.float32)
++                out[b0:b1] = seg
++                if not overshoot[0]:
++                    if float(np.abs(seg).max()) > 1.0:
++                        overshoot[0] = True
++                        encoder.abort()
++                    else:
++                        encoder.write(seg)
++
++        try:
++            out[:] = 0
++            enhs = [_StartPadEnhancer(enh, start_pad) if start_pad else enh
++                    for _ in range(nch)]
++            done_work = 0
++            finalized = 0
++            for idx, win in enumerate(windows):
++                check_cancel()
++                a, b = max(win.start, 0), min(win.end, n_region)
++                if b <= a:
++                    continue
++                off = a - win.start
++                w = hann_full[off:off + (b - a)]
++                for c in range(nch):
++                    check_cancel()
++                    if nch > 1:
++                        chunk = np.asarray(inp[a:b, c], dtype=np.float32)
++                    else:
++                        chunk = np.asarray(inp[a:b], dtype=np.float32)
++                    if win.skip:
++                        enhanced = chunk
++                    else:
++                        enhanced = np.asarray(enhs[c](chunk, sr), dtype=np.float32)
++                        if len(enhanced) < len(chunk):
++                            enhanced = np.pad(enhanced, (0, len(chunk) - len(enhanced)))
++                        elif len(enhanced) > len(chunk):
++                            enhanced = enhanced[:len(chunk)]
++                    if nch > 1:
++                        out[a:b, c] += enhanced * w
++                    else:
++                        out[a:b] += enhanced * w
++                    done_work += 1
++                    if report and (done_work % step == 0 or done_work == total_work):
++                        report("enhancing", windows_total=total_work,
++                               windows_done=done_work,
++                               channel=(c + 1) if nch > 1 else None,
++                               window=window, hop=hop,
++                               duration=round(n_region / sr, 1),
++                               channels=nch, sample_rate=sr,
++                               progress=round(done_work / total_work, 4),
++                               processed=round(done_work / total_work * n_region / sr, 1))
++                wsum[a:b] += w
++                nxt = windows[idx + 1].start if idx + 1 < len(windows) else n_region
++                end_f = min(n_region, max(0, nxt))
++                if end_f > finalized:
++                    finalize(finalized, end_f)
++                    finalized = end_f
++            if finalized < n_region:
++                finalize(finalized, n_region)
++            out.flush()
++        except BaseException:
++            encoder.abort()
++            raise
++        finally:
++            del wsum
++            try:
++                os.unlink(wsum_path)
++            except OSError:
++                pass
++        del inp
++        check_cancel()
++        if report:
++            report("encoding", channels=nch_in, sample_rate=out_rate)
++        if overshoot[0]:
++            _limit_peak(raw_out, n_region, nch_in)
++            encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in,
++                            n_frames=n_region, out_sample_rate=out_rate)
++            if report:
++                report("restart")
++            with open(dst, "rb") as fh:
++                header = fh.read(STREAM_HEADER_PATCH)
++            chunks = _emit_file_chunks(dst, chunk_sink)
++            return {"path": dst, "header": header, "chunks": chunks,
++                    "restarted": True, "size": os.path.getsize(dst)}
++        header = encoder.finish()
++        return {"path": dst, "header": header, "chunks": encoder.chunks,
++                "restarted": False, "size": os.path.getsize(dst)}
++    finally:
++        shutil.rmtree(d, ignore_errors=True)

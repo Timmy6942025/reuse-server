@@ -1,0 +1,562 @@
+{
+  "version": 1,
+  "name": "reuse real-recording quality suite",
+  "held_out": true,
+  "description": "Held-out real-recording evaluation suite for the reuse enhancement quality gate: clean, noisy, reverberant, clipped, multilingual and wideband speech. Sources are fixed, license-clean public recordings with SHA-256 checksums; transforms are deterministic (no random seeds). Run scripts/fetch_eval_suite.py to build eval_clips/ (gitignored).",
+  "clip_dir": "eval_clips",
+  "normalize_peak": 0.9,
+  "gate_db": 40.0,
+  "categories": [
+    "clean",
+    "noisy",
+    "reverberant",
+    "clipped",
+    "multilingual",
+    "wideband"
+  ],
+  "clips": [
+    {
+      "name": "clean-librispeech-1272",
+      "path": "eval_clips/clean-librispeech-1272.wav",
+      "category": "clean",
+      "description": "LibriSpeech dev-clean 1272-128104-0000 (male, 16 kHz)",
+      "duration_s": 5.86,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "hf_rows",
+        "dataset": "hf-internal-testing/librispeech_asr_dummy",
+        "config": "clean",
+        "split": "validation",
+        "row": 0,
+        "dataset_name": "LibriSpeech dev-clean (OpenSLR 12)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "LibriSpeech ASR corpus (Panayotov et al., OpenSLR 12); utterance 1272-128104-0000",
+        "sha256": "4e25e22555cd16e90edb0a3b49fdcf1fe652b2a1250ab643634db33895c75b41"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 0.0,
+        "duration_s": 5.86
+      }
+    },
+    {
+      "name": "clean-dns-reader-06709",
+      "path": "eval_clips/clean-dns-reader-06709.wav",
+      "category": "clean",
+      "description": "DNS-Challenge clean speech, reader 06709 (16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "url",
+        "url": "https://huggingface.co/datasets/0x3/DNS-Challenge/resolve/main/datasets/clean/book_00000_chp_0009_reader_06709_0.wav",
+        "dataset_name": "DNS Challenge 2020 clean speech (LibriVox-derived, 16 kHz)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "Microsoft DNS Challenge 2020 clean speech (LibriVox-derived); file book_00000_chp_0009_reader_06709_0.wav",
+        "sha256": "eb5d0cd69d6167c52b99bac4afe27276643dabcfc9a9390102a79f8e2975fc12"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 2.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "clean-librivox-en",
+      "path": "eval_clips/clean-librivox-en.wav",
+      "category": "clean",
+      "description": "LibriVox English poem reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3 (public domain)",
+        "sha256": "13b92540ceec3b923a4558b61f29fbf24673db6597df5555c8864509ceada7bb"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 38.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "noisy-librispeech-5db",
+      "path": "eval_clips/noisy-librispeech-5db.wav",
+      "category": "noisy",
+      "description": "LibriSpeech + OpenSLR point-source noise at 5 dB SNR (16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "hf_rows",
+        "dataset": "hf-internal-testing/librispeech_asr_dummy",
+        "config": "clean",
+        "split": "validation",
+        "row": 2,
+        "dataset_name": "LibriSpeech dev-clean (OpenSLR 12)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "LibriSpeech ASR corpus (Panayotov et al., OpenSLR 12); utterance 1272-128104-0002",
+        "sha256": "59bf7bb1129c11734a8dd362ad52b4e10ae31c03f0879fc92f7107ecd513513f"
+      },
+      "transform": {
+        "type": "mix_noise",
+        "start_s": 0.0,
+        "duration_s": 8.0,
+        "snr_db": 5.0,
+        "noise_offset_s": 0.0,
+        "noise": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/pointsource_noises/noise-free-sound-0001.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/pointsource_noises/noise-free-sound-0001.wav",
+          "sha256": "757966dde40b87b2862013eaf0808e47a560e1d3bc9e75167df292313328ab56"
+        }
+      }
+    },
+    {
+      "name": "noisy-dns-10db",
+      "path": "eval_clips/noisy-dns-10db.wav",
+      "category": "noisy",
+      "description": "DNS-Challenge clean speech + OpenSLR noise at 10 dB SNR (16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "url",
+        "url": "https://huggingface.co/datasets/0x3/DNS-Challenge/resolve/main/datasets/clean/book_00120_chp_0020_reader_03449_10.wav",
+        "dataset_name": "DNS Challenge 2020 clean speech (LibriVox-derived, 16 kHz)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "Microsoft DNS Challenge 2020 clean speech (LibriVox-derived); file book_00120_chp_0020_reader_03449_10.wav",
+        "sha256": "03185e0619a0e238a89adea23ca38b1d25b07bbc86b43e2d502090a57dd1ffb7"
+      },
+      "transform": {
+        "type": "mix_noise",
+        "start_s": 2.0,
+        "duration_s": 8.0,
+        "snr_db": 10.0,
+        "noise_offset_s": 0.0,
+        "noise": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/pointsource_noises/noise-free-sound-0002.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/pointsource_noises/noise-free-sound-0002.wav",
+          "sha256": "a4c955e6b759de071e7b71b71d2a2a1dc5392408ef386f3d713f83f71bbf5928"
+        }
+      }
+    },
+    {
+      "name": "noisy-librivox-en-5db",
+      "path": "eval_clips/noisy-librivox-en-5db.wav",
+      "category": "noisy",
+      "description": "LibriVox English + OpenSLR noise at 5 dB SNR (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3 (public domain)",
+        "sha256": "13b92540ceec3b923a4558b61f29fbf24673db6597df5555c8864509ceada7bb"
+      },
+      "transform": {
+        "type": "mix_noise",
+        "start_s": 10.0,
+        "duration_s": 8.0,
+        "snr_db": 5.0,
+        "noise_offset_s": 0.0,
+        "noise": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/pointsource_noises/noise-free-sound-0003.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/pointsource_noises/noise-free-sound-0003.wav",
+          "sha256": "d0d6eb43054994b91263d8cc5caf277c9622d2903144347e7f7736b3c228711f"
+        }
+      }
+    },
+    {
+      "name": "noisy-real-car",
+      "path": "eval_clips/noisy-real-car.wav",
+      "category": "noisy",
+      "description": "Real noisy recording: speech in a car (DNS-Challenge AudioSet, 16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "url",
+        "url": "https://huggingface.co/datasets/0x3/DNS-Challenge/resolve/main/datasets/test_set/real_recordings/audioset_realrec_car_-1jJc30Ui6E.wav",
+        "dataset_name": "DNS Challenge 2020 test set real recordings (AudioSet)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "Microsoft DNS Challenge 2020 test set real recording audioset_realrec_car_-1jJc30Ui6E.wav",
+        "sha256": "1194fbf4b6a09929cca839a2ba648f92fe08a4c93b91cc26c8191b42d30eb2e4"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 0.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "reverb-librispeech-large",
+      "path": "eval_clips/reverb-librispeech-large.wav",
+      "category": "reverberant",
+      "description": "LibriSpeech + OpenSLR real RIR (RVB2014 large room, far, 16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "hf_rows",
+        "dataset": "hf-internal-testing/librispeech_asr_dummy",
+        "config": "clean",
+        "split": "validation",
+        "row": 3,
+        "dataset_name": "LibriSpeech dev-clean (OpenSLR 12)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "LibriSpeech ASR corpus (Panayotov et al., OpenSLR 12); utterance 1272-128104-0003",
+        "sha256": "60d72657439cd3092fc2313efe0fabd31f0cd2f28f8ca46a21380c290b2e031d"
+      },
+      "transform": {
+        "type": "convolve_rir",
+        "start_s": 0.0,
+        "duration_s": 8.0,
+        "rir_channel": 0,
+        "rir": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/real_rirs_isotropic_noises/RVB2014_type1_rir_largeroom1_far_anglb.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/real_rirs_isotropic_noises/RVB2014_type1_rir_largeroom1_far_anglb.wav",
+          "sha256": "3c3821cfc612c373b12fb5ccb83da53f45c508acbb6987e9c31b7de0087fff03"
+        }
+      }
+    },
+    {
+      "name": "reverb-dns-medium",
+      "path": "eval_clips/reverb-dns-medium.wav",
+      "category": "reverberant",
+      "description": "DNS-Challenge clean speech + OpenSLR real RIR (RVB2014 medium room, far, 16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "url",
+        "url": "https://huggingface.co/datasets/0x3/DNS-Challenge/resolve/main/datasets/clean/book_00326_chp_0021_reader_01025_20.wav",
+        "dataset_name": "DNS Challenge 2020 clean speech (LibriVox-derived, 16 kHz)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "Microsoft DNS Challenge 2020 clean speech (LibriVox-derived); file book_00326_chp_0021_reader_01025_20.wav",
+        "sha256": "bf2a4f37be1792d2f4370aaa42abe1be462059d0f0effc2314a3772e79a74575"
+      },
+      "transform": {
+        "type": "convolve_rir",
+        "start_s": 2.0,
+        "duration_s": 8.0,
+        "rir_channel": 0,
+        "rir": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/real_rirs_isotropic_noises/RVB2014_type1_rir_mediumroom2_far_anglb.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/real_rirs_isotropic_noises/RVB2014_type1_rir_mediumroom2_far_anglb.wav",
+          "sha256": "e2d555926ba7debc1bf1c638a775d58ef586322d28af467389c9f1b77e8e9e38"
+        }
+      }
+    },
+    {
+      "name": "reverb-librivox-en-aula",
+      "path": "eval_clips/reverb-librivox-en-aula.wav",
+      "category": "reverberant",
+      "description": "LibriVox English + OpenSLR real RIR (AIR aula carolina, 44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3 (public domain)",
+        "sha256": "13b92540ceec3b923a4558b61f29fbf24673db6597df5555c8864509ceada7bb"
+      },
+      "transform": {
+        "type": "convolve_rir",
+        "start_s": 20.0,
+        "duration_s": 8.0,
+        "rir_channel": 0,
+        "rir": {
+          "kind": "openslr_zip_member",
+          "url": "https://www.openslr.org/resources/28/rirs_noises.zip",
+          "member": "RIRS_NOISES/real_rirs_isotropic_noises/air_type1_air_binaural_aula_carolina_1_3_90_3.wav",
+          "dataset_name": "OpenSLR 28 Room Impulse Response and Noise Database",
+          "license": "Apache 2.0",
+          "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+          "attribution": "OpenSLR 28 (SLR28) RIR/noise database; member RIRS_NOISES/real_rirs_isotropic_noises/air_type1_air_binaural_aula_carolina_1_3_90_3.wav",
+          "sha256": "9c060a34b9bce936bbd524ea44adc3956ab94026ec62fdf082a0bea79d1224ca"
+        }
+      }
+    },
+    {
+      "name": "clipped-librispeech-heavy",
+      "path": "eval_clips/clipped-librispeech-heavy.wav",
+      "category": "clipped",
+      "description": "LibriSpeech hard-clipped at 15% of peak (16 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 16000,
+      "source": {
+        "kind": "hf_rows",
+        "dataset": "hf-internal-testing/librispeech_asr_dummy",
+        "config": "clean",
+        "split": "validation",
+        "row": 5,
+        "dataset_name": "LibriSpeech dev-clean (OpenSLR 12)",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "attribution": "LibriSpeech ASR corpus (Panayotov et al., OpenSLR 12); utterance 1272-128104-0005",
+        "sha256": "870faa0669d19ca8416b9923cdf722ba9fd6ccce766a50583fa9c0f808b39eba"
+      },
+      "transform": {
+        "type": "clip",
+        "start_s": 0.0,
+        "duration_s": 8.0,
+        "threshold": 0.15
+      }
+    },
+    {
+      "name": "clipped-librivox-en-moderate",
+      "path": "eval_clips/clipped-librivox-en-moderate.wav",
+      "category": "clipped",
+      "description": "LibriVox English clipped at 35% of peak (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording wintersdelights_2612.poem_librivox/wintersdelights_campion_na_128kb.mp3 (public domain)",
+        "sha256": "13b92540ceec3b923a4558b61f29fbf24673db6597df5555c8864509ceada7bb"
+      },
+      "transform": {
+        "type": "clip",
+        "start_s": 50.0,
+        "duration_s": 8.0,
+        "threshold": 0.35
+      }
+    },
+    {
+      "name": "multilingual-fr",
+      "path": "eval_clips/multilingual-fr.wav",
+      "category": "multilingual",
+      "description": "LibriVox French reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/lecture06_2405_librivox/lecture06_103_various_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording lecture06_2405_librivox/lecture06_103_various_128kb.mp3 (public domain)",
+        "sha256": "85f9cfa07584788fde495ff59ec5a8594eb8987667565fca310bffe24c7ad961"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 6.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "multilingual-de",
+      "path": "eval_clips/multilingual-de.wav",
+      "category": "multilingual",
+      "description": "LibriVox German reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/adventskalender_2017_1711_librivox/adventskalender2017_07_weihnachtsbaum_ksn_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording adventskalender_2017_1711_librivox/adventskalender2017_07_weihnachtsbaum_ksn_128kb.mp3 (public domain)",
+        "sha256": "8aae5d3e2497ddd49152a9642e6a1218b00c73f4e61f4795ebcca44b9d7c4290"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 26.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "multilingual-es",
+      "path": "eval_clips/multilingual-es.wav",
+      "category": "multilingual",
+      "description": "LibriVox Spanish reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/cuentosmejicanos_2609_librivox/cuentosmejicanos_05_cornyn_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording cuentosmejicanos_2609_librivox/cuentosmejicanos_05_cornyn_128kb.mp3 (public domain)",
+        "sha256": "70afd61dcbb26171094779870d4d84e57fe6447d0871050dd8cf7ee9c832648a"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 64.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "multilingual-it",
+      "path": "eval_clips/multilingual-it.wav",
+      "category": "multilingual",
+      "description": "LibriVox Italian reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/canti_leopardi_1512_librivox/canti_35_leopardi_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording canti_leopardi_1512_librivox/canti_35_leopardi_128kb.mp3 (public domain)",
+        "sha256": "e4b296fe6a3f99fdb0938e341bf0e1f889eb7df750207595f9445dc38b74dbd5"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 27.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "multilingual-hi",
+      "path": "eval_clips/multilingual-hi.wav",
+      "category": "multilingual",
+      "description": "LibriVox Hindi reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/panchatantra_2604_librivox/panchatantra_71_sharma_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording panchatantra_2604_librivox/panchatantra_71_sharma_128kb.mp3 (public domain)",
+        "sha256": "cd924446e2b15e0b2d4bb0fc9052b4349160f3871f0cd664adedc085fab646cd"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 26.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "multilingual-ja",
+      "path": "eval_clips/multilingual-ja.wav",
+      "category": "multilingual",
+      "description": "LibriVox Japanese reading (44.1 kHz)",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/kokoro_natsume_um_librivox/kokoro_011_natsume_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording kokoro_natsume_um_librivox/kokoro_011_natsume_128kb.mp3 (public domain)",
+        "sha256": "7046e30028d50e25f7caaaca6992f252d45537bc4cfe51a6736b08663549a6e2"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 47.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "wideband-commons-48k",
+      "path": "eval_clips/wideband-commons-48k.wav",
+      "category": "wideband",
+      "description": "Wikimedia Commons spoken Wikipedia, 48 kHz mono",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 48000,
+      "source": {
+        "kind": "url",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/5/57/Habib_Yunich_Spoken_Wikipedia_%28English%2C_27_December_2023%29.mp3",
+        "dataset_name": "Wikimedia Commons spoken Wikipedia (48 kHz)",
+        "license": "CC BY-SA 4.0",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "attribution": "Habib Yunich Spoken Wikipedia (English, 27 December 2023), speaker 李月文, Wikimedia Commons, CC BY-SA 4.0",
+        "sha256": "7f4a386f0205cb736cc9a8f21f43d0d21f59bba12aefaf6abfd6e3f8e5b0de3a"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 118.0,
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "wideband-librivox-44k",
+      "path": "eval_clips/wideband-librivox-44k.wav",
+      "category": "wideband",
+      "description": "LibriVox English reading, 44.1 kHz mono",
+      "duration_s": 8.0,
+      "channels": 1,
+      "sample_rate": 44100,
+      "source": {
+        "kind": "url",
+        "url": "https://archive.org/download/balladeofthewinterfireside_2612.poem_librivox/winterfireside_morris_dc_128kb.mp3",
+        "dataset_name": "LibriVox public-domain audiobook recordings",
+        "license": "Public domain (LibriVox; Public Domain Mark 1.0 / CC0)",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "attribution": "LibriVox recording balladeofthewinterfireside_2612.poem_librivox/winterfireside_morris_dc_128kb.mp3 (public domain)",
+        "sha256": "8dc4fec9e8057aea2d912cacc3d78eb3ac5192aab7426828e543d21a214737e9"
+      },
+      "transform": {
+        "type": "trim",
+        "start_s": 0.0,
+        "duration_s": 8.0
+      }
+    }
+  ]
+}

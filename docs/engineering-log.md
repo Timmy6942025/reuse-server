@@ -195,7 +195,8 @@ measured model, and make the web queue share the CLI's one-container batch.
   workload-dependent: measured ~1.0x-1.5x on skewed durations, better on
   uniform batches - not N-fold.
 
-**Measured constants (REUS-14, one warm L40S container, two FLAC items).**
+**Measured constants (REUS-14, one warm L40S (SM89) container, two FLAC items,
+pre-kernel stock path).**
 Steady-state GPU RTF at 48 kHz stereo bf16 50 % overlap: **0.317** (0.314 from
 progress events); **0.327** including per-file decode + FLAC encode. Per 30 s
 window pass: 2.24 s mean / 2.30 s median -> k ≈ 0.100 s per mono audio-second
@@ -400,6 +401,99 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   keeping all static state cues. Covered by static token/reduced-motion checks
   and four browser tests (reduced motion, queue enter/exit/reorder,
   theme/copy/scope swap, busy shimmer/checkbox).
+
+## Quality gate and real-recording suite
+
+- **Broader quality gate.** `scripts/eval_quality.py --suite real` runs the
+  fp32-vs-candidate gate on a held-out suite of 20 real recordings (157.9 s):
+  clean (3), noisy (4, including a real in-car recording), reverberant (3,
+  real OpenSLR 28 RIRs), clipped (2), multilingual (6: French, German,
+  Spanish, Italian, Hindi, Japanese) and wideband (2: 48 kHz Commons spoken
+  Wikipedia, 44.1 kHz LibriVox). Sources are license-clean public recordings
+  (LibriSpeech CC BY 4.0, DNS-Challenge CC BY 4.0, LibriVox public domain,
+  Wikimedia Commons CC BY-SA 4.0, OpenSLR 28 RIR/noise Apache 2.0) fixed by
+  `scripts/eval_suite.json` with SHA-256 checksums; `scripts/fetch_eval_suite.py`
+  downloads, verifies and builds the clips deterministically into the
+  gitignored `eval_clips/` (no audio committed). The built-in synthetic set
+  stays the default; `--clips`, `--list`, `--selftest` and `--json` stay
+  backward compatible.
+- **Reporting.** SI-SDR/LSD compare candidate output against the fp32
+  reference output (not clean ground truth); the 40 dB gate is a floor. The
+  script reports worst-case results per condition (`worst_by_category`),
+  `--compare-production` scores a candidate directly against the current
+  production config, and `--save-samples DIR` saves input, fp32 reference,
+  candidate and production WAVs plus `listening.md` for listening.
+- **Measured (2026-12-25, L40S SM89, main `6a2bf5e2` + suite branch,
+  production `48 kHz bf16` vs fp32 reference):** PASS, worst-clip SI-SDR
+  42.46 dB (`reverb-librispeech-large`), worst LSD 0.26 dB (`noisy-real-car`),
+  REX 4.34 (Q 1.00, 18.3 s GPU for 157.9 s audio), $0.0538 total (reference
+  $0.0337 + candidate $0.0201). Worst by condition: reverberant 42.46, clean
+  43.71, clipped 43.72, multilingual 43.93, wideband 44.45, noisy 44.93 dB.
+  Full provenance, licenses and the per-clip table are in
+  [quality.md](quality.md).
+
+## Blood 0.0.22 audio eval prototype
+
+- **Prototype (`blood/audio-eval/`).** A native Blood 0.0.22 package
+  (`blood_audio_eval`; deps `pkg/audio` + `pkg/flac` pinned to tag `v0.0.22`,
+  commit `0d07ddc`): `metrics` (SI-SDR, LSD, HF band diff, worst 1 s frame,
+  BS.1770-4 QA), `compare` (prod vs ref, cand vs ref, cand vs prod), `listen`
+  (aligned 24-bit WAV excerpts + NOTES.md + manifest), `bench` (isolated
+  WAV/FLAC/QA/metric timings), `transcode` (native WAV/FLAC front-end).
+  `blood check`, `blood test` (13/13), `blood lint` (advice only from vendored
+  audio) and `blood build -o blood-eval` pass on the 0.0.22 toolchain;
+  production code is unchanged and the prototype is not wired into the CLI.
+- **No GPU backend in Blood 0.0.22.** `pkg/gpu` is a host-agnostic
+  resource/lease/cache layer with a simulator, `pkg/shader` is WGSL fragment
+  shaders with a CPU interpreter, and `pkg/blas` is CPU only - there is no
+  CUDA/PTX compute path, so Blood cannot replace the L40S kernels. The
+  prototype therefore targets the CPU front-end and evaluation path.
+- **Metric agreement.** On the held-out eval clips (cand = 48 kHz bf16 vs ref =
+  fp32), `blood-eval` matches the Python/ffmpeg reference exactly on SI-SDR,
+  LSD and worst 1 s frame (eval-speech-mono 46.8718 dB / 0.0507 dB / 46.7406 dB
+  at 0.00 s; eval-wideband-stereo 40.1257 dB / 0.4398 dB / 24.6783 dB at
+  1.00 s) and within 0.01-0.04 dB on LUFS/true peak (ffmpeg ebur128 reports
+  0.1 LU resolution). CLI wall time for startup + decode + metrics on the 3 s
+  clip: 97.9 ms vs 221.5 ms Python/ffmpeg.
+- **Isolated operations (600 s mono 16-bit WAV, local arm64, median of 3).**
+  Blood WAV decode 57.2 ms vs ffmpeg 96.9 ms (1.70x faster; soundfile 43.5 ms
+  is faster still); WAV encode PCM16 30.3 ms vs soundfile 114.0 ms (3.77x),
+  PCM24 87.2 vs 141.6 ms (1.62x), f32 54.9 vs 34.0 ms (0.62x); FLAC encode
+  142.3 ms vs ffmpeg 423.5 ms (2.98x) and soundfile 297.9 ms (2.09x), output
+  18,764,801 bytes vs ffmpeg 19,099,662 and soundfile 19,112,384; FLAC decode
+  214.7 ms vs ffmpeg 124.0 ms (0.58x) and soundfile 207.5 ms (0.97x); QA
+  analyze 1438 ms vs ffmpeg ebur128 1201 ms (0.83x); SI-SDR 36.9 vs 32.1 ms,
+  LSD 1757 vs 996 ms, frame SI-SDR 104.9 vs 68.6 ms (numpy). All lossless
+  round-trips are bit-exact (max_abs_diff 0 over 28.8 M frames).
+- **Real CLI front-end (startup + decode + encode + write, median of 3).**
+  WAV -> FLAC: Blood 0.287 s vs ffmpeg 0.435 s vs soundfile 0.424 s. FLAC -> WAV
+  f32: Blood 0.333 s vs ffmpeg 0.112 s vs soundfile 0.303 s.
+- **End-to-end CLI with FLAC input (production CLI unchanged, 600 s mono,
+  L40S, 30 s / 25% overlap, bf16).** Two WAV-input runs (70.35 s, 68.42 s wall;
+  GPU-only 37.3 / 36.4 s) vs two FLAC-input runs (62.31 s ffmpeg FLAC, 60.25 s
+  Blood FLAC; GPU-only 36.6 / 35.7 s). Median wall saved 8.10 s (11.7%), input
+  bytes 57.6 MB -> 19.1/18.8 MB (67.1% less), e2e cost $0.2333/$0.2269 ->
+  $0.2067/$0.1998 per audio-hour (median saved $0.0269/audio-h, ~11.5%);
+  GPU-only time is unchanged within run-to-run noise (~±1.5 s). The documented
+  baseline is 69.0 s wall / $0.2288 per audio-hour.
+- **Run-to-run nondeterminism.** The production bf16 pipeline run twice on the
+  same WAV input differs by 50.04 dB SI-SDR (worst 1 s frame 48.19 dB at
+  28.5 s, LSD 0.0355 dB); WAV vs FLAC input differs by 50.05 dB SI-SDR (worst
+  47.94 dB at 597.5 s, LSD 0.0366 dB) - FLAC input is equivalent to WAV input
+  within the pipeline's own noise, and the 40 dB guardrail sits below it.
+- **Worst-case eval finding.** eval-wideband-stereo passes the 40 dB gate
+  overall (40.13 dB SI-SDR cand vs fp32) but its worst 1 s frame is 24.68 dB at
+  1.00 s (LSD 0.44 dB); eval-speech-mono is 46.87 dB overall / 46.74 dB worst.
+  Listening excerpts (prod/cand/ref, 24-bit WAV, NOTES.md, manifest) were
+  exported for both clips and a bit-identical lossless front-end pair; they
+  live in the Captain handoff artifacts, not in git.
+- **v0.0.22 API gaps.** `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and
+  `QaReport` fields are private with no sample accessors, so the prototype
+  parses WAV itself, uses `pkg/flac` for FLAC, and gets QA by round-tripping a
+  float WAV through `audio.decode_wav` + `audio.analyze_qa` + `QaReport.to_json()`.
+  `pkg/audio`'s `fft_radix2_inplace` recomputes twiddles per frame; the
+  prototype uses its own f64 FFT plan. `pkg/audio/dsp/speech` (VAD, pause,
+  declick) was not prototyped.
 
 ## Verification summary
 
