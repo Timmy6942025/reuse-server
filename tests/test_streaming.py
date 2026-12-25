@@ -191,6 +191,81 @@ def test_streaming_silent_file_matches_without_calling_the_enhancer(tmp_path):
     assert enh.calls == []
 
 
+# ---------------------------------------------------------------- context windowing
+def test_streaming_context_default_matches_process_audio(tmp_path):
+    src = make_wav(tmp_path / "ctx.wav", seconds=8.0)
+    data = src.read_bytes()
+    prod = tmp_path / "ctx.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", SR, 4.0, 0.0, True, None, "flac",
+                  out_path=str(prod))
+    events: list = []
+    got, res, _ = stream_result(FakeEnh(), data, ".wav", tmp_path / "ctx.stream.flac",
+                                window=4.0, hop=0.0, events=events)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is False and res["gpu_pass_s"] is not None
+    enh = [info for stage, info in events if stage == "enhancing"]
+    assert enh and enh[0]["windowing"] == "context"
+    assert enh[0]["context"] == 1.0 and enh[0]["crossfade"] == 2.0
+    assert enh[0]["hop"] == 2.0 and enh[0]["windows_total"] == 4
+
+
+def test_streaming_context_stereo_matches_process_audio(tmp_path):
+    src = make_wav(tmp_path / "ctx_stereo.wav", seconds=8.0, channels=2)
+    data = src.read_bytes()
+    prod = tmp_path / "ctx_stereo.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", SR, 4.0, 0.0, True, None, "flac",
+                  out_path=str(prod))
+    got, res, _ = stream_result(FakeEnh(), data, ".wav", tmp_path / "ctx_stereo.stream.flac",
+                                window=4.0, hop=0.0)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is False
+
+
+def test_streaming_context_overshoot_restarts_and_matches(tmp_path):
+    src = make_wav(tmp_path / "ctx_over.wav", seconds=8.0)
+    data = src.read_bytes()
+    prod = tmp_path / "ctx_over.prod.flac"
+    process_audio(FakeEnh(5.0, linear=True), data, ".wav", SR, 4.0, 0.0, True, None,
+                  "flac", out_path=str(prod))
+    got, res, chunks = stream_result(FakeEnh(5.0, linear=True), data, ".wav",
+                                     tmp_path / "ctx_over.stream.flac", window=4.0, hop=0.0)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is True
+    assert any(c[2] > 0 for c in chunks)
+
+
+def test_streaming_context_fallback_keeps_context_windowing(tmp_path):
+    src = make_wav(tmp_path / "ctx_mp3.wav", seconds=8.0)
+    data = src.read_bytes()
+    prod = tmp_path / "ctx_mp3.prod.mp3"
+    process_audio(FakeEnh(), data, ".wav", SR, 4.0, 0.0, True, None, "mp3",
+                  out_path=str(prod))
+    got, res, chunks = stream_result(FakeEnh(), data, ".wav", tmp_path / "ctx_mp3.stream.mp3",
+                                     window=4.0, hop=0.0, out_fmt="mp3")
+    assert got == prod.read_bytes()
+    assert res["gpu_pass_s"] is None
+    assert chunks and all(c[2] > 0 for c in chunks)
+
+
+def test_streaming_context_single_window_matches(tmp_path):
+    res, _ = compare(tmp_path, "ctx_single", window=20.0, hop=0.0)
+    assert res["restarted"] is False
+
+
+def test_streaming_context_silent_file_matches_without_calling_the_enhancer(tmp_path):
+    src = tmp_path / "ctx_silent.wav"
+    make_wav(src, seconds=8.0, silent=True)
+    data = src.read_bytes()
+    enh = FakeEnh()
+    prod = tmp_path / "ctx_silent.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", SR, 4.0, 0.0, True, None, "flac",
+                  out_path=str(prod))
+    got, res, _ = stream_result(enh, data, ".wav", tmp_path / "ctx_silent.stream.flac",
+                                window=4.0, hop=0.0)
+    assert got == prod.read_bytes()
+    assert enh.calls == []
+
+
 # ---------------------------------------------------------------- fallbacks
 def test_streaming_falls_back_for_dual_mono(tmp_path):
     res, chunks = compare(tmp_path, "dual_mono", channels=2, dual_mono=True)

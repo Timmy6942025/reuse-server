@@ -38,6 +38,7 @@ from reuse_core.audio import (
     recommend_sr,
 )
 from reuse_core.chunking import (
+    _window_weight,
     context_seconds,
     plan_context_windows,
     plan_windows,
@@ -663,6 +664,8 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
     sends the final header in a done event so the client can patch the first
     bytes (ffmpeg writes total-samples/MD5/RIFF sizes when it closes the file).
     `gpu_pass_s` is the GPU-pass time (None on the non-streaming fallback).
+    Windowing matches process_audio: context-padded chunks by default
+    (hop <= 0) and Hann overlap-add for an explicit hop.
 
     Falls back to the non-streaming process_audio for formats/inputs that do
     not stream (lossy outputs, resampling, dual mono, tagged sources) and
@@ -675,6 +678,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
 
     if chunk_sink is None:
         raise ValueError("chunk_sink is required")
+    orig_window, orig_hop = window, hop
 
     def check_cancel():
         if cancel is not None and cancel.is_set():
@@ -729,12 +733,19 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             if report:
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
         n_region = n1 - n0
+        use_context = hop <= 0
         if window <= 0:
             window, auto_hop = auto_window(n_region / sr)
-            if hop <= 0:
+            if not use_context:
                 hop = auto_hop
-        if hop <= 0:
-            hop = window / 2
+        if use_context:
+            context_s = context_seconds(window)
+            crossfade_s = 2.0 * context_s
+            hop = window - 2.0 * context_s
+            win_info = {"windowing": "context", "context": round(context_s, 3),
+                        "crossfade": round(crossfade_s, 3)}
+        else:
+            win_info = {"windowing": "hann"}
         if not 0 < window <= 30:
             raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
         if hop > window:
@@ -752,16 +763,23 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                 if nch_in > 1:
                     x = x.mean(axis=1)
                 env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
-        windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
-                               silence_dbfs=-55.0 if silence_skip else -math.inf)
-        if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
-            windows = windows[1:]
-        start_pad = _start_pad(env, sr, windows, n_region)
+        if use_context:
+            windows = plan_context_windows(env, sr, n_region, window_s=window,
+                                           context_s=context_s,
+                                           silence_dbfs=-55.0 if silence_skip else -math.inf,
+                                           full_edges=True)
+            start_pad = _start_pad_context(env, sr, windows, n_region, window)
+        else:
+            windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
+                                   silence_dbfs=-55.0 if silence_skip else -math.inf)
+            if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
+                windows = windows[1:]
+            start_pad = _start_pad(env, sr, windows, n_region)
         total_work = max(len(windows) * nch, 1)
         if report:
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
                    window=window, hop=hop, duration=round(n_region / sr, 1),
-                   channels=nch, sample_rate=sr, progress=0.0)
+                   channels=nch, sample_rate=sr, progress=0.0, **win_info)
         step = max(1, total_work // 50)
 
         out_rate = _out_rate(out_fmt, info.sample_rate)
@@ -771,7 +789,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
         if not can_stream:
             # fall back to the existing encoder and stream the finished file
             dst = out_path or os.path.join(d, f"out.{out_fmt}")
-            process_audio(enh, audio, suffix, sr, window, hop, silence_skip, report,
+            process_audio(enh, audio, suffix, sr, orig_window, orig_hop, silence_skip, report,
                           out_fmt, mono=mono, start=start, end=end, out_path=dst,
                           cancel=cancel)
             with open(dst, "rb") as fh:
@@ -793,11 +811,20 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
         encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink)
         overshoot = [False]
 
-        W = windows[0].end - windows[0].start if windows else 0
-        if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
-            hann_full = np.ones(W, dtype=np.float32)
+        if use_context:
+            H = windows[0].keep_end - windows[0].keep_start if windows else 0
+            F = int(round(crossfade_s * sr))
+            if len(windows) > 1 and H > 0:
+                F = min(F, H)
+            if len(windows) == 1:
+                F = 0
+            hann_full = None
         else:
-            hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
+            W = windows[0].end - windows[0].start if windows else 0
+            if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
+                hann_full = np.ones(W, dtype=np.float32)
+            else:
+                hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
         fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
         os.close(fd)
         wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
@@ -840,8 +867,11 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                 a, b = max(win.start, 0), min(win.end, n_region)
                 if b <= a:
                     continue
-                off = a - win.start
-                w = hann_full[off:off + (b - a)]
+                if use_context:
+                    lo, hi, w = _window_weight(win, n_region, F)
+                else:
+                    lo, hi = a, b
+                    w = hann_full[a - win.start:a - win.start + (b - a)]
                 for c in range(nch):
                     check_cancel()
                     if nch > 1:
@@ -856,10 +886,12 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                             enhanced = np.pad(enhanced, (0, len(chunk) - len(enhanced)))
                         elif len(enhanced) > len(chunk):
                             enhanced = enhanced[:len(chunk)]
-                    if nch > 1:
-                        out[a:b, c] += enhanced * w
-                    else:
-                        out[a:b] += enhanced * w
+                    if hi > lo:
+                        seg = enhanced[lo - a:hi - a] * w
+                        if nch > 1:
+                            out[lo:hi, c] += seg
+                        else:
+                            out[lo:hi] += seg
                     done_work += 1
                     if report and (done_work % step == 0 or done_work == total_work):
                         info = dict(windows_total=total_work, windows_done=done_work,
@@ -867,11 +899,13 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                                     duration=round(n_region / sr, 1),
                                     channels=nch, sample_rate=sr,
                                     progress=round(done_work / total_work, 4),
-                                    processed=round(done_work / total_work * n_region / sr, 1))
+                                    processed=round(done_work / total_work * n_region / sr, 1),
+                                    **win_info)
                         if nch > 1:
                             info["channel"] = c + 1
                         report("enhancing", **info)
-                wsum[a:b] += w
+                if hi > lo:
+                    wsum[lo:hi] += w
                 nxt = windows[idx + 1].start if idx + 1 < len(windows) else n_region
                 end_f = min(n_region, max(0, nxt))
                 if end_f > finalized:
