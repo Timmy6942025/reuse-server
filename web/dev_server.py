@@ -1947,7 +1947,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _send_range(self, n: int, ctype: str, read, head: bool = False) -> None:
+    def _send_range(self, n: int, ctype: str, read, head: bool = False,
+                    headers: dict | None = None) -> None:
         """Send the requested window of an n-byte payload; `read(a, b)` returns it.
 
         Single-range support (the page's <audio> wants 206), 416 when unsatisfiable.
@@ -1974,7 +1975,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{n}")
-        for k, v in self._cors_headers().items():
+        for k, v in {**self._cors_headers(), **(headers or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         if not head:
@@ -1983,8 +1984,9 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
 
-    def _send_media(self, payload: bytes, ctype: str, head: bool = False) -> None:
-        self._send_range(len(payload), ctype, lambda a, b: payload[a:b], head)
+    def _send_media(self, payload: bytes, ctype: str, head: bool = False,
+                    headers: dict | None = None) -> None:
+        self._send_range(len(payload), ctype, lambda a, b: payload[a:b], head, headers)
 
     def _send_file(self, path: Path, ctype: str, head: bool = False) -> None:
         """A result served from disk: a 512 MB batch output never sits in memory twice."""
@@ -2071,6 +2073,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
@@ -2085,7 +2088,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return self.send_error(404)
             return self._send_media(data, mimetypes.guess_type(f.name)[0] or "application/octet-stream",
-                                    head=self.command == "HEAD")
+                                    head=self.command == "HEAD",
+                                    headers={"Cache-Control": "no-store"})
         if path == "/modal/status":
             return self._json(modal_status())
         if path == "/store":

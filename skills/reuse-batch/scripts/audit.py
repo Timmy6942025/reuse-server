@@ -45,7 +45,7 @@ class _Fallback:
     GPU_PRICE = {"L40S": 1.99, "H100": 4.29}
     STARTUP_S = 16.0
     CPU_RAM_FACTOR = 1.05
-    RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
+    RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}
     MONO_FACTOR = 0.5
     FIXED_FILE_S = 1.2
     CPU_S_PER_AUDIO_S = {"wav": 0.0015, "flac": 0.0025, "mp3": 0.010,

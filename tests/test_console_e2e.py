@@ -1717,3 +1717,73 @@ def test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped(fast_c
     })()""")
     assert short["waveInside"] and short["scopeInside"], short
     assert short["top"] > 100 and short["bottom"] > 100, short
+
+
+def test_large_compressed_file_previews_at_reduced_rate_and_estimates_real_duration(console):
+    """A 600 s stereo MP3 is 230 MB of PCM (> DECODE_CAP 96 MB) but only ~2.4 MB
+    on disk: the preview must decode at a reduced rate, render the waveform and
+    spectrogram, and the estimate must use the real duration, not the size guess."""
+    path = console.tmp / "long.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", "sine=frequency=440:sample_rate=48000:duration=600",
+         "-ac", "2", "-c:a", "libmp3lame", "-b:a", "32k", str(path)],
+        check=True)
+    console.cdp.call("Page.bringToFront")
+    console.upload(path)
+    console.wait("document.querySelector('#fspecs').textContent.includes('600.0 s')", timeout=30)
+    specs = console.eval("document.querySelector('#fspecs').textContent")
+    assert "16 kHz" in specs and "2 ch" in specs, specs
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    console.wait("document.querySelector('#estimate').textContent.includes('64 s')", timeout=10)
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "$0.04" in est, est
+    wave_px = console.eval("""(() => {
+      const c = document.querySelector('#filewave');
+      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 3; i < img.length; i += 4) if (img[i] > 0) n++;
+      return n;
+    })()""")
+    assert wave_px > 100, wave_px
+    console.eval("""(() => {
+      window.FFT = class {
+        constructor(n) { this.n = n; }
+        createComplexArray() { return new Float64Array(this.n * 2); }
+        realTransform(out, input) {
+          const n = this.n, bits = Math.log2(n);
+          for (let i = 0; i < n; i++) {
+            let j = 0, x = i;
+            for (let k = 0; k < bits; k++) { j = (j << 1) | (x & 1); x >>= 1; }
+            if (j > i) { const t = input[i]; input[i] = input[j]; input[j] = t; }
+          }
+          for (let i = 0; i < n; i++) { out[2 * i] = input[i]; out[2 * i + 1] = 0; }
+          for (let size = 2; size <= n; size <<= 1) {
+            const half = size >> 1, ang = -2 * Math.PI / size;
+            for (let i = 0; i < n; i += size) {
+              for (let j = 0; j < half; j++) {
+                const wr = Math.cos(ang * j), wi = Math.sin(ang * j);
+                const a = 2 * (i + j), b = 2 * (i + j + half);
+                const tr = out[b] * wr - out[b + 1] * wi;
+                const ti = out[b] * wi + out[b + 1] * wr;
+                out[b] = out[a] - tr; out[b + 1] = out[a + 1] - ti;
+                out[a] += tr; out[a + 1] += ti;
+              }
+            }
+          }
+        }
+      };
+    })()""")
+    console.click("#modeSpec")
+    console.wait("document.querySelector('#scope').classList.contains('spec-mode')", timeout=5)
+    console.wait("""(() => {
+      const c = document.querySelector('#spec');
+      if (!c.width || !c.height) return false;
+      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      for (let i = 0; i < img.length; i += 4) {
+        if (img[i + 3] > 0 && img[i] > img[i + 1] + 15 && img[i + 1] > img[i + 2] + 5) return true;
+      }
+      return false;
+    })()""", timeout=30)
+    label = console.eval("document.querySelector('#spec').getAttribute('aria-label')")
+    assert "Spectrogram of input audio, 10:00.0" in label, label

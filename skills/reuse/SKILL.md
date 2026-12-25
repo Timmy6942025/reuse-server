@@ -258,14 +258,16 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
 L40S (SM89) is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
 including container startup, a 10-minute stereo file is ~$0.04 at 48 kHz with
 the context-padded default (~$0.06 with explicit `--hop 15` Hann 30/15;
-~$0.09 at 32 kHz - where band-limited speech runs by default), and a mono
+~$0.03 at 32 kHz - where band-limited speech runs by default), and a mono
 source is 0.5x that (channels run sequentially). `--amp none` adds ~12 %.
-These come from the shared `batch_cost.py` model, measured on L40S (SM89)
-before the Dec 24-25 sm_89-only kernels (stock path): RTF 0.31 at 48 kHz, 0.22
-at 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap,
-measured 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
+These come from the shared `batch_cost.py` model, calibrated to the Dec 24-25
+sm_89-only kernels on L40S (SM89): RTF 0.11 at 48 kHz, 0.08 at 32 kHz, 0.058
+at 24 kHz, 0.038 at 16 kHz (stereo, bf16, 50 % overlap; measured production
+600 s stereo GPU pass 45.5 s at the default context-padded 30/22 windowing =
+0.076 GPU-only RTF, 0.682 of the 50 % table; the old pre-kernel measurement
+was 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
 context-padded chunks (30 s window, 4 s context each side, 22 s hop) price at
-0.682 of that table (0.211 for stereo 48 kHz); per-file CPU
+0.682 of that table (0.075 for stereo 48 kHz, 0.0375 mono); per-file CPU
 1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
 upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a

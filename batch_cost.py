@@ -5,12 +5,16 @@ price work from these constants, so the three can not drift apart. The batch
 runner imports `price_seconds` and `STARTUP_S` to price measured
 container-seconds instead of wall time.
 
-Every rate here is L40S, bf16, 50 % overlap, 2 channels unless the name says
-otherwise. The GPU rate and the per-channel linearity are measured on a warm
-container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
-including decode and FLAC encode; the table below rounds that to 0.31. A file
-whose duration fits in one window (including the automatic window for files up
-to 30 s) runs one exact pass, so `overlap_factor` is 0.5 for it.
+Every rate here is L40S (SM89), bf16, 50 % overlap, 2 channels unless the name
+says otherwise. The table is calibrated to the Dec 24-25 sm_89 kernels
+(`mamba_post` + balanced context edges) from the measured production runs:
+600 s stereo at the default context-padded windowing (30 s window, 22 s hop =
+0.682 of the 50 % table) takes a 45.5 s GPU pass, i.e. 0.11 stereo per
+audio-second at 50 % overlap; 600 s mono takes a 25.1 s GPU pass, matching
+`MONO_FACTOR = 0.5`. The other rates keep the ~0.73 / 0.53 / 0.35 ratios of
+48 kHz. A file whose duration fits in one window (including the automatic
+window for files up to 30 s) runs one exact pass, so `overlap_factor` is 0.5
+for it.
 
 With no explicit hop the server uses context-padded chunks: window W, context
 C = min(4 s, W/4) each side, hop W - 2C (30 s window -> 22 s hop -> 1.364
@@ -24,7 +28,7 @@ STARTUP_S = 16.0          # per container call (cold start on `modal run`; conse
 DEPLOYED_STARTUP_S = 4.0  # snapshot-restored deployed app (measured 1.8-3.9 s call -> first event)
 SCALEDOWN_S = 10.0        # modal_app.py scaledown_window: idle billing after the last call
 CPU_RAM_FACTOR = 1.05     # CPU/RAM while the container runs (~5%)
-RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}
+RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}
 
 MONO_FACTOR = 0.5         # channels run sequentially: one pass is half a stereo pass
 AMP_FACTOR_NONE = 1.12    # bf16 off costs ~12 %

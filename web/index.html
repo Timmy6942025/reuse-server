@@ -1968,7 +1968,7 @@
   <span class="right">
     <span>GPU <b id="sbGpu">L40S</b></span>
     <span>SR <b id="sbSr">48 kHz</b></span>
-    <span>RTF <b id="sbRtf">0.15</b></span>
+    <span>RTF <b id="sbRtf">0.04</b></span>
     <span>Powered by <a href="https://modal.com">Modal</a></span>
   </span>
 </footer>
@@ -2052,21 +2052,22 @@
     48000: 'bandwidth extension to 20 kHz', 32000: 'extension to 16 kHz',
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
   };
-  // end-to-end RTF at 48 kHz, mono, bf16, 25 % overlap (measured);
-  // updateEstimate scales it by rate / channels / precision / overlap.
+  // steady-state RTF at 48 kHz, mono, bf16, default context-padded windowing
+  // (30 s window, 22 s hop = 1.364 passes; measured on L40S SM89 after the
+  // Dec 24-25 kernels: 600 s mono 43.3 s wall / 25.1 s GPU pass, 600 s stereo
+  // 64.05 s wall / 45.5 s GPU pass); updateEstimate scales it by rate /
+  // channels / precision / overlap.
   // STARTUP_S is the measured cold-start overhead (container + model load +
   // kernel JIT: 30 s clips took 32 s fp32 / 22 s bf16 on L40S).
-  // steady-state cost per mono audio-second at 48 kHz, bf16, 25 % overlap (fitted
-  // from the docs' measurements with startup removed - the old 0.151 included it)
-  const GPU_RTF = { L40S: 0.115, H100: 0.11 };
+  const GPU_RTF = { L40S: 0.0375, H100: 0.036 };
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
   const STARTUP_S = 16;                          // fitted cold start of `modal run`
   const FIXED_FILE_S = 2.5;                       // measured per-file decode/encode overhead (60 s stereo runs)
   const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.7, 48000: 1.0, 0: 1.0 };  // 32 k measured at 0.71
   const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
   const FP32_SCALE = 1.12;                       // measured fp32 vs bf16
-  const AUTO_COVERAGE = 2.0;                     // auto window/hop = 50 % overlap
-  const BASE_COVERAGE = 30 / 22.5;               // the RTF baseline was 30 s / 25 % overlap
+  const AUTO_COVERAGE = 30 / 22;                 // auto context-padded windowing: 30 s window, 22 s hop = 1.364 passes
+  const BASE_COVERAGE = 30 / 22;                 // the RTF baseline is the default 30 s / 22 s context-padded windowing
   const costOf = (gpu, seconds) => (seconds / 3600) * (GPU_PRICE[gpu] || GPU_PRICE.L40S);
   const WAVE_IN = '#c9b995', WAVE_OUT = '#f2a93e', WAVE_FILE = '#f2a93e';
 
@@ -2348,6 +2349,22 @@
   const DECODE_CAP = 96 * 1048576;
   const tooBig = (bytes) => bytes > DECODE_CAP;
   const WAV_PREVIEW_S = 120;  // long WAVs decode a bounded prefix for the preview
+  // Compressed formats are resampled by decodeAudioData to the AudioContext
+  // rate; pick the highest standard rate that keeps the decoded PCM under
+  // DECODE_CAP so long files still get a waveform and spectrogram.
+  const PREVIEW_RATES = [48000, 44100, 32000, 24000, 16000, 12000, 8000];
+  function previewRateFor(duration, channels) {
+    const bytesPerSec = Math.max(1, duration * Math.max(1, channels) * 4);
+    const maxRate = Math.floor(DECODE_CAP / bytesPerSec);
+    return PREVIEW_RATES.find((r) => r <= maxRate) || 0;
+  }
+  function previewContext(rate) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (rate) {
+      try { return new AC({ sampleRate: rate }); } catch { /* fall through */ }
+    }
+    return new AC();
+  }
 
   function parseWavHeader(buf) {
     if (!buf || buf.byteLength < 12) return null;
@@ -2427,7 +2444,7 @@
         const headLen = Math.min(blob.size, 1048576);
         wav = parseWavHeader(await blob.slice(0, headLen).arrayBuffer());
       }
-      let buf = null, fullDuration = 0, previewSeconds = 0, partial = false;
+      let buf = null, fullDuration = 0, previewSeconds = 0, partial = false, rate = 0;
       if (wav) {
         const fmt = wav.fmt;
         const bytesPerSec = fmt.byteRate || (fmt.sampleRate * fmt.channels * fmt.bitsPerSample / 8);
@@ -2447,7 +2464,16 @@
           partial = prefix.partial;
         }
       } else {
-        if (blob.size > DECODE_CAP) {
+        // Compressed formats: decodeAudioData resamples to the context rate, so
+        // pick a rate that keeps the decoded PCM under DECODE_CAP. The duration
+        // comes from the audio element's metadata; channels are assumed stereo
+        // until the decode tells us otherwise.
+        let duration = 0;
+        try { duration = await probeDuration(blob); } catch { duration = 0; }
+        if (duration > 0) {
+          rate = previewRateFor(duration, 2);
+          if (!rate) return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+        } else if (blob.size > DECODE_CAP) {
           return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
         }
         buf = await blob.arrayBuffer();
@@ -2455,12 +2481,22 @@
       if (!buf || buf.byteLength > DECODE_CAP) {
         return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
       }
-      ac = new (window.AudioContext || window.webkitAudioContext)();
-      let data;
-      try { data = await ac.decodeAudioData(buf); }
-      catch { return { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' }; }
-      if (data.length * data.numberOfChannels * 4 > DECODE_CAP) {
-        return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+      let data = null;
+      for (let attempt = 0; ; attempt++) {
+        ac = previewContext(rate);
+        try { data = await ac.decodeAudioData(buf); }
+        catch { return { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' }; }
+        finally { ac.close().catch(() => {}); ac = null; }
+        if (data.length * data.numberOfChannels * 4 <= DECODE_CAP) break;
+        if (wav || attempt >= 3) {
+          return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+        }
+        const next = previewRateFor(data.duration, data.numberOfChannels);
+        if (!next || (rate && next >= rate)) {
+          return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+        }
+        rate = next;
+        buf = await blob.arrayBuffer();  // decodeAudioData detaches the previous buffer
       }
       return { ok: true, data, fullDuration: fullDuration || data.duration,
                previewSeconds: partial ? previewSeconds : data.duration, partial };
@@ -2538,6 +2574,7 @@
         if (audio.src !== wanted) return;  // another source won meanwhile
         if (t > 0) audio.currentTime = Math.min(t, audio.duration - 0.1);
         renderMonitor();  // duration is known now; no src change, so no loop
+        updateEstimate();
       }
     }
     const parts = [];
@@ -2672,6 +2709,13 @@
     releaseInURL();
     inURL = URL.createObjectURL(f);
     updateEstimate();
+    // metadata arrives before the full decode: use the real duration for the
+    // estimate instead of the compressed-size guess
+    probeDuration(f).then((d) => {
+      if (seq !== pickSeq || !(d > 0) || inInfo.duration) return;
+      inInfo = { ...inInfo, duration: d };
+      updateEstimate();
+    });
     const info = await decode(f);
     if (seq !== pickSeq) return false;  // a newer pick won
     slot.classList.remove('loading');
@@ -5097,8 +5141,9 @@
   function specImage(url, fftCtor) {
     if (specCache.has(url)) return specCache.get(url);
     const p = (async () => {
-      const samples = await decodeSamples(url);
-      if (!samples || !fftCtor) return null;
+      const decoded = await decodeSamples(url);
+      if (!decoded || !fftCtor) return null;
+      const samples = decoded.samples;
       const n = 1024;
       const hop = Math.max(512, Math.ceil(samples.length / 1600)); // cap the columns
       const fft = new fftCtor(n);
@@ -5135,7 +5180,7 @@
         }
       }
       ctx.putImageData(img, 0, 0);
-      return c;
+      return { canvas: c, rate: decoded.rate };
     })();
     specCache.set(url, p);
     return p;
@@ -5238,13 +5283,15 @@
     const plotW = W - padL, plotH = H - padB;
     ctx.imageSmoothingEnabled = true;
     ctx.clearRect(0, 0, W, H);
-    ctx.drawImage(img, padL, 0, plotW, plotH);
+    ctx.drawImage(img.canvas, padL, 0, plotW, plotH);
 
     const ink = theme === 'dark' ? 'rgba(255,255,255,.55)' : 'rgba(29,27,23,.6)';
     const grid = 'rgba(255,255,255,.12)';  // the plot is always dark, labels are not
     ctx.font = `${9 * dpr}px ui-monospace, monospace`;
-    // frequency labels live in the left gutter, never on the image
-    const maxF = (audioRate() || 48000) / 2;
+    // frequency labels live in the left gutter, never on the image; the
+    // spectrogram was decoded at img.rate (large files decode at a reduced
+    // rate), so the axis must use that Nyquist, not the source rate
+    const maxF = (img.rate || audioRate() || 48000) / 2;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const khz of [4, 8, 12, 16, 20]) {
@@ -5293,7 +5340,7 @@
   async function decodeSamples(url) {
     if (!url) return null;
     const res = await decodeAudio(url);
-    return res.ok ? res.data.getChannelData(0) : null;
+    return res.ok ? { samples: res.data.getChannelData(0), rate: res.data.sampleRate } : null;
   }
 
   /* ---------- theme ---------- */

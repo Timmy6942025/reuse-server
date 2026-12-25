@@ -513,10 +513,13 @@ from one module, `batch_cost.py`:
   billed for up to 10 s after its last call (measured 3 calls active ~19.4 s,
   billed L40S-equivalent 52.6 s).
 - GPU seconds per stereo audio-second (`RTF_48K`, L40S SM89, bf16, 50 %
-  overlap, pre-kernel stock path; the Dec 24-25 sm_89-only kernels are faster,
-  see [Performance](#performance)):
-  `48000: 0.31`, `32000: 0.22`, `24000: 0.16`, `16000: 0.105` (measured 0.317
-  steady state and 0.327 including decode + FLAC encode at 48 kHz stereo).
+  overlap, calibrated to the Dec 24-25 sm_89 kernels; see
+  [Performance](#performance)):
+  `48000: 0.11`, `32000: 0.08`, `24000: 0.058`, `16000: 0.038` (0.11 stereo at
+  50 % overlap = 45.5 s GPU pass for a 600 s stereo file at the default
+  context-padded 30/22 windowing; mono is 0.5x, 25.1 s GPU pass for 600 s;
+  the old pre-kernel measurement was 0.317 steady state / 0.327 including
+  decode + FLAC encode).
   Channels run sequentially, so a mono output, a mono file or identical
   channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
   stereo passes (the table is stereo). `--amp none` costs
@@ -1102,13 +1105,15 @@ with them. A100 40 GB fallback measured on current main: 2.475 s per 30 s
 window, 101.6 s in-container / 135.7 s ephemeral wall for the 600 s mono file
 (see Hardware portability).
 
-The `RTF_48K` settings (stereo, bf16, 50 % overlap) measured on a warm L40S
-(SM89) container at 48 kHz: **RTF 0.317 steady state (0.327 including decode +
-FLAC encode)** (pre-kernel measurement, stock path; the Dec 24-25 sm_89-only
-kernels cut the GPU time by more than half) -
-a 10-min stereo file is ~190 s of GPU time, ~210 s wall including
-startup and encode, for ~$0.12. Band-limited input at 32 kHz is 0.22 (~2.2 min
-GPU, ~2.5 min wall, ~$0.09), 24 kHz 0.16, 16 kHz 0.105. Channels run
+The `RTF_48K` settings (stereo, bf16, 50 % overlap) are calibrated to the
+Dec 24-25 sm_89 kernels on L40S (SM89): **RTF 0.11 at 48 kHz** (measured
+production: 600 s stereo at the default context-padded 30/22 windowing takes
+a 45.5 s GPU pass = 0.076 GPU-only RTF, 0.682 of the 50 % table; the old
+pre-kernel measurement was 0.317 steady state / 0.327 including decode + FLAC
+encode). A 10-min stereo file is ~66 s of GPU time at 50 % overlap, ~85 s wall
+including startup and encode, for ~$0.05; at the default context-padded
+windowing it is 64 s wall / $0.034. Band-limited input at 32 kHz is 0.08
+(~48 s GPU, ~67 s wall, ~$0.04), 24 kHz 0.058, 16 kHz 0.038. Channels run
 sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
 `--amp none` (fp32) adds ~12 %. Startup is 16 s per container in the cost model
 (measured 8.8 s call -> first container event ephemeral with a 384 KB upload,
