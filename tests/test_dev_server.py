@@ -4554,6 +4554,7 @@ const srSel = { value: '48000' };
 const chanSel = { value: 'stereo' };
 const ampSel = { value: 'bf16' };
 const winIn = { value: '' }, hopIn = { value: '' };
+const outfmtSel = { value: 'flac' };
 let inInfo = { ch: 1 };
 """
     driver = """
