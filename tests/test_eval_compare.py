@@ -231,8 +231,10 @@ def test_run_compare_passes_and_exports(tmp_path):
     for needle in ("## Verdict", "pending_listening", "Metrics vs clean ground truth",
                    "Metrics vs fp32 reference output", "Metrics vs production output",
                    "Worst-case clips", "Per-condition", "Listening comparison",
-                   "Isolated GPU", "End-to-end", "floor only"):
+                   "Isolated GPU", "End-to-end", "floor only", "Container noise floor"):
         assert needle in report, needle
+    assert results["noise_floor"]["measured"] is False
+    assert "Not measured in this run" in report
     # sign off listening notes -> overall pass
     for cid in notes["clips"]:
         notes["clips"][cid]["preference"] = "same"
@@ -243,6 +245,82 @@ def test_run_compare_passes_and_exports(tmp_path):
     assert listening["status"] == "pass"
     parity = m._parity(results["clips"], results["aggregates"], m.TOLERANCES, 40.0, listening)
     assert parity["overall"] == "pass"
+
+
+def test_control_measures_noise_floor_and_widens_tolerance(tmp_path):
+    m = _load()
+    clips, _, _ = _make_suite(tmp_path)
+    suite = m._finish_suite(clips, "test")
+    calls = []
+
+    def fake(repo, flags, out_dir, clip_paths):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        is_fp32 = "--amp" in flags and "none" in flags
+        is_cand = "candidate" in str(out_dir)
+        is_control = "production_control" in str(out_dir)
+        calls.append(str(out_dir))
+        for p in clip_paths:
+            x, s = _decode_wav(p)
+            mono = x.mean(axis=1)
+            seed = sum(ord(ch) for ch in Path(p).stem)
+            n = np.random.default_rng(seed).standard_normal(len(mono))
+            if is_fp32:
+                scale = 0.0002
+            elif is_cand:
+                scale = 0.0004
+            elif is_control:
+                scale = 0.0015  # second production container differs
+            else:
+                scale = 0.0004
+            _write_wav(out_dir / f"{Path(p).stem}.enhanced.wav", mono + scale * n, s)
+        return {"out_dir": str(out_dir), "done": len(clip_paths), "failed": 0,
+                "seconds": 18.0, "gpu": "L40S", "cost_usd": 0.012,
+                "audio_seconds": 2.0, "gpu_seconds": 4.5, "gpu_only_seconds": 3.0,
+                "cpu_seconds": 0.5, "container_seconds": 21.0,
+                "_measured_wall_seconds": 18.5}
+
+    results = m.run_compare(
+        suite, ["si_sdr", "lsd", "max_abs"], run=True,
+        prod_flags=["--sr", "16000"], cand_flags=["--sr", "16000"],
+        workdir=tmp_path / "work", listening_dir=tmp_path / "listening",
+        enhance_fn=fake, control=True,
+    )
+    assert len(calls) == 4
+    nf = results["noise_floor"]
+    assert nf["measured"] is True
+    assert nf["metrics"]["si_sdr"]["abs_delta"] > 0.0
+    assert nf["effective_tolerances"]["si_sdr"] == pytest.approx(
+        max(m.TOLERANCES["si_sdr"], nf["metrics"]["si_sdr"]["abs_delta"]))
+    assert nf["effective_tolerances"]["si_sdr"] > m.TOLERANCES["si_sdr"]
+    chk = next(c for c in results["parity"]["regressions"] if c["metric"] == "si_sdr")
+    assert chk["tolerance"] == pytest.approx(nf["effective_tolerances"]["si_sdr"])
+    assert chk["configured_tolerance"] == pytest.approx(m.TOLERANCES["si_sdr"])
+    assert chk["noise_floor"] == pytest.approx(nf["metrics"]["si_sdr"]["abs_delta"])
+    assert results["tolerances"]["effective"]["si_sdr"] == pytest.approx(
+        nf["effective_tolerances"]["si_sdr"])
+    report = m.render_report(results)
+    assert "measured floor" in report
+    assert "Production vs control similarity" in report
+
+
+def test_control_deterministic_production_zero_floor(tmp_path):
+    m = _load()
+    clips, _, _ = _make_suite(tmp_path)
+    suite = m._finish_suite(clips, "test")
+    fake, calls = _fake_enhance(noise=0.0004)
+    results = m.run_compare(
+        suite, ["si_sdr", "lsd", "max_abs"], run=True,
+        prod_flags=["--sr", "16000"], cand_flags=["--sr", "16000"],
+        workdir=tmp_path / "work", listening_dir=tmp_path / "listening",
+        enhance_fn=fake, control=True,
+    )
+    assert len(calls) == 4
+    nf = results["noise_floor"]
+    assert nf["measured"] is True
+    assert nf["metrics"]["si_sdr"]["abs_delta"] == 0.0
+    assert nf["effective_tolerances"]["si_sdr"] == pytest.approx(m.TOLERANCES["si_sdr"])
+    assert nf["production_vs_control"]["si_sdr"]["worst"] > 100.0
 
 
 def test_regression_and_floor_failures(tmp_path):
@@ -350,6 +428,7 @@ def test_cli_list_and_errors(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "clean" in out and "fp32" in out and "production" in out
     assert "SI-SDR floor" in out and "listening" in out
+    assert "--control" in out and "noise floor" in out
     assert m.main([]) == 0
     assert m.main(["--run", "--manifest", str(tmp_path / "missing.json")]) == 2
     assert m.main(["--prod-dir", str(tmp_path / "a"), "--cand-dir", str(tmp_path / "b"),

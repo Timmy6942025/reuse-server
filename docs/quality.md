@@ -129,55 +129,65 @@ clips are fetched.
 
 ## Measured results
 
-Measured 2026-12-25 on Modal L40S (SM89), main `6a2bf5e2` plus this branch's
-eval changes, candidate = current production `48 kHz bf16` (`--sr 48000`)
-against the fp32 reference output (`--sr 48000 --amp none --window 30 --hop
-15`). One run of the suite: 20 clips, 157.9 s audio, 2 Modal batches.
+Measured 2026-12-25 on Modal L40S (SM89), main `0c459137` plus this branch
+(`cudnn.benchmark=False`, deterministic production), candidate = current
+production `48 kHz bf16` (`--sr 48000`) against the fp32 reference output
+(`--sr 48000 --amp none --window 30 --hop 15`). One run of the suite: 20
+clips, 157.9 s audio, 2 Modal batches. A second run in separate containers
+produced byte-identical WAVs for all 20 candidate outputs and all 20 fp32
+reference outputs, with identical per-clip SI-SDR/LSD.
 
-- **Gate: PASS** — worst-clip SI-SDR **42.46 dB** (`reverb-librispeech-large`)
+- **Gate: PASS** — worst-clip SI-SDR **42.69 dB** (`reverb-librispeech-large`)
   >= 40 dB; worst LSD **0.26 dB** (`noisy-real-car`).
-- **REX 4.34** (Q 1.00, L40S, 18.3 s GPU for 157.9 s audio, RTF 0.116).
-- **Cost: $0.0538** total (fp32 reference batch $0.0337 + candidate batch
-  $0.0201; candidate wall 36.3 s, reference wall 62.2 s, total 98.5 s).
+- **REX 4.15** (Q 1.00, L40S, 19.1 s GPU for 157.9 s audio, RTF 0.121; a
+  second run measured 19.8 s GPU / REX 4.01 — timing varies, quality does not).
+- **Cost: $0.047** total (fp32 reference batch $0.0265 + candidate batch
+  $0.0205; candidate wall 36.0 s, reference wall 46.9 s, total 82.9 s).
 - All 20 clips passed the gate; no clip needed a metric edge-case exemption.
+
+The previous run on main `6a2bf5e2` with `cudnn.benchmark=True` measured worst
+42.46 dB (`reverb-librispeech-large`), worst LSD 0.26 dB, REX 4.34, $0.0538;
+per-clip differences are within the old container-level noise floor (up to
+1.86 dB SI-SDR on clipped30 across containers). The deterministic run is
+within that range and passes the gate with 2.69 dB margin.
 
 Per-clip scores (candidate output vs fp32 reference output):
 
 | clip | category | dur (s) | rate | SI-SDR vs fp32 (dB) | LSD vs fp32 (dB) |
 |---|---|---:|---:|---:|---:|
-| `clean-librispeech-1272` | clean | 5.86 | 16000 Hz | 45.01 | 0.07 |
-| `clean-dns-reader-06709` | clean | 8.00 | 16000 Hz | 44.64 | 0.09 |
-| `clean-librivox-en` | clean | 8.00 | 44100 Hz | 43.71 | 0.14 |
-| `noisy-librispeech-5db` | noisy | 8.00 | 16000 Hz | 45.18 | 0.12 |
-| `noisy-dns-10db` | noisy | 8.00 | 16000 Hz | 44.93 | 0.09 |
-| `noisy-librivox-en-5db` | noisy | 8.00 | 44100 Hz | 44.94 | 0.10 |
-| `noisy-real-car` | noisy | 8.00 | 16000 Hz | 45.08 | 0.26 |
-| `reverb-librispeech-large` | reverberant | 8.00 | 16000 Hz | 42.46 | 0.14 |
-| `reverb-dns-medium` | reverberant | 8.00 | 16000 Hz | 43.74 | 0.14 |
-| `reverb-librivox-en-aula` | reverberant | 8.00 | 44100 Hz | 43.68 | 0.17 |
-| `clipped-librispeech-heavy` | clipped | 8.00 | 16000 Hz | 44.41 | 0.13 |
+| `clean-librispeech-1272` | clean | 5.86 | 16000 Hz | 44.88 | 0.08 |
+| `clean-dns-reader-06709` | clean | 8.00 | 16000 Hz | 44.38 | 0.09 |
+| `clean-librivox-en` | clean | 8.00 | 44100 Hz | 43.92 | 0.14 |
+| `noisy-librispeech-5db` | noisy | 8.00 | 16000 Hz | 45.36 | 0.12 |
+| `noisy-dns-10db` | noisy | 8.00 | 16000 Hz | 44.85 | 0.09 |
+| `noisy-librivox-en-5db` | noisy | 8.00 | 44100 Hz | 44.86 | 0.10 |
+| `noisy-real-car` | noisy | 8.00 | 16000 Hz | 44.19 | 0.26 |
+| `reverb-librispeech-large` | reverberant | 8.00 | 16000 Hz | 42.69 | 0.14 |
+| `reverb-dns-medium` | reverberant | 8.00 | 16000 Hz | 43.53 | 0.14 |
+| `reverb-librivox-en-aula` | reverberant | 8.00 | 44100 Hz | 43.33 | 0.17 |
+| `clipped-librispeech-heavy` | clipped | 8.00 | 16000 Hz | 44.33 | 0.11 |
 | `clipped-librivox-en-moderate` | clipped | 8.00 | 44100 Hz | 43.72 | 0.12 |
-| `multilingual-fr` | multilingual | 8.00 | 44100 Hz | 43.93 | 0.09 |
-| `multilingual-de` | multilingual | 8.00 | 44100 Hz | 44.28 | 0.13 |
-| `multilingual-es` | multilingual | 8.00 | 44100 Hz | 45.65 | 0.10 |
-| `multilingual-it` | multilingual | 8.00 | 44100 Hz | 44.14 | 0.09 |
-| `multilingual-hi` | multilingual | 8.00 | 44100 Hz | 44.28 | 0.11 |
-| `multilingual-ja` | multilingual | 8.00 | 44100 Hz | 44.54 | 0.09 |
-| `wideband-commons-48k` | wideband | 8.00 | 48000 Hz | 44.73 | 0.11 |
-| `wideband-librivox-44k` | wideband | 8.00 | 44100 Hz | 44.45 | 0.15 |
+| `multilingual-fr` | multilingual | 8.00 | 44100 Hz | 43.96 | 0.10 |
+| `multilingual-de` | multilingual | 8.00 | 44100 Hz | 44.45 | 0.13 |
+| `multilingual-es` | multilingual | 8.00 | 44100 Hz | 45.16 | 0.11 |
+| `multilingual-it` | multilingual | 8.00 | 44100 Hz | 44.47 | 0.08 |
+| `multilingual-hi` | multilingual | 8.00 | 44100 Hz | 44.25 | 0.10 |
+| `multilingual-ja` | multilingual | 8.00 | 44100 Hz | 44.48 | 0.09 |
+| `wideband-commons-48k` | wideband | 8.00 | 48000 Hz | 44.68 | 0.10 |
+| `wideband-librivox-44k` | wideband | 8.00 | 44100 Hz | 44.63 | 0.15 |
 
 Worst-case results per condition:
 
 | condition | clips | worst SI-SDR (dB) | worst clip | worst LSD (dB) | worst LSD clip | mean SI-SDR (dB) |
 |---|---:|---:|---|---:|---|---:|
-| clean | 3 | 43.71 | `clean-librivox-en` | 0.14 | `clean-librivox-en` | 44.45 |
-| noisy | 4 | 44.93 | `noisy-dns-10db` | 0.26 | `noisy-real-car` | 45.03 |
-| reverberant | 3 | 42.46 | `reverb-librispeech-large` | 0.17 | `reverb-librivox-en-aula` | 43.29 |
-| clipped | 2 | 43.72 | `clipped-librivox-en-moderate` | 0.13 | `clipped-librispeech-heavy` | 44.06 |
-| multilingual | 6 | 43.93 | `multilingual-fr` | 0.13 | `multilingual-de` | 44.47 |
-| wideband | 2 | 44.45 | `wideband-librivox-44k` | 0.15 | `wideband-librivox-44k` | 44.59 |
+| clean | 3 | 43.92 | `clean-librivox-en` | 0.14 | `clean-librivox-en` | 44.39 |
+| noisy | 4 | 44.19 | `noisy-real-car` | 0.26 | `noisy-real-car` | 44.81 |
+| reverberant | 3 | 42.69 | `reverb-librispeech-large` | 0.17 | `reverb-librivox-en-aula` | 43.18 |
+| clipped | 2 | 43.72 | `clipped-librivox-en-moderate` | 0.12 | `clipped-librivox-en-moderate` | 44.02 |
+| multilingual | 6 | 43.96 | `multilingual-fr` | 0.13 | `multilingual-de` | 44.46 |
+| wideband | 2 | 44.63 | `wideband-librivox-44k` | 0.15 | `wideband-librivox-44k` | 44.66 |
 
-The worst condition is reverberant speech (42.46 dB, 2.46 dB above the gate);
+The worst condition is reverberant speech (42.69 dB, 2.69 dB above the gate);
 the worst LSD is the real noisy car recording (0.26 dB). Noisy and clipped
 inputs are not harder for the bf16-vs-fp32 difference than clean speech; the
 long far-field RIRs are the closest to the gate.
@@ -218,6 +228,55 @@ get production and candidate side by side, with per-clip
   suite covers manifest validation, transforms, fetch/build with local
   sources, the real-suite gate with a fake enhancer, production comparison
   and listening-sample output.
+- **Model output is deterministic across containers.** `CudaEnhancer` sets
+  `torch.backends.cudnn.benchmark = False` (REUS-75). cuDNN autotuning
+  (`benchmark=True`) picked different conv algorithms per container, so
+  production outputs varied across containers (REUS-68: 41.83 / 41.83 /
+  39.97 dB SI-SDR vs fp32 on clipped30, 1.86 dB spread; the fp32 reference
+  also varied 1.27 dB on reverb30). With `benchmark=False`, 3 fresh L40S
+  containers produced bit-identical production bf16 and fp32 reference
+  outputs on clipped30 and reverb30 (max_abs 0.0, WAV bytes identical;
+  SI-SDR vs fp32 spread 0.00 dB: clipped30 40.00 / 40.00 / 40.00 dB,
+  reverb30 41.14 / 41.14 / 41.14 dB). Two full real-suite runs in separate
+  containers produced byte-identical WAVs for all 20 candidate and all 20
+  fp32 reference outputs. The container-level noise floor is therefore
+  **0.00 dB** (previously up to 1.86 dB SI-SDR on clipped30).
+- **Cost of determinism** (L40S, same-container): 30 s / 48 kHz bf16 window
+  median of 7 interleaved runs after warmup: 0.8432-0.8482 s with
+  `benchmark=False` vs 0.8435-0.8459 s with `benchmark=True` across
+  clean30 / clipped30 / reverb30 (-0.04% / +0.43% / -0.06%, within
+  run-to-run noise; ranges overlap; PyTorch's cuDNN plan cache is keyed
+  without the benchmark flag, so those `benchmark=False` runs reused the
+  autotuned plan). A clean deterministic-algorithm comparison
+  (`benchmark=False + cudnn.deterministic=True`, which bypasses the cache and
+  uses cuDNN's default algorithm; same output as the fresh-container
+  heuristic plan on the 30 s shapes) measured 0.9316 / 0.9340 s vs autotuned
+  0.9305 / 0.9305 s on clipped30 / reverb30 (+0.12% / +0.38%), and
+  0.1631 / 0.2515 s vs 0.1621 / 0.2510 s on the 3 s / 2.5 s clips
+  (+0.6% / +0.2%). 600 s mono pipeline GPU pass: 36.22 s median (36.18 /
+  36.25) vs 36.88 s (37.32 / 36.44), wall 37.80 vs 38.45 s; FLAC output
+  byte-identical (same-container flag toggle, so the `benchmark=False` runs
+  reused the autotuned plan; fresh-container pipeline timing was not
+  completed because the Modal workspace hit its spend limit).
+  `torch.use_deterministic_algorithms(True)` works but costs +24.4%
+  (1.0495-1.0518 s vs 0.8435-0.8459 s) and changes outputs (max_abs 0.106 on
+  clipped30, SI-SDR 42.06 dB vs production), so it is not enabled.
+  `cudnn.deterministic=True` alone is cheap but not needed for cross-container
+  determinism and changes outputs on some shapes, so it is not enabled either.
+  On the REUS-68 30 s clips, deterministic bf16 vs fp32 is 40.00 dB
+  (clipped30, 39.9977 exact) and 41.14 dB (reverb30); the old `benchmark=True`
+  3-container sample measured 41.85 / 41.85 / 41.30 dB (clipped30) and
+  42.24 / 42.62 / 43.07 dB (reverb30), and REUS-68 measured 41.83 / 41.83 /
+  39.97 dB on clipped30. The real-suite worst is 42.69 dB (PASS) and the
+  built-in gate worst is 44.85 dB (PASS).
+- **Eval harness noise floor.** `scripts/eval_compare.py --control` runs
+  production twice in separate containers, reports the measured per-metric
+  container noise floor (largest absolute score shift between the two
+  production runs) and requires candidate-vs-production deltas beyond
+  `max(tolerance, floor)`. Without `--control` the report states the
+  documented 0.00 dB floor. With deterministic production the measured floor
+  is 0.00 dB; pass `--control` when comparing against an older or
+  nondeterministic candidate, or on a different GPU.
 
 ## Limitations
 
@@ -236,3 +295,8 @@ get production and candidate side by side, with per-clip
   compare configs on the same suite, not as a steady-state throughput number.
 - The suite is held out: do not tune the model, kernels or gate on these
   clips; if a clip must change, bump the manifest version and re-measure.
+- The 0.00 dB container noise floor assumes `cudnn.benchmark=False` (current
+  production). A candidate built on older code with cuDNN autotuning enabled
+  can vary by up to ~1.9 dB SI-SDR across containers; use
+  `scripts/eval_compare.py --control` to measure the floor and widen
+  tolerances for that comparison.

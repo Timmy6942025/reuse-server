@@ -28,6 +28,16 @@ Everything this project did, in order of area, with the numbers. Companion to
   audio counts both channels, duration is per channel), producing a negative
   ETA. Events now carry a monotonic `progress` field; verified 0 -> 1 for
   stereo and mono.
+- **Deterministic across containers.** `CudaEnhancer` sets
+  `torch.backends.cudnn.benchmark = False` (REUS-75): cuDNN autotuning picked
+  different conv algorithms per container, giving up to 1.86 dB SI-SDR spread
+  on clipped30 across containers; with `benchmark=False` three fresh
+  containers are bit-identical (max_abs 0.0, SI-SDR spread 0.00 dB) and the
+  cost is within run-to-run noise (30 s window 0.8432-0.8482 s vs
+  0.8435-0.8459 s; 600 s GPU pass 36.22 vs 36.88 s).
+  `use_deterministic_algorithms` costs +24.4% and changes outputs, so it is
+  not enabled. `eval_compare.py --control` measures the container noise floor
+  and widens tolerances by it.
 
 ## Cropping
 
@@ -42,7 +52,7 @@ Everything this project did, in order of area, with the numbers. Companion to
 ## Startup / cold start
 
 Cold start was ~20 s: container boot, torch + mamba imports, weight load,
-CUDA init, kernel JIT, cudnn autotune.
+CUDA init, kernel JIT, cuDNN plan selection (heuristic since REUS-75).
 
 | change | effect |
 |---|---|

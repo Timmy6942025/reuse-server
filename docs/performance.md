@@ -73,11 +73,12 @@ $0.0577** per 10-min file ($0.346/audio-hour) - **20.2 s (16.9%) faster and
 
 **Quality:** same-container A/B on current main is **byte-identical**:
 mono 53,620,718 bytes (SI-SDR 178.33 dB, max abs 0.0), stereo 107,209,971
-bytes (SI-SDR 178.32 dB, max abs 0.0). Separate-container CLI outputs differ
-from production by SI-SDR 48.15-48.58 dB / max abs 0.0050-0.0056, the same as
-production run-to-run (48.29-48.38 dB / 0.0050) - GPU nondeterminism, not the
-pipeline. The 8-clip held-out suite (REUS-71 `eval_compare.py`) is objective
-parity `pass`; listening sign-off is pending.
+bytes (SI-SDR 178.32 dB, max abs 0.0). Separate-container CLI outputs were
+previously different (SI-SDR 48.15-48.58 dB / max abs 0.0050-0.0056) because
+of cuDNN autotuning; since `cudnn.benchmark=False` (REUS-75) separate-container
+outputs are byte-identical too (see Determinism across containers below). The
+8-clip held-out suite (REUS-71 `eval_compare.py`) is objective parity `pass`;
+listening sign-off is pending.
 
 **What changed (pipeline efficiency, REUS-69/73):** (1) **lossless local
 upload compression** - PCM WAV/AIFF (16/24-bit) and video audio tracks are
@@ -148,6 +149,47 @@ Context: the HF Space (A100) runs at RTF ≈ 0.64 on short clips; the pre-kernel
 A100 40 GB (SM80, stock path) single-pass config here matches that per audio
 second, with the whole file in one model pass (highest quality, no chunk
 seams).
+
+### Determinism across containers
+
+Production is deterministic across containers since REUS-75: `CudaEnhancer`
+sets `torch.backends.cudnn.benchmark = False` in `__init__` and `to()`.
+cuDNN autotuning (`benchmark=True`) picked different conv algorithms per
+container, so production outputs varied across containers (REUS-68: 41.83 /
+41.83 / 39.97 dB SI-SDR vs fp32 on clipped30, 1.86 dB spread; the fp32
+reference also varied 1.27 dB on reverb30). Measured on L40S (SM89), main
+`0c459137` + this branch:
+
+| measurement | `benchmark=True` (old) | `benchmark=False` (production) |
+|---|---|---|
+| 30 s / 48 kHz bf16 window, median of 7 interleaved runs after warmup (clean30 / clipped30 / reverb30), one container | 0.8435 / 0.8446 / 0.8459 s | 0.8432 / 0.8482 / 0.8454 s (-0.04% / +0.43% / -0.06%, within run-to-run noise; ranges overlap). PyTorch's cuDNN plan cache is keyed by `ConvolutionParams` without the benchmark flag, so the `benchmark=False` runs reused the autotuned plan from the `benchmark=True` warmup. |
+| clean deterministic-algorithm comparison: `benchmark=False + cudnn.deterministic=True` (bypasses the cache, uses cuDNN's default algorithm; same output as the fresh-container heuristic plan on the 30 s shapes) vs autotuned, median of 5 interleaved runs | 0.9305 / 0.9305 s (clipped30 / reverb30); 0.1621 / 0.2510 s (3 s mono / 2.5 s stereo) | 0.9316 / 0.9340 s (+0.12% / +0.38%); 0.1631 / 0.2515 s (+0.6% / +0.2%) |
+| 600 s mono pipeline GPU pass (30 s / 15 s, bf16, FLAC), one container | 36.88 s median (37.32 / 36.44), wall 38.45 s | 36.22 s median (36.18 / 36.25), wall 37.80 s; FLAC byte-identical (same-container flag toggle, so the `benchmark=False` runs reused the autotuned plan; fresh-container pipeline timing was not completed because the Modal workspace hit its spend limit) |
+| 3 fresh containers, clipped30 bf16 cross-container max_abs | 0.10635 (not bit-identical) | **0.0 (bit-identical)** |
+| 3 fresh containers, clipped30 fp32 cross-container max_abs | 0.000191 (not bit-identical) | **0.0 (bit-identical)** |
+| 3 fresh containers, reverb30 bf16 / fp32 cross-container max_abs | 0.00464 / 0.01297 (not bit-identical) | **0.0 / 0.0 (bit-identical)** |
+| 3 fresh containers, SI-SDR vs fp32 spread (clipped30 / reverb30) | 0.55 / 0.83 dB in this sample (REUS-68: 1.86 dB clipped30, 1.27 dB fp32 reverb30) | **0.00 / 0.00 dB** (clipped30 40.00 / 40.00 / 40.00 dB, reverb30 41.14 / 41.14 / 41.14 dB) |
+| 2 full real-suite runs in separate containers | — | all 20 candidate WAVs and all 20 fp32 reference WAVs byte-identical; identical per-clip SI-SDR/LSD |
+
+`torch.use_deterministic_algorithms(True)` works (no error) but costs +24.4%
+per window (1.0495-1.0518 s vs 0.8435-0.8459 s) and changes the output
+(max_abs 0.106 on clipped30, SI-SDR 42.06 dB vs production), so it is not
+enabled; `benchmark=False` alone is enough for bit-identical cross-container
+outputs. `cudnn.deterministic=True` alone is cheap (same timing as the
+autotuned plan) and gives the same output as `use_deterministic_algorithms`,
+but it is not needed for cross-container determinism and changes outputs on
+some shapes, so it is not enabled either. Real-suite quality with
+`benchmark=False`: PASS, worst SI-SDR 42.69 dB (`reverb-librispeech-large`),
+worst LSD 0.26 dB (`noisy-real-car`), REX 4.15, $0.047 (see
+[docs/quality.md](quality.md)); the built-in gate is PASS at 44.85 dB worst.
+On the REUS-68 30 s clips, deterministic bf16 vs fp32 is 40.00 dB (clipped30,
+39.9977 exact) and 41.14 dB (reverb30); the old `benchmark=True` 3-container
+sample measured 41.85 / 41.85 / 41.30 dB (clipped30) and 42.24 / 42.62 /
+43.07 dB (reverb30), and REUS-68 measured 41.83 / 41.83 / 39.97 dB on
+clipped30. The eval harness (`scripts/eval_compare.py --control`) can measure
+the container noise floor by running production twice in separate containers
+and widens tolerances by the measured floor; with deterministic production
+the measured floor is 0.00 dB.
 
 ### Hardware portability
 
@@ -405,7 +447,8 @@ the stock path (the sm_89-only kernels do not load on sm_90).
 ## Startup / cold start
 
 What the container does before it can enhance anything: import torch + mamba_ssm,
-load the 38 MB checkpoint, initialize CUDA, JIT the fused kernels, autotune cudnn.
+load the 38 MB checkpoint, initialize CUDA, JIT the fused kernels, select cuDNN
+plans (heuristic; `benchmark=False` since REUS-75).
 Changes made to cut that down:
 
 | change | why |
@@ -430,7 +473,7 @@ fp32:
 
 GPU memory snapshots capture the CUDA context and compiled kernels as well, so
 restored containers start much faster - and the first window itself is faster
-too (cudnn autotune and kernel JIT already happened inside the snapshot): the
+too (cuDNN plan selection and kernel JIT already happened inside the snapshot): the
 30 s clip's job time dropped from ~15 s to ~7.8 s. Memory snapshots only apply
 to deployed apps: `modal deploy modal_app.py`, not `modal run`. The jobs Dict
 and the results Volume expire entries older than 7 days on each run.
@@ -594,8 +637,9 @@ the headline table). The dry run, the batch summary and the audit script share
   a second startup. Retries add their own call. `containers` counts container
   calls; `distinct_containers` counts containers started (cold starts,
   matching the dry-run's `containers`).
-- **Not in the model**: a cold single-file run also pays a one-off cudnn
-  autotune / kernel JIT (~5-8 s), which disappears once the kernels are warm -
+- **Not in the model**: a cold single-file run also pays a one-off kernel JIT
+  (the old ~5-8 s figure included cuDNN autotuning, which is disabled since
+  REUS-75; kernel JIT remains), which disappears once the kernels are warm -
   batch runs and later files don't pay it. The estimate is a steady-state
   figure, so the very first file of a cold run can take that much longer.
 
