@@ -142,8 +142,8 @@ def _has_video(path: str) -> bool:
     return bool(r.stdout.strip())
 
 
-def _av_timing(path: str) -> tuple[float, float]:
-    """(audio stream start in the container, real video duration).
+def _video_timing(path: str) -> tuple[float, float, float]:
+    """(audio stream start, video stream start, real video duration).
 
     The audio crop is computed on the decoded audio timeline, which starts at
     the audio stream's start_time - not at container 0 - so seeking the picture
@@ -153,12 +153,13 @@ def _av_timing(path: str) -> tuple[float, float]:
         ["ffprobe", "-v", "error", "-show_entries",
          "stream=codec_type,start_time,duration:stream_disposition=attached_pic",
          "-of", "json", path], capture_output=True, text=True, timeout=30)
-    start, vdur = 0.0, 0.0
+    start, vstart, vdur = 0.0, 0.0, 0.0
     try:
         streams = json.loads(r.stdout or "{}").get("streams") or []
     except ValueError:
-        return start, vdur
+        return start, vstart, vdur
     audio_seen = False
+    video_seen = False
     for s in streams:
         kind = s.get("codec_type")
         if kind == "audio" and not audio_seen:
@@ -167,12 +168,35 @@ def _av_timing(path: str) -> tuple[float, float]:
                 start = float(s.get("start_time") or 0.0)
             except (TypeError, ValueError):
                 start = 0.0
-        if kind == "video" and not (s.get("disposition") or {}).get("attached_pic"):
+        if kind == "video" and not video_seen and not (s.get("disposition") or {}).get("attached_pic"):
+            video_seen = True
             try:
-                vdur = max(vdur, float(s.get("duration") or 0.0))
+                vstart = float(s.get("start_time") or 0.0)
             except (TypeError, ValueError):
-                pass
+                vstart = 0.0
+            try:
+                vdur = float(s.get("duration") or 0.0)
+            except (TypeError, ValueError):
+                vdur = 0.0
+    return start, vstart, vdur
+
+
+def _av_timing(path: str) -> tuple[float, float]:
+    """(audio stream start in the container, real video duration)."""
+    start, _vstart, vdur = _video_timing(path)
     return start, vdur
+
+
+# Lossy codecs pad the decoded audio past the video by up to one frame
+# (AAC priming/padding, MP3 reservoir); allow that plus a small margin so a
+# normal video is not rejected, while a crop that would lose real audio is.
+_AUDIO_FRAME_SAMPLES = {"aac": 1024, "mp3": 1152, "mp2": 1152, "ac3": 1536,
+                        "eac3": 1536, "opus": 960, "vorbis": 4096, "alac": 4096}
+
+
+def _mp4_end_tolerance(codec: str, sample_rate: int) -> float:
+    pad = _AUDIO_FRAME_SAMPLES.get(codec, 0) / max(1, sample_rate)
+    return max(0.1, pad + 0.05)
 
 
 def _dual_mono_raw(raw: str, n: int, nch: int) -> bool:
@@ -185,7 +209,7 @@ def _dual_mono_raw(raw: str, n: int, nch: int) -> bool:
         return False
     x = np.memmap(raw, dtype=np.float32, mode="r", shape=(n, nch))
     step = max(1, n // 200_000)  # at most ~200k frames: bounded work
-    s = np.asarray(x[::step])
+    s = np.nan_to_num(np.asarray(x[::step]), nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.abs(s).max())
     if peak <= 0:
         return True  # pure silence: one pass is plenty
@@ -200,6 +224,8 @@ def _limit_peak(raw_path: str, n: int, nch: int, ceiling: float = 0.999) -> floa
     start-of-chunk burst on loud non-speech noise); PCM encoders hard-clip
     that to full scale. Scaling the whole file by one constant keeps the
     waveform shape and only runs when the encoder would otherwise clip.
+    Non-finite samples (NaN/inf from a degenerate input) are zeroed first so
+    they cannot poison the peak or survive into the output.
     Returns the gain applied (1.0 when the output already fits).
     """
     if n <= 0:
@@ -208,9 +234,19 @@ def _limit_peak(raw_path: str, n: int, nch: int, ceiling: float = 0.999) -> floa
                   shape=(n, nch) if nch > 1 else (n,))
     blk = 1 << 20
     peak = 0.0
+    dirty = False
     for s0 in range(0, n, blk):
-        peak = max(peak, float(np.abs(np.asarray(x[s0:s0 + blk])).max()))
+        a = np.asarray(x[s0:s0 + blk])
+        finite = np.isfinite(a)
+        if not finite.all():
+            dirty = True
+            a = np.where(finite, a, 0.0).astype(np.float32)
+            x[s0:s0 + blk] = a
+        if a.size:
+            peak = max(peak, float(np.abs(a).max()))
     if peak <= 1.0:
+        if dirty:
+            x.flush()
         del x
         return 1.0
     gain = ceiling / peak
@@ -224,16 +260,32 @@ def _limit_peak(raw_path: str, n: int, nch: int, ceiling: float = 0.999) -> floa
 OUTPUT_FORMATS = ("wav", "flac", "mp3", "m4a", "mp4")
 
 # Encoder ceilings per format: (max channels, max sample rate).
-# libmp3lame accepts 2 channels / 48 kHz; aac accepts 8 / 96 kHz; wav and flac
-# carry whatever they are given. Checked before the GPU pass so an impossible
-# request fails in milliseconds instead of after a full window pass.
-_FORMAT_LIMITS = {"mp3": (2, 48000), "m4a": (8, 96000), "mp4": (8, 96000)}
+# libmp3lame accepts 2 channels / 48 kHz; aac accepts 8 / 96 kHz; flac tops
+# out at 8 channels; wav carries whatever it is given. Checked before the GPU
+# pass so an impossible request fails in milliseconds instead of after a full
+# window pass.
+_FORMAT_LIMITS = {"mp3": (2, 48000), "m4a": (8, 96000), "mp4": (8, 96000),
+                  "flac": (8, 655350)}
+
+# Sample rates each lossy encoder accepts; anything else is snapped to the
+# nearest supported rate (clamped to the encoder's range) before encoding.
+_MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+_AAC_RATES = (7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
+              48000, 64000, 88200, 96000)
+_FORMAT_RATES = {"mp3": _MP3_RATES, "m4a": _AAC_RATES, "mp4": _AAC_RATES}
 
 
 def _out_rate(out_fmt: str, src_rate: int) -> int:
-    """Output sample rate for `out_fmt`: the source rate, capped at the encoder's."""
-    limits = _FORMAT_LIMITS.get(out_fmt)
-    return min(src_rate, limits[1]) if limits else src_rate
+    """Output sample rate for `out_fmt`: the source rate, snapped to the
+    encoder's supported set (clamped to its range, then nearest)."""
+    rates = _FORMAT_RATES.get(out_fmt)
+    if not rates:
+        return src_rate
+    if src_rate <= rates[0]:
+        return rates[0]
+    if src_rate >= rates[-1]:
+        return rates[-1]
+    return min(rates, key=lambda r: (abs(r - src_rate), r))
 
 
 _TAG_KEYS = ("title", "artist", "album", "albumartist", "album_artist", "date",
@@ -300,16 +352,22 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
         nch_in = 1 if mono else info.channels
         max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
         if max_ch and nch_in > max_ch:
+            hint = "wav" if out_fmt == "flac" else "flac or m4a"
             raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
-                             "use --mono, flac or m4a")
+                             f"use --mono or {hint}")
+        video_end = None
+        mp4_tol = 0.1
         if out_fmt == "mp4":
             # two cheap ffprobes, so an audio-only "mp4" never pays for a GPU pass
             if not _has_video(src):
                 raise ValueError("MP4 output needs a video input - this file has no video stream")
-            off, vdur = _av_timing(src)
-            if vdur and start >= vdur:
-                raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
-                                 f"video ({vdur:.2f} s)")
+            off, vstart, vdur = _video_timing(src)
+            if vdur:
+                video_end = max(0.0, vstart + vdur - off)
+                mp4_tol = _mp4_end_tolerance(info.codec, info.sample_rate)
+                if start >= video_end:
+                    raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
+                                     f"video ({video_end:.2f} s)")
         if sr <= 0:
             sr, why = recommend_sr(analyze(src))
             if report:
@@ -339,6 +397,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
             if report:
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
+        if video_end is not None and n1 / sr > video_end + mp4_tol:
+            raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
+                             f"video ({video_end:.2f} s)")
         n_region = n1 - n0
         use_context = hop <= 0
         if window <= 0:
@@ -458,7 +519,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             raw_out = multi_path
         _limit_peak(raw_out, n_region, nch_in)
         check_cancel()
-        out_rate = _out_rate(out_fmt, info.sample_rate)  # mp3 tops out at 48 kHz
+        out_rate = _out_rate(out_fmt, info.sample_rate)  # snap to the encoder's rate table
         if report:
             report("encoding", channels=nch_in, sample_rate=out_rate)
         if out_fmt == "mp4":
@@ -478,7 +539,10 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             if n0 > 0 or n1 < n:
                 # audio time starts at the stream's start_time, not container 0
                 trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
-            cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-i", dst,
+            # no crop: the enhanced track starts at audio time 0, which sits at
+            # container time `off`; keep it there so the picture stays in sync
+            delay = ["-itsoffset", f"{off:.3f}"] if off > 0 and not trim else []
+            cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, *delay, "-i", dst,
                    "-map", "0:V:0", "-map", "1:a:0"]
             if tags:
                 cmd += ["-map_metadata", "0"]  # keep the clip's own title/artist/...
@@ -744,48 +808,71 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
         nch_in = 1 if mono else info.channels
         max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
         if max_ch and nch_in > max_ch:
+            hint = "wav" if out_fmt == "flac" else "flac or m4a"
             raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
-                             "use --mono, flac or m4a")
+                             f"use --mono or {hint}")
+        video_end = None
+        mp4_tol = 0.1
         if out_fmt == "mp4":
             if not _has_video(src):
                 raise ValueError("MP4 output needs a video input - this file has no video stream")
-            off, vdur = _av_timing(src)
-            if vdur and start >= vdur:
-                raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
-                                 f"video ({vdur:.2f} s)")
+            off, vstart, vdur = _video_timing(src)
+            if vdur:
+                video_end = max(0.0, vstart + vdur - off)
+                mp4_tol = _mp4_end_tolerance(info.codec, info.sample_rate)
+                if start >= video_end:
+                    raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
+                                     f"video ({video_end:.2f} s)")
+        auto_sr_why = None
         if sr <= 0:
-            sr, why = recommend_sr(analyze(src))
-            if report:
-                report("analyzing", sample_rate=sr, reason=why)
+            sr, auto_sr_why = recommend_sr(analyze(src))
         if not 8000 <= sr <= 48000:
             raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
         if window > 30:
             raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
         if hop > 0 and window > 0 and hop > window:
             raise ValueError(f"hop ({hop:g} s) must not exceed window ({window:g} s)")
-        if report:
-            report("decoding", sample_rate=sr, channels=nch_in)
         raw = os.path.join(d, "in.raw")
         _, env, n = decode_to_raw(src, raw, sr, channels=nch_in)
         if n == 0:
             raise ValueError("empty audio input")
         nch = 1 if (nch_in > 1 and not mono and _dual_mono_raw(raw, n, nch_in)) else nch_in
-        if nch != nch_in and report:
-            report("analyzing", dual_mono=True, channels=nch)
         n0, n1 = 0, n
         if start > 0 or end > 0:
             n0 = max(0, min(n, int(round(start * sr))))
             n1 = n if end <= 0 else max(n0, min(n, int(round(end * sr))))
             if n1 - n0 < 1:
                 raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
-            if report:
+        if video_end is not None and n1 / sr > video_end + mp4_tol:
+            raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
+                             f"video ({video_end:.2f} s)")
+        tags = _source_tags(src)
+        can_stream = out_fmt in ("flac", "wav") and nch == nch_in and not tags
+        if not can_stream:
+            # fall back to the existing encoder and stream the finished file;
+            # process_audio emits the whole progress sequence itself
+            if report and auto_sr_why is not None:
+                report("analyzing", sample_rate=sr, reason=auto_sr_why)
+            dst = out_path or os.path.join(d, f"out.{out_fmt}")
+            process_audio(enh, audio, suffix, sr, orig_window, orig_hop, silence_skip, report,
+                          out_fmt, mono=mono, start=start, end=end, out_path=dst,
+                          cancel=cancel)
+            with open(dst, "rb") as fh:
+                header = fh.read(STREAM_HEADER_PATCH)
+            chunks = _emit_file_chunks(dst, chunk_sink)
+            return {"path": dst, "header": header, "chunks": chunks,
+                    "restarted": False, "size": os.path.getsize(dst),
+                    "gpu_pass_s": None}
+        if report:
+            if auto_sr_why is not None:
+                report("analyzing", sample_rate=sr, reason=auto_sr_why)
+            report("decoding", sample_rate=sr, channels=nch_in)
+            if start > 0 or end > 0:
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
         n_region = n1 - n0
         use_context = hop <= 0
         if window <= 0:
-            window, auto_hop = auto_window(n_region / sr)
-            if not use_context:
-                hop = auto_hop
+            window, _auto_hop = auto_window(n_region / sr)
         if use_context:
             context_s = context_seconds(window)
             crossfade_s = 2.0 * context_s
@@ -831,22 +918,8 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
         step = max(1, total_work // 50)
 
         out_rate = _out_rate(out_fmt, info.sample_rate)
-        tags = _source_tags(src)
-        can_stream = out_fmt in ("flac", "wav") and nch == nch_in and not tags
         expected_out_frames = (int(round(n_region * out_rate / sr))
                                if out_rate != sr else None)
-        if not can_stream:
-            # fall back to the existing encoder and stream the finished file
-            dst = out_path or os.path.join(d, f"out.{out_fmt}")
-            process_audio(enh, audio, suffix, sr, orig_window, orig_hop, silence_skip, report,
-                          out_fmt, mono=mono, start=start, end=end, out_path=dst,
-                          cancel=cancel)
-            with open(dst, "rb") as fh:
-                header = fh.read(STREAM_HEADER_PATCH)
-            chunks = _emit_file_chunks(dst, chunk_sink)
-            return {"path": dst, "header": header, "chunks": chunks,
-                    "restarted": False, "size": os.path.getsize(dst),
-                    "gpu_pass_s": None}
 
         raw_out = os.path.join(d, "out.raw")
         raw_in = np.memmap(raw, dtype=np.float32, mode="r")
@@ -902,7 +975,8 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                         seg = (seg / ws).astype(np.float32)
                     out[b0:b1] = seg
                 if not overshoot[0]:
-                    if float(np.abs(seg).max()) > 1.0:
+                    peak = float(np.abs(seg).max())
+                    if not math.isfinite(peak) or peak > 1.0:
                         overshoot[0] = True
                         encoder.abort()
                     else:

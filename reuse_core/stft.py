@@ -74,7 +74,7 @@ def mag_phase_stft_np(y: np.ndarray, sr: int):
         return np.zeros((n_fft // 2 + 1, 0), np.float32), np.zeros((n_fft // 2 + 1, 0), np.float32)
     window = _periodic_hann(win)  # torch.hann_window is periodic, np.hanning is symmetric
     # center=True via reflect padding of win//2 on both sides (torch semantics)
-    ypad = np.pad(y, win // 2, mode="reflect") if len(y) > win // 2 else np.pad(y, win // 2, mode="edge")
+    ypad = np.pad(y, win // 2, mode="reflect") if len(y) > win // 2 else np.pad(y, win // 2, mode="constant")
     n_frames = 1 + (len(ypad) - win) // hop if len(ypad) >= win else 0
     frames = np.lib.stride_tricks.as_strided(
         ypad, shape=(n_frames, win), strides=(ypad.strides[0] * hop, ypad.strides[0])

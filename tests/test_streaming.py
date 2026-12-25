@@ -513,3 +513,119 @@ def test_streaming_context_skips_the_window_sum_temp_file(tmp_path, monkeypatch)
     seen.clear()
     stream_result(FakeEnh(), data, ".wav", tmp_path / "hann.flac", window=1.0, hop=0.5)
     assert "reuse_wsum_" in seen
+
+
+def test_streaming_auto_window_keeps_an_explicit_hop(tmp_path):
+    """window=0 + an explicit hop used to overwrite the hop with auto_hop in
+    streaming, so the streamed file differed from process_audio."""
+    src = make_wav(tmp_path / "long.wav", seconds=32.0, sr=8000)
+    data = src.read_bytes()
+    prod = tmp_path / "autohop.prod.flac"
+    process_audio(FakeEnh(), data, ".wav", 8000, 0.0, 10.0, True, None, "flac",
+                  out_path=str(prod))
+    got, res, _ = stream_result(FakeEnh(), data, ".wav", tmp_path / "autohop.stream.flac",
+                                sr=8000, window=0.0, hop=10.0)
+    assert got == prod.read_bytes()
+    assert res["gpu_pass_s"] is not None
+
+
+def _stages(events: list) -> list[str]:
+    return [stage for stage, _ in events]
+
+
+def _assert_single_progress(events: list) -> None:
+    progress = [info["progress"] for stage, info in events if stage == "enhancing"]
+    assert progress[0] == 0.0 and progress[-1] == 1.0
+    assert progress == sorted(progress)
+    assert progress.count(0.0) == 1
+
+
+def test_streaming_fallback_emits_each_stage_once(tmp_path):
+    """The fallback used to emit decoding/enhancing 0.0 before delegating to
+    process_audio, which emitted the whole sequence again."""
+    src = make_wav(tmp_path / "in.wav", seconds=2.0, channels=1)
+    events: list = []
+    stream_result(FakeEnh(), src.read_bytes(), ".wav", tmp_path / "out.mp3",
+                  out_fmt="mp3", events=events)
+    stages = _stages(events)
+    assert stages[0] == "decoding"
+    assert stages.count("decoding") == 1
+    assert stages.count("encoding") == 1
+    _assert_single_progress(events)
+
+
+def test_streaming_dual_mono_fallback_emits_each_stage_once(tmp_path):
+    src = make_wav(tmp_path / "dup.wav", seconds=2.0, channels=2, dual_mono=True)
+    events: list = []
+    stream_result(FakeEnh(), src.read_bytes(), ".wav", tmp_path / "out.flac", events=events)
+    stages = _stages(events)
+    assert stages[0] == "decoding"
+    assert stages.count("decoding") == 1
+    assert stages.count("analyzing") == 1  # the dual-mono notice, once
+    assert stages.count("encoding") == 1
+    _assert_single_progress(events)
+
+
+def test_streaming_tagged_fallback_emits_each_stage_once(tmp_path):
+    plain = make_wav(tmp_path / "plain.wav", seconds=2.0)
+    tagged = tmp_path / "tagged.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(plain),
+                    "-metadata", "title=Evening Talk", "-c", "copy", str(tagged)],
+                   check=True, timeout=120)
+    events: list = []
+    stream_result(FakeEnh(), tagged.read_bytes(), ".wav", tmp_path / "out.flac", events=events)
+    stages = _stages(events)
+    assert stages[0] == "decoding"
+    assert stages.count("decoding") == 1
+    assert stages.count("encoding") == 1
+    _assert_single_progress(events)
+
+
+def test_streaming_auto_rate_fallback_emits_analyzing_once(tmp_path):
+    src = make_wav(tmp_path / "in.wav", seconds=2.0, channels=1)
+    events: list = []
+    stream_result(FakeEnh(), src.read_bytes(), ".wav", tmp_path / "out.mp3",
+                  sr=0, out_fmt="mp3", events=events)
+    stages = _stages(events)
+    assert stages[0] == "analyzing"
+    assert stages.count("analyzing") == 1
+    assert stages.count("decoding") == 1
+    assert stages.count("encoding") == 1
+    _assert_single_progress(events)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("out_fmt", ["wav", "flac"])
+def test_streaming_non_finite_input_matches_process_audio(tmp_path, bad, out_fmt):
+    import soundfile as sf
+
+    t = np.arange(SR) / SR
+    x = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    x[100] = bad
+    src = tmp_path / "bad.wav"
+    sf.write(src, x, SR, subtype="FLOAT")
+    data = src.read_bytes()
+    prod = tmp_path / f"bad.prod.{out_fmt}"
+    process_audio(FakeEnh(gain=1.0, linear=True), data, ".wav", SR, 0.5, 0.25, True, None,
+                  out_fmt, out_path=str(prod))
+    got, res, _ = stream_result(FakeEnh(gain=1.0, linear=True), data, ".wav",
+                                tmp_path / f"bad.stream.{out_fmt}",
+                                window=0.5, hop=0.25, out_fmt=out_fmt)
+    assert got == prod.read_bytes()
+    assert res["restarted"] is True
+
+
+def test_streaming_mp4_crop_past_the_video_end_fails_before_enhancing(tmp_path):
+    src = tmp_path / "short.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "sine=duration=2",
+                    "-f", "lavfi", "-i", "color=c=blue:s=32x32:d=1",
+                    "-map", "0:a", "-map", "1:v", "-c:v", "libx264", "-g", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(src)],
+                   check=True, timeout=120)
+    enh = FakeEnh()
+    with pytest.raises(ValueError, match="past the end of the video"):
+        process_audio_stream(enh, src.read_bytes(), ".mp4", SR, 1.0, 0.5, True, None,
+                             "mp4", out_path=str(tmp_path / "out.mp4"),
+                             chunk_sink=lambda item: None)
+    assert enh.calls == []

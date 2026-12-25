@@ -123,7 +123,9 @@ The output format follows the output extension: `flac` (lossless default),
 `wav` (f32), `mp3`, `m4a` (AAC) - and `mp4`, which copies the picture of a video
 input and replaces its sound with the enhanced audio (it errors if the input
 has no video). Encoder ceilings are checked before the GPU pass: `mp3` takes at
-most 2 channels / 48 kHz, `m4a` and `mp4` at most 8 channels / 96 kHz. Two
+most 2 channels / 48 kHz, `m4a` and `mp4` at most 8 channels / 96 kHz, and
+`flac` at most 8 channels; a source rate the lossy encoder does not accept is
+snapped to the nearest supported rate. Two
 paths mean INPUT OUTPUT; a folder, more than two paths, `--out-dir` or a
 YouTube link mean a batch (in a batch, `--out-ext` picks the format, including
 `mp4`).
