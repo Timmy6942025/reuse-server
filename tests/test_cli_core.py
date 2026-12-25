@@ -394,6 +394,7 @@ def test_config_out_dir_expands_tilde(tmp_path, monkeypatch, capsys):
     folder.mkdir()
     _wav(folder / "a.wav")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("REUSE_CONFIG", str(_write_config(tmp_path, 'out_dir = "~/out"\n')))
     monkeypatch.chdir(work)
     _fake_backend(monkeypatch, _flac_payload(tmp_path))
