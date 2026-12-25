@@ -382,6 +382,45 @@ def test_enhancer_to_revalidates_fused_extensions(tmp_path, monkeypatch):
     assert all(blk.fused is None for blk in (enh.model.dense_encoder, enh.model.mask_decoder, enh.model.phase_decoder))
 
 
+def test_enhancer_to_non_sm89_restores_stock_kernel(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch)
+    (tmp_path / "config.json").write_text("{}")
+    stock = ssi.selective_scan_cuda
+    ext = _write_ext(tmp_path)
+    monkeypatch.setenv("REUSE_SCAN_SO", str(ext))
+    enh = mod.CudaEnhancer(weights_dir=str(tmp_path), amp="bf16", pad_mode=3, device="cuda")
+    assert enh.patched_scan is True
+    assert enh.pad_mode == 3
+    assert ssi.selective_scan_cuda is not stock
+
+    enh.to("cpu")
+    assert enh.patched_scan is False
+    assert enh.pad_mode == 1
+    assert [blk.pad_mode for blk in enh.model.TSMamba] == [1, 1]
+    assert ssi.selective_scan_cuda is stock
+
+    torch.cuda.get_device_capability = lambda d=None: (9, 0)
+    enh.to("cuda")
+    assert enh.patched_scan is False
+    assert enh.pad_mode == 1
+    assert [blk.pad_mode for blk in enh.model.TSMamba] == [1, 1]
+    assert ssi.selective_scan_cuda is stock
+
+    torch.cuda.get_device_capability = lambda d=None: (8, 9)
+    enh.to("cuda")
+    assert enh.patched_scan is True
+    assert enh.pad_mode == 3
+    assert [blk.pad_mode for blk in enh.model.TSMamba] == [3, 3]
+    assert ssi.selective_scan_cuda is not stock
+
+    torch.cuda.get_device_capability = lambda d=None: (9, 0)
+    enh.to("cuda")
+    assert enh.patched_scan is False
+    assert enh.pad_mode == 1
+    assert [blk.pad_mode for blk in enh.model.TSMamba] == [1, 1]
+    assert ssi.selective_scan_cuda is stock
+
+
 # ---------------------------------------------------------- patch script tests
 def test_warp_patch_updates_fwd_and_bwd_chunks(tmp_path):
     tree = _make_mamba_tree(tmp_path)
