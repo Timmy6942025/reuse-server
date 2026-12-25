@@ -1,7 +1,7 @@
 # blood-yt
 
 A native YouTube downloader prototype written in [Blood](https://github.com/anomalyco/blood)
-(0.0.20). It takes a YouTube video, playlist, or channel URL and downloads audio or video
+(0.0.22). It takes a YouTube video, playlist, or channel URL and downloads audio or video
 into an output directory. Video mode downloads best video + best audio and muxes them with
 `ffmpeg -c copy`.
 
@@ -11,7 +11,7 @@ unaudited).
 
 ## Requirements
 
-- Blood 0.0.20 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`,
+- Blood 0.0.22 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`,
   then `export PATH="$HOME/.blood/bin:$PATH"`). macOS 15+ arm64 or Linux x86-64-v3.
 - `ffmpeg` on `PATH` for video mode.
 
