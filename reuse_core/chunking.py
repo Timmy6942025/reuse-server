@@ -10,7 +10,8 @@ Two strategies share the same streaming interface (memmap in/out, bounded RAM):
   in which it sits at least C seconds from the edge, while the compute is
   W / H passes instead of 2. With `full_edges=True` the first and last chunks
   are fed full-length W windows so the model sees the same window length and
-  normalization statistics at the file edges as in the middle.
+  normalization statistics at the file edges as in the middle, and the extra
+  coverage is split evenly between the two edge keeps.
 - **Hann overlap-add** (`plan_windows` + `run_ola_engine`): 50 %-overlapping
   Hann windows (or any explicit hop), kept for an explicit `--hop` and the
   legacy path.
@@ -23,6 +24,7 @@ entirely below a conservative -55 dBFS RMS skip the model and pass through
 """
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -79,12 +81,12 @@ def plan_windows(env_rms: np.ndarray, sr: int, n_samples: int,
     return windows
 
 
-DEFAULT_CONTEXT_S = 2.0
-DEFAULT_CROSSFADE_S = 4.0
+DEFAULT_CONTEXT_S = 4.0
+DEFAULT_CROSSFADE_S = 2.0 * DEFAULT_CONTEXT_S
 
 
 def context_seconds(window_s: float) -> float:
-    """Context per side for a context-padded window: 2 s, scaled down for
+    """Context per side for a context-padded window: 4 s, scaled down for
     short windows so the hop stays at least half the window."""
     return min(DEFAULT_CONTEXT_S, float(window_s) / 4.0)
 
@@ -108,11 +110,14 @@ def plan_context_windows(env_rms: np.ndarray, sr: int, n_samples: int,
     """Context-padded chunk plan covering [0, n_samples].
 
     A file that fits in one window is one flat pass (same as production).
-    Otherwise chunk i keeps [i*H, (i+1)*H) and is fed [i*H - C, (i+1)*H + C)
-    clipped to the file, with H = W - 2C. With `full_edges`, the first and
-    last chunks are fed full-length W windows ([0, W] and [n - W, n]) instead
-    of the shorter clipped windows, so the model sees the same window length
-    and normalization statistics at the file edges as in the middle.
+    Otherwise the file is covered by the minimum number of full-length W
+    windows: the first and last windows keep as much as possible (up to
+    W - C, leaving C seconds of context on the inner side) and the middle
+    windows keep H = W - 2C seconds with C seconds of context on each side.
+    The extra coverage beyond the middle keeps is split evenly between the
+    first and last windows, so the file edges get the same kept length and
+    the window grid is centered on the file. With `full_edges=False` the
+    first/last chunks are clipped to the file instead (uniform H grid).
     """
     W = int(round(window_s * sr))
     C = int(round(context_s * sr))
@@ -137,23 +142,44 @@ def plan_context_windows(env_rms: np.ndarray, sr: int, n_samples: int,
     if n_samples <= W:
         return [CWindow(0, n_samples, 0, n_samples, _skip(0, n_samples))]
 
-    windows: list[CWindow] = []
-    i = 0
-    while i * H < n_samples:
-        ks = i * H
-        ke = min((i + 1) * H, n_samples)
-        if full_edges:
-            a = 0 if i == 0 else max(0, ks - C)
-            b = n_samples if ke >= n_samples else min(n_samples, ke + C)
-            if i == 0:
-                b = min(n_samples, W)
-            if ke >= n_samples:
-                a = max(0, n_samples - W)
-        else:
+    if not full_edges:
+        windows: list[CWindow] = []
+        i = 0
+        while i * H < n_samples:
+            ks = i * H
+            ke = min((i + 1) * H, n_samples)
             a = max(0, ks - C)
             b = min(n_samples, ke + C)
+            windows.append(CWindow(a, b, ks, ke, _skip(a, b)))
+            i += 1
+        return windows
+
+    max_edge = W - C
+    if n_samples <= 2 * max_edge:
+        m = 2
+    else:
+        m = 2 + math.ceil((n_samples - 2 * max_edge) / H)
+    edge_total = n_samples - (m - 2) * H
+    first = max(C, min(edge_total // 2, max_edge))
+    last = edge_total - first
+    if last > max_edge:
+        last = max_edge
+        first = edge_total - last
+    keeps = [(0, first)]
+    ks = first
+    for _ in range(m - 2):
+        keeps.append((ks, ks + H))
+        ks += H
+    keeps.append((ks, n_samples))
+    windows = []
+    for idx, (ks, ke) in enumerate(keeps):
+        if idx == 0:
+            a, b = 0, min(n_samples, W)
+        elif idx == len(keeps) - 1:
+            a, b = max(0, n_samples - W), n_samples
+        else:
+            a, b = max(0, ks - C), min(n_samples, ke + C)
         windows.append(CWindow(a, b, ks, ke, _skip(a, b)))
-        i += 1
     return windows
 
 

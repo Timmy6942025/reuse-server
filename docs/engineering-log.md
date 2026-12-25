@@ -679,3 +679,91 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   restart) and `tests/test_estimate.py` (pinned default overlap 30/26/2,
   context pass count, explicit hop pricing). Full suite: 970 passed, 34
   skipped.
+
+## Balanced context edges (REUS-78)
+
+- **Problem.** The REUS-74 context-padded default (2 s context, 4 s crossfade,
+  26 s hop) had a -0.575 dB SI-SDR delta vs production (`48 kHz bf16 hann`) on
+  the `clipped` condition of the 9-condition 60 s suite (9.823 -> 9.247 dB),
+  0.075 dB beyond the harness's 0.5 dB tolerance. Same-container A/B on
+  `60b5384a` with `cudnn.benchmark=False` (two repeats, bit-identical sha256)
+  reproduces it: -0.577 dB (PESQ +0.0005, STOI -0.0010, LSD -2.475, SNR
+  -0.174); suite mean delta -0.082 dB, worst -0.577 (clipped); PESQ worst
+  -0.0067 (reverb), STOI worst -0.0017 (noisy/sr16k). Not bf16: fp32 shows the
+  same delta (`cand_c2_fp32 - prod_fp32` = -0.568 dB on clipped; clean -0.209).
+- **Cause.** Window placement, not precision. Per-region SI-SDR on clipped:
+  the delta is in the middle [26, 52] (-1.28 dB), edges fine ([0, 26] -0.05,
+  [52, 60] +0.11). The individual window [24, 54] is intrinsically bad on
+  clipped (kept [26, 52] 8.706 dB vs [15, 45] [26, 45] 9.797 and [30, 60]
+  [30, 52] 10.145); production blends [15, 45] / [30, 60], the 2 s-context
+  default used a single [24, 54].
+- **Fix (`reuse_core/chunking.py`, `batch_cost.py`).** `DEFAULT_CONTEXT_S =
+  4.0`, `DEFAULT_CROSSFADE_S = 2 * context` (8 s), hop 22 s (1.364 passes,
+  0.682 of the 50 % table). `plan_context_windows` now balances the edge
+  keeps: the file is covered by the minimum number of full-length 30 s
+  windows and the extra coverage beyond the middle 22 s keeps is split evenly
+  between the first and last windows, so the window grid is centered on the
+  file (the first and last kept regions are equal) instead of the first window
+  keeping a full 26 s and the last only the remainder. `full_edges=
+  False` keeps the old uniform grid; an explicit `--hop` still selects Hann
+  overlap-add; `--preset quality` pins 24 s context windows (4 s context,
+  16 s hop). `batch_cost.context_seconds(window)` returns `min(4.0,
+  window / 4.0)`.
+- **Variant sweep (9-condition 60 s suite, L40S SM89, same container,
+  `cudnn.benchmark=False`, deltas vs production `48 kHz bf16 hann`).**
+  - balanced C=2 / F=4 (23 windows / 600 s, -4.2 %): clipped +0.048, reverb
+    +1.045, clean -0.043, worst SI-SDR -0.043; LSD reverb +0.641, wideband
+    +0.358 (fails the 0.1 tolerance).
+  - bal_c2.5 (24 windows, cost-neutral): clipped +0.052, reverb +0.943, worst
+    -0.039; LSD wideband +0.253 (fails).
+  - bal_c3 (25 windows, +4.2 %): clipped +0.054, reverb +0.858, worst -0.036;
+    LSD wideband +0.168 (fails by 0.068).
+  - bal_c3.5 (26 windows, +8.3 %): clipped +0.056, reverb +0.785, worst
+    -0.035; LSD wideband +0.175 (fails).
+  - bal_c4 (27 windows / 600 s, +12.5 % GPU pass vs the 2 s default, -34 % vs
+    old Hann 41 windows): all tolerances pass - SI-SDR worst -0.034 (clean),
+    clipped +0.056, reverb +0.722; LSD worst +0.068 (codec), reverb -0.062,
+    wideband -0.018, sr16k -0.330; PESQ worst -0.0077 (reverb); STOI worst
+    -0.0018 (clipped); HF worst -0.385 (clipped); SNR worst +0.022 (better).
+    Chosen.
+  - c5 (C=5 / F=10, 30 windows, +25 %): passes all (LSD worst +0.091) but
+    costlier and worse LSD than c4.
+  - k0 shifts (k0=24/27/28) and max_edges: reverb SI-SDR -0.511 / -1.455 /
+    -2.146, LSD reverb +1.166, sr16k +1.847 (bad). c1: reverb -1.697.
+    Non-balanced c2.5 / c3: worse.
+- **Final validation (production code on the branch).** 9-condition 60 s suite
+  vs production (`48 kHz bf16 hann`, same container, `cudnn.benchmark=False`):
+  SI-SDR mean +0.075 dB, worst -0.034 (`clean`), `clipped` +0.056 (9.823 ->
+  9.879), `reverb` +0.722; PESQ worst -0.0077 (`reverb`), STOI worst -0.0018
+  (`clipped`), LSD worst +0.068 (`codec`), hf_db worst -0.385 (`clipped`), SNR
+  worst +0.022 (`reverb`). All eval_compare metric tolerances pass (SI-SDR
+  0.5, LSD 0.1, STOI 0.005, PESQ 0.05, HF 0.5, SNR 0.5). Real-recording suite
+  (20 clips, 157.9 s; `scripts/eval_quality.py --suite real --run
+  --compare-production --production-config "48 kHz bf16 hann"`): gate PASS,
+  worst-clip SI-SDR 42.69 dB vs the fp32 reference (`reverb-librispeech-large`),
+  worst LSD 0.26 (`noisy-real-car`); candidate vs production worst-clip SI-SDR
+  137.96 dB, worst LSD 0.00 (single-window flat pass, identical up to GPU
+  nondeterminism). 162.9 s real_long (multi-window): candidate vs production
+  SI-SDR 11.56 dB, LSD 4.67 dB, STOI 0.9884, hf_db -2.72 dB, max abs 0.317;
+  final RMS 0.0726 vs 0.0882 (-1.69 dB, both peak-limited to 0.999; the model
+  is not shift-equivariant and the clipped segment's peak drives the limiter
+  gain). 8 windows vs 12 for Hann 30/15 (7.80 s vs 10.44 s enhancer wall).
+- **Cost.** 600 s mono 48 kHz CLI (`--sr 48000 --amp bf16 --mono`, two runs):
+  43.7 / 42.8 s wall (mean 43.3 s, RTF 0.072), $0.0243 / $0.0241 (mean
+  $0.0242, $0.145/audio-hour), GPU pass 25.2 / 25.0 s (`gpu_only_seconds`,
+  GPU-only RTF 0.042), container 41.8 / 41.6 s; vs the REUS-74 2 s-context
+  default 44.6 s / $0.0232 / GPU pass 23.4 s (+1.7 s / +7 % GPU pass, +$0.001
+  / +4 % end-to-end) and vs Hann 30/15 41 windows (-34 % GPU pass). Auto-rate
+  CLI end-to-end (pending check b, measured with the REUS-74 2 s-context
+  default on `60b5384a`): 600 s mono 36.82 / 37.09 s (mean 36.96 s; gpu_pass
+  17.8 s, container 35.8 s, $0.0208); 600 s stereo 66.06 s (gpu_pass 36.0 s,
+  container 61.2 s, $0.0355) vs 94.1 s / $0.0516 before the resampled-streaming
+  fix (-29.8 % wall, -31.2 % cost); outputs 600.0 s 48 kHz mono/stereo FLAC,
+  manifest has `gpu_pass_s`.
+- **Tests.** Updated pinned expectations in `tests/test_reuse_core.py`
+  (`context_seconds` 4.0, balanced-edge keeps (0, 17), (17, 43), (43, 60),
+  middle chunk [15, 45], silence-skip comment), `tests/test_pipeline.py`
+  (3 chunks / 6 calls / 6 windows_total / 2 chunks), `tests/test_streaming.py`
+  (windows_total 3), `tests/test_estimate.py` (`context_seconds` 4.0,
+  `window_hop` (30, 22) / (24, 16), 30/22/2 factors). Full suite: 975 passed,
+  34 skipped.

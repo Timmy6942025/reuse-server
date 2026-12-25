@@ -87,7 +87,7 @@ PRESETS = {
     "quality": dict(sr=0, window=24.0),
     # fast: the cheap rate for band-limited speech. Windows stay auto (up to
     # 30 s): pinning 12/6 s costs ~6 dB SI-SDR and more passes (context
-    # windowing: 12 s window = 1.5 passes vs 1.15 at 30 s).
+    # windowing: 12 s window = 2.0 passes vs 1.36 at 30 s).
     "fast": dict(sr=32000),
 }
 
@@ -4866,7 +4866,7 @@ def main(argv=None) -> int:
                    help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    e.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
+    e.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.36 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default=None,
                    help="compute precision (default bf16)")
     e.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
@@ -4958,7 +4958,7 @@ def main(argv=None) -> int:
                     help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     wa.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content)")
     wa.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
+    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.36 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     wa.add_argument("--amp", choices=["bf16", "none"], default=None,
                     help="compute precision (default bf16)")
     wa.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
