@@ -9,3 +9,4 @@ logs_*.log
 *.raw
 *.egg-info/
 media/
+eval_clips/
