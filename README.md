@@ -950,18 +950,29 @@ The quality gate is a script too (it spends a little GPU time):
 
 ```bash
 python scripts/eval_quality.py --list       # reference set, configs, gate (free)
-python scripts/eval_quality.py --selftest   # metric math and clip generator (free)
+python scripts/eval_quality.py --selftest   # metric math, manifest and gate logic (free)
 python scripts/eval_quality.py --run        # enhance on Modal, score vs fp32, print REX
+
+python scripts/fetch_eval_suite.py          # fetch/build the real-recording suite (free)
+python scripts/eval_quality.py --suite real --list   # 20 real clips, sources, licenses (free)
+python scripts/eval_quality.py --suite real --run    # real-recording gate on Modal (~$0.05)
 ```
 
-`eval_quality.py` enhances a small fixed reference set twice on Modal - once
-with the fp32 reference config and once with the candidate config (default
-`48 kHz bf16`) - scores each output against the **fp32 reference output**
-(48 kHz, 50 % overlap) with SI-SDR and log-spectral distance (LSD), prints the
-REX table from `experiments/hillclimb/rex.py`, and exits non-zero when the
-worst clip is below the 40 dB SI-SDR gate (a floor, not proof of quality
-parity). `--clips` scores real speech files instead of the built-in generated
-set; see
+`eval_quality.py` enhances a fixed reference set twice on Modal - once with the
+fp32 reference config and once with the candidate config (default `48 kHz
+bf16`, the current production config) - scores each output against the **fp32
+reference output** (48 kHz, 50 % overlap) with SI-SDR and log-spectral distance
+(LSD), prints the REX table from `experiments/hillclimb/rex.py`, and exits
+non-zero when the worst clip is below the 40 dB SI-SDR gate (a floor, not proof
+of quality parity). The built-in set is two generated clips; `--suite real`
+runs the held-out 20-clip real-recording suite (clean, noisy, reverberant,
+clipped, multilingual and wideband speech, 157.9 s, checksummed sources and
+deterministic transforms) and reports worst-case results per condition.
+`--compare-production` scores a candidate directly against production, and
+`--save-samples DIR` saves input, fp32 reference, candidate and production WAVs
+plus `listening.md` for listening. `--clips` still scores arbitrary files. See
+[docs/quality.md](docs/quality.md) for the suite, provenance/licenses and the
+measured table, and
 [docs/performance.md](docs/performance.md#quality-eval-harness-scriptseval_qualitypy).
 
 For a candidate-vs-production comparison across conditions (SI-SDR, LSD, STOI,
@@ -996,9 +1007,9 @@ web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
 blood/audio-eval/ native audio eval/front-end prototype (Blood; metrics, listening, bench)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
-scripts/          docs/attribution guardrails and the quality eval gate
+scripts/          docs/attribution guardrails, quality eval gate and real-suite fetch
 experiments/      kernel/serving research and measurements (experiments/blood/: Blood prototype driver)
-docs/             performance log and engineering log
+docs/             performance log, engineering log, quality suite and quality evaluation
 ```
 
 ## License

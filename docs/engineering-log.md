@@ -402,6 +402,36 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   and four browser tests (reduced motion, queue enter/exit/reorder,
   theme/copy/scope swap, busy shimmer/checkbox).
 
+## Quality gate and real-recording suite
+
+- **Broader quality gate.** `scripts/eval_quality.py --suite real` runs the
+  fp32-vs-candidate gate on a held-out suite of 20 real recordings (157.9 s):
+  clean (3), noisy (4, including a real in-car recording), reverberant (3,
+  real OpenSLR 28 RIRs), clipped (2), multilingual (6: French, German,
+  Spanish, Italian, Hindi, Japanese) and wideband (2: 48 kHz Commons spoken
+  Wikipedia, 44.1 kHz LibriVox). Sources are license-clean public recordings
+  (LibriSpeech CC BY 4.0, DNS-Challenge CC BY 4.0, LibriVox public domain,
+  Wikimedia Commons CC BY-SA 4.0, OpenSLR 28 RIR/noise Apache 2.0) fixed by
+  `scripts/eval_suite.json` with SHA-256 checksums; `scripts/fetch_eval_suite.py`
+  downloads, verifies and builds the clips deterministically into the
+  gitignored `eval_clips/` (no audio committed). The built-in synthetic set
+  stays the default; `--clips`, `--list`, `--selftest` and `--json` stay
+  backward compatible.
+- **Reporting.** SI-SDR/LSD compare candidate output against the fp32
+  reference output (not clean ground truth); the 40 dB gate is a floor. The
+  script reports worst-case results per condition (`worst_by_category`),
+  `--compare-production` scores a candidate directly against the current
+  production config, and `--save-samples DIR` saves input, fp32 reference,
+  candidate and production WAVs plus `listening.md` for listening.
+- **Measured (2026-12-25, L40S SM89, main `6a2bf5e2` + suite branch,
+  production `48 kHz bf16` vs fp32 reference):** PASS, worst-clip SI-SDR
+  42.46 dB (`reverb-librispeech-large`), worst LSD 0.26 dB (`noisy-real-car`),
+  REX 4.34 (Q 1.00, 18.3 s GPU for 157.9 s audio), $0.0538 total (reference
+  $0.0337 + candidate $0.0201). Worst by condition: reverberant 42.46, clean
+  43.71, clipped 43.72, multilingual 43.93, wideband 44.45, noisy 44.93 dB.
+  Full provenance, licenses and the per-clip table are in
+  [quality.md](quality.md).
+
 ## Blood 0.0.22 audio eval prototype
 
 - **Prototype (`blood/audio-eval/`).** A native Blood 0.0.22 package

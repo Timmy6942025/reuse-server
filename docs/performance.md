@@ -639,8 +639,12 @@ enhancement path (kernels, autocast, overlap, rates). It wraps
 
 ```bash
 python scripts/eval_quality.py --list       # reference set, configs, gate (free)
-python scripts/eval_quality.py --selftest   # metric math and clip generator (free)
+python scripts/eval_quality.py --selftest   # metric math, manifest and gate logic (free)
 python scripts/eval_quality.py --run        # real Modal GPU run (spends GPU time)
+
+python scripts/fetch_eval_suite.py          # fetch/build the real-recording suite (free)
+python scripts/eval_quality.py --suite real --list   # 20 real clips, sources, licenses (free)
+python scripts/eval_quality.py --suite real --run    # real-recording gate on Modal (~$0.05)
 ```
 
 `--run` enhances a small fixed reference set twice on Modal: once with the fp32
@@ -677,6 +681,38 @@ the difference is inaudible above 16 kHz - use `experiments/eval/evaluate.py`
 and a listening test for those. For speed knobs (bf16, overlap, kernels)
 48 kHz bf16 measures ~44 dB against the fp32 reference output, comfortably
 above the gate.
+
+### Real-recording suite (`--suite real`)
+
+The built-in set is two generated clips; the held-out real-recording suite in
+[`scripts/eval_suite.json`](../scripts/eval_suite.json) is the broader gate
+Timmy asked for: 20 real recordings, 157.9 s, covering clean (3), noisy (4,
+including a real in-car recording), reverberant (3, real OpenSLR 28 RIRs),
+clipped (2), multilingual (6: French, German, Spanish, Italian, Hindi,
+Japanese) and wideband (2: 48 kHz Commons spoken Wikipedia and 44.1 kHz
+LibriVox) speech. Sources are license-clean public recordings (LibriSpeech
+CC BY 4.0, DNS-Challenge CC BY 4.0, LibriVox public domain, Wikimedia Commons
+CC BY-SA 4.0, OpenSLR 28 RIR/noise Apache 2.0) with SHA-256 checksums;
+`scripts/fetch_eval_suite.py` downloads and verifies them and applies the
+deterministic transforms into the gitignored `eval_clips/`. Full provenance,
+licenses, the measured per-clip table and the held-out policy are in
+[docs/quality.md](quality.md).
+
+Measured 2026-12-25 on L40S (SM89), main `6a2bf5e2` plus the suite branch,
+candidate = production `48 kHz bf16` vs the fp32 reference output: **PASS**,
+worst-clip SI-SDR **42.46 dB** (`reverb-librispeech-large`, reverberant
+condition), worst LSD **0.26 dB** (`noisy-real-car`), REX **4.34** (Q 1.00,
+18.3 s GPU for 157.9 s audio), **$0.0538** total (reference $0.0337 +
+candidate $0.0201). Worst by condition: reverberant 42.46 dB, clean 43.71,
+clipped 43.72, multilingual 43.93, wideband 44.45, noisy 44.93. All 20 clips
+passed the 40 dB gate; the far-field RIR clips are the closest to it.
+`--compare-production` runs production alongside a different candidate and
+scores candidate vs production directly; `--save-samples DIR` saves input,
+fp32 reference, candidate and production WAVs plus `listening.md` for a
+listening comparison. Every SI-SDR/LSD number compares outputs against the
+fp32 reference output (or production output for the vs-production columns),
+not against clean ground truth; the 40 dB gate is a floor, not proof of
+parity.
 
 ## Comprehensive quality and performance comparison (`scripts/eval_compare.py`)
 
