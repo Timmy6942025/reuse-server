@@ -250,13 +250,14 @@ def _load_config() -> dict:
 
 def _apply_config(args, cfg: dict, *, watch: bool = False) -> None:
     """Fill unset CLI options from config defaults; explicit CLI flags win."""
-    if getattr(args, "preset", None) is None and "preset" in cfg:
+    preset_cli = getattr(args, "preset", None) is not None
+    if not preset_cli and "preset" in cfg:
         args.preset = cfg["preset"]
-    if getattr(args, "sr", None) is None and "sr" in cfg:
+    if getattr(args, "sr", None) is None and "sr" in cfg and not preset_cli:
         args.sr = cfg["sr"]
-    if getattr(args, "window", None) is None and "window" in cfg:
+    if getattr(args, "window", None) is None and "window" in cfg and not preset_cli:
         args.window = cfg["window"]
-    if getattr(args, "hop", None) is None and "hop" in cfg:
+    if getattr(args, "hop", None) is None and "hop" in cfg and not preset_cli:
         args.hop = cfg["hop"]
     if getattr(args, "amp", None) is None:
         args.amp = cfg.get("amp", "bf16")
@@ -311,7 +312,9 @@ _GPU_PRICE = GPU_PRICE  # legacy name: the single-file path prices with it
 APP_NAME = "reuse-server"  # modal_app.py's App name: `reuse deploy` (disabled by default) and the snapshot path
 
 _ANALYZE_LIMIT = 50       # content checks per file: sample bigger batches instead
-_VIDEO_CONTAINERS = {".mp4", ".mov", ".mkv", ".webm"}
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".3gp",
+               ".flv", ".wmv", ".mpg", ".mpeg"}
+_VIDEO_CONTAINERS = _VIDEO_EXTS
 _MAX_CHANNELS = {"mp3": 2, "m4a": 8, "mp4": 8}
 
 
@@ -382,8 +385,6 @@ def _audio_duration(path: Path) -> float | None:
 
 def _has_video(path: Path) -> bool:
     """A real video stream (not cover art): what --out-ext mp4 needs."""
-    if path.suffix.lower() not in _VIDEO_CONTAINERS:
-        return False
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
@@ -392,6 +393,39 @@ def _has_video(path: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return True  # cannot tell: let the server decide rather than refuse a video
     return bool(r.stdout.strip())
+
+
+@functools.lru_cache(maxsize=32)
+def _ffmpeg_can_write(ext: str) -> bool:
+    """Can ffmpeg's CLI write this output extension? A local fact, checked before launch."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="reuse-fmt-") as d:
+            probe_path = Path(d) / f"probe.{ext}"
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+                 "-t", "0.01", "-y", str(probe_path)],
+                capture_output=True, text=True, timeout=30)
+            return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: let the real encode decide
+
+
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_encoders() -> frozenset[str] | None:
+    """Encoder names this ffmpeg build has, or None when it cannot be read."""
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    names = set()
+    for line in r.stdout.splitlines():
+        m = re.match(r"^\s*[VAS][.A-Z]{5}\s+(\S+)", line)
+        if m and m.group(1) != "=":
+            names.add(m.group(1))
+    return frozenset(names)
 
 
 def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = None,
@@ -523,7 +557,8 @@ def _estimate_plan(files: list[Path], cfg: dict, args, durations: dict | None = 
 
 
 def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
-              single: bool | None = None, probed: dict[Path, dict] | None = None) -> int:
+              single: bool | None = None, probed: dict[Path, dict] | None = None,
+              skipped: int = 0) -> int:
     """Dry run: what a batch would cost, without launching anything.
 
     Prices each file in its own bucket - `(one pass?, predicted rate)` - using
@@ -667,7 +702,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
                 except Exception:
                     continue
             content_checked += 1
-            rep = _content_report(a, secs[f])
+            rep = _content_report(a, secs[f], offset=getattr(args, "start", 0.0))
             if rep["content_warning"]:
                 content_warnings.append({
                     "file": str(f),
@@ -681,7 +716,8 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
     ordered = sorted(buckets.items(), key=lambda kv: -kv[1]["audio_s"])
     if as_json:
         print(json.dumps({
-            "dry_run": True, "files": len(files), "unreadable": [str(f) for f in bad],
+            "dry_run": True, "files": len(files), "skipped": skipped,
+            "unreadable": [str(f) for f in bad],
             "audio_seconds": round(audio_s, 1),
             "settings": {"sr": cfg["sr"] or 48000, "sr_requested": cfg["sr"],
                          "mono": bool(args.mono), "amp": args.amp,
@@ -706,6 +742,7 @@ def _estimate(files: list[Path], cfg: dict, args, durations: dict | None = None,
 
     h, rem = divmod(int(audio_s), 3600)
     print(f"dry run: {len(files)} file(s) · {h} h {rem // 60:02d} min audio"
+          + (f" · {skipped} skipped" if skipped else "")
           + (f" · {dual_n} dual-mono" if dual_n else "")
           + (f" · {len(bad)} unreadable" if bad else ""))
     loud_txt = ""
@@ -789,17 +826,20 @@ def _ceil_tenth(value: float) -> float:
     return math.ceil(float(value) * 10.0 - 1e-9) / 10.0
 
 
-def _content_report(a: dict, duration_s: float) -> dict:
+def _content_report(a: dict, duration_s: float, offset: float = 0.0) -> dict:
     """Turn `analyze()` speech metrics into JSON fields, a warning and a crop hint.
 
     `duration_s` is the length of the analyzed range (the crop when --start/--end
-    is used). A warning fires when the file is mostly non-speech, when no speech
-    is detected (clips of at least CONTENT_MIN_ANALYZE_S; shorter clips are not
-    flagged), or when an audible non-speech intro/outro is at least
-    CONTENT_EDGE_MIN_S long and not speech-like. Silent edges are not flagged as
-    noisy, and a suggested crop always covers every detected speech segment
-    (bounds are rounded outward to 0.1 s) so it never cuts detected speech.
+    is used) and `offset` is where that range starts in the file, so speech
+    times and suggested --start/--end crops are reported in file time. A warning
+    fires when the file is mostly non-speech, when no speech is detected (clips
+    of at least CONTENT_MIN_ANALYZE_S; shorter clips are not flagged), or when
+    an audible non-speech intro/outro is at least CONTENT_EDGE_MIN_S long and
+    not speech-like. Silent edges are not flagged as noisy, and a suggested crop
+    always covers every detected speech segment (bounds are rounded outward to
+    0.1 s) so it never cuts detected speech.
     """
+    offset = float(offset or 0.0)
     analyzed = float(a.get("analyzed_seconds") or 0.0)
     ratio = float(a.get("speech_ratio") or 0.0)
     speech_s = float(a.get("speech_seconds") or 0.0)
@@ -828,7 +868,8 @@ def _content_report(a: dict, duration_s: float) -> dict:
             last_end = float(segments[-1][1])
             span = last_end - first_start
             if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
-                crop = {"start": _floor_tenth(first_start), "end": _ceil_tenth(last_end)}
+                crop = {"start": _floor_tenth(first_start + offset),
+                        "end": _ceil_tenth(last_end + offset)}
         if crop:
             warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
                        "RE-USE is a speech enhancer and may silence music, rain or noise; "
@@ -848,8 +889,8 @@ def _content_report(a: dict, duration_s: float) -> dict:
                        and float(outro_db) > CONTENT_EDGE_NOISY_DBFS
                        and (outro_speech is None or float(outro_speech) < CONTENT_EDGE_SPEECH_MAX))
         if noisy_intro or noisy_outro:
-            crop_start = _floor_tenth(start) if start is not None else None
-            crop_end = _ceil_tenth(end) if (whole and end is not None) else None
+            crop_start = _floor_tenth(start + offset) if start is not None else None
+            crop_end = _ceil_tenth(end + offset) if (whole and end is not None) else None
             if (speech_span >= CONTENT_EDGE_MIN_S and crop_start is not None
                     and (crop_end is None or crop_end > crop_start + 0.5)):
                 crop = {"start": crop_start, "end": crop_end}
@@ -867,9 +908,10 @@ def _content_report(a: dict, duration_s: float) -> dict:
         "speech_ratio": round(ratio, 3),
         "speech_seconds": round(speech_s, 2),
         "non_speech_seconds": round(non_speech_s, 2),
-        "speech_start_s": round(float(start), 2) if start is not None else None,
-        "speech_end_s": round(float(end), 2) if end is not None else None,
-        "speech_segments": segments,
+        "speech_start_s": round(float(start) + offset, 2) if start is not None else None,
+        "speech_end_s": round(float(end) + offset, 2) if end is not None else None,
+        "speech_segments": ([[round(float(s) + offset, 2), round(float(e) + offset, 2)]
+                             for s, e in segments] if offset else segments),
         "analyzed_seconds": round(analyzed, 2),
         "content_warning": warning,
         "suggested_crop": crop,
@@ -1062,9 +1104,9 @@ def _normalize_loudness(path: Path, ext: str, target: float, true_peak: float, *
     pre_tp = pre.get("true_peak")
     need_limit = pre_tp is not None and (float(pre_tp) + gain) > float(true_peak) + 1e-6
     limit_db = float(true_peak) - LOUDNESS_LIMIT_HEADROOM_DB
-    tag = f"{os.getpid()}.{threading.get_ident()}"
-    tmp = path.with_name(f"{path.name}.loud.{tag}.{ext}")
-    best_tmp = path.with_name(f"{path.name}.loud.best.{tag}.{ext}")
+    tag = f"{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+    tmp = path.with_name(f".reuse-loud-{tag}.{ext}")
+    best_tmp = path.with_name(f".reuse-loud-best-{tag}.{ext}")
     best: tuple[float, float, bool, dict] | None = None
     best_dist = float("inf")
     history: list[tuple[float, float | None]] = []
@@ -1227,7 +1269,7 @@ def cmd_analyze(args) -> int:
             rc = 2
             continue
         sr, why = recommend_sr(a)
-        dm = _dual_mono(f) if info.channels == 2 else None
+        dm = _dual_mono(f, channels=info.channels) if info.channels >= 2 else None
         content = _content_report(a, info.duration_s)
         rows.append(dict(file=str(f), duration_s=round(info.duration_s, 2),
                          sample_rate=info.sample_rate, channels=info.channels,
@@ -1744,8 +1786,8 @@ def _settings_hash(cfg: dict, args, ext: str) -> str:
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
 
 
-def _load_manifest(out_dir: Path) -> dict:
-    """The batch manifest; {} when missing, and a copy kept when unreadable."""
+def _load_manifest(out_dir: Path, *, keep_bad: bool = True) -> dict:
+    """The batch manifest; {} when missing, and a copy kept when unreadable (unless keep_bad=False)."""
     path = out_dir / MANIFEST
     try:
         raw = path.read_text()
@@ -1759,12 +1801,15 @@ def _load_manifest(out_dir: Path) -> dict:
         if not (isinstance(man, dict) and isinstance(man.get("files"), dict)):
             raise ValueError("not a batch manifest")
     except Exception as e:
-        bad = out_dir / (MANIFEST + ".bad")
-        try:
-            bad.write_text(raw)  # never silently overwrite the only record of what was done
-        except OSError:
-            pass
-        print(f"warning: {path} is unreadable ({type(e).__name__}: {e}); kept {bad.name}\n"
+        kept = ""
+        if keep_bad:
+            bad = out_dir / (MANIFEST + ".bad")
+            try:
+                bad.write_text(raw)  # never silently overwrite the only record of what was done
+                kept = f"; kept {bad.name}"
+            except OSError:
+                pass
+        print(f"warning: {path} is unreadable ({type(e).__name__}: {e}){kept}\n"
               "  every output in this folder is treated as unverified", file=sys.stderr)
         return {"version": 1, "files": {}}
     return man
@@ -2139,11 +2184,13 @@ _NAME_MAX = 255
 _PATH_MAX = 1024 if sys.platform == "darwin" else 4096
 
 
-def _too_long(dst: Path) -> bool:
+def _too_long(dst: Path, reserve: int = 0) -> bool:
     """An unwritable path is a local fact: learn it before paying for a container."""
-    if len(os.fsencode(dst)) + 12 > _PATH_MAX:
+    if len(os.fsencode(dst)) + reserve + 12 > _PATH_MAX:
         return True
-    return any(len(os.fsencode(part)) > _NAME_MAX for part in dst.parts[1:])
+    if len(os.fsencode(dst.name)) + reserve > _NAME_MAX:
+        return True
+    return any(len(os.fsencode(part)) > _NAME_MAX for part in dst.parts)
 
 
 def _output_blocked(dst: Path) -> str | None:
@@ -2389,8 +2436,6 @@ def _accepts_stream(fn) -> bool:
 
 
 _PCM_CODECS = {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_u8", "pcm_s8"}
-_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".3gp",
-               ".flv", ".wmv", ".mpg", ".mpeg"}
 _COMPRESSED_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma",
                     ".wv", ".ape", ".alac"}
 _UPLOAD_MIN_BYTES = 1024 * 1024
@@ -2706,7 +2751,7 @@ def _require_modal() -> bool:
 def _summary_json(out_dir: Path, args, **fields) -> dict:
     """One shape for every batch --json object, so drivers need no special cases."""
     payload = {"out_dir": str(out_dir), "done": 0, "failed": 0, "seconds": 0.0,
-               "gpu": getattr(args, "gpu", "L40S"), "cost_usd": 0.0,
+               "gpu": getattr(args, "gpu", None) or "L40S", "cost_usd": 0.0,
                "audio_seconds": 0.0, "gpu_seconds": 0.0, "container_seconds": 0.0,
                "throughput": 0.0, "rtf": 0.0,
                "gpu_only_seconds": 0.0, "cpu_seconds": 0.0, "rtf_gpu": 0.0,
@@ -2903,7 +2948,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         runnable = []
         for f in files:
             dst = out_of(f)
-            if _too_long(dst):
+            if _too_long(dst, reserve=16):
                 fail(f, f"output path is too long ({len(os.fsencode(dst))} bytes)")
                 continue
             try:
@@ -3664,22 +3709,22 @@ def cmd_enhance(args) -> int:
     skip_existing_cli = bool(getattr(args, "skip_existing", False))
     preserve_tree_cli = bool(getattr(args, "preserve_tree", False))
     trust_existing_cli = bool(getattr(args, "trust_existing", False))
+    # Grammar: two paths = IN OUT (the classic single-file form); a folder,
+    # more than two paths, --out-dir or any YouTube link = batch (two files
+    # need --out-dir; YouTube links download into one batch). Config defaults
+    # must not turn a single-file IN OUT run into a batch.
+    batch = (bool(args.out_dir) or len(paths) > 2 or bool(url_inputs)
+             or any(Path(i).is_dir() for i in paths))
     try:
         cfg_file = _load_config()
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
-        if getattr(args, "json", False) and (getattr(args, "out_dir", None) or len(paths) > 2):
-            print(json.dumps(_summary_json(Path(getattr(args, "out_dir", None) or "enhanced"),
-                                           args, error=str(e))))
+        if getattr(args, "json", False) and batch:
+            print(json.dumps(_summary_json(
+                Path(getattr(args, "out_dir", None) or "enhanced").expanduser(),
+                args, error=str(e))))
         return 2
     _apply_config(args, cfg_file)
-    # Grammar: two paths = IN OUT (the classic single-file form); a folder,
-    # more than two paths, --out-dir or any YouTube link = batch (two files
-    # need --out-dir; YouTube links download into one batch).
-    batch = (bool(args.out_dir) or len(paths) > 2 or bool(url_inputs)
-             or any(Path(i).is_dir() for i in paths))
-    if batch and not args.out_dir and cfg_file.get("out_dir"):
-        args.out_dir = cfg_file["out_dir"]
     out_ext = getattr(args, "out_ext", None)
     parallel_given = getattr(args, "parallel", None)
     trust_existing = bool(getattr(args, "trust_existing", False))
@@ -3754,6 +3799,10 @@ def cmd_enhance(args) -> int:
         return bad("--hop max is 30 s with an automatic window")
 
     if batch:
+        if args.out_dir:
+            args.out_dir = str(Path(args.out_dir).expanduser())
+        elif cfg_file.get("out_dir"):
+            args.out_dir = str(Path(cfg_file["out_dir"]).expanduser())
         out_dir = Path(args.out_dir or "enhanced")
         if out_dir.exists() and not out_dir.is_dir():
             return bad(f"{out_dir} is not a folder")
@@ -3834,7 +3883,7 @@ def cmd_enhance(args) -> int:
                 return bad(f"cannot use {out_dir} as the output folder: {e}")
         skipped_local = skipped_yt = 0
         if args.skip_existing:
-            man = _load_manifest(out_dir)
+            man = _load_manifest(out_dir, keep_bad=not args.dry_run)
             sh = _settings_hash(cfg, args, ext)
             have_manifest = (out_dir / MANIFEST).exists()
 
@@ -3874,7 +3923,7 @@ def cmd_enhance(args) -> int:
             skipped_local = len(local_files) - len(keep)
             if skipped_local:
                 print(f"skipping {skipped_local} finished files in {out_dir}", file=sys.stderr)
-            if skipped_local and not have_manifest:  # now a manifest-backed batch output folder
+            if skipped_local and not have_manifest and not args.dry_run:  # now a manifest-backed batch output folder
                 for f in local_files if trust_existing else []:
                     dst = out_dir / local_names[f]
                     try:
@@ -3906,6 +3955,8 @@ def cmd_enhance(args) -> int:
         yt_json = {"youtube": yt_sources} if yt_sources else {}
         if not local_files and not yt_plan:
             if skipped:
+                if getattr(args, "dry_run", False):
+                    return _estimate([], cfg, args, skipped=skipped)
                 if args.json:
                     print(json.dumps(_summary_json(out_dir, args, skipped=skipped, **yt_json)))
                 return 0
@@ -3930,7 +3981,7 @@ def cmd_enhance(args) -> int:
                 if missing_dur:
                     print(f"note: {missing_dur} YouTube video(s) reported no duration - "
                           "priced at 0 s", file=sys.stderr)
-            return _estimate(files, cfg, args, probed=placeholders or None)
+            return _estimate(files, cfg, args, probed=placeholders or None, skipped=skipped)
         if not _require_modal():
             if args.json:
                 print(json.dumps(_summary_json(out_dir, args,
@@ -4045,11 +4096,13 @@ def cmd_enhance(args) -> int:
         print(f"error: {src} not found", file=sys.stderr)
         return 2
     dst = Path(dst_arg)
-    try:
-        dst.parent.mkdir(parents=True, exist_ok=True)  # never spend a GPU run on a bad path
-    except OSError as e:
-        print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
-        return 2
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)  # never spend a GPU run on a bad path
+        except OSError as e:
+            print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
+            return 2
     if _too_long(dst):
         print(f"error: output path is too long ({len(os.fsencode(dst))} bytes)", file=sys.stderr)
         return 2
@@ -4057,12 +4110,13 @@ def cmd_enhance(args) -> int:
     if blocked:
         print(f"error: {blocked}", file=sys.stderr)
         return 2
-    try:
-        with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".reuse-write-", delete=True):
-            pass
-    except OSError as e:
-        print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
-        return 2
+    if not dry_run:
+        try:
+            with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".reuse-write-", delete=True):
+                pass
+        except OSError as e:
+            print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
+            return 2
     from reuse_core.audio import probe
     try:
         info = probe(src)
@@ -4070,9 +4124,25 @@ def cmd_enhance(args) -> int:
     except Exception as e:
         print(f"error: cannot read {src}: {_short_err(e)}", file=sys.stderr)
         return 2
-    want_ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
-    want_ext = want_ext if want_ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
-    ch_err = _channel_error(want_ext, info.channels, args.mono)
+    ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
+    want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
+    if not _ffmpeg_can_write(ext):
+        print(f"error: unsupported output format .{ext} - ffmpeg cannot write it "
+              "(use .flac, .wav, .mp3, .m4a or .mp4)", file=sys.stderr)
+        return 2
+    if args.loudness is not None:
+        loud_ext = "aac" if ext == "mp4" else ext
+        codec = _LOUDNESS_CODECS.get(loud_ext)
+        if codec is None:
+            print(f"error: --loudness does not support .{ext} output - use .flac, .wav, "
+                  ".mp3, .m4a, .mp4, .ogg or .opus", file=sys.stderr)
+            return 2
+        encoders = _ffmpeg_encoders()
+        if encoders is not None and codec[-1] not in encoders:
+            print(f"error: --loudness needs the {codec[-1]} encoder for .{ext} output, "
+                  "which this ffmpeg does not have", file=sys.stderr)
+            return 2
+    ch_err = _channel_error(want, info.channels, args.mono)
     if ch_err:
         print(f"error: {ch_err}", file=sys.stderr)
         return 2
@@ -4088,8 +4158,10 @@ def cmd_enhance(args) -> int:
             print(f"error: hop ({cfg['hop']:g} s) must not exceed the automatic window "
                   f"({w:g} s)", file=sys.stderr)
             return 2
-    if getattr(args, "dry_run", False):
-        return _estimate([src], cfg, args, durations={src: eff})
+    if want == "mp4" and not _has_video(src):
+        print("error: MP4 output needs a video input - this file has no video stream",
+              file=sys.stderr)
+        return 2
     if dst.exists():
         if dst.resolve() == src.resolve():
             print(f"error: refusing to overwrite the input file {src} - pass a different output",
@@ -4105,11 +4177,11 @@ def cmd_enhance(args) -> int:
             print(f"error: {dst} already exists - pass --force to overwrite it.{hint}",
                   file=sys.stderr)
             return 2
+    if dry_run:
+        args.out_ext = ext
+        return _estimate([src], cfg, args, durations={src: eff})
     if not _require_modal():
         return 2
-
-    ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
-    want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
 
     from modal_app import Enhance, app
 
@@ -4281,7 +4353,7 @@ def cmd_enhance(args) -> int:
     loud_report = None
     try:
         part.replace(tmp)
-        local = dst.parent / f".reuse-{os.getpid()}-{time.time_ns()}.{want}"
+        local = dst.parent / f".reuse-{os.getpid()}-{time.time_ns()}.{ext}"
         if want == ext:  # the server already produced the final format
             shutil.copyfile(tmp, local)
         else:
@@ -4292,7 +4364,7 @@ def cmd_enhance(args) -> int:
                 return 1
         if args.loudness is not None:
             try:
-                loud_report = _normalize_loudness(local, want, args.loudness, args.true_peak,
+                loud_report = _normalize_loudness(local, ext, args.loudness, args.true_peak,
                                                   input_path=src, start=args.start,
                                                   duration=eff)
             except Exception as e:
@@ -4464,11 +4536,20 @@ def cmd_watch(args) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    folder = Path(args.folder)
+    if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 48000:
+        print("error: --sr must be 0 (auto) or between 8000 and 48000", file=sys.stderr)
+        return 2
+    if args.window is not None and args.window > 30:
+        print("error: --window max is 30 s (GPU memory)", file=sys.stderr)
+        return 2
+    if args.hop is not None and args.hop > 30 and (args.window is None or args.window == 0):
+        print("error: --hop max is 30 s with an automatic window", file=sys.stderr)
+        return 2
+    folder = Path(args.folder).expanduser()
     if not folder.is_dir():
         print(f"error: {folder} is not a folder", file=sys.stderr)
         return 2
-    out_dir = Path(args.out_dir or cfg_file.get("out_dir") or folder / "enhanced")
+    out_dir = Path(args.out_dir or cfg_file.get("out_dir") or folder / "enhanced").expanduser()
     if out_dir.resolve() == folder.resolve():
         print("error: --out-dir must be a different folder from the watched folder", file=sys.stderr)
         return 2
@@ -4723,7 +4804,11 @@ _reuse_complete() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup completion" -- "${cur}") )
+        if [[ "${cur}" == -* ]]; then
+            COMPREPLY=( $(compgen -W "--version -h --help" -- "${cur}") )
+        else
+            COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup completion" -- "${cur}") )
+        fi
         return 0
     fi
     cmd="${COMP_WORDS[1]}"
@@ -4807,6 +4892,10 @@ _reuse() {
         'completion:print a shell completion script'
     )
     if (( CURRENT == 2 )); then
+        if [[ "${words[2]}" == -* ]]; then
+            _arguments '--version[show the version and exit]' '-h[show help]' '--help[show help]'
+            return
+        fi
         _describe 'command' commands
         return
     fi
@@ -4888,6 +4977,7 @@ _reuse "$@"
 
 _COMPLETION_FISH = r'''# fish completion for reuse
 complete -c reuse -f
+complete -c reuse -n "__fish_use_subcommand" -l version -d "show the version and exit"
 complete -c reuse -n "__fish_use_subcommand" -a enhance -d "enhance audio files on Modal GPUs"
 complete -c reuse -n "__fish_use_subcommand" -a analyze -d "inspect files and suggest settings (local)"
 complete -c reuse -n "__fish_use_subcommand" -a calibrate -d "compare recorded GPU-seconds with the cost model"
