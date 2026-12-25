@@ -4,6 +4,7 @@ The stub backend is the module default (only main() sets MODAL_MODE from
 --stub/--modal), so the server is instantiated directly in a thread and the
 fake walker is made instant by replacing dev_server's time reference.
 """
+import concurrent.futures
 import json
 import io
 import re
@@ -37,7 +38,9 @@ def clean_state():
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
         deleted, deleted_dirs = set(ds.DELETED), dict(ds.DELETED_BATCH_DIRS)
         fail_once = set(ds.STUB_FAIL_ONCE)
+        yt_fail_once = set(ds.STUB_YT_FAIL_ONCE)
         ds.STUB_FAIL_ONCE.clear()
+        ds.STUB_YT_FAIL_ONCE.clear()
         ds.JOBS.clear()
         ds.FILES.clear()
         ds.BATCHES.clear()
@@ -76,6 +79,8 @@ def clean_state():
         ds.LINK.update(link)
         ds.STUB_FAIL_ONCE.clear()
         ds.STUB_FAIL_ONCE.update(fail_once)
+        ds.STUB_YT_FAIL_ONCE.clear()
+        ds.STUB_YT_FAIL_ONCE.update(yt_fail_once)
         ds._RATE_BUCKETS.clear()
 
 
@@ -1967,7 +1972,7 @@ def test_stub_batch_fails_a_fail_named_file_once_then_succeeds(http_server):
 
 # ---------------------------------------------------------------- console queue (node)
 _CONSOLE_PRELUDE = r'''
-const __log = { toasts: [], notices: [], logs: [], fetches: [], jobs: [], results: [] };
+const __log = { toasts: [], notices: [], logs: [], fetches: [], jobs: [], results: [], errors: [] };
 function __fakeEl() {
   return {
     hidden: false, textContent: '', innerHTML: '', value: '', disabled: false,
@@ -1997,6 +2002,11 @@ const fmtBytes = (n) => String(n) + ' B';
 const fmtClock = (s) => String(s);
 const toast = (m) => { __log.toasts.push(m); };
 const notice = (m) => { __log.notices.push(m); };
+const recordError = (...a) => { __log.errors.push(a); };
+const errText = (err, fallback) => (err && err.name === 'TypeError')
+  ? 'Could not reach the server - is it still running?'
+  : ((err && err.message) || fallback);
+const flashApiError = () => {};
 const logLine = (m) => { __log.logs.push(m); };
 const safeName = (t) => String(t || 'YouTube').replace(/[^a-zA-Z0-9._-]+/g, ' ').trim().slice(0, 80) || 'YouTube';
 let queue = [];
@@ -2495,6 +2505,23 @@ let queue = [], busy = false, queueDone = false, batch = null, file = null;
 const outfmtSel = { value: 'flac' };
 let renderQueue = () => {}, saveQueue = () => {}, updateEstimate = () => {};
 const qid = () => 'q' + Math.random().toString(36).slice(2, 8);
+const recordError = () => {};
+const errText = (err, fallback) => (err && err.name === 'TypeError')
+  ? 'Could not reach the server - is it still running?'
+  : ((err && err.message) || fallback);
+const sleep = (ms) => new Promise((r) => setTimeout(r, 0));
+const transientStatus = (s) => s === 408 || s === 429 || s >= 500;
+async function fetchWithRetry(url, opts = {}, { tries = 4, baseMs = 400, maxMs = 8000, onRetry = null } = {}) {
+  return fetch(url, opts);
+}
+let queueAutoStart = false, ytActive = 0;
+const YT_DL_CONCURRENCY = 3;
+const pendingDownloads = () => queue.filter((q) => q.yt && !q.file && (q.status === 'resolving' || q.status === 'downloading'));
+function pumpDownloads() {
+  for (const q of pendingDownloads()) {
+    if (!q._dl) { q._dl = true; downloadYouTube(q); }
+  }
+}
 let __fetchHandler = async (url, opts) => ({ ok: true, status: 200, json: async () => ({}), text: async () => '', blob: async () => new Blob(['x']) });
 let fetch = async (url, opts = {}) => {
   __log.fetches.push({ url: String(url), method: (opts.method || 'GET').toUpperCase(), body: opts.body || '' });
@@ -4375,3 +4402,176 @@ def test_history_toggle_uses_hamburger_icon():
     assert 'title="Previous runs"' in html
     assert '<path d="M4 7h16M4 12h16M4 17h16"/>' in html
     assert 'M4 12a8 8 0 0 1 13.7-5.6L20 8.7' not in html
+
+
+# ---------------------------------------------------------------- big playlists / bounded downloads
+def test_server_backlog_and_thread_flags():
+    srv = ds._Server(("127.0.0.1", 0), ds.Handler)
+    try:
+        assert srv.request_queue_size >= 128
+        assert srv.daemon_threads is True
+        assert srv.allow_reuse_address is True
+    finally:
+        srv.server_close()
+
+
+def test_server_accepts_a_burst_of_120_connections(http_server):
+    def one(_):
+        code, _, _ = _request(f"{http_server}/store")
+        return code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=120) as pool:
+        codes = list(pool.map(one, range(120)))
+    assert codes == [200] * 120
+
+
+def test_ingest_item_cap_defaults_cover_a_full_playlist(monkeypatch):
+    monkeypatch.delenv("REUSE_MAX_INGEST_ITEMS", raising=False)
+    assert ds.MAX_INGEST_ITEMS >= 120
+    assert ds._max_ingest_items() == ds.MAX_INGEST_ITEMS
+    monkeypatch.setenv("REUSE_MAX_INGEST_ITEMS", "7")
+    assert ds._max_ingest_items() == 7
+    monkeypatch.setenv("REUSE_MAX_INGEST_ITEMS", "0")
+    assert ds._max_ingest_items() == ds.MAX_INGEST_ITEMS
+
+
+def test_youtube_download_burst_of_120_is_accepted_and_bounded(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    monkeypatch.setattr(ds, "time", time)  # real sleeps so overlap is observable
+    monkeypatch.setattr(ds, "STUB_TICK", 0.01)
+    real_stub = ds._stub_youtube_download
+    lock = threading.Lock()
+    active = peak = 0
+
+    def tracked(ingest_id):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            real_stub(ingest_id)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(ds, "_stub_youtube_download", tracked)
+
+    def post(i):
+        body = json.dumps({"url": f"https://youtu.be/bulk{i}", "quality": "audio"}).encode()
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        return code, json.loads(raw).get("ingest")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=120) as pool:
+        results = list(pool.map(post, range(120)))
+    assert all(code == 200 for code, _ in results), results
+    ids = [ingest for _, ingest in results]
+    assert len(set(ids)) == 120
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with ds.LOCK:
+            stages = [ds.INGESTS.get(i, {}).get("stage") for i in ids]
+        if all(s == "done" for s in stages):
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError(f"downloads did not finish: {stages[:10]}")
+    assert peak <= ds.YT_DOWNLOAD_CONCURRENCY == 3
+    assert peak >= 1
+    with ds.LOCK:
+        assert all(ds.INGESTS[i]["stage"] == "done" for i in ids)
+        assert all(ds.INGESTS[i]["size"] > 0 for i in ids)
+
+
+def test_youtube_download_cap_returns_429(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    monkeypatch.setattr(ds, "_stub_youtube_download", lambda ingest_id: None)
+    monkeypatch.setenv("REUSE_MAX_INGEST_ITEMS", "1")
+    body = json.dumps({"url": "https://youtu.be/one"}).encode()
+    headers = {"Content-Type": "application/json"}
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body, headers=headers)
+    assert code == 200, raw
+    code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body, headers=headers)
+    assert code == 429 and "too many downloads" in json.loads(raw)["detail"]
+
+
+def test_cancelled_queued_download_never_starts(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    called = []
+    monkeypatch.setattr(ds, "_stub_youtube_download", lambda ingest_id: called.append(ingest_id))
+    for _ in range(ds.YT_DOWNLOAD_CONCURRENCY):
+        assert ds.YT_DL_SEM.acquire(timeout=1)
+    try:
+        body = json.dumps({"url": "https://youtu.be/cancelme"}).encode()
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        assert code == 200, raw
+        ingest = json.loads(raw)["ingest"]
+        code, raw, _ = _request(f"{http_server}/youtube/download/{ingest}", "DELETE")
+        assert code == 200 and json.loads(raw)["cancelled"] is True
+    finally:
+        for _ in range(ds.YT_DOWNLOAD_CONCURRENCY):
+            ds.YT_DL_SEM.release()
+    time.sleep(0.1)
+    assert called == []
+
+
+def test_stub_youtube_download_fails_and_flaky_recovers(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+
+    def post(url):
+        body = json.dumps({"url": url, "quality": "audio"}).encode()
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        assert code == 200, raw
+        return json.loads(raw)["ingest"]
+
+    fail = post("https://youtu.be/fail-one")
+    st = _ingest_done(http_server, fail)
+    assert st["stage"] == "error" and "simulated download failure" in st["error"]
+    flaky = post("https://youtu.be/flaky-one")
+    st = _ingest_done(http_server, flaky)
+    assert st["stage"] == "error" and "transient" in st["error"]
+    again = post("https://youtu.be/flaky-one")
+    st = _ingest_done(http_server, again)
+    assert st["stage"] == "done" and st["size"] > 0
+
+
+def test_playlist_of_120_downloads_ingests_and_batches(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    monkeypatch.setattr(ds, "_probe_duration", lambda payload: 0.2)
+
+    def post(i):
+        body = json.dumps({"url": f"https://youtu.be/sermon{i}", "quality": "audio"}).encode()
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        assert code == 200, raw
+        return json.loads(raw)["ingest"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=120) as pool:
+        ids = list(pool.map(post, range(120)))
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with ds.LOCK:
+            stages = [ds.INGESTS.get(i, {}).get("stage") for i in ids]
+        if all(s == "done" for s in stages):
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError(f"downloads did not finish: {stages[:10]}")
+    names = "&".join(f"filename=sermon{i}.wav" for i in range(120))
+    code, raw, _ = _request(f"{http_server}/batch?{names}", "POST", b"")
+    assert code == 200, raw
+    batch = json.loads(raw)["batch"]
+    for i, ingest in enumerate(ids):
+        body = json.dumps({"ingest": ingest}).encode()
+        code, raw, _ = _request(f"{http_server}/batch/{batch}/ingest?index={i}", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        assert code == 200, (i, raw)
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+    assert code == 200, raw
+    st = _wait_stage(http_server, batch, timeout=20)
+    assert st["stage"] == "done" and st["total"] == 120 and st["done"] == 120 and st["failed"] == 0
+    assert len(st["files"]) == 120 and all(f["status"] == "done" for f in st["files"])
+    status, data, _ = _request(f"{http_server}/batch/{batch}/file/119/result")
+    assert status == 200 and data.startswith(b"RIFF")

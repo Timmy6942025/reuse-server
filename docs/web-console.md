@@ -157,6 +157,15 @@ All limits are configurable through environment variables on the deployed
 | `REUSE_CALLBACK_TIMEOUT_S` | `5` | timeout for one webhook POST |
 | `REUSE_CALLBACK_RETRY_S` | `0.5` | delay before the single webhook retry |
 
+The local dev server (`web/dev_server.py`) keeps larger local budgets so a
+full playlist can queue: `REUSE_MAX_TOTAL_MB`, `REUSE_MAX_STORE_MB` and
+`REUSE_MAX_INGEST_MB` default to `16384` (16 GiB), `REUSE_MAX_INGEST_ITEMS`
+defaults to `500`, and single-job payloads kept in memory are capped at 1 GiB.
+YouTube downloads run at most 3 at a time (`YT_DOWNLOAD_CONCURRENCY`), and the
+server accepts a 128-connection backlog so a 120-item playlist does not hit
+connection refusals. The deployed `web` function keeps the 1024 MB defaults
+above; set the same environment variables to lower the local budgets.
+
 - **Rate limiting:** a thread-safe token bucket keyed by the authenticated
   token (or by client IP when the token is missing/wrong, so bad-token
   attempts are limited per IP). The client IP is the connection peer;
@@ -295,6 +304,18 @@ enter/exit/reorder, progress shimmer and the A/B scope crossfade.
 `prefers-reduced-motion: reduce` turns off all motion (including the
 `::details-content` expand/collapse transition) while preserving the static
 state cues (color, text, icons).
+
+The topbar **Errors** button opens a persisted error-history panel (local
+storage `reuseErrors`, newest first, last 200 kept) with timestamps, the
+failure kind/action/item and message; **Copy all** copies the list as
+`[YYYY-MM-DD HH:MM:SS] kind[/action] · item: message` lines and **Clear**
+empties it. Failures from downloads, previews, batches and YouTube resolves
+are recorded there instead of only flashing a toast. Long WAV previews decode
+a bounded prefix (up to 120 s) for the waveform/spectrogram, and files the
+browser cannot preview show a non-error `preview skipped` state while still
+recording the reason in the error history. Playlist downloads run at most 3 at
+a time, stay in the queue across reloads, and **Enhance** waits for pending
+downloads before starting the batch.
 
 ## Cost and verification
 

@@ -426,11 +426,14 @@ stop the app when done with `reuse deploy --stop`; see
 from the CLI bar (`[i/N] ... %`),
 results are served from disk with range support, "Download all (this batch)"
 zips with CLI-style `-1`/`-2` naming, three consecutive failed files stop the
-batch, and a reload reattaches to a live batch. The store holds at most 1 GiB
-in memory, 500 files per batch and 20 batches (oldest finished evicted, 60 s
-grace); the batch deadline scales from total audio (floor 30 min, cap 4 h).
-MP4 batches need a CLI with `--out-ext mp4` (this checkout has it; older CLIs
-refuse `fmt=mp4` with 400 and run video one at a time).
+batch, and a reload reattaches to a live batch. The local server holds at most
+1 GiB of single-job results in memory, 16 GiB of batch/download staging on
+disk (`REUSE_MAX_TOTAL_MB`/`REUSE_MAX_STORE_MB`/`REUSE_MAX_INGEST_MB`), 500
+files per batch, 500 waiting YouTube downloads (`REUSE_MAX_INGEST_ITEMS`) and
+20 batches (oldest finished evicted, 60 s grace); YouTube downloads run at
+most 3 at a time, and the batch deadline scales from total audio (floor 30
+min, cap 4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has
+it; older CLIs refuse `fmt=mp4` with 400 and run video one at a time).
 
 YouTube input: "or upload from YouTube" expands a single paste box for a
 video, playlist/series or channel link; Enter splits it into Video · MP4 and
