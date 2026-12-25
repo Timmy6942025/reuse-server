@@ -916,7 +916,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                     for _ in range(nch)]
             done_work = 0
             finalized = 0
-            t_gpu = time.monotonic()
+            t_gpu = time.perf_counter()
             for idx, win in enumerate(windows):
                 check_cancel()
                 a, b = max(win.start, 0), min(win.end, n_region)
@@ -968,7 +968,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                     finalized = end_f
             if finalized < n_region:
                 finalize(finalized, n_region)
-            gpu_pass_s = time.monotonic() - t_gpu
+            gpu_pass_s = time.perf_counter() - t_gpu
             out.flush()
         except BaseException:
             encoder.abort()
