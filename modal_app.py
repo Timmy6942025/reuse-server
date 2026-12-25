@@ -25,6 +25,7 @@ The first run builds the image (~10 min, cached afterwards).
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -167,6 +168,8 @@ def _env_number(name: str, default: float, *, minimum: float | None = None) -> f
     try:
         value = float(raw)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
         return default
     if minimum is not None and value < minimum:
         return default

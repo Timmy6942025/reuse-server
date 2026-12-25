@@ -305,6 +305,17 @@ class CudaEnhancer:
         self.device = torch.device(device)
         if prev_device != self.device and getattr(self, "fused_ln", None) is not None:
             getattr(self.fused_ln, "_cache", {}).clear()
+        sm89 = (self.device.type == "cuda" and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(self.device) == (8, 9))
+        if self.patched_scan and not sm89:
+            # The patched scan is sm_89-only: put the stock kernel back before
+            # the model can run on CPU or another GPU.
+            _restore_stock_scan()
+            self.patched_scan = False
+            if self.pad_mode >= 3:
+                self.pad_mode = 1
+                for blk in self.model.TSMamba:
+                    blk.pad_mode = 1
         if self.use_fused and not self.patched_scan and self.device.type == "cuda":
             self.patched_scan = _load_patched_scan(self.device)
             if self.patched_scan:
@@ -317,8 +328,6 @@ class CudaEnhancer:
                 for blk in self.model.TSMamba:
                     blk.pad_mode = 1
         self.model = self.model.to(self.device)
-        sm89 = (self.device.type == "cuda" and torch.cuda.is_available()
-                and torch.cuda.get_device_capability(self.device) == (8, 9))
         if not (self.use_fused and sm89):
             # Drop extensions loaded for a previous device: they are sm_89-only
             # and must not run on another GPU or on CPU.
