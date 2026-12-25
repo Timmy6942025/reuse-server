@@ -45,7 +45,7 @@ from pathlib import Path
 INSTALL_HINT = 'pip install "reuse-server[youtube]"   (or: pip install yt-dlp)'
 SETUP_HINT = "run `reuse youtube-setup` (or click Set up native YouTube downloader in the console)"
 MAX_ENTRIES = 200
-AUDIO_FORMAT = "wav"  # lossless hand-off to the enhancer; ffmpeg is already required
+AUDIO_FORMAT = "m4a"  # native YouTube audio container; no transcode, ~10x smaller than WAV
 BACKEND_ENV = "REUSE_YT_BACKEND"  # blood | yt-dlp (default)
 BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
 BLOOD_TOOLCHAIN_ENV = "REUSE_BLOOD"  # path to the blood compiler
@@ -804,7 +804,8 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
              register=None, info: dict | None = None) -> Path:
     """Fetch one video into `dest` (its own folder) and return the media file.
 
-    Audio: the best audio stream (WAV from yt-dlp, m4a from blood-yt).
+    Audio: the best audio stream kept native (m4a from yt-dlp and blood-yt; no
+    transcode, so a 10-minute video is ~10 MB instead of ~115 MB WAV).
     Video: best video + best audio merged to MP4, so the picture survives.
     `register(proc)` hands the process out so a caller can kill a cancelled
     download; `on_progress(fraction)` is called as the transfer advances;
@@ -851,7 +852,7 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -
         cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
                 "--merge-output-format", "mp4", "--remux-video", "mp4"]
     else:
-        cmd += ["-f", "bestaudio/best", "-x", "--audio-format", AUDIO_FORMAT]
+        cmd += ["-f", f"bestaudio[ext={AUDIO_FORMAT}]/bestaudio/best"]
     dest.mkdir(parents=True, exist_ok=True)
     for attempt in range(2):
         try:

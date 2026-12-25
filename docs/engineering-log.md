@@ -216,7 +216,7 @@ measured model, and make the web queue share the CLI's one-container batch.
   expands under the drop zone, Enter splits it into Video · MP4 / Audio only
   buttons, playlist/channel resolve with select-all/per-item, queue rows
   with source/status/progress, cancel/retry/reload restore. `web/youtube.py`
-  wraps yt-dlp (`bestaudio` -> WAV, `bestvideo+bestaudio` -> MP4) with readable
+  wraps yt-dlp (`bestaudio` -> native m4a, `bestvideo+bestaudio` -> MP4) with readable
   failure messages; `REUSE_YT_BACKEND=blood` + `REUSE_BLOOD_YT` opts into
   `blood-yt` with automatic fallback. Endpoints: `/youtube/status`,
   `/youtube/resolve`, `/youtube/download` (+ poll, `/source`, DELETE),
@@ -1017,3 +1017,20 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   MP3, checks the waveform lanes/labels, the full 4k-20k spectrogram labels
   for both, and the unchanged estimate (83 s / $0.05); it fails on the pre-fix
   console. No Modal GPU spend.
+
+## Native m4a YouTube downloads
+
+- **Problem.** yt-dlp audio downloads ran `-x --audio-format wav`, decoding every
+  video to 48 kHz 16-bit WAV: a 10-minute video is ~115 MB instead of ~10 MB
+  m4a, so a 100+ video playlist meant 11+ GB in ingest (eviction dropped
+  finished downloads) and 10x larger browser uploads.
+- **Fix.** Audio downloads keep YouTube's native stream:
+  `-f bestaudio[ext=m4a]/bestaudio/best` with no `-x`/`--audio-format`, so
+  yt-dlp writes the m4a (or webm) it downloaded byte-for-byte; the Blood
+  backend already returned m4a. The CLI's extension fallback and dry-run
+  placeholders use `.m4a` too. Ingest, ffprobe and the enhancer accept the m4a
+  as-is (ffmpeg decodes it for the GPU pass).
+- **Tests.** Updated the yt-dlp argv/extension assertions in
+  `tests/test_youtube.py`, `tests/test_dev_server.py` and
+  `tests/test_cli_helpers.py`; the lifecycle test checks the ingest reports
+  `ext: "m4a"` and serves `audio/mp4`. No Modal GPU spend.

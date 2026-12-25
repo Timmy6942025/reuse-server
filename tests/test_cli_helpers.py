@@ -836,7 +836,7 @@ if opt("-o"):
         sys.exit(1)
     for pct in step.get("progress", cfg.get("progress", [50.0, 100.0])):
         print("[download] %5.1f%% of 4096 bytes at 1.00MiB/s ETA 00:01" % pct, flush=True)
-    ext = "mp4" if "--merge-output-format" in args else "wav"
+    ext = "mp4" if "--merge-output-format" in args else "m4a"
     out = opt("-o").replace("%(id)s", video_id(args[-1])).replace("%(ext)s", ext)
     p = Path(out)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1003,7 @@ def test_enhance_youtube_single_video_uses_batch_pipeline(tmp_path, fake_ytdlp, 
     c = calls[0]
     assert len(c["files"]) == 1
     f = c["files"][0]
-    assert f.name == "A single sermon.wav"
+    assert f.name == "A single sermon.m4a"
     assert c["names"][f] == "A single sermon.enhanced.flac"
     assert c["exists"] == [True]
     assert not f.exists()  # the temp download is cleaned up after the batch
@@ -1018,8 +1018,9 @@ def test_enhance_youtube_single_video_uses_batch_pipeline(tmp_path, fake_ytdlp, 
     download = [a for a in argv if "-o" in a]
     assert len(resolve) == 1 and len(download) == 1
     assert "--no-playlist" in download[0]
-    assert "bestaudio/best" in download[0]
-    assert "-x" in download[0] and "wav" in download[0]
+    assert download[0][download[0].index("-f") + 1] == "bestaudio[ext=m4a]/bestaudio/best"
+    assert "-x" not in download[0] and "--audio-format" not in download[0]
+    assert "bestaudio[ext=m4a]/bestaudio/best" in download[0]
     assert download[0][-1] == key
     err = capsys.readouterr().err
     assert "[1/1] downloading A single sermon" in err
@@ -1040,7 +1041,7 @@ def test_enhance_youtube_playlist_downloads_each_entry(tmp_path, fake_ytdlp, mon
                    "--out-dir", str(out)])
     assert rc == 0
     files, names, kw = calls[0]
-    assert [f.name for f in files] == ["Part 1.wav", "Part 2.wav", "Part 3.wav"]
+    assert [f.name for f in files] == ["Part 1.m4a", "Part 2.m4a", "Part 3.m4a"]
     assert [names[f] for f in files] == [
         "Part 1.enhanced.flac", "Part 2.enhanced.flac", "Part 3.enhanced.flac"]
     assert [kw["positions"][f] for f in files] == [1, 2, 3]
@@ -1094,7 +1095,7 @@ def test_enhance_youtube_duplicate_titles_are_numbered(tmp_path, fake_ytdlp, mon
     assert cli.main(["enhance", "https://www.youtube.com/playlist?list=PL1",
                      "--out-dir", str(out)]) == 0
     files, names = calls[0]
-    assert [f.name for f in files] == ["Same.wav", "Same.wav"]
+    assert [f.name for f in files] == ["Same.m4a", "Same.m4a"]
     assert [names[f] for f in files] == ["Same.enhanced.flac", "Same.enhanced-1.flac"]
 
 
@@ -1216,7 +1217,7 @@ def test_enhance_youtube_partial_download_failure_continues(tmp_path, fake_ytdlp
     assert "[2/3]" in captured.err and "[3/3]" in captured.err
     assert len(backend.batch_calls) == 1
     sent = [Path(name).name for name, _s, _d in backend.batch_calls[0]["items"]]
-    assert sent == ["Part 2.wav", "Part 3.wav"]
+    assert sent == ["Part 2.m4a", "Part 3.m4a"]
     assert not Path(backend.batch_calls[0]["items"][0][0]).exists()
 
 
@@ -1344,7 +1345,7 @@ def test_enhance_youtube_mixed_local_and_url(tmp_path, fake_ytdlp, monkeypatch):
     rc = cli.main(["enhance", str(local), "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)])
     assert rc == 0
     files, names, kw = calls[0]
-    assert files[0] == local and files[1].name == "A single sermon.wav"
+    assert files[0] == local and files[1].name == "A single sermon.m4a"
     assert names[local] == "local.enhanced.flac"
     assert names[files[1]] == "A single sermon.enhanced.flac"
     assert kw["positions"][local] == 1 and kw["positions"][files[1]] == 2
@@ -1364,7 +1365,7 @@ def test_enhance_youtube_title_falls_back_to_video_id(tmp_path, fake_ytdlp, monk
     monkeypatch.setattr(cli, "_require_modal", lambda: True)
     assert cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out)]) == 0
     files, names = calls[0]
-    assert files[0].name == "dQw4w9WgXcQ.wav"
+    assert files[0].name == "dQw4w9WgXcQ.m4a"
     assert names[files[0]] == "dQw4w9WgXcQ.enhanced.flac"
 
 

@@ -465,9 +465,10 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --dry-run               # metadata 
 A link (or a bare 11-character video id) switches to batch mode; outputs are
 named from the sanitized video title (`<title>.enhanced.<ext>`, falling back to
 the video id when the title has no usable characters), de-duplicated with
-`-1`, `-2` when titles collide. Audio is downloaded by default (WAV from
-yt-dlp, m4a from the Blood backend); `--out-ext mp4` downloads the video
-instead and keeps the picture. Playlists and channels resolve first (the same
+`-1`, `-2` when titles collide. Audio is downloaded by default and kept in
+its native m4a stream (no WAV transcode, so a 10-minute video is ~10 MB
+instead of ~115 MB); `--out-ext mp4` downloads the video instead and keeps
+the picture. Playlists and channels resolve first (the same
 `--flat-playlist` listing the web console uses, up to 200 entries with a note
 when truncated); local files and links can be mixed in one batch. Downloads go
 to a temporary folder that is removed when the command exits, including on
@@ -763,8 +764,8 @@ per-item checkboxes; the chosen ones join the queue as items with their own
 download progress, and a single video is added directly. Downloads run
 server-side through the shared `youtube.py` adapter (`web/youtube.py` is a
 compatibility shim for the console) and land in the same one-container batch
-as uploaded files: audio downloads are handed off as WAV (m4a from the Blood
-backend); yt-dlp video downloads are remuxed to MP4, while the Blood backend's
+as uploaded files: audio downloads keep YouTube's native m4a stream (no WAV
+transcode, ~10x smaller); yt-dlp video downloads are remuxed to MP4, while the Blood backend's
 video download can be mp4, webm or mkv depending on the selected codecs; video
 items batch together as MP4 when the CLI supports `--out-ext mp4` (this
 checkout does; older CLIs run them one at a time). A failed download can be

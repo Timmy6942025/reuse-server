@@ -291,7 +291,9 @@ deadline scaled from the batch's audio. `fmt` supports `flac`, `wav`, `mp3`,
 `GET /youtube/status`, `POST /youtube/resolve`, `POST /youtube/download`,
 `GET /youtube/download/{id}` (and `/source`) and `DELETE
 /youtube/download/{id}` work server-side through the shared `youtube.py`
-adapter and yt-dlp in the image. Downloads are staged on `/results` and
+adapter and yt-dlp in the image. Audio downloads keep YouTube's native
+compressed stream (m4a from yt-dlp and Blood; no WAV transcode, so a 10-minute
+video is ~10 MB instead of ~115 MB). Downloads are staged on `/results` and
 handed to a batch slot with `POST /batch/{id}/ingest`. The deployed image has
 no Blood downloader and no `POST /youtube/setup` route; its
 `GET /youtube/status` returns only `available`, `backend`, `version`, `hint`,
