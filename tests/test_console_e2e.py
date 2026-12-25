@@ -1207,6 +1207,12 @@ def test_narrow_viewport_long_names_and_many_queue_items(console):
     names = [f"a-very-long-recording-name-that-keeps-going-and-going-{i:02d}.wav" for i in range(10)]
     console.upload(*[console.wav(n) for n in names])
     console.wait("document.querySelectorAll('#queueList .q-item').length === 10")
+    # Queue rows slide in with a transform, so a hit target measured mid-animation
+    # can come back as 23.9999px; let the entrance animation settle and poll the
+    # rect with a bounded timeout instead of sampling a single frame.
+    console.wait("document.querySelectorAll('#queueList .q-item.q-enter').length === 0", timeout=10)
+    console.wait("(() => { const b = document.querySelector('#queueList .q-x'); const r = b.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; })()",
+                 timeout=5, desc="queue .q-x hit area >= 24px at narrow viewport")
     assert console.eval("window.innerWidth") == 390
     assert console.eval("document.documentElement.scrollWidth <= window.innerWidth + 1") is True
     assert console.eval("document.querySelector('.panel').getBoundingClientRect().right <= window.innerWidth + 1") is True
