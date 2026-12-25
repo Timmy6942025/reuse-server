@@ -173,7 +173,7 @@ measured model, and make the web queue share the CLI's one-container batch.
   deadline scaled from total audio (floor 30 min, cap 4 h). MP4 batches are
   refused unless the CLI has `--out-ext mp4`.
 - **Blood YouTube prototype (PR #7).** `blood/yt/` is a ~1,000-line native Blood
-  downloader (originally 0.0.20, now pinned to 0.0.22; 1,152 lines including
+  downloader (originally 0.0.20, now pinned to 0.0.23; 1,152 lines including
   tests; 2.0 MB binary): VISIONOS
   InnerTube client + `visitorData` for direct googlevideo URLs, 10 MiB `Range`
   requests, `ffmpeg -c copy` mux, single/playlist/channel inputs, audio/video
@@ -187,6 +187,30 @@ measured model, and make the web queue share the CLI's one-container batch.
   `0d07ddc`); `blood check`, `blood test` (15/15), `blood lint` (advice only
   from vendored http/tls) and `blood build -o blood-yt` (2.0 MB) pass on the
   0.0.22 toolchain, and a live audio download still works.
+- **Blood 0.0.23 upgrade.** Both `blood/yt` and `blood/audio-eval` now pin
+  `refs/tags/v0.0.23` (commit `f3fc22c`): `blood/yt` deps `http`, `http.tls`,
+  `schedule`, `tls`, `tls.io` plus the new transitive `html` dep (http now
+  depends on `pkg/html`); `blood/audio-eval` deps `audio` and `flac` (`flac` is
+  byte-identical to 0.0.22). `blood pkg lock`/`blood pkg fetch` refreshed the
+  hashes and receipt domains. `blood rewrite --pass explicit-visibility`
+  applied one change (`RANGE_CHUNK_BYTES` is now `pub const`); the other four
+  passes (`namespace-semicolon`, `bare-match-variant`, `callable-type`,
+  `attribute-syntax`) report no changes and all five are idempotent. No
+  breaking changes hit our code: every source file already declares its
+  namespace, no relative rpaths, no triangular pair loops or SIMD checked-int
+  paths, and the workspace cache moved out of the checkout to
+  `<cache>/v1/ws/<key>/f36/` (locked packages under `<cache>/v1/pkgs/`).
+  `blood check`, `blood test` (15/15 yt, 13/13 audio-eval), `blood lint`
+  (0 findings) and `blood build` pass on the 0.0.23 toolchain. Automatic
+  `pkg/http` 0.0.23 improvements benefit `blood/yt` without code changes:
+  IPv4-first dialer (then IPv6), pooled-connection liveness check, `obs-fold`
+  response headers, and HTTP-date `Retry-After`. `pkg/audio` 0.0.23 only made
+  `Chord.notes` public and added `Chord.count` (unused here); `pkg/http`
+  io_uring `Exchange` servers are Linux-only, and `pkg/ui`/`pkg/html`/`pkg/svg`
+  are not used by these packages. Audio-eval bench re-check on a fresh 600 s
+  mono 16-bit clip: FLAC encode 474.8 ms vs ffmpeg 1111.0 ms (2.34x) and
+  soundfile 579.9 ms (1.22x), output 42,625,350 vs 42,712,644 bytes, bit-exact
+  round-trip; `pkg/flac` is unchanged so no regression.
 - **YouTube input + queue polish + opt-in Blood backend (PR #8).** The console
   gets "or upload from YouTube" (video/playlist/channel): a single paste box
   expands under the drop zone, Enter splits it into Video · MP4 / Audio only
@@ -453,13 +477,20 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
 
 - **Prototype (`blood/audio-eval/`).** A native Blood 0.0.22 package
   (`blood_audio_eval`; deps `pkg/audio` + `pkg/flac` pinned to tag `v0.0.22`,
-  commit `0d07ddc`): `metrics` (SI-SDR, LSD, HF band diff, worst 1 s frame,
-  BS.1770-4 QA), `compare` (prod vs ref, cand vs ref, cand vs prod), `listen`
+  commit `0d07ddc`, now upgraded to `v0.0.23` / `f3fc22c`): `metrics`
+  (SI-SDR, LSD, HF band diff, worst 1 s frame, BS.1770-4 QA), `compare` (prod vs ref, cand vs ref, cand vs prod), `listen`
   (aligned 24-bit WAV excerpts + NOTES.md + manifest), `bench` (isolated
   WAV/FLAC/QA/metric timings), `transcode` (native WAV/FLAC front-end).
   `blood check`, `blood test` (13/13), `blood lint` (advice only from vendored
   audio) and `blood build -o blood-eval` pass on the 0.0.22 toolchain;
   production code is unchanged and the prototype is not wired into the CLI.
+- **0.0.23 upgrade.** `blood-eval` reports `blood-eval 0.1.0 (Blood 0.0.23
+  prototype)` and `listen` writes `Blood 0.0.23 native prototype` in
+  `NOTES.md`. `pkg/audio` still keeps `Buffer`/`WavClip`/`LufsStats`/`QaReport`
+  fields private (only `Chord.notes`/`Chord.count` changed), `pkg/flac` is
+  unchanged, and the 0.0.23 re-check on a fresh 600 s clip confirmed FLAC
+  encode 2.34x faster than ffmpeg (1.22x vs soundfile), bit-exact, smaller
+  output. See the 0.0.23 upgrade bullet above for the full verification.
 - **No GPU backend in Blood 0.0.22.** `pkg/gpu` is a host-agnostic
   resource/lease/cache layer with a simulator, `pkg/shader` is WGSL fragment
   shaders with a CPU interpreter, and `pkg/blas` is CPU only - there is no
@@ -504,8 +535,9 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   Listening excerpts (prod/cand/ref, 24-bit WAV, NOTES.md, manifest) were
   exported for both clips and a bit-identical lossless front-end pair; they
   live in the Captain handoff artifacts, not in git.
-- **v0.0.22 API gaps.** `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and
-  `QaReport` fields are private with no sample accessors, so the prototype
+- **API gaps (0.0.22, still present in 0.0.23).** `pkg/audio`'s `Buffer`,
+  `WavClip`, `LufsStats` and `QaReport` fields are private with no sample
+  accessors, so the prototype
   parses WAV itself, uses `pkg/flac` for FLAC, and gets QA by round-tripping a
   float WAV through `audio.decode_wav` + `audio.analyze_qa` + `QaReport.to_json()`.
   `pkg/audio`'s `fft_radix2_inplace` recomputes twiddles per frame; the

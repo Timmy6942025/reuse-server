@@ -1,7 +1,7 @@
 # blood-yt
 
 A native YouTube downloader prototype written in [Blood](https://github.com/anomalyco/blood)
-(0.0.22). It takes a YouTube video, playlist, or channel URL and downloads audio or video
+(0.0.23). It takes a YouTube video, playlist, or channel URL and downloads audio or video
 into an output directory. Video mode downloads best video + best audio and muxes them with
 `ffmpeg -c copy`.
 
@@ -11,18 +11,26 @@ unaudited).
 
 ## Requirements
 
-- Blood 0.0.22 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`,
-  then `export PATH="$HOME/.blood/bin:$PATH"`). macOS 15+ arm64 or Linux x86-64-v3.
+- Blood 0.0.23 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`,
+  then `export PATH="$HOME/.blood/bin:$PATH"`; or use an installed toolchain directly with
+  `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` without changing `~/.blood/default`).
+  macOS 15+ arm64 or Linux x86-64-v3.
 - `ffmpeg` on `PATH` for video mode.
 
 ## Build and test
 
 ```sh
 blood pkg lock
+blood pkg fetch
 blood check
 blood test
 blood build -o blood-yt
 ```
+
+After upgrading the toolchain, run `blood pkg fetch` once to refresh the locked git
+dependencies (0.0.23 bumps the receipt domains and disables Git `replace` refs).
+The workspace cache now lives outside the checkout under `<cache>/v1/ws/<key>/f36/`
+and locked packages under `<cache>/v1/pkgs/`; `.blood/` is no longer used.
 
 ## Usage
 
