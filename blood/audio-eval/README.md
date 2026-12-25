@@ -1,6 +1,6 @@
 # blood-audio-eval
 
-A native [Blood](https://github.com/anomalyco/blood) 0.0.22 prototype for RE-USE:
+A native [Blood](https://github.com/anomalyco/blood) 0.0.23 prototype for RE-USE:
 audio quality evaluation, listening-sample export, a native WAV/FLAC front-end and
 a benchmark harness. It is exploratory and opt-in; production code is unchanged.
 
@@ -23,16 +23,21 @@ a benchmark harness. It is exploratory and opt-in; production code is unchanged.
 
 ## Requirements
 
-- Blood 0.0.22 toolchain:
-  `export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH"` (do not change the global
+- Blood 0.0.23 toolchain:
+  `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` (do not change the global
   `~/.blood/default` symlink).
-- Dependencies are pinned in `package.lock` to `refs/tags/v0.0.22`
+- Dependencies are pinned in `package.lock` to `refs/tags/v0.0.23`
   (`pkg/audio` with `.Fs`, `pkg/flac`).
+- After upgrading the toolchain, run `blood pkg fetch` once to refresh the locked git
+  dependencies (0.0.23 bumps the receipt domains and disables Git `replace` refs).
+  The workspace cache now lives outside the checkout under `<cache>/v1/ws/<key>/f36/`
+  and locked packages under `<cache>/v1/pkgs/`; `.blood/` is no longer used.
 
 ## Build and test
 
 ```sh
 blood pkg lock
+blood pkg fetch
 blood check
 blood test
 blood lint
@@ -65,23 +70,25 @@ The 40 dB SI-SDR guardrail against fp32 is a floor, not proof of quality parity.
 Use `compare` on the same held-out recordings and settings, inspect the worst
 frame/clip, and listen to the exported samples.
 
-## Implementation notes and v0.0.22 API gaps
+## Implementation notes and v0.0.23 API gaps
 
-- `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and `QaReport` fields are private
-  with no public sample accessors, so an external package cannot read decoded
-  samples or LUFS fields directly. This prototype parses WAV itself, uses
-  `pkg/flac` for FLAC (public `Audio`/`Format` fields), and obtains QA metrics by
-  round-tripping through a 32-bit float WAV into `audio.decode_wav` +
+- `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and `QaReport` fields are still
+  private in 0.0.23 with no public sample accessors, so an external package cannot
+  read decoded samples or LUFS fields directly (0.0.23 only made `Chord.notes`
+  public and added `Chord.count`, neither used here). This prototype parses WAV
+  itself, uses `pkg/flac` for FLAC (public `Audio`/`Format` fields), and obtains QA
+  metrics by round-tripping through a 32-bit float WAV into `audio.decode_wav` +
   `audio.analyze_qa` + `QaReport.to_json()` (parsed with `std.json.Cursor`).
 - `pkg/audio`'s `fft_radix2_inplace` recomputes twiddles per frame; the prototype
   uses its own f64 radix-2 FFT plan with precomputed twiddles, which matches
   numpy's FFT to ~1e-13 dB on SI-SDR/LSD.
 - `pkg/gpu` is a host-agnostic resource/lease/cache layer with a simulator and
-  `pkg/shader` is WGSL fragment shaders with a CPU interpreter; v0.0.22 has no
-  CUDA/PTX compute backend, so it cannot replace the L40S CUDA kernels.
-- `pkg/flac` is the standout: native FLAC encode is ~2.1-3.0x faster than
-  ffmpeg/soundfile on a 600 s mono 16-bit clip with a slightly smaller output,
-  and bit-exact; decode is on par with soundfile but slower than ffmpeg.
+  `pkg/shader` is WGSL fragment shaders with a CPU interpreter; 0.0.23 still has
+  no CUDA/PTX compute backend, so it cannot replace the L40S CUDA kernels.
+- `pkg/flac` is the standout and is unchanged in 0.0.23 (same `blake3` hash as
+  0.0.22): native FLAC encode is ~2.1-3.0x faster than ffmpeg/soundfile on a
+  600 s mono 16-bit clip with a slightly smaller output, and bit-exact; decode is
+  on par with soundfile but slower than ffmpeg.
 
 ## Benchmark driver
 

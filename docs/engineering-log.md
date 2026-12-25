@@ -173,7 +173,7 @@ measured model, and make the web queue share the CLI's one-container batch.
   deadline scaled from total audio (floor 30 min, cap 4 h). MP4 batches are
   refused unless the CLI has `--out-ext mp4`.
 - **Blood YouTube prototype (PR #7).** `blood/yt/` is a ~1,000-line native Blood
-  downloader (originally 0.0.20, now pinned to 0.0.22; 1,152 lines including
+  downloader (originally 0.0.20, now pinned to 0.0.23; 1,152 lines including
   tests; 2.0 MB binary): VISIONOS
   InnerTube client + `visitorData` for direct googlevideo URLs, 10 MiB `Range`
   requests, `ffmpeg -c copy` mux, single/playlist/channel inputs, audio/video
@@ -187,6 +187,30 @@ measured model, and make the web queue share the CLI's one-container batch.
   `0d07ddc`); `blood check`, `blood test` (15/15), `blood lint` (advice only
   from vendored http/tls) and `blood build -o blood-yt` (2.0 MB) pass on the
   0.0.22 toolchain, and a live audio download still works.
+- **Blood 0.0.23 upgrade.** Both `blood/yt` and `blood/audio-eval` now pin
+  `refs/tags/v0.0.23` (commit `f3fc22c`): `blood/yt` deps `http`, `http.tls`,
+  `schedule`, `tls`, `tls.io` plus the new transitive `html` dep (http now
+  depends on `pkg/html`); `blood/audio-eval` deps `audio` and `flac` (`flac` is
+  byte-identical to 0.0.22). `blood pkg lock`/`blood pkg fetch` refreshed the
+  hashes and receipt domains. `blood rewrite --pass explicit-visibility`
+  applied one change (`RANGE_CHUNK_BYTES` is now `pub const`); the other four
+  passes (`namespace-semicolon`, `bare-match-variant`, `callable-type`,
+  `attribute-syntax`) report no changes and all five are idempotent. No
+  breaking changes hit our code: every source file already declares its
+  namespace, no relative rpaths, no triangular pair loops or SIMD checked-int
+  paths, and the workspace cache moved out of the checkout to
+  `<cache>/v1/ws/<key>/f36/` (locked packages under `<cache>/v1/pkgs/`).
+  `blood check`, `blood test` (15/15 yt, 13/13 audio-eval), `blood lint`
+  (0 findings) and `blood build` pass on the 0.0.23 toolchain. Automatic
+  `pkg/http` 0.0.23 improvements benefit `blood/yt` without code changes:
+  IPv4-first dialer (then IPv6), pooled-connection liveness check, `obs-fold`
+  response headers, and HTTP-date `Retry-After`. `pkg/audio` 0.0.23 only made
+  `Chord.notes` public and added `Chord.count` (unused here); `pkg/http`
+  io_uring `Exchange` servers are Linux-only, and `pkg/ui`/`pkg/html`/`pkg/svg`
+  are not used by these packages. Audio-eval bench re-check on a fresh 600 s
+  mono 16-bit clip: FLAC encode 474.8 ms vs ffmpeg 1111.0 ms (2.34x) and
+  soundfile 579.9 ms (1.22x), output 42,625,350 vs 42,712,644 bytes, bit-exact
+  round-trip; `pkg/flac` is unchanged so no regression.
 - **YouTube input + queue polish + opt-in Blood backend (PR #8).** The console
   gets "or upload from YouTube" (video/playlist/channel): a single paste box
   expands under the drop zone, Enter splits it into Video · MP4 / Audio only
@@ -453,13 +477,20 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
 
 - **Prototype (`blood/audio-eval/`).** A native Blood 0.0.22 package
   (`blood_audio_eval`; deps `pkg/audio` + `pkg/flac` pinned to tag `v0.0.22`,
-  commit `0d07ddc`): `metrics` (SI-SDR, LSD, HF band diff, worst 1 s frame,
-  BS.1770-4 QA), `compare` (prod vs ref, cand vs ref, cand vs prod), `listen`
+  commit `0d07ddc`, now upgraded to `v0.0.23` / `f3fc22c`): `metrics`
+  (SI-SDR, LSD, HF band diff, worst 1 s frame, BS.1770-4 QA), `compare` (prod vs ref, cand vs ref, cand vs prod), `listen`
   (aligned 24-bit WAV excerpts + NOTES.md + manifest), `bench` (isolated
   WAV/FLAC/QA/metric timings), `transcode` (native WAV/FLAC front-end).
   `blood check`, `blood test` (13/13), `blood lint` (advice only from vendored
   audio) and `blood build -o blood-eval` pass on the 0.0.22 toolchain;
   production code is unchanged and the prototype is not wired into the CLI.
+- **0.0.23 upgrade.** `blood-eval` reports `blood-eval 0.1.0 (Blood 0.0.23
+  prototype)` and `listen` writes `Blood 0.0.23 native prototype` in
+  `NOTES.md`. `pkg/audio` still keeps `Buffer`/`WavClip`/`LufsStats`/`QaReport`
+  fields private (only `Chord.notes`/`Chord.count` changed), `pkg/flac` is
+  unchanged, and the 0.0.23 re-check on a fresh 600 s clip confirmed FLAC
+  encode 2.34x faster than ffmpeg (1.22x vs soundfile), bit-exact, smaller
+  output. See the 0.0.23 upgrade bullet above for the full verification.
 - **No GPU backend in Blood 0.0.22.** `pkg/gpu` is a host-agnostic
   resource/lease/cache layer with a simulator, `pkg/shader` is WGSL fragment
   shaders with a CPU interpreter, and `pkg/blas` is CPU only - there is no
@@ -504,8 +535,9 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   Listening excerpts (prod/cand/ref, 24-bit WAV, NOTES.md, manifest) were
   exported for both clips and a bit-identical lossless front-end pair; they
   live in the Captain handoff artifacts, not in git.
-- **v0.0.22 API gaps.** `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and
-  `QaReport` fields are private with no sample accessors, so the prototype
+- **API gaps (0.0.22, still present in 0.0.23).** `pkg/audio`'s `Buffer`,
+  `WavClip`, `LufsStats` and `QaReport` fields are private with no sample
+  accessors, so the prototype
   parses WAV itself, uses `pkg/flac` for FLAC, and gets QA by round-tripping a
   float WAV through `audio.decode_wav` + `audio.analyze_qa` + `QaReport.to_json()`.
   `pkg/audio`'s `fft_radix2_inplace` recomputes twiddles per frame; the
@@ -686,6 +718,87 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   restart) and `tests/test_estimate.py` (pinned default overlap 30/26/2,
   context pass count, explicit hop pricing). Full suite: 970 passed, 34
   skipped.
+
+## Fused post-scan Mamba kernel (REUS-76)
+
+- **Kernel (`experiments/kernel_speedup/fused_ln.cu`, shipped in
+  `reuse_fused_ln.so` as `mamba_post`).** One kernel per Mamba block replaces
+  `out_proj` of both branches (WMMA bf16, fp32 accumulate, 64×64 tiles), the
+  branch residual adds + flip + concat, `output_proj` (WMMA), LayerNorm +
+  residual and the layout transpose/pad/flip. Block tile: one scan batch row
+  `j` x a 64-step sequence tile; 256 threads, 128 regs, 0 spills, 44032 B
+  smem; handles plain mode (last block) and zero-padding rows `jp` in
+  `[J, Lp_next)`. Rounding matches stock autocast `F.linear` per layout:
+  `out_proj`'s strided transposed input double-rounds the bias (bf16 GEMM
+  result rounded to bf16, then the bf16 bias added in fp32 opmath and rounded
+  again), `output_proj`'s contiguous input fuses the bf16 bias into the fp32
+  epilogue (single rounding); `out_proj` bias None is supported. The old glue
+  was 7.12 ms/block = 213 ms per 30 s window (out_proj 2.62 + branch_add_cat
+  1.55 + output_proj 0.87 + norm_residual 2.08); `mamba_post` measures 2.05
+  ms/call = 120.7 ms/window (2 calls per block: time + freq).
+- **Python path (`reuse_core/fused_ln.py`, `reuse_core/pytorch_model.py`).**
+  `TorchFusedLN.mamba_post` is the pure-torch reference (same interface and
+  rounding); `CudaFusedLN.mamba_post` caches bf16 weights, passes fp32 norm
+  weights and an empty tensor for a None bias, and maps empty outputs to
+  None. `MambaBlock._mamba_scan` returns the raw scan output (shared by
+  `_mamba_fused` and the new `_mamba_scan_pair`); `TFMambaBlock.forward_fused`
+  takes the `mamba_post` path when `has_mamba_post`/`use_mamba_post`, `c ==
+  64` and fp32 residual, and falls back to the previous `norm_residual` +
+  `forward_fused` path (`_freq_tail`) when the scan pair is unavailable.
+  `REUSE_MAMBA_POST=0` disables only `mamba_post`; all existing gates
+  (`REUSE_FUSED_SCAN`, `REUSE_MAMBA_PRE`, `REUSE_FUSED_LN_SO`, `REUSE_SCAN_SO`,
+  `REUSE_FUSED_CONV_SO`) are preserved.
+- **Kernel checks (L40S SM89).** y_bf16 vs stock: 765 / 49M diffs (0.0016%,
+  max abs 0.015625 = 1 ulp, mean abs 1.8e-8); y_fp32 max abs 9.5e-7 (fp32
+  accumulation order only); small case bit-identical; all shapes (time
+  1501×481, freq 481×1501, plain, small) pass. Backward compatibility: the new
+  `.so` with `REUSE_MAMBA_POST=0` is bit-identical to the previous `.so`
+  (SI-SDR 165.28 dB, max abs 0.0).
+- **Performance (L40S SM89, shipped config).** 30 s / 48 kHz probe
+  (`speech30.wav`): same-container interleaved A/B 0.8863 -> 0.8284 s
+  (1.070x); fresh-process A/B (2 runs each) base mean 0.8891 s (0.8874 /
+  0.8909) vs candidate mean 0.8286 s (0.8229 / 0.8344) = 1.073x (-60.5 ms); a
+  second fresh-process profile run 0.886 -> 0.8141 s (-72 ms, 1.088x). Part of
+  the ~90 ms glue saving is eaten by `mamba_pre` address sensitivity: the
+  candidate holds 4 live ~378 MB buffers vs 3, and `mamba_pre` is ~+21 ms
+  slower (302 -> 323 ms/window). 600 s e2e (real CLI, default context-padded,
+  `--sr 48000 --amp bf16 --out-ext flac`, 2 runs each, main `83ad7e63` vs
+  candidate): mono GPU pass 23.4 / 23.4 s -> 22.9 / 21.9 s (mean 23.4 -> 22.4,
+  -1.0 s, -4.3%; `gpu_only` 22.65 -> 21.65 s); stereo GPU pass 45.7 / 46.6 s
+  -> 43.4 / 43.1 s (mean 46.15 -> 43.25, -2.9 s, -6.3%; `gpu_only` 44.85 ->
+  41.95 s), stereo wall 70.3 -> 64.05 s mean and cost $0.0378 -> $0.0344
+  (-9.0%); mono wall is startup-dominated (44.5 / 52.2 s base vs 42.4 / 88.2 s
+  candidate, one container-startup outlier). 9-condition suite isolated GPU
+  31.50 -> 28.90 s (1.09x), GPU-only RTF 0.0583 -> 0.0535, s per 30 s window
+  1.750 -> 1.606 s.
+- **Quality (bit-identical to production).** Real-recording suite (20 clips,
+  `scripts/eval_quality.py --suite real --run`): gate PASS, worst-clip SI-SDR
+  42.69 dB vs the fp32 reference (`reverb-librispeech-large`), worst LSD 0.26
+  (`noisy-real-car`), mean 44.3 dB; production on main `83ad7e63` gives the
+  same 42.69 / 0.26, and candidate vs production max abs diff is 0.0 on all 20
+  clips (fp32 reference outputs identical too). 9-condition clean-GT suite
+  (`scripts/eval_compare.py --run --control`, 60 s clips): candidate vs
+  production max abs 0.000 on all 9 clips, all metric deltas 0.000 (SI-SDR
+  ~160 dB), measured container noise floor 0.0000; objective parity vs
+  production passes (the harness overall verdict is `fail` only because the
+  40 dB SI-SDR floor vs fp32 is not met by production itself on this suite -
+  worst 14.21 dB on `reverb` - and listening sign-off is pending). 600 s
+  mono/stereo CLI outputs byte-identical (FLAC md5 equal, max abs 0.0).
+- **Tests.** New coverage in `tests/test_reuse_core.py`:
+  `test_fused_mamba_post_matches_stock_ops` (TorchFusedLN reference vs the
+  stock out_proj/branch_add_cat/output_proj/norm_residual composition, bias
+  and None-bias, transposed + plain, padding rows zero),
+  `test_cuda_fused_ln_mamba_post_wrapper_and_flags` (has/use flags,
+  `REUSE_MAMBA_POST=0`, bf16 weight cache, None bias -> empty, fp32 norm
+  weights, empty outputs -> None),
+  `test_tfmamba_block_forward_fused_mamba_post_path` (time + freq calls,
+  shapes, plain last-block call) and
+  `test_tfmamba_block_forward_fused_mamba_post_fallback` (scan pair
+  unavailable and `use_mamba_post=False` fall back to the previous path).
+  Local suite (no torch): 975 passed, 38 skipped; on the GPU image all 48
+  torch tests in `tests/test_reuse_core.py` pass (the only failure is the
+  repo-file `test_pyproject_ships_reuse_core`, which needs `pyproject.toml`
+  not copied into the image). `scripts/check_docs.py`: 17 checks pass.
 
 ## Balanced context edges (REUS-78)
 

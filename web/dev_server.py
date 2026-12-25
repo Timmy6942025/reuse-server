@@ -72,14 +72,19 @@ MODAL_MODE = False  # --modal: run real GPU jobs through the linked account
 STUB_YOUTUBE = False  # --stub also fakes YouTube resolve/download (no network)
 STUB_TICK = 0.06  # seconds per fake progress tick in --stub mode
 STUB_FAIL_ONCE: set[str] = set()  # stub filenames containing "fail" that already failed once
+STUB_YT_FAIL_ONCE: set[str] = set()  # stub YouTube URLs containing "flaky" that failed once
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
 MAX_BODY = 512 * 1048576
 MAX_JOBS = 50
-MAX_STORE = 1024 * 1048576  # keep at most 1 GiB of audio in memory
+MAX_STORE = 16 * 1024 * 1048576  # live batch staging + stored results budget
+MAX_MEMORY = 1024 * 1048576  # single-job payloads kept in memory
 MAX_BATCH_FILES = 500
 MAX_BATCHES = 20  # batch results live in temp dirs, not only in memory
-MAX_INGEST = 4 * 1024 * 1048576  # disk budget for downloads waiting on a batch
-MAX_INGEST_ITEMS = 50
+MAX_INGEST = 16 * 1024 * 1048576  # disk budget for downloads waiting on a batch
+MAX_INGEST_ITEMS = 500  # matches MAX_BATCH_FILES: a full playlist can wait for its batch
+MAX_TOTAL_MB = 16384.0  # default per-batch / per-download cap (REUSE_MAX_TOTAL_MB)
+YT_DOWNLOAD_CONCURRENCY = 3  # yt-dlp processes at once, even if many requests arrive
+YT_DL_SEM = threading.BoundedSemaphore(YT_DOWNLOAD_CONCURRENCY)
 INGEST_TTL_S = 6 * 3600  # an unclaimed download is scratch, not a library
 EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
 TERMINAL = ("done", "error", "unknown", "cancelled")
@@ -115,7 +120,16 @@ def _max_file_bytes() -> int:
 
 
 def _max_total_bytes() -> int:
-    mb = _env_number("REUSE_MAX_TOTAL_MB", 1024.0, minimum=0.001)
+    mb = _env_number("REUSE_MAX_TOTAL_MB", MAX_TOTAL_MB, minimum=0.001)
+    return max(1, int(mb * 1048576))
+
+
+def _max_ingest_items() -> int:
+    return max(1, int(_env_number("REUSE_MAX_INGEST_ITEMS", MAX_INGEST_ITEMS, minimum=1.0)))
+
+
+def _max_ingest_bytes() -> int:
+    mb = _env_number("REUSE_MAX_INGEST_MB", MAX_INGEST / 1048576, minimum=0.001)
     return max(1, int(mb * 1048576))
 
 
@@ -597,6 +611,11 @@ def _store_bytes() -> int:
     return total
 
 
+def _memory_bytes() -> int:
+    """Single-job payloads held in memory (FILES)."""
+    return sum(len(v) for v in FILES.values())
+
+
 def _recently_finished(rec: dict) -> bool:
     """A result finished moments ago may still be on its way to the page."""
     fin = rec.get("finished")
@@ -640,6 +659,19 @@ def _evict_locked() -> None:
             continue  # its results live on disk; only finished batches go
         total -= sum(len(f["data"]) for f in b["files"] if f.get("data"))
         _drop_batch(k)
+
+
+def _evict_memory_locked(need: int) -> None:
+    """Make room for a single-job payload without touching live jobs or batches."""
+    cap = min(_max_store_bytes(), MAX_MEMORY)
+    for k in list(JOBS):
+        if _memory_bytes() + need <= cap:
+            break
+        st = JOBS.get(k) or {}
+        if st.get("stage") not in TERMINAL or _recently_finished(st):
+            continue
+        FILES.pop(k, None)
+        JOBS.pop(k, None)
 
 
 def _store_view() -> dict:
@@ -877,9 +909,14 @@ def _stub_resolve(link: str) -> dict:
     is_list = bool(q.get("list")) or "/playlist" in parts.path or "/channel/" in parts.path \
         or "/@" in parts.path
     if is_list:
+        try:
+            n = int((q.get("count") or ["3"])[0])
+        except (TypeError, ValueError):
+            n = 3
+        n = max(1, min(n, 200))
         entries = [{"id": f"stub{i}", "url": f"https://www.youtube.com/watch?v=stub{i}",
                     "title": f"Stub track {i}", "duration": float(60 * i),
-                    "channel": "Stub Channel", "thumbnail": ""} for i in (1, 2, 3)]
+                    "channel": "Stub Channel", "thumbnail": ""} for i in range(1, n + 1)]
         return {"kind": "playlist", "id": "stubPL", "url": link, "title": "Stub playlist",
                 "duration": 0.0, "channel": "Stub Channel", "entries": entries,
                 "count": len(entries), "truncated": False}
@@ -905,12 +942,16 @@ def _stub_wav(seconds: float = 0.5, sr: int = 8000) -> bytes:
 
 
 def _stub_youtube_download(ingest_id: str) -> None:
-    """Fake YouTube download for --stub: a tiny WAV or MP4, no network."""
+    """Fake YouTube download for --stub: a tiny WAV or MP4, no network.
+
+    A URL containing "fail" fails; one containing "flaky" fails its first
+    attempt and succeeds on retry, so the console's retry paths are testable.
+    """
     with LOCK:
         rec = INGESTS.get(ingest_id)
-        if rec is None:
+        if rec is None or rec["stage"] == "cancelled":
             return
-        quality, d = rec["quality"], Path(rec["dir"])
+        quality, d, url = rec["quality"], Path(rec["dir"]), str(rec.get("url") or "")
         rec["stage"] = "resolving"
     try:
         time.sleep(STUB_TICK * 4)
@@ -920,6 +961,18 @@ def _stub_youtube_download(ingest_id: str) -> None:
             rec = INGESTS.get(ingest_id)
             if rec is None or rec["stage"] == "cancelled":
                 shutil.rmtree(d, ignore_errors=True)
+                return
+        low = url.lower()
+        if "fail" in low:
+            _ingest_fail(ingest_id, "stub: simulated download failure")
+            return
+        if "flaky" in low:
+            with LOCK:
+                first = url not in STUB_YT_FAIL_ONCE
+                if first:
+                    STUB_YT_FAIL_ONCE.add(url)
+            if first:
+                _ingest_fail(ingest_id, "stub: simulated transient download failure")
                 return
         d.mkdir(parents=True, exist_ok=True)
         if quality == "video":
@@ -969,7 +1022,7 @@ def _ingest_evict_locked() -> None:
         if r["stage"] in TERMINAL and now - (r.get("finished") or r["created"]) > INGEST_TTL_S:
             _drop_ingest(k)
     for k in list(INGESTS):
-        if _ingest_bytes() <= MAX_INGEST and len(INGESTS) <= MAX_INGEST_ITEMS:
+        if _ingest_bytes() <= _max_ingest_bytes() and len(INGESTS) < _max_ingest_items():
             break
         r = INGESTS[k]
         if r["stage"] in TERMINAL and r.get("path"):  # never yank one mid-download
@@ -1014,7 +1067,7 @@ def _youtube_download(ingest_id: str) -> None:
     """Fetch one YouTube item into its own staging folder, reporting progress."""
     with LOCK:
         rec = INGESTS.get(ingest_id)
-        if rec is None:
+        if rec is None or rec["stage"] == "cancelled":
             return
         url, quality, d = rec["url"], rec["quality"], Path(rec["dir"])
         rec["stage"] = "resolving"
@@ -1046,7 +1099,7 @@ def _youtube_download(ingest_id: str) -> None:
                 return
             if size > _max_total_bytes():
                 cap_error = f"download too large ({_mb_label(_max_total_bytes())} MB max)"
-            elif _ingest_bytes() + size > MAX_INGEST:
+            elif _ingest_bytes() + size > _max_ingest_bytes():
                 cap_error = "download storage is full - clear downloads and retry"
             elif _store_bytes() + size > _max_store_bytes():
                 cap_error = "server storage is full - clear results and retry"
@@ -1064,6 +1117,22 @@ def _youtube_download(ingest_id: str) -> None:
     finally:
         with LOCK:
             INGEST_PROCS.pop(ingest_id, None)
+
+
+def _start_youtube_download(ingest_id: str) -> None:
+    """Run one queued download, bounded by YT_DL_SEM so a burst cannot spawn 120 yt-dlp."""
+    def run() -> None:
+        with YT_DL_SEM:
+            with LOCK:
+                rec = INGESTS.get(ingest_id)
+                if rec is None or rec["stage"] == "cancelled":
+                    return
+            if STUB_YOUTUBE:
+                _stub_youtube_download(ingest_id)
+            else:
+                _youtube_download(ingest_id)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]:
@@ -1789,7 +1858,15 @@ class _Server(ThreadingHTTPServer):
     http.server.HTTPServer.server_bind calls socket.getfqdn(host), which can
     stall for many seconds on macOS (and on CI runners) before the first
     request is served. Binding to 127.0.0.1 needs no FQDN.
+
+    The default listen backlog is 5 (socketserver.TCPServer), which drops
+    connections when a playlist queues many downloads at once; 128 leaves
+    room for a burst of status polls and uploads.
     """
+
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
@@ -2187,7 +2264,7 @@ class Handler(BaseHTTPRequestHandler):
             ingest_id = uuid.uuid4().hex[:12]
             with LOCK:
                 _ingest_evict_locked()
-                if len(INGESTS) >= MAX_INGEST_ITEMS:
+                if len(INGESTS) >= _max_ingest_items():
                     return self._json({"detail": "too many downloads waiting - add them to the "
                                                  "queue first"}, 429)
                 INGESTS[ingest_id] = {
@@ -2196,8 +2273,7 @@ class Handler(BaseHTTPRequestHandler):
                     "path": "", "error": "", "created": time.time(), "finished": None,
                     "dir": tempfile.mkdtemp(prefix="reuse_yt_"),
                 }
-            threading.Thread(target=_stub_youtube_download if STUB_YOUTUBE else _youtube_download,
-                             args=(ingest_id,), daemon=True).start()
+            _start_youtube_download(ingest_id)
             return self._json({"ingest": ingest_id, "quality": quality})
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path.strip("/").split("/")[1]
@@ -2373,7 +2449,8 @@ class Handler(BaseHTTPRequestHandler):
             _evict_locked()  # finished jobs first
             if len(payload) > _max_total_bytes():
                 return self._json({"detail": f"audio too large ({_mb_label(_max_total_bytes())} MB max)"}, 413)
-            if _store_bytes() + len(payload) > _max_store_bytes():
+            _evict_memory_locked(len(payload))
+            if _memory_bytes() + len(payload) > min(_max_store_bytes(), MAX_MEMORY):
                 return self._json({"detail": "server storage is full - clear finished results and retry"}, 507)
             FILES[job_id] = payload
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0,

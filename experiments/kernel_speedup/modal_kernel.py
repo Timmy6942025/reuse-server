@@ -64,7 +64,7 @@ GPU_IMAGE = (
         "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.0/causal_conv1d-1.6.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
         "https://github.com/state-spaces/mamba/releases/download/v2.3.0/mamba_ssm-2.3.0%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl",
     )
-    .pip_install("transformers==4.44.2", "fastapi", "python-multipart")
+    .pip_install("transformers==4.44.2", "fastapi", "python-multipart", "pytest")
     .run_commands('python -c "import causal_conv1d, mamba_ssm; print(\'mamba ok\', mamba_ssm.__version__)"')
     .pip_install("yt-dlp")
     .add_local_file(_WEIGHTS / "model.safetensors", remote_path="/root/weights/model.safetensors", copy=True)
@@ -74,6 +74,8 @@ GPU_IMAGE = (
     .add_local_file(ROOT / "server_cuda.py", remote_path="/root/server_cuda.py")
     .add_local_file(HERE / "bench_kernel.py", remote_path="/root/bench_kernel.py")
     .add_local_file(HERE / "bench_conv_fusion.py", remote_path="/root/bench_conv_fusion.py")
+    .add_local_file(HERE / "bench_post.py", remote_path="/root/bench_post.py")
+    .add_local_dir(ROOT / "tests", remote_path="/root/tests")
 )
 
 
@@ -349,6 +351,203 @@ def build_fused() -> str:
     if r.returncode != 0:
         out += "\n" + log[-4000:]
     return out
+
+
+@app.function(image=BUILD_IMAGE, cpu=8, timeout=1800, volumes={"/builds": builds})
+def build_post(out_dir: str = "/builds/test") -> str:
+    """Build the fused LayerNorm+residual+post extension into out_dir."""
+    import subprocess
+
+    r = subprocess.run([sys.executable, "/root/build_fused.py", out_dir],
+                       capture_output=True, text=True)
+    log = r.stdout + r.stderr
+    keep = [ln for ln in log.splitlines()
+            if "registers" in ln or "spill" in ln or "Compiling entry function" in ln
+            or ln.startswith("[build]") or "error" in ln.lower()]
+    builds.commit()
+    out = "\n".join(keep[-120:])
+    if r.returncode != 0:
+        out += "\n" + log[-6000:]
+    return out
+
+
+@app.local_entrypoint()
+def build_post_main(out_dir: str = "/builds/test"):
+    print(build_post.remote(out_dir))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def post_checks(so_path: str = "/kernel/test/reuse_fused_ln.so") -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.kernel_checks(so_path))
+
+
+@app.local_entrypoint()
+def post_checks_main(so_path: str = "/kernel/test/reuse_fused_ln.so"):
+    print(post_checks.remote(so_path))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def post_ab(wav_raw: bytes, repeats: int = 4, so_path: str = "/kernel/test/reuse_fused_ln.so") -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.ab(wav_raw, repeats=repeats, so_path=so_path))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def post_debug() -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.debug_chain())
+
+
+@app.local_entrypoint()
+def post_debug_main():
+    print(post_debug.remote())
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def post_probe() -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_cublas_order())
+
+
+@app.local_entrypoint()
+def post_probe_main():
+    print(post_probe.remote())
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def post_probe2() -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_cublas_layouts())
+
+
+@app.local_entrypoint()
+def post_probe2_main():
+    print(post_probe2.remote())
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def post_debug2() -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.debug_chain_big())
+
+
+@app.local_entrypoint()
+def post_debug2_main():
+    print(post_debug2.remote())
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=300, volumes={"/kernel": builds})
+def post_probe3() -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_bias_rounding())
+
+
+@app.local_entrypoint()
+def post_probe3_main():
+    print(post_probe3.remote())
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def post_probe4(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_mamba_pre(wav_raw))
+
+
+@app.local_entrypoint()
+def post_probe4_main(wav: str = ""):
+    print(post_probe4.remote(Path(wav).read_bytes()))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def post_probe5(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_alloc_sensitivity(wav_raw))
+
+
+@app.local_entrypoint()
+def post_probe5_main(wav: str = ""):
+    print(post_probe5.remote(Path(wav).read_bytes()))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def post_ab_fresh(wav_raw: bytes, runs: int = 2) -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.ab_fresh(wav_raw, runs=runs))
+
+
+@app.local_entrypoint()
+def post_ab_fresh_main(wav: str = "", runs: int = 2):
+    print(post_ab_fresh.remote(Path(wav).read_bytes(), runs=runs))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def post_probe6(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.probe_big_dummies(wav_raw))
+
+
+@app.local_entrypoint()
+def post_probe6_main(wav: str = ""):
+    print(post_probe6.remote(Path(wav).read_bytes()))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=600, volumes={"/kernel": builds})
+def post_so_compat(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_post
+
+    return json.dumps(bench_post.so_compat(wav_raw))
+
+
+@app.local_entrypoint()
+def post_so_compat_main(wav: str = ""):
+    print(post_so_compat.remote(Path(wav).read_bytes()))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def torch_tests(expr: str = "fused or mamba") -> str:
+    import subprocess
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/root"
+    env["REUSE_FUSED_LN_SO"] = "/kernel/ship/reuse_fused_ln.so"
+    r = subprocess.run([sys.executable, "-m", "pytest", "tests/test_reuse_core.py", "-q",
+                        "-k", expr, "-p", "no:cacheprovider"],
+                       cwd="/root", capture_output=True, text=True, env=env)
+    return r.stdout[-4000:] + r.stderr[-2000:] + f"\nrc={r.returncode}"
+
+
+@app.local_entrypoint()
+def torch_tests_main(expr: str = "fused or mamba"):
+    print(torch_tests.remote(expr))
+
+
+@app.local_entrypoint()
+def post_ab_main(wav: str = "", repeats: int = 4, so_path: str = "/kernel/test/reuse_fused_ln.so"):
+    print(post_ab.remote(Path(wav).read_bytes(), repeats=repeats, so_path=so_path))
 
 
 @app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})

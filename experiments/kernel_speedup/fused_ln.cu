@@ -737,6 +737,266 @@ std::vector<torch::Tensor> mamba_pre(
     return {conv_out, z_out, x_dbl};
 }
 
+// --------------------------------------------------------------- mamba_post
+// Fused post-scan block: out_proj (both branches) + branch residual add +
+// concat + output_proj + LayerNorm + residual + layout transpose/pad/flip in
+// one kernel. Replaces F.linear(out_z_fw) + F.linear(out_z_bw) +
+// branch_add_cat + output_proj + norm_residual, cutting the intermediate
+// round-trips (out_fw/out_bw, cat, out: ~2.2 GB per Mamba block at 30 s /
+// 48 kHz) while keeping the same math: bf16 weights with fp32 accumulation,
+// fp32 residual adds, fp32 LayerNorm, bf16 outputs. The GEMM biases match
+// stock autocast F.linear's rounding per layout: out_proj's input is a
+// strided transposed view, where PyTorch rounds the GEMM to bf16 and adds
+// the bf16 bias in a separate fp32-opmath add (double rounding); output_proj's
+// input is contiguous, where cuBLASLt fuses the bf16 bias into the fp32
+// epilogue (single rounding).
+//
+// Block tile: one (scan batch row j, 64-step sequence tile i0..i0+64). The
+// forward branch reads out_z_fw[j, :, i0..], the backward branch reads the
+// mirrored scan range out_z_bw[j, :, L-i0-count..L-i0) and un-flips it when
+// building the concat. Padding rows jp in [J, Lp_next) are zeroed by extra
+// blocks.
+constexpr int kPostD = 64;
+constexpr int kPostKIn = 256;
+constexpr int kPostKOut = 128;
+constexpr int kPostTi = 64;
+constexpr int kPostZStride = 72;    // 144B rows: conflict-free ldmatrix
+constexpr int kPostYStride = 68;    // 272B rows (fp32), multiple of 4
+constexpr int kPostCStride = 136;   // 272B rows: conflict-free ldmatrix
+
+__device__ __forceinline__ float post_bf16_round(float v) {
+    return __bfloat162float(__float2bfloat16(v));
+}
+
+__global__ __launch_bounds__(256, 2)
+void mamba_post_kernel(
+    const __nv_bfloat16* __restrict__ z_fw,   // [B*J, 256, Lp] strides (sB, sD, 1)
+    const __nv_bfloat16* __restrict__ z_bw,
+    const float* __restrict__ residual,        // [B*J, L, 64]
+    const __nv_bfloat16* __restrict__ w_fw,    // [64, 256]
+    const __nv_bfloat16* __restrict__ b_fw,    // [64]
+    const __nv_bfloat16* __restrict__ w_bw,
+    const __nv_bfloat16* __restrict__ b_bw,
+    const __nv_bfloat16* __restrict__ w_out,   // [64, 128]
+    const __nv_bfloat16* __restrict__ b_out,   // [64]
+    const float* __restrict__ norm_w,
+    const float* __restrict__ norm_b,
+    float* __restrict__ y_fp32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    __nv_bfloat16* __restrict__ y_flip,
+    int B, int L, int J, int Lp, int Lp_next, int sB, int sD,
+    float eps, int transpose_out, int write_fp32, int write_bf16, int write_flip)
+{
+    __shared__ __align__(32) __nv_bfloat16 sZ[kPostTi * kPostZStride];
+    __shared__ __align__(32) float sY[kPostTi * kPostYStride];
+    __shared__ __align__(32) __nv_bfloat16 sCat[kPostTi * kPostCStride];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int i0 = blockIdx.x * kPostTi;
+    const int jg = transpose_out ? Lp_next : J;
+    const int b = blockIdx.y / jg;
+    const int j = blockIdx.y - b * jg;
+    const int count = min(kPostTi, L - i0);
+
+    if (j >= J) {
+        for (int r = warp; r < count; r += 8) {
+            const size_t row = ((size_t)b * L + i0 + r) * Lp_next + j;
+            if (lane < kPostD / 2) {
+                reinterpret_cast<__nv_bfloat162*>(y_bf16 + row * kPostD)[lane] = __floats2bfloat162_rn(0.f, 0.f);
+                if (write_flip) {
+                    reinterpret_cast<__nv_bfloat162*>(y_flip + row * kPostD)[lane] = __floats2bfloat162_rn(0.f, 0.f);
+                }
+            }
+        }
+        return;
+    }
+
+    using namespace nvcuda;
+    const int m_tile = warp & 3;
+    const int n_tile0 = (warp >> 2) * 2;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> fb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc[2];
+
+    const float* res_row = residual + ((size_t)b * J + j) * L * kPostD;
+
+    for (int branch = 0; branch < 2; ++branch) {
+        const __nv_bfloat16* z = branch == 0 ? z_fw : z_bw;
+        const __nv_bfloat16* w = branch == 0 ? w_fw : w_bw;
+        const __nv_bfloat16* bias = branch == 0 ? b_fw : b_bw;
+        const int t0 = branch == 0 ? i0 : (L - i0 - count);
+        const size_t zbase = (size_t)(b * J + j) * sB + t0;
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) wmma::fill_fragment(fc[t], 0.f);
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            const int d0 = chunk * 64;
+            for (int d = warp; d < 64; d += 8) {
+                const __nv_bfloat16* src = z + zbase + (size_t)(d0 + d) * sD;
+                __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(sZ + d * kPostZStride);
+                const int r = 2 * lane;
+                const float v0 = r < count ? __bfloat162float(src[r]) : 0.f;
+                const float v1 = r + 1 < count ? __bfloat162float(src[r + 1]) : 0.f;
+                dst[lane] = __floats2bfloat162_rn(v0, v1);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int k0 = 0; k0 < 64; k0 += 16) {
+                wmma::load_matrix_sync(fa, w + (size_t)(m_tile * 16) * kPostKIn + d0 + k0, kPostKIn);
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    wmma::load_matrix_sync(fb, sZ + k0 * kPostZStride + (n_tile0 + t) * 16, kPostZStride);
+                    wmma::mma_sync(fc[t], fa, fb, fc[t]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            wmma::store_matrix_sync(sY + (size_t)(n_tile0 + t) * 16 * kPostYStride + m_tile * 16,
+                                    fc[t], kPostYStride, wmma::mem_col_major);
+        }
+        __syncthreads();
+        for (int r = warp; r < count; r += 8) {
+            const int o0 = 2 * lane;
+            const int rsrc = branch == 0 ? r : (count - 1 - r);
+            const float* rr = res_row + (size_t)(i0 + r) * kPostD;
+            // stock autocast F.linear: cuBLAS rounds the GEMM to bf16, then
+            // PyTorch adds the bf16 bias in a separate fp32-opmath add (one
+            // more bf16 rounding) -- reproduce that double rounding.
+            const float bv0 = bias ? __bfloat162float(bias[o0]) : 0.f;
+            const float bv1 = bias ? __bfloat162float(bias[o0 + 1]) : 0.f;
+            const float y0 = post_bf16_round(post_bf16_round(sY[rsrc * kPostYStride + o0]) + bv0);
+            const float y1 = post_bf16_round(post_bf16_round(sY[rsrc * kPostYStride + o0 + 1]) + bv1);
+            *reinterpret_cast<__nv_bfloat162*>(sCat + r * kPostCStride + (branch == 0 ? 0 : kPostD) + o0) =
+                __floats2bfloat162_rn(y0 + rr[o0], y1 + rr[o0 + 1]);
+        }
+        __syncthreads();
+    }
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa2;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb2;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc2[2];
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) wmma::fill_fragment(fc2[t], 0.f);
+    #pragma unroll
+    for (int k = 0; k < kPostKOut; k += 16) {
+        wmma::load_matrix_sync(fa2, sCat + (size_t)(m_tile * 16) * kPostCStride + k, kPostCStride);
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            wmma::load_matrix_sync(fb2, w_out + (size_t)((n_tile0 + t) * 16) * kPostKOut + k, kPostKOut);
+            wmma::mma_sync(fc2[t], fa2, fb2, fc2[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        wmma::store_matrix_sync(sY + (size_t)(m_tile * 16) * kPostYStride + (n_tile0 + t) * 16,
+                                fc2[t], kPostYStride, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    for (int r = warp; r < count; r += 8) {
+        const int o0 = 2 * lane;
+        // output_proj's input is contiguous, so stock autocast F.linear fuses
+        // the bf16 bias into the fp32 epilogue (single rounding).
+        const float x0 = post_bf16_round(sY[r * kPostYStride + o0] + (b_out ? __bfloat162float(b_out[o0]) : 0.f));
+        const float x1 = post_bf16_round(sY[r * kPostYStride + o0 + 1] + (b_out ? __bfloat162float(b_out[o0 + 1]) : 0.f));
+        const float mean = warp_sum(x0 + x1) / (float)kPostD;
+        const float d0 = x0 - mean;
+        const float d1 = x1 - mean;
+        const float rstd = rsqrtf(warp_sum(d0 * d0 + d1 * d1) / (float)kPostD + eps);
+        const float* rr = res_row + (size_t)(i0 + r) * kPostD;
+        const float y0 = d0 * rstd * norm_w[o0] + norm_b[o0] + rr[o0];
+        const float y1 = d1 * rstd * norm_w[o0 + 1] + norm_b[o0 + 1] + rr[o0 + 1];
+        const int i = i0 + r;
+        if (write_fp32) {
+            *reinterpret_cast<float2*>(y_fp32 + (((size_t)b * L + i) * J + j) * kPostD + o0) = make_float2(y0, y1);
+        }
+        const __nv_bfloat162 yb = __floats2bfloat162_rn(y0, y1);
+        if (transpose_out) {
+            if (write_bf16) {
+                *reinterpret_cast<__nv_bfloat162*>(y_bf16 + (((size_t)b * L + i) * Lp_next + j) * kPostD + o0) = yb;
+            }
+            if (write_flip) {
+                *reinterpret_cast<__nv_bfloat162*>(y_flip + (((size_t)b * L + i) * Lp_next + (J - 1 - j)) * kPostD + o0) = yb;
+            }
+        } else if (write_bf16) {
+            *reinterpret_cast<__nv_bfloat162*>(y_bf16 + (((size_t)b * J + j) * L + i) * kPostD + o0) = yb;
+        }
+    }
+}
+
+std::vector<torch::Tensor> mamba_post(
+    torch::Tensor z_fw, torch::Tensor z_bw, torch::Tensor residual,
+    torch::Tensor w_fw, torch::Tensor b_fw, torch::Tensor w_bw, torch::Tensor b_bw,
+    torch::Tensor w_out, torch::Tensor b_out, torch::Tensor norm_w, torch::Tensor norm_b,
+    double eps, int64_t B, int64_t L, int64_t J, int64_t Lp, int64_t Lp_next,
+    bool transpose_out, bool write_fp32, bool write_bf16, bool write_flip) {
+    TORCH_CHECK(z_fw.is_cuda() && z_fw.scalar_type() == torch::kBFloat16 && z_fw.dim() == 3
+                && z_fw.size(0) == B * J && z_fw.size(1) == kPostKIn && z_fw.size(2) == Lp
+                && z_fw.stride(2) == 1, "mamba_post: z_fw shape/stride");
+    TORCH_CHECK(z_bw.is_cuda() && z_bw.scalar_type() == torch::kBFloat16 && z_bw.dim() == 3
+                && z_bw.size(0) == B * J && z_bw.size(1) == kPostKIn && z_bw.size(2) == Lp
+                && z_bw.stride(2) == 1, "mamba_post: z_bw shape/stride");
+    TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == torch::kFloat32 && residual.is_contiguous()
+                && residual.dim() == 3 && residual.size(0) == B * J && residual.size(1) == L
+                && residual.size(2) == kPostD, "mamba_post: residual shape");
+    auto check_w = [](const torch::Tensor& t, int64_t r, int64_t c, const char* name) {
+        TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kBFloat16 && t.is_contiguous()
+                    && t.dim() == 2 && t.size(0) == r && t.size(1) == c, name, ": bf16 [r, c] expected");
+    };
+    check_w(w_fw, kPostD, kPostKIn, "mamba_post w_fw");
+    check_w(w_bw, kPostD, kPostKIn, "mamba_post w_bw");
+    check_w(w_out, kPostD, kPostKOut, "mamba_post w_out");
+    auto check_b = [](const torch::Tensor& t, const char* name) {
+        TORCH_CHECK(t.numel() == 0 || (t.is_cuda() && t.scalar_type() == torch::kBFloat16
+                    && t.is_contiguous() && t.numel() == kPostD), name, ": bf16 [64] or empty expected");
+    };
+    check_b(b_fw, "mamba_post b_fw");
+    check_b(b_bw, "mamba_post b_bw");
+    check_b(b_out, "mamba_post b_out");
+    TORCH_CHECK(norm_w.is_cuda() && norm_w.scalar_type() == torch::kFloat32 && norm_w.is_contiguous()
+                && norm_w.numel() == kPostD, "mamba_post: fp32 norm_w expected");
+    TORCH_CHECK(norm_b.is_cuda() && norm_b.scalar_type() == torch::kFloat32 && norm_b.is_contiguous()
+                && norm_b.numel() == kPostD, "mamba_post: fp32 norm_b expected");
+    auto opts_f = residual.options();
+    auto opts_b = z_fw.options();
+    torch::Tensor y_fp32, y_bf16, y_flip;
+    if (transpose_out) {
+        TORCH_CHECK(write_bf16, "mamba_post: transposed output requires write_bf16");
+        TORCH_CHECK(Lp_next >= J, "mamba_post: Lp_next < J");
+        y_fp32 = write_fp32 ? torch::empty({B * L * J, kPostD}, opts_f) : torch::empty({0}, opts_f);
+        y_bf16 = torch::empty({B * L, Lp_next, kPostD}, opts_b);
+        y_flip = write_flip ? torch::empty({B * L, Lp_next, kPostD}, opts_b) : torch::empty({0}, opts_b);
+    } else {
+        TORCH_CHECK(!write_fp32 && !write_flip, "mamba_post: plain output is bf16 only");
+        y_fp32 = torch::empty({0}, opts_f);
+        y_bf16 = torch::empty({B * J * L, kPostD}, opts_b);
+        y_flip = torch::empty({0}, opts_b);
+    }
+    const int jg = transpose_out ? (int)Lp_next : (int)J;
+    dim3 grid((int)((L + kPostTi - 1) / kPostTi), (int)(B * jg));
+    mamba_post_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(z_fw.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(z_bw.data_ptr<at::BFloat16>()),
+        residual.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(w_fw.data_ptr<at::BFloat16>()),
+        b_fw.numel() ? reinterpret_cast<const __nv_bfloat16*>(b_fw.data_ptr<at::BFloat16>()) : nullptr,
+        reinterpret_cast<const __nv_bfloat16*>(w_bw.data_ptr<at::BFloat16>()),
+        b_bw.numel() ? reinterpret_cast<const __nv_bfloat16*>(b_bw.data_ptr<at::BFloat16>()) : nullptr,
+        reinterpret_cast<const __nv_bfloat16*>(w_out.data_ptr<at::BFloat16>()),
+        b_out.numel() ? reinterpret_cast<const __nv_bfloat16*>(b_out.data_ptr<at::BFloat16>()) : nullptr,
+        norm_w.data_ptr<float>(), norm_b.data_ptr<float>(),
+        write_fp32 ? y_fp32.data_ptr<float>() : nullptr,
+        reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr<at::BFloat16>()),
+        write_flip ? reinterpret_cast<__nv_bfloat16*>(y_flip.data_ptr<at::BFloat16>()) : nullptr,
+        (int)B, (int)L, (int)J, (int)Lp, (int)Lp_next, (int)z_fw.stride(0), (int)z_fw.stride(1),
+        (float)eps, transpose_out ? 1 : 0, write_fp32 ? 1 : 0, write_bf16 ? 1 : 0, write_flip ? 1 : 0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {y_fp32, y_bf16, y_flip};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -744,4 +1004,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("branch_add_cat", &branch_add_cat, "fused branch residual adds + concat (CUDA)");
     m.def("norm_residual", &norm_residual, "fused LayerNorm + residual (CUDA)");
     m.def("mamba_pre", &mamba_pre, "fused in_proj+conv+silu+z+x_proj (CUDA)");
+    m.def("mamba_post", &mamba_post, "fused out_proj+branch_add+output_proj+LayerNorm (CUDA)");
 }
