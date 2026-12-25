@@ -3520,6 +3520,23 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             except Exception:
                 pass  # the run still proceeds; the summary reports 0 (unknown)
             groups = list(_groups(runnable, max_bytes))
+            # Serial batches: transcode the first group's upload payloads while
+            # Modal sets up the app (app.run() is ~3 s of network setup; the
+            # local WAV -> FLAC pass is ~0.5-0.8 s per 10-minute file).
+            first_group = [f for f in (groups[0] if groups else []) if f not in completed]
+            prefetched: dict[Path, tuple[bytes, str]] = {}
+            prefetch_errors: dict[Path, Exception] = {}
+            prefetch_thread = None
+            if parallel == 1 and first_group:
+                def prefetch_first_group() -> None:
+                    for f in first_group:
+                        try:
+                            prefetched[f] = _upload_payload(f, ext)
+                        except Exception as e:  # noqa: BLE001 - reported per file below
+                            prefetch_errors[f] = e
+
+                prefetch_thread = threading.Thread(target=prefetch_first_group, daemon=True)
+                prefetch_thread.start()
             budget_mb = f"{max_bytes / 1048576:.3g}"
             if parallel == 1 and len(runnable) > 1 and all(len(g) == 1 for g in groups):
                 print(f"note: REUSE_BATCH_MB={budget_mb} starts one container per file - "
@@ -3542,14 +3559,26 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     else:
                         items = []
                         for f in pending:
-                            try:
-                                payload, up_suffix = _upload_payload(f, ext)
-                                items.append((str(f), up_suffix, payload))
-                            except OSError as e:  # one unreadable file must not stop the batch
-                                fail(f, f"unreadable: {e}")
+                            if prefetch_thread is not None and f in first_group:
+                                prefetch_thread.join()
+                                if f in prefetch_errors:
+                                    fail(f, f"unreadable: {prefetch_errors[f]}")
+                                    continue
+                                payload, up_suffix = prefetched[f]
+                            else:
+                                try:
+                                    payload, up_suffix = _upload_payload(f, ext)
+                                except OSError as e:  # one unreadable file must not stop the batch
+                                    fail(f, f"unreadable: {e}")
+                                    continue
+                            items.append((str(f), up_suffix, payload))
                         if not items:
                             continue
                         stream_group(pending, items)
+                        if prefetch_thread is not None:
+                            prefetched.clear()  # first group done: release the payloads
+                            prefetch_errors.clear()
+                            first_group.clear()
                     man.flush()  # a group boundary is a checkpoint
                 retry_pass()  # still inside app.run(): the retry pool is called from here
 
@@ -4124,13 +4153,38 @@ def cmd_enhance(args) -> int:
                 _patch_header(part, ev.get("header"))
 
     try:
-        payload, up_suffix = _upload_payload(src, want)
+        with open(src, "rb"):
+            pass
     except OSError as e:
         print(f"error: cannot read {src}: {e}", file=sys.stderr)
         return 1
 
+    # Transcode the upload payload (WAV -> FLAC) while Modal sets up the app:
+    # the local ffmpeg pass is ~0.5-0.8 s and `app.run()` is ~3 s of network
+    # setup, so overlapping them hides the transcode completely.
+    upload: dict = {}
+
+    def prepare_upload() -> None:
+        try:
+            upload["payload"], upload["suffix"] = _upload_payload(src, want)
+        except OSError as e:
+            upload["error"] = e
+
+    upload_thread = threading.Thread(target=prepare_upload, daemon=True)
+    upload_thread.start()
+
+    def upload_ready() -> tuple[bytes, str] | None:
+        upload_thread.join()
+        if "error" in upload:
+            return None
+        return upload["payload"], upload["suffix"]
+
     def call_ephemeral() -> None:
         with app.run():
+            ready = upload_ready()
+            if ready is None:
+                return
+            payload, up_suffix = ready
             fn = Enhance.with_options(gpu=args.gpu, **retry)()
             stream_kw = {"stream": True} if _accepts_stream(fn.run_stream) else {}
             stream = fn.run_stream.remote_gen(
@@ -4141,6 +4195,10 @@ def cmd_enhance(args) -> int:
             consume(stream)
 
     def call_deployed() -> None:
+        ready = upload_ready()
+        if ready is None:
+            return
+        payload, up_suffix = ready
         handle = _deployed_handle(args.gpu)
         stream_kw = {"stream": True} if _accepts_stream(handle.run_stream) else {}
         attempts = 3  # the ephemeral path gets Retries(max_retries=2); match it here
@@ -4181,6 +4239,9 @@ def cmd_enhance(args) -> int:
         print(_explain(e), file=sys.stderr)
         return 1
 
+    if "error" in upload:
+        print(f"error: cannot read {src}: {upload['error']}", file=sys.stderr)
+        return 1
     print(file=sys.stderr)
     if err:
         print(f"error: {err}", file=sys.stderr)

@@ -744,3 +744,22 @@ def test_deployed_and_ephemeral_batch_differ_only_in_startup(tmp_path, monkeypat
     assert dep["container_seconds"] == pytest.approx(
         eph["container_seconds"] - (cli.STARTUP_S - cli.DEPLOYED_STARTUP_S), abs=0.2)
     assert eph["cost_usd"] > dep["cost_usd"]
+
+
+def test_single_file_upload_error_is_reported_without_a_job(tmp_path, monkeypatch, capsys):
+    src = _wav(tmp_path / "in.wav", 1.0)
+    dst = tmp_path / "out.wav"
+    payload = b"RIFF-fake-wav"
+    backend = _fake_modal(monkeypatch, payload, stream=lambda a, kw: [
+        ("chunk", 0, 1, payload)])
+
+    def boom(path, ext="flac"):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(cli, "_upload_payload", boom)
+    rc = cli.main(["enhance", str(src), str(dst), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "cannot read" in captured.err
+    assert backend.ephemeral_stream_calls == []
+    assert not dst.exists()

@@ -199,6 +199,28 @@ def _window_weight(win: CWindow, n: int, F: int) -> tuple[int, int, np.ndarray]:
     return lo, hi, w
 
 
+def context_weights_unity(windows: list[CWindow], n: int, F: int) -> bool:
+    """True when a context plan's window weights sum to exactly 1.0 everywhere.
+
+    Contiguous kept regions covering [0, n] with complementary raised-cosine
+    ramps (F <= each non-final hop) make adjacent weights r and 1 - r; their
+    float32 sum is exactly 1.0 for every float32 r in [0, 1]. The final window
+    may keep fewer than F samples: its ramp is truncated at the file end and
+    still complements the previous window's down-ramp. When this holds, the
+    window sum needs no temp file and the finalize pass needs no division.
+    """
+    if not windows or n <= 0 or F < 0:
+        return False
+    if windows[0].keep_start != 0 or windows[-1].keep_end < n:
+        return False
+    for a, b in zip(windows, windows[1:]):
+        if b.keep_start != a.keep_end:
+            return False
+        if F > a.keep_end - a.keep_start:
+            return False
+    return True
+
+
 def run_context_ola(inp, out: np.memmap, sr: int, windows: list[CWindow],
                     enhancer, crossfade_s: float = 0.0, progress=None):
     """Blend context-padded chunks into `out` (memmap, length n).

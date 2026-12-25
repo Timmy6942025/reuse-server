@@ -102,8 +102,9 @@ def _load_enhancer_env(monkeypatch, capability=(8, 9), cuda_available=True, mamb
             self.mask_decoder = Block()
             self.phase_decoder = Block()
 
-        def load_state_dict(self, sd, strict=True):
+        def load_state_dict(self, sd, strict=True, assign=False):
             self.sd = sd
+            self.assign = assign
 
         def to(self, *a, **k):
             return self
@@ -698,3 +699,51 @@ def test_cpu_device_fused_conv_returns_none(tmp_path, monkeypatch):
     ext.write_text("def norm_prelu(*args):\n    return args\n")
     monkeypatch.setenv("REUSE_FUSED_CONV_SO", str(ext))
     assert mod._load_fused_conv(torch.device("cpu")) is None
+
+
+def test_import_mamba_skips_the_package_init(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_server_cuda(monkeypatch)
+    pkg = tmp_path / "mamba_ssm"
+    (pkg / "modules").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("raise AssertionError('package __init__ ran')\n")
+    (pkg / "modules" / "__init__.py").write_text("")
+    (pkg / "modules" / "mamba_simple.py").write_text(
+        "class Mamba:\n    def __init__(self, **kw):\n        self.kw = kw\n")
+    saved = {k: v for k, v in sys.modules.items()
+             if k == "mamba_ssm" or k.startswith("mamba_ssm.")}
+    try:
+        for name in saved:
+            sys.modules.pop(name, None)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        Mamba = mod._import_mamba()
+        assert Mamba.__module__ == "mamba_ssm.modules.mamba_simple"
+        assert Mamba.__name__ == "Mamba"
+    finally:
+        for name in [n for n in sys.modules if n == "mamba_ssm" or n.startswith("mamba_ssm.")]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+
+
+def test_import_mamba_falls_back_to_the_normal_import(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch)
+    assert mod._import_mamba() is sys.modules["mamba_ssm"].Mamba
+
+
+def test_enhancer_builds_mamba_blocks_on_meta_and_assigns_weights(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch)
+    (tmp_path / "config.json").write_text("{}")
+    enh = mod.CudaEnhancer(weights_dir=str(tmp_path), amp="bf16", pad_mode=3, device="cuda")
+    assert enh.use_fused is True
+    assert enh.model.assign is True
+    for blk in enh.model.TSMamba:
+        for mb in (blk.time_mamba, blk.freq_mamba):
+            for attr in ("forward_blocks", "backward_blocks"):
+                assert getattr(mb, attr).kw.get("device") == "meta"
+
+
+def test_enhancer_pure_torch_path_keeps_cpu_init(tmp_path, monkeypatch):
+    mod, ssi, torch = _load_enhancer_env(monkeypatch, mamba_ok=False)
+    (tmp_path / "config.json").write_text("{}")
+    enh = mod.CudaEnhancer(weights_dir=str(tmp_path), amp="bf16", pad_mode=3, device="cuda")
+    assert enh.use_fused is False
+    assert enh.model.assign is False

@@ -903,6 +903,24 @@ GPU-only RTF 0.039) vs 37.0 s mean for Hann 30/15 (`gpu_pass_s` 37.9 / 36.2 s;
 GPU-only RTF 0.062). The rest is startup + the 20.45 MB FLAC upload + decode +
 the overlapped FLAC encode/transfer.
 
+**Non-GPU wall overhead (REUS-77, this branch):** the same 600 s mono and
+stereo 48 kHz WAVs in batch mode (`--out-dir`, `--sr 48000 --amp bf16`, FLAC,
+L40S SM89, ephemeral `modal run`), 4 interleaved runs each on main `60b5384a`
+vs this branch: mono **44.63 s mean → 44.31 s** (median 45.72 → 44.35 s, RTF
+0.074 → 0.074, $0.0239 → $0.0242), stereo **70.13 s mean → 66.19 s** (median
+69.81 → 66.00 s, RTF 0.117 → 0.110, $0.0380 → $0.0364); combined mean
+57.38 → 55.25 s (-2.1 s, -3.7%). Modal's upload + scheduling + container boot
+varies by ±5-8 s run to run (mono pre-server overhead 16.5-27.7 s), which
+swamps the ~1-3 s the change saves on a single run, so the mono wall mean is
+flat within noise; the server-side elapsed time (`gpu_seconds`, which excludes
+that variance) is consistently lower: mono **23.25 → 22.23 s** (-1.0 s,
+-4.4%), stereo **46.52 → 44.08 s** (-2.4 s, -5.2%), with non-overlapping run
+ranges (mono base 22.9-23.4 vs 22.1-22.4 s; stereo 45.7-46.9 vs 43.6-44.6 s).
+The same-container A/B (no Modal variance) measures the in-container pass
+22.97 → 22.32 s mono (-0.65 s) and 46.54 → 45.44 s stereo (-1.10 s), and the
+CLI outputs are byte-identical (mono sha256 `c7f0627f…`, 53,680,479 bytes;
+stereo `28b08e43…`, 92,144,619 bytes; same-container max abs diff 0.0).
+
 **Default stereo 10-minute file** (600 s stereo 48 kHz WAV, 115.2 MB, bf16,
 FLAC, L40S SM89, ephemeral): with an explicit `--hop 15` (Hann 30/15),
 production on current main `bc0351d1` **119.6 s (RTF 0.199), $0.0694** per
@@ -999,6 +1017,35 @@ output (processing rate != source rate) now streams too: `_StreamEncoder`
 applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
 auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
 instead of transferring after it.
+
+**What changed (non-GPU wall overhead, REUS-77):** (1) **container load** -
+`server_cuda._import_mamba()` imports `mamba_ssm.modules.mamba_simple.Mamba`
+through a stub package with the real `__path__`, skipping `mamba_ssm`'s
+top-level imports (which pull in transformers, 307 modules, ~0.6 s) and
+falling back to the normal import on any unexpected layout; the fused Mamba
+blocks are built on the meta device and `load_state_dict(..., assign=True)`
+assigns the checkpoint weights directly instead of random-initializing them
+(~1 s). Cold load in the probe: 4.45/3.48 s → 3.14/3.14 s. (2) **streaming
+pass** - `reuse_core.chunking.context_weights_unity()` detects context plans
+whose weights sum to exactly 1.0 in float32 (contiguous kept regions covering
+the file, F <= each non-final hop; adjacent raised-cosine ramps r and 1-r sum
+to 1.0 exactly), so `process_audio_stream` skips the wsum temp file, the
+per-window accumulation, the division and the zero-fill, and finalize passes
+the output memmap straight to the encoder (no write-back); `_StreamEncoder`
+feeds ffmpeg from a writer thread with a bounded queue (maxsize 8) so the GPU
+pass never blocks on the pipe (write blocking 0.66 s mono / 1.29 s stereo →
+0.001 s), and `abort()` terminates ffmpeg before closing stdin so a blocked
+writer cannot deadlock; `decode_to_raw` writes the raw PCM file directly from
+ffmpeg when no channel mixdown is needed and computes the envelope from the
+memmap with the same frame-wise accumulation (bit-identical; the pipe path
+stays for mono mixdown of multichannel input). The Hann path is unchanged.
+(3) **client** - the local WAV→FLAC upload transcode (`_upload_payload`,
+0.46 s mono / 0.82 s stereo) runs in a daemon thread while `app.run()` sets
+up the app (~3.2 s), for single-file runs and the first group of a serial
+batch; unreadable inputs are still reported before any job is submitted.
+Not changed: `app.run()` (~3.2 s; a minimal app is ~2.5 s, splitting the app
+judged too risky), FLAC compression level, CUDA-init overlap, decode/GPU
+overlap.
 
 | GPU | kernels | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
 |---|---|---|---|---|---|

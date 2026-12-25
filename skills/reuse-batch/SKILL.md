@@ -176,7 +176,10 @@ integration; production 77.0 s / $0.045 on current main; see
 measures 44.6 s / $0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only
 RTF 0.039) and 71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s,
 GPU-only RTF 0.076); explicit `--hop 15` on the same branch measures 56.1 s /
-$0.0312 mono and 99.3 s / $0.0577 stereo (REUS-73). H100 (SM90) falls back to
+$0.0312 mono and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77
+wall-overhead changes the same batch-mode runs measure 44.3 s / $0.0242 mono
+and 66.2 s / $0.0364 stereo (4-run means; server-side elapsed 22.2 s / 44.1 s,
+outputs byte-identical). H100 (SM90) falls back to
 the stock path (the sm_89-only kernels do not load there) and costs about
 twice as much, so stay on the L40S default.
 
