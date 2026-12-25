@@ -996,3 +996,24 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   file preview/estimate test in `tests/test_console_e2e.py`. Docs updated
   (README, both skills, `docs/performance.md`, this log); `check_docs.py` 17
   checks pass. No Modal GPU spend.
+
+## Full-range spectrogram for long files and stereo lane labels
+
+- **Spectrogram full-rate pass (`web/index.html`).** The reduced-rate waveform
+  preview from PR #72 also shrank the spectrogram axis (12 kHz decode -> 6 kHz
+  Nyquist; 16 kHz -> 8 kHz). `decodeSamples` now calls `decodeAudio` in a
+  separate pass with `SPEC_DECODE_CAP = 384 MB`: a 14-min stereo 48 kHz input
+  (325 MB PCM) and a 10-min stereo enhanced output (236 MB) both decode at
+  48 kHz for the spectrogram, so both axes span 0-24 kHz with the 4k/8k/12k/
+  16k/20k labels; the PCM is dropped once the image is built. The waveform
+  still decodes at the 96 MB cap (12 kHz for the 14-min input, 16 kHz for the
+  10-min output) and the axis still uses the spectrogram's actual decoded
+  rate; files above 384 MB fall back to the reduced rate.
+- **Stereo lanes.** Two waveform lanes are the left and right channels; the
+  scope now draws small `L` / `R` badges on each lane, sets
+  `data-lanes="L,R"`, and says `stereo (left / right channels)` in the canvas
+  aria-label. The INPUT / ENHANCED A/B toggle is unchanged.
+- **Tests.** New e2e test generates an 847.5 s stereo MP3 and a 616 s stereo
+  MP3, checks the waveform lanes/labels, the full 4k-20k spectrogram labels
+  for both, and the unchanged estimate (83 s / $0.05); it fails on the pre-fix
+  console. No Modal GPU spend.
