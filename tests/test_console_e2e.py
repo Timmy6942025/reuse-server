@@ -1803,3 +1803,504 @@ def test_large_compressed_file_previews_at_reduced_rate_and_estimates_real_durat
     })()""", timeout=30)
     label = console.eval("document.querySelector('#spec').getAttribute('aria-label')")
     assert "Spectrogram of input audio, 10:00.0" in label, label
+
+
+# ---------------------------------------------------------------- bug sweep regressions
+def _idb_keys(console):
+    return console.eval("""new Promise((resolve) => {
+      const rq = indexedDB.open('reuse', 1);
+      rq.onsuccess = () => {
+        const keys = rq.result.transaction('files').objectStore('files').getAllKeys();
+        keys.onsuccess = () => resolve(keys.result.map(String));
+        keys.onerror = () => resolve([]);
+      };
+      rq.onerror = () => resolve([]);
+    })""")
+
+
+def _zip_names(console):
+    return console.eval("""(async () => {
+      const buf = new Uint8Array(await window.__zipBlob.arrayBuffer());
+      const dv = new DataView(buf.buffer);
+      const out = [];
+      let off = 0;
+      while (off + 30 <= buf.length && dv.getUint32(off, true) === 0x04034b50) {
+        const size = dv.getUint32(off + 18, true);
+        const nlen = dv.getUint16(off + 26, true), elen = dv.getUint16(off + 28, true);
+        out.push(new TextDecoder().decode(buf.subarray(off + 30, off + 30 + nlen)));
+        off += 30 + nlen + elen + size;
+      }
+      return out;
+    })()""")
+
+
+def test_batch_history_runs_reopen_results_and_zip_all(fast_console):
+    console = fast_console
+    files = [console.wav(f"hist-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=10)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=10)
+    console.eval("""(() => {
+      const b = [...document.querySelectorAll('#runList .run-open')]
+        .find((el) => el.querySelector('.run-name').textContent === 'hist-1.wav');
+      b.click();
+    })()""")
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=10)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == "hist-1.enhanced.wav"
+    receipt = console.eval("document.querySelector('#receipt').textContent")
+    assert "output" in receipt and "KB" in receipt, receipt
+    console.eval("""(() => {
+      window.__zipBlob = null;
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
+      HTMLAnchorElement.prototype.click = function () {};
+    })()""")
+    console.click("#downloadAll")
+    console.wait("window.__zipBlob !== null", timeout=10)
+    assert sorted(_zip_names(console)) == ["hist-1.enhanced.wav", "hist-2.enhanced.wav", "hist-3.enhanced.wav"]
+
+
+def test_clear_during_running_batch_cancels_server_batch(console):
+    files = [console.wav(f"clr-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    batch_id = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    deadline = time.time() + 10
+    st = {}
+    while time.time() < deadline:
+        st = _batch_status(console.base, batch_id)
+        if st.get("stage") == "running":
+            break
+        time.sleep(0.05)
+    assert st.get("stage") == "running", st
+    console.click("#clear")
+    console.wait("document.querySelector('#fileslot').classList.contains('show') === false")
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        st = _batch_status(console.base, batch_id)
+        if st.get("stage") == "cancelled":
+            break
+        time.sleep(0.05)
+    assert st.get("stage") == "cancelled", st
+
+
+def test_stop_during_result_fetch_keeps_done_rows_and_no_error(fast_console):
+    console = fast_console
+    files = [console.wav(f"stopr-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.eval("""(() => {
+      window.__resultPending = 0;
+      window.__resultAborted = 0;
+      const orig = window.fetch.bind(window);
+      window.fetch = (url, opts = {}) => {
+        if (/\\/batch\\/[^/]+\\/file\\/\\d+\\/result$/.test(String(url))) {
+          window.__resultPending++;
+          return new Promise((resolve, reject) => {
+            const sig = opts.signal;
+            if (sig) sig.addEventListener('abort', () => {
+              window.__resultAborted++;
+              reject(new DOMException('The user aborted a request.', 'AbortError'));
+            });
+          });
+        }
+        return orig(url, opts);
+      };
+    })()""")
+    console.start()
+    console.wait("window.__resultPending >= 1", timeout=15)
+    console.click("#run")  # Stop while the result fetch is in flight
+    console.wait("window.__resultAborted >= 1", timeout=10)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    time.sleep(0.4)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.error').length") == 0
+    assert console.eval("JSON.parse(localStorage.getItem('reuseErrors') || '[]').length") == 0
+    assert console.eval("document.querySelector('#batchMeta').textContent") == "stopped"
+
+
+def test_removing_queue_items_restores_single_file_estimate(console):
+    files = [console.wav("est-a.wav"), console.wav("est-b.wav")]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelector('#estimate').textContent.includes('2 files')", timeout=10)
+    console.click('#queueList .q-x[data-q="1"]')
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "2 files" not in est and "one container" not in est, est
+    assert "billed per GPU second" in est, est
+
+
+def test_new_selection_drops_previous_queue_blobs_and_result_urls(console):
+    def qcount():
+        return len([k for k in _idb_keys(console) if k.startswith("q:")])
+
+    def wait_qcount(n):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if qcount() == n:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"q: key count {qcount()} != {n}")
+
+    console.upload(console.wav("leak-a.wav"), console.wav("leak-b.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    wait_qcount(2)
+    console.upload(console.wav("leak-c.wav"), console.wav("leak-d.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    wait_qcount(2)
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 2", timeout=10)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+    urls = console.eval("[...document.querySelectorAll('#queueList .q-dl')].map(a => a.getAttribute('href'))")
+    assert len(urls) == 2 and all(u.startswith("blob:") for u in urls)
+    console.eval("""(() => {
+      window.__revoked = [];
+      const orig = URL.revokeObjectURL.bind(URL);
+      URL.revokeObjectURL = (u) => { window.__revoked.push(u); return orig(u); };
+    })()""")
+    console.upload(console.wav("leak-e.wav"), console.wav("leak-f.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    wait_qcount(2)
+    revoked = console.eval("window.__revoked")
+    assert set(urls) <= set(revoked), (urls, revoked)
+
+
+def test_open_history_run_after_stop_restores_result(console):
+    console.upload(console.wav("histjob.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    job_id = console.eval("localStorage.getItem('reuseActive')")
+    assert job_id
+    console.eval(f"""new Promise((resolve) => {{
+      const rq = indexedDB.open('reuse', 1);
+      rq.onsuccess = () => {{
+        const tx = rq.result.transaction('files', 'readwrite');
+        tx.objectStore('files').delete('out:' + {json.dumps(job_id)});
+        tx.oncomplete = () => resolve(true);
+      }};
+    }})""")
+    console.upload(console.wav("stopped.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelector('#run').disabled === false", timeout=10)
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
+    console.click("#run")  # Stop: aborts the run's AbortController
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length >= 1", timeout=10)
+    console.eval("""(() => {
+      const b = [...document.querySelectorAll('#runList .run-open')]
+        .find((el) => el.querySelector('.run-name').textContent === 'histjob.wav');
+      b.click();
+    })()""")
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=10)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert "Could not restore" not in console.eval("document.querySelector('#toast').textContent")
+
+
+def test_batch_finish_drops_evicted_run_blobs(fast_console):
+    console = fast_console
+    files = [console.wav(f"evict-{i:02d}.wav") for i in range(1, 11)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 10")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 10", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 10", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=10)
+    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).map(r => r.id)")
+    assert len(runs) == 8
+    keys = _idb_keys(console)
+    stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout") and k.split(":", 1)[1] not in runs]
+    assert stale == [], stale
+
+
+def test_finished_batch_after_closed_tab_restores_results(console):
+    files = [console.wav(f"closed-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')")
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    batch_id = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).batch.id")
+    deadline = time.time() + 10
+    st = {}
+    while time.time() < deadline:
+        st = _batch_status(console.base, batch_id)
+        if st.get("stage") == "running":
+            break
+        time.sleep(0.05)
+    assert st.get("stage") == "running", st
+    console.browser.close_tab(console.cdp)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        st = _batch_status(console.base, batch_id)
+        if st["stage"] in ("done", "error", "cancelled"):
+            break
+        time.sleep(0.1)
+    assert st["stage"] == "done", st
+    cdp = open_page(console.browser, console.base + "/")
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    wait_for(cdp, "document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    wait_for(cdp, "document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
+    wait_for(cdp, "document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=10)
+
+
+def test_done_title_does_not_stick_while_tab_is_focused(console):
+    console.upload(console.wav("title-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert console.eval("document.hasFocus()") is True
+    assert console.eval("document.title").startswith("✓ done") is False
+
+
+def test_history_run_without_stored_result_says_so(fast_console):
+    console = fast_console
+    files = [console.wav(f"gone-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
+    run_id = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).find(r => r.filename === 'gone-1.wav').id")
+    console.eval(f"""new Promise((resolve) => {{
+      const rq = indexedDB.open('reuse', 1);
+      rq.onsuccess = () => {{
+        const tx = rq.result.transaction('files', 'readwrite');
+        tx.objectStore('files').delete('bout:' + {json.dumps(run_id)});
+        tx.objectStore('files').delete('out:' + {json.dumps(run_id)});
+        tx.oncomplete = () => resolve(true);
+      }};
+    }})""")
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 2", timeout=10)
+    console.eval("""(() => {
+      const b = [...document.querySelectorAll('#runList .run-open')]
+        .find((el) => el.querySelector('.run-name').textContent === 'gone-1.wav');
+      b.click();
+    })()""")
+    console.wait("document.querySelector('#toast').textContent.includes('no longer stored')", timeout=10)
+
+
+def test_queue_focus_stays_on_same_row_with_duplicate_names(console):
+    (console.tmp / "d1").mkdir()
+    (console.tmp / "d2").mkdir()
+    f1 = console.wav("d1/dup.wav")
+    f2 = console.wav("d2/dup.wav")
+    console.upload(f1, f2)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://youtu.be/dupfocus1")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.eval("""(() => {
+      const rows = [...document.querySelectorAll('#queueList .q-item')];
+      window.__focusQid = rows[1].dataset.qid;
+      rows[1].querySelector('.q-x:not(.q-move)').focus();
+    })()""")
+    # a download progress tick re-renders the queue while the button keeps focus
+    console.wait("document.querySelector('#queueList .q-state') && "
+                 "document.querySelector('#queueList .q-state').textContent.startsWith('downloading')", timeout=10)
+    console.wait("""(() => {
+      const ae = document.activeElement;
+      const li = ae && ae.closest && ae.closest('.q-item');
+      return !!li && li.dataset.qid === window.__focusQid;
+    })()""", timeout=5)
+
+
+def test_server_history_download_all_zips_server_results(fast_stub_server, browser, tmp_path):
+    base = fast_stub_server
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 800)
+    payload = buf.getvalue()
+    jobs = []
+    for name in ("dep-a.wav", "dep-b.wav"):
+        req = urllib.request.Request(f"{base}/enhance?filename={name}", data=payload, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            job_id = json.loads(r.read())["job"]
+        jobs.append(job_id)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        states = [_http_json(f"{base}/jobs/{j}") for j in jobs]
+        if all(s.get("stage") == "done" for s in states):
+            break
+        time.sleep(0.05)
+    assert all(s.get("stage") == "done" for s in states), states
+    entries = [{"id": j, "kind": "job", "status": "done", "created": 1000 + i, "finished": 1001 + i,
+                "filename": name, "fmt": "wav", "size": len(payload),
+                "files": [{"name": name, "size": len(payload), "status": "done", "fmt": "wav",
+                           "url": f"/jobs/{j}/result"}],
+                "download_url": f"/jobs/{j}/result"}
+               for i, (j, name) in enumerate(zip(jobs, ("dep-a.wav", "dep-b.wav")))]
+    results = json.dumps({"jobs": entries, "batches": [], "ttl_hours": 24, "now": 0})
+    cdp = browser.new_tab("about:blank")
+    cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": f"""(() => {{
+      const orig = window.fetch.bind(window);
+      window.fetch = async (url, opts) => {{
+        const u = String(url);
+        if (u === '/modal/status') return new Response(JSON.stringify({{mode: 'deployed', connected: true}}),
+          {{status: 200, headers: {{'Content-Type': 'application/json'}}}});
+        if (u === '/results') return new Response({json.dumps(results)},
+          {{status: 200, headers: {{'Content-Type': 'application/json'}}}});
+        return orig(url, opts);
+      }};
+    }})()"""})
+    cdp.clear_events()
+    cdp.call("Page.navigate", {"url": base + "/"})
+    cdp.wait_event("Page.loadEventFired", timeout=15)
+    wait_for(cdp, "document.querySelector('#runCount').textContent === '2 runs'", timeout=10)
+    cdp.eval("document.querySelector('#historyToggle').click()")
+    wait_for(cdp, "document.querySelector('#drawerHistory').classList.contains('open')", timeout=5)
+    wait_for(cdp, "document.querySelector('#downloadAll').getAttribute('aria-disabled') === 'false'", timeout=5)
+    cdp.eval("""(() => {
+      window.__zipBlob = null;
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
+      HTMLAnchorElement.prototype.click = function () {};
+    })()""")
+    cdp.eval("document.querySelector('#downloadAll').click()")
+    wait_for(cdp, "window.__zipBlob !== null", timeout=10)
+    names = cdp.eval("""(async () => {
+      const buf = new Uint8Array(await window.__zipBlob.arrayBuffer());
+      const dv = new DataView(buf.buffer);
+      const out = [];
+      let off = 0;
+      while (off + 30 <= buf.length && dv.getUint32(off, true) === 0x04034b50) {
+        const size = dv.getUint32(off + 18, true);
+        const nlen = dv.getUint16(off + 26, true), elen = dv.getUint16(off + 28, true);
+        out.push(new TextDecoder().decode(buf.subarray(off + 30, off + 30 + nlen)));
+        off += 30 + nlen + elen + size;
+      }
+      return out;
+    })()""")
+    assert sorted(names) == ["dep-a.enhanced.wav", "dep-b.enhanced.wav"]
+
+
+def test_reload_mid_single_job_reattaches(console):
+    console.upload(console.wav("single-mid.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.running').length === 1", timeout=5)
+    console.wait("localStorage.getItem('reuseActive') !== null", timeout=5)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == "single-mid.enhanced.wav"
+
+
+def test_reload_after_single_job_restores_result(console):
+    console.upload(console.wav("single-done.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=15)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == "single-done.enhanced.wav"
+
+
+def test_opening_history_run_does_not_mark_default_endpoint_custom(console):
+    console.upload(console.wav("ep-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=15)
+    assert console.eval("document.querySelector('#endpoint').value") == ""
+    assert "custom api" not in console.eval("document.querySelector('#advBadges').textContent")
+
+
+def test_stop_does_not_autostart_pending_download(console):
+    console.upload(console.wav("stopdl-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://youtu.be/stopdl001")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.click("#run")  # Stop while the download is still pending
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    time.sleep(1.5)  # let the download finish
+    assert console.eval("document.querySelector('#run').classList.contains('stop')") is False
+    assert console.eval("document.querySelectorAll('#queueList .q-item.running').length") == 0
+    assert console.eval("document.querySelectorAll('#queueList .q-item .q-yt').length") == 0
+    assert console.eval("document.querySelectorAll('#queueList .q-item.cancelled').length") == 1
+
+
+def test_second_selection_during_decode_does_not_mark_new_row_error(console):
+    big = console.tmp / "slow.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", "sine=frequency=440:sample_rate=48000:duration=600",
+         "-ac", "2", "-c:a", "libmp3lame", "-b:a", "32k", str(big)],
+        check=True)
+    console.cdp.call("Page.bringToFront")
+    console.upload(big)
+    time.sleep(0.05)
+    console.upload(console.wav("fast.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelector('#queueList .q-name').textContent === 'fast.wav'", timeout=10)
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if console.eval("document.querySelectorAll('#queueList .q-item.error').length") > 0:
+            break
+        time.sleep(0.1)
+    assert console.eval("document.querySelectorAll('#queueList .q-item.error').length") == 0
+    assert "error" not in console.eval("document.querySelector('#queueList .q-item').className")
+
+
+def test_reload_mid_batch_with_pending_download_resumes_it(console):
+    files = [console.wav(f"ovf-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://youtu.be/ovfdl001")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.cdp.call("Page.addScriptToEvaluateOnNewDocument", {
+        "source": "window.__errs = []; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));"
+                  " window.addEventListener('unhandledrejection', (e) => window.__errs.push(String(e.reason && e.reason.message || e.reason)));"})
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    # the batch finishes, then the restored download lands and its row runs to done
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=25)
+    assert console.eval("window.__errs") == []
