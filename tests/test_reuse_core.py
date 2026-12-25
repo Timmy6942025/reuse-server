@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -1004,3 +1005,205 @@ def test_cuda_fused_conv_falls_back_on_cpu():
     assert y_conv.shape == (1, 1, 6, 5)
     y_ph = fused.norm_prelu_phase(x, w, b, pw, 1e-5, None, 1, cw, cb, cw, cb)
     assert y_ph.shape == (1, 1, 6, 5)
+
+
+# ---------------------------------------------------------------- context chunks
+def _ctx_plan(n, sr=1000, window_s=30.0, context_s=2.0, full_edges=True, env=None):
+    from reuse_core import chunking
+
+    return chunking.plan_context_windows(
+        np.zeros(0) if env is None else env, sr, n, window_s=window_s,
+        context_s=context_s, full_edges=full_edges)
+
+
+def test_context_chunking_importable():
+    from reuse_core import chunking
+
+    assert callable(chunking.plan_context_windows)
+    assert callable(chunking.run_context_ola)
+    assert callable(chunking.context_seconds)
+    assert chunking.context_seconds(30.0) == 2.0
+    assert chunking.context_seconds(6.0) == 1.5
+
+
+def test_context_plan_keeps_contiguous_regions_and_full_edge_windows():
+    sr, n = 1000, 60 * 1000
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+    assert [(w.keep_start, w.keep_end) for w in wins] == [
+        (0, 26000), (26000, 52000), (52000, 60000)]
+    # full-length edge windows: [0, W] and [n - W, n]
+    assert (wins[0].start, wins[0].end) == (0, 30000)
+    assert (wins[1].start, wins[1].end) == (24000, 54000)
+    assert (wins[-1].start, wins[-1].end) == (30000, 60000)
+    # every kept region is inside its chunk input; the middle chunk has
+    # exactly C seconds of context on each side
+    for w in wins:
+        assert w.start <= w.keep_start and w.end >= w.keep_end
+        assert w.end - w.start <= 30000
+    mid = wins[1]
+    assert mid.keep_start - mid.start == 2000 and mid.end - mid.keep_end == 2000
+
+
+def test_context_plan_single_window_and_short_file():
+    wins = _ctx_plan(20 * 1000, 1000, window_s=30.0, context_s=2.0)
+    assert len(wins) == 1
+    w = wins[0]
+    assert (w.start, w.end, w.keep_start, w.keep_end) == (0, 20000, 0, 20000)
+    wins = _ctx_plan(30 * 1000, 1000, window_s=30.0, context_s=2.0)
+    assert len(wins) == 1 and wins[0].end == 30000
+
+
+def test_context_plan_just_over_one_window_and_two_windows():
+    sr = 1000
+    for n, count in ((30_001, 2), (31_000, 2), (52_000, 2), (60_000, 3), (60_001, 3)):
+        wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+        assert len(wins) == count, (n, len(wins))
+        assert wins[0].keep_start == 0 and wins[-1].keep_end == n
+        for a, b in zip(wins, wins[1:]):
+            assert a.keep_end == b.keep_start
+        for w in wins:
+            assert 0 <= w.start < w.end <= n
+            assert w.end - w.start <= 30 * sr
+
+
+def test_context_plan_validation():
+    from reuse_core import chunking
+
+    with pytest.raises(ValueError, match="window must be positive"):
+        chunking.plan_context_windows(np.zeros(0), 1000, 1000, window_s=0.0)
+    with pytest.raises(ValueError, match="context must be >= 0"):
+        chunking.plan_context_windows(np.zeros(0), 1000, 1000, context_s=-1.0)
+    with pytest.raises(ValueError, match="less than half the window"):
+        chunking.plan_context_windows(np.zeros(0), 1000, 1000, window_s=10.0, context_s=5.0)
+
+
+def test_context_plan_silence_skip_marks_only_silent_chunks():
+    sr = 1000
+    env = np.full(600, 10 ** (-60 / 20), dtype=np.float32)
+    env[300:] = 10 ** (-10 / 20)  # speech starts at 30 s
+    wins = _ctx_plan(60 * sr, sr, window_s=30.0, context_s=2.0, env=env)
+    assert wins[0].skip is True  # input [0, 30] is quiet
+    assert wins[1].skip is False  # input [24, 54] includes speech
+    assert wins[2].skip is False  # input [30, 60] is speech
+
+
+def test_context_ola_identity_and_doubler_reconstruct_exactly():
+    from reuse_core import chunking
+
+    sr, n = 1000, 60 * 1000
+    rng = np.random.default_rng(0)
+    inp = (rng.standard_normal(n) * 0.1).astype(np.float32)
+    for W, C, F in [(30, 2, 4), (30, 1, 2), (30, 5, 10), (30, 2, 0), (30, 2, 0.1),
+                    (20, 1, 2), (10, 1, 2), (30, 0, 0), (6, 1.5, 3)]:
+        wins = _ctx_plan(n, sr, window_s=W, context_s=C)
+        out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=n)
+        chunking.run_context_ola(inp, out, sr, wins, lambda x, s: x, crossfade_s=F)
+        assert float(np.max(np.abs(np.asarray(out) - inp))) < 1e-5, (W, C, F)
+        chunking.run_context_ola(inp, out, sr, wins, lambda x, s: x * 2.0, crossfade_s=F)
+        assert float(np.max(np.abs(np.asarray(out) - 2.0 * inp))) < 1e-5, (W, C, F)
+        del out
+
+
+def test_context_ola_weights_sum_to_one_everywhere():
+    from reuse_core import chunking
+
+    sr, n = 1000, 60 * 1000
+    for C, F in [(2.0, 4.0), (2.0, 0.0), (1.0, 2.0), (5.0, 10.0), (2.0, 0.1), (0.0, 0.0)]:
+        wins = _ctx_plan(n, sr, window_s=30.0, context_s=C)
+        Fs = int(round(F * sr))
+        total = np.zeros(n, dtype=np.float32)
+        for w in wins:
+            lo, hi, wt = chunking._window_weight(w, n, Fs)
+            total[lo:hi] += wt
+        assert np.allclose(total, 1.0, atol=1e-5), (C, F, float(total.min()), float(total.max()))
+
+
+def test_context_ola_single_window_is_flat():
+    from reuse_core import chunking
+
+    sr, n = 1000, 20 * 1000
+    inp = np.linspace(-0.2, 0.2, n, dtype=np.float32)
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+    out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=n)
+    chunking.run_context_ola(inp, out, sr, wins, lambda x, s: x, crossfade_s=4.0)
+    assert float(np.max(np.abs(np.asarray(out) - inp))) < 1e-6
+    del out
+
+
+def test_context_ola_silence_skip_never_calls_the_enhancer():
+    from reuse_core import chunking
+
+    sr, n = 1000, 60 * 1000
+    inp = np.full(n, 0.001, dtype=np.float32)
+    env = np.zeros(60, dtype=np.float32)
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0, env=env)
+    assert all(w.skip for w in wins)
+    out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=n)
+    chunking.run_context_ola(inp, out, sr, wins,
+                             lambda x, s: (_ for _ in ()).throw(AssertionError("called")),
+                             crossfade_s=4.0)
+    assert float(np.max(np.abs(np.asarray(out) - inp))) < 1e-6
+    del out
+
+
+def test_context_ola_progress_is_monotonic_and_bounded():
+    from reuse_core import chunking
+
+    sr, n = 1000, 60 * 1000
+    inp = np.zeros(n, dtype=np.float32)
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+    seen = []
+    out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=n)
+    chunking.run_context_ola(inp, out, sr, wins, lambda x, s: x, crossfade_s=4.0,
+                             progress=seen.append)
+    assert seen == sorted(seen) and seen[0] > 0 and seen[-1] == 1.0
+    assert all(0.0 <= p <= 1.0 for p in seen)
+    del out
+
+
+def test_context_ola_handles_short_and_long_enhancer_outputs():
+    from reuse_core import chunking
+
+    sr, n = 1000, 60 * 1000
+    inp = np.full(n, 0.1, dtype=np.float32)
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+    out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=n)
+    chunking.run_context_ola(inp, out, sr, wins, lambda x, s: x[:-10], crossfade_s=4.0)
+    assert np.allclose(np.asarray(out)[:-10], 0.1, atol=1e-5)  # tail zero-padded
+    chunking.run_context_ola(inp, out, sr, wins, lambda x, s: np.concatenate([x, x[:10]]),
+                             crossfade_s=4.0)
+    assert np.allclose(np.asarray(out), 0.1, atol=1e-5)
+    del out
+
+
+def test_context_ola_writes_into_a_strided_stereo_view():
+    from reuse_core import chunking
+
+    sr, n = 1000, 40 * 1000
+    rng = np.random.default_rng(1)
+    inp = (rng.standard_normal((n, 2)) * 0.1).astype(np.float32)
+    wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+    out = np.memmap(tempfile.mktemp(suffix=".raw"), dtype=np.float32, mode="w+", shape=(n, 2))
+    for c in range(2):
+        chunking.run_context_ola(inp[:, c], out[:, c], sr, wins, lambda x, s: x * 2.0,
+                                 crossfade_s=4.0)
+    assert np.allclose(np.asarray(out), 2.0 * inp, atol=1e-5)
+    del out
+
+
+def test_context_ola_uses_the_shared_temp_prefix(tmp_path, monkeypatch):
+    from reuse_core import chunking
+
+    seen = []
+    real_mkstemp = chunking.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("prefix"))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(chunking.tempfile, "mkstemp", spy)
+    inp = np.zeros(16, dtype=np.float32)
+    out = np.memmap(tmp_path / "out.raw", dtype=np.float32, mode="w+", shape=16)
+    chunking.run_context_ola(inp, out, 8000, [chunking.CWindow(0, 16, 0, 16)],
+                             lambda x, sr: x, crossfade_s=0.0)
+    assert seen == ["reuse_wsum_"]

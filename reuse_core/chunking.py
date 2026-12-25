@@ -1,15 +1,25 @@
-"""Long-file engine: window planning + streaming Hann overlap-add.
+"""Long-file engine: window planning + streaming overlap-add / overlap-save.
 
-Strategy (why not NVIDIA's chunk script, which loads whole files and does a
-naive 5 s Hann blend):
-- The model was trained on <10 s clips, so we never feed it more than one
-  `window` (6 s by default) at a time. Peak RAM is *independent* of file
-  length (a 3-hour file uses the same memory as a 5-second one).
-- 50 %-overlapping Hann windows are accumulated and divided by the window
-  sum, so output is a smooth weighted average of neighbouring model outputs
-  everywhere (upstream inference_chunk.py does the same, but in RAM).
-- Windows whose audio is entirely below a conservative −55 dBFS RMS skip the
-  model and pass through (they contribute ~silence anyway).
+Two strategies share the same streaming interface (memmap in/out, bounded RAM):
+
+- **Context-padded chunks** (default in `pipeline.process_audio`): a window of
+  length W is fed to the model, but only its central region is kept; the C
+  seconds at each end are context the model sees and we discard. Consecutive
+  kept regions are contiguous (hop H = W - 2C) and blended over a raised-cosine
+  crossfade of F <= 2C seconds. Every output sample is dominated by a window
+  in which it sits at least C seconds from the edge, while the compute is
+  W / H passes instead of 2. With `full_edges=True` the first and last chunks
+  are fed full-length W windows so the model sees the same window length and
+  normalization statistics at the file edges as in the middle.
+- **Hann overlap-add** (`plan_windows` + `run_ola_engine`): 50 %-overlapping
+  Hann windows (or any explicit hop), kept for an explicit `--hop` and the
+  legacy path.
+
+The model was trained on <10 s clips, so we never feed it more than one
+`window` (max 30 s) at a time; peak RAM is independent of file length (a
+3-hour file uses the same memory as a 5-second one). Windows whose audio is
+entirely below a conservative -55 dBFS RMS skip the model and pass through
+(they contribute ~silence anyway).
 """
 from __future__ import annotations
 
@@ -67,6 +77,192 @@ def plan_windows(env_rms: np.ndarray, sr: int, n_samples: int,
         windows.append(Window(start=s, end=s + W, skip=skip))
         s += hop
     return windows
+
+
+DEFAULT_CONTEXT_S = 2.0
+DEFAULT_CROSSFADE_S = 4.0
+
+
+def context_seconds(window_s: float) -> float:
+    """Context per side for a context-padded window: 2 s, scaled down for
+    short windows so the hop stays at least half the window."""
+    return min(DEFAULT_CONTEXT_S, float(window_s) / 4.0)
+
+
+@dataclass
+class CWindow:
+    """One context-padded chunk: input [start, end), keep [keep_start, keep_end)."""
+
+    start: int
+    end: int
+    keep_start: int
+    keep_end: int
+    skip: bool = False
+
+
+def plan_context_windows(env_rms: np.ndarray, sr: int, n_samples: int,
+                         window_s: float = 30.0, context_s: float = DEFAULT_CONTEXT_S,
+                         env_frame_s: float = 0.1,
+                         silence_dbfs: float = -55.0,
+                         full_edges: bool = True) -> list[CWindow]:
+    """Context-padded chunk plan covering [0, n_samples].
+
+    A file that fits in one window is one flat pass (same as production).
+    Otherwise chunk i keeps [i*H, (i+1)*H) and is fed [i*H - C, (i+1)*H + C)
+    clipped to the file, with H = W - 2C. With `full_edges`, the first and
+    last chunks are fed full-length W windows ([0, W] and [n - W, n]) instead
+    of the shorter clipped windows, so the model sees the same window length
+    and normalization statistics at the file edges as in the middle.
+    """
+    W = int(round(window_s * sr))
+    C = int(round(context_s * sr))
+    H = W - 2 * C
+    if W <= 0:
+        raise ValueError(f"window must be positive, got {window_s:g} s")
+    if C < 0:
+        raise ValueError(f"context must be >= 0, got {context_s:g} s")
+    if H <= 0:
+        raise ValueError(f"context ({context_s:g} s) must be less than half the "
+                         f"window ({window_s:g} s)")
+    env_per_frame = max(1, int(round(env_frame_s * sr)))
+    thr = 10 ** (silence_dbfs / 20.0)
+
+    def _skip(a: int, b: int) -> bool:
+        if not len(env_rms) or b <= a:
+            return False
+        f0 = min(a // env_per_frame, len(env_rms) - 1)
+        f1 = min(max((b - 1) // env_per_frame, f0), len(env_rms) - 1)
+        return float(np.max(env_rms[f0:f1 + 1])) < thr
+
+    if n_samples <= W:
+        return [CWindow(0, n_samples, 0, n_samples, _skip(0, n_samples))]
+
+    windows: list[CWindow] = []
+    i = 0
+    while i * H < n_samples:
+        ks = i * H
+        ke = min((i + 1) * H, n_samples)
+        if full_edges:
+            a = 0 if i == 0 else max(0, ks - C)
+            b = n_samples if ke >= n_samples else min(n_samples, ke + C)
+            if i == 0:
+                b = min(n_samples, W)
+            if ke >= n_samples:
+                a = max(0, n_samples - W)
+        else:
+            a = max(0, ks - C)
+            b = min(n_samples, ke + C)
+        windows.append(CWindow(a, b, ks, ke, _skip(a, b)))
+        i += 1
+    return windows
+
+
+def _ramp_up(n: int) -> np.ndarray:
+    """Complementary raised-cosine ramp 0 -> 1 over n samples."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    t = (np.arange(n, dtype=np.float64) + 0.5) / n
+    return (0.5 - 0.5 * np.cos(np.pi * t)).astype(np.float32)
+
+
+def _window_weight(win: CWindow, n: int, F: int) -> tuple[int, int, np.ndarray]:
+    """(lo, hi, weight) for one chunk's output contribution.
+
+    Weight is 1 on the kept region and tapers over F/2 samples at each
+    internal boundary; the first chunk has no left taper and the last has no
+    right taper. Adjacent weights sum to 1 (for F <= H).
+    """
+    ks, ke = win.keep_start, win.keep_end
+    half = F // 2
+    lo = win.start if ks <= 0 else max(win.start, ks - half)
+    hi = win.end if ke >= n else min(win.end, ke + half)
+    if hi <= lo:
+        return lo, hi, np.zeros(0, dtype=np.float32)
+    w = np.ones(hi - lo, dtype=np.float32)
+    if F > 0:
+        if ks > 0:
+            # up-ramp over [ks - half, ks - half + F)
+            r0 = ks - half
+            a = max(lo, r0)
+            b = min(hi, r0 + F)
+            if b > a:
+                ramp = _ramp_up(F)
+                w[a - lo:b - lo] *= ramp[a - r0:b - r0]
+        if ke < n:
+            # down-ramp over [ke - half, ke - half + F)
+            r0 = ke - half
+            a = max(lo, r0)
+            b = min(hi, r0 + F)
+            if b > a:
+                ramp = _ramp_up(F)
+                w[a - lo:b - lo] *= 1.0 - ramp[a - r0:b - r0]
+    return lo, hi, w
+
+
+def run_context_ola(inp, out: np.memmap, sr: int, windows: list[CWindow],
+                    enhancer, crossfade_s: float = 0.0, progress=None):
+    """Blend context-padded chunks into `out` (memmap, length n).
+
+    `crossfade_s` is the full crossfade length F at each internal boundary
+    (0 = hard splice; 2 * context_s = Tukey-style full-margin blend). The
+    window sum is kept in a temp memmap so RAM stays bounded for long files.
+    """
+    n = len(out)
+    if not windows:
+        return out
+    H = windows[0].keep_end - windows[0].keep_start
+    F = int(round(max(0.0, crossfade_s) * sr))
+    if len(windows) > 1 and H > 0:
+        F = min(F, H)
+    if len(windows) == 1:
+        F = 0
+    fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
+    os.close(fd)
+    wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n)
+    try:
+        out[:] = 0
+        covered = 0
+        for win in windows:
+            a, b = max(win.start, 0), min(win.end, n)
+            if b <= a:
+                continue
+            chunk = np.asarray(inp[a:b], dtype=np.float32)
+            if win.skip:
+                enhanced = chunk
+            else:
+                enhanced = np.asarray(enhancer(chunk, sr), dtype=np.float32)
+                if len(enhanced) < len(chunk):
+                    enhanced = np.pad(enhanced, (0, len(chunk) - len(enhanced)))
+                elif len(enhanced) > len(chunk):
+                    enhanced = enhanced[:len(chunk)]
+            lo, hi, w = _window_weight(win, n, F)
+            if hi > lo:
+                out[lo:hi] += enhanced[lo - a:hi - a] * w
+                wsum[lo:hi] += w
+            covered = max(covered, min(win.keep_end, n))
+            if progress is not None:
+                progress(min(covered / max(n, 1), 1.0))
+        _flush(out)
+        blk = 1 << 20
+        for s0 in range(0, n, blk):
+            s1 = min(n, s0 + blk)
+            ws = np.asarray(wsum[s0:s1])
+            seg = np.asarray(out[s0:s1])
+            zero = ws < 1e-8
+            if zero.any():
+                seg = seg.copy()
+                ws = ws.copy()
+                seg[zero] = np.asarray(inp[s0:s1])[zero]
+                ws[zero] = 1.0
+            out[s0:s1] = (seg / ws).astype(np.float32)
+        _flush(out)
+    finally:
+        del wsum
+        try:
+            os.unlink(wsum_path)
+        except OSError:
+            pass
+    return out
 
 
 def run_ola_engine(inp, out: np.memmap, sr: int, windows: list[Window],

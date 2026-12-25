@@ -70,8 +70,8 @@ This project ships continuously from `main`:
 ## The `reuse` CLI
 
 ```bash
-reuse enhance in.wav out.wav                       # adaptive rate, stereo, bf16, 50 % overlap
-reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24/12 s windows
+reuse enhance in.wav out.wav                       # adaptive rate, stereo, bf16, context-padded chunks
+reuse enhance in.wav out.wav --preset quality      # adaptive rate + 24 s context-padded windows
 reuse enhance in.wav out.wav --preset fast         # 32 kHz, auto windows, ~1.4x cheaper
 reuse enhance in.wav out.wav --start 12 --end 42   # enhance only 12-42 s
 reuse enhance talk.mp4 out.mp4                     # video in: enhanced audio back into the video
@@ -96,9 +96,9 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 
 | option | default | |
 |---|---|---|
-| `--preset quality\|fast` | - | shortcut for rate (quality also pins 24/12 s windows) |
+| `--preset quality\|fast` | - | shortcut for rate (quality also pins 24 s context-padded windows) |
 | `--sr` | 0 | processing rate; `0` (default) picks it from the content: the file's rate, or 32 kHz for band-limited input |
-| `--window` / `--hop` | auto / window/2 | context per pass, 50 % overlap by default |
+| `--window` / `--hop` | auto / auto | window per pass; by default context-padded chunks (30 s window, 2 s context each side, 4 s crossfade, 26 s hop = 1.154 passes). An explicit `--hop` selects Hann overlap-add with that hop (default window/2 = 50 % overlap) |
 | `--amp` | bf16 | `bf16` (fast) or `none` (exact fp32) |
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
 | `--mono` | off | mix to mono instead of per-channel |
@@ -507,10 +507,13 @@ from one module, `batch_cost.py`:
   Channels run sequentially, so a mono output, a mono file or identical
   channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
   stereo passes (the table is stereo). `--amp none` costs
-  `AMP_FACTOR_NONE = 1.12`. Overlap scales linearly with `(window / hop) / 2`
-  (auto window/hop is 50 % overlap; floor 0.1); a file whose duration fits in
-  one window (including the automatic window for files up to 30 s) runs one
-  exact pass, so its overlap factor is 0.5.
+  `AMP_FACTOR_NONE = 1.12`. With no explicit hop the default is context-padded
+  chunks (window W, context C = min(2 s, W/4) each side, hop W - 2C): a 30 s
+  window has a 26 s hop, 1.154 passes = 0.577 of the 50 % table. An explicit
+  hop selects Hann overlap-add and scales linearly with `(window / hop) / 2`
+  (floor 0.1). A file whose duration fits in one window (including the
+  automatic window for files up to 30 s) runs one exact pass, so its overlap
+  factor is 0.5.
 - Per-file CPU/encode work: `FIXED_FILE_S = 1.2` s + `2.5 ms` per audio-second
   for FLAC (`CPU_S_PER_AUDIO_S`: wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013,
   mp4 0.010, opus 0.010, ogg 0.0025).
@@ -810,11 +813,11 @@ The deployed console also serves the batch, YouTube and store API below
 ## How it works
 
 ```
-compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Hann, 50 % overlap)
+compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (context-padded chunks / Hann)
                                                     │
                         per channel  ┌──────────────┴──────────────┐
                                      ▼                             ▼
-                            SEMamba + fused scan          overlap-add + normalize
+                            SEMamba + fused scan       overlap-save / overlap-add + normalize
                                      │                             │
                                      └──────────▶ ffmpeg ◀─────────┘
                                               (source rate, N channels)
@@ -827,9 +830,16 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (Han
 - **Any sample rate** - the STFT is scaled from the 8 kHz training base
   (200 frames/s at every rate), so 8-48 kHz all work with the same network.
 - **Any length, bounded memory** - windows are planned over the RMS envelope,
-  processed one at a time, and blended by a normalized Hann overlap-add;
-  silent windows skip the model entirely. Results stream back in 8 MB chunks,
-  so the client writes the file as it arrives instead of holding it in memory.
+  processed one at a time, and blended by a normalized overlap-save /
+  overlap-add engine; silent windows skip the model entirely. By default the
+  file is split into context-padded chunks: a 30 s window is fed to the model
+  but only its central 26 s is kept (2 s of context at each end is discarded),
+  adjacent kept regions are blended over a 4 s raised-cosine crossfade, and
+  the first/last chunks are full-length 30 s windows. Every output sample is
+  dominated by a window in which it sits at least 2 s from the edge, for
+  1.154 passes instead of 2 (the old 50 % Hann overlap, still selected by an
+  explicit `--hop`). Results stream back in 8 MB chunks, so the client writes
+  the file as it arrives instead of holding it in memory.
 - **Channels** - per channel by default (stereo stays stereo), except that
   identical channels are detected and processed once - lossless, and it halves
   the GPU work - with the source layout kept on output; `--mono` mixes down

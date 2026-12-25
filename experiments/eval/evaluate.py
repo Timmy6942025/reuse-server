@@ -48,6 +48,7 @@ REFERENCE = ["--sr", "48000", "--amp", "none", "--window", "30", "--hop", "15"]
 CONFIGS = {
     "default (adaptive, bf16)": [],
     "48 kHz bf16": ["--sr", "48000"],
+    "48 kHz bf16 hann": ["--sr", "48000", "--window", "30", "--hop", "15"],
     "32 kHz bf16": ["--sr", "32000"],
     "preset fast": ["--preset", "fast"],
     "no overlap": ["--window", "30", "--hop", "30"],

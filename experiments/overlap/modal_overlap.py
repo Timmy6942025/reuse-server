@@ -246,13 +246,13 @@ def run_e2e(audio: bytes, suffix: str, sr: int, config: dict,
 @app.local_entrypoint()
 def main(mode: str = "quality", audio: str = "", out: str = "", out_audio: str = "",
          clips: str = "", configs: str = "", repeats: int = 3, sr: int = 48000,
-         out_root: str = "/exp/quality"):
+         out_root: str = "/exp/quality", clips_root: str = "/exp/clips"):
     if mode == "quality":
         if not clips:
             raise SystemExit("--clips is required for --mode quality (comma-separated names)")
         chosen = [c for c in CONFIGS if not configs or c["name"] in configs.split(",")]
         res = run_quality.remote([c for c in clips.split(",") if c], chosen,
-                                 out_root=out_root)
+                                 clips_root=clips_root, out_root=out_root)
     elif mode == "timing":
         res = run_window_timing.remote(repeats)
     elif mode == "e2e":

@@ -83,11 +83,11 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 PRESETS = {
-    # quality: best-fidelity shape - adaptive rate, 24 s / 12 s windows
-    "quality": dict(sr=0, window=24.0, hop=12.0),
+    # quality: best-fidelity shape - adaptive rate, 24 s context-padded windows
+    "quality": dict(sr=0, window=24.0),
     # fast: the cheap rate for band-limited speech. Windows stay auto (up to
-    # 30 s): pinning 12/6 s costs ~6 dB SI-SDR and saves no time, because at
-    # 50 % overlap the pass count does not depend on the window size.
+    # 30 s): pinning 12/6 s costs ~6 dB SI-SDR and more passes (context
+    # windowing: 12 s window = 1.5 passes vs 1.15 at 30 s).
     "fast": dict(sr=32000),
 }
 
@@ -4863,10 +4863,10 @@ def main(argv=None) -> int:
     e.add_argument("input", nargs="+",
                    help="audio file(s) or folder(s); exactly two paths are IN OUT")
     e.add_argument("--preset", choices=list(PRESETS),
-                   help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz, auto windows")
+                   help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    e.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
+    e.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default=None,
                    help="compute precision (default bf16)")
     e.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
@@ -4955,10 +4955,10 @@ def main(argv=None) -> int:
                     help="seconds a new file's size must stay unchanged before it is picked up "
                          "(default 1.0)")
     wa.add_argument("--preset", choices=list(PRESETS),
-                    help="quality: adaptive rate + 24/12 s windows \u00b7 fast: 32 kHz, auto windows")
+                    help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     wa.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content)")
     wa.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: window / 2 = 50 %% overlap)")
+    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     wa.add_argument("--amp", choices=["bf16", "none"], default=None,
                     help="compute precision (default bf16)")
     wa.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")

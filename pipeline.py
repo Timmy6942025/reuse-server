@@ -8,7 +8,11 @@ kind of output:
   processed once, keeping the layout, since that is lossless and half the work;
   `mono=True` forces a mean mixdown instead,
 - silence-skipping windows pass through untouched,
-- 50 %-overlapping Hann windows are averaged by the shared OLA engine,
+- by default the file is split into context-padded chunks (window W, context
+  C = min(2 s, W/4) each side, raised-cosine crossfade F = 2C, full-length
+  edge windows; 30 s window -> 26 s hop = 1.154 passes instead of 2), blended
+  by the shared overlap-save engine; an explicit `hop` selects the legacy
+  50 %-overlapping Hann windows instead,
 - the output is resampled back to the source sample rate and trimmed to the
   source length, so the file keeps its original rate/channel layout.
 
@@ -33,7 +37,13 @@ from reuse_core.audio import (
     probe,
     recommend_sr,
 )
-from reuse_core.chunking import plan_windows, run_ola_engine
+from reuse_core.chunking import (
+    context_seconds,
+    plan_context_windows,
+    plan_windows,
+    run_context_ola,
+    run_ola_engine,
+)
 
 
 def auto_window(duration_s: float) -> tuple[float, float]:
@@ -93,6 +103,31 @@ def _start_pad(env, sr: int, windows, n_region: int, frame_s: float = 0.1) -> in
     if float(np.max(env[:f1])) >= 10 ** (_START_QUIET_DBFS / 20.0):
         return 0
     ceiling = int(round(30.0 * sr)) - b0
+    return max(0, min(int(round(_START_PAD_S * sr)), b0, ceiling))
+
+
+def _start_pad_context(env, sr: int, windows, n_region: int, window_s: float,
+                       frame_s: float = 0.1) -> int:
+    """Left-context samples to prepend to the first context chunk, or 0.
+
+    Same idea as `_start_pad`: only a quiet first chunk is padded, and the
+    padded chunk never exceeds the window ceiling. A full-length edge window
+    already fills the ceiling, so long files are not padded; a short file
+    (one flat pass) is padded like the Hann path.
+    """
+    if not windows or windows[0].skip:
+        return 0
+    w0 = windows[0]
+    if w0.keep_start != 0:
+        return 0
+    b0 = min(w0.end, n_region)
+    if b0 <= 0 or not len(env):
+        return 0
+    f = max(1, int(round(frame_s * sr)))
+    f1 = min(max((b0 - 1) // f + 1, 1), len(env))
+    if float(np.max(env[:f1])) >= 10 ** (_START_QUIET_DBFS / 20.0):
+        return 0
+    ceiling = int(round(window_s * sr)) - b0
     return max(0, min(int(round(_START_PAD_S * sr)), b0, ceiling))
 
 
@@ -302,12 +337,17 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             if report:
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
         n_region = n1 - n0
+        use_context = hop <= 0
         if window <= 0:
-            window, auto_hop = auto_window(n_region / sr)
-            if hop <= 0:
-                hop = auto_hop
-        if hop <= 0:
-            hop = window / 2
+            window, _auto_hop = auto_window(n_region / sr)
+        if use_context:
+            context_s = context_seconds(window)
+            crossfade_s = 2.0 * context_s
+            hop = window - 2.0 * context_s
+            win_info = {"windowing": "context", "context": round(context_s, 3),
+                        "crossfade": round(crossfade_s, 3)}
+        else:
+            win_info = {"windowing": "hann"}
         if not 0 < window <= 30:
             raise ValueError(f"window must be 0 (auto) or 0-30 s, got {window:g}")
         if hop > window:
@@ -325,21 +365,28 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 if nch_in > 1:
                     x = x.mean(axis=1)
                 env = np.sqrt((np.asarray(x).reshape(m, f) ** 2).mean(axis=1))
-        windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
-                               silence_dbfs=-55.0 if silence_skip else -math.inf)
-        if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
-            # The head window is a half-window [0, W/2] whose Hann peak sits at
-            # t=0: passing its quiet intro through would dominate the OLA over
-            # the first half-window, so the first ~1 s sounds unenhanced. Drop
-            # it instead and let the next window cover the start with its own
-            # (enhanced) output. A wholly silent file still skips every window.
-            windows = windows[1:]
-        start_pad = _start_pad(env, sr, windows, n_region)
+        if use_context:
+            windows = plan_context_windows(env, sr, n_region, window_s=window,
+                                           context_s=context_s,
+                                           silence_dbfs=-55.0 if silence_skip else -math.inf,
+                                           full_edges=True)
+            start_pad = _start_pad_context(env, sr, windows, n_region, window)
+        else:
+            windows = plan_windows(env, sr, n_region, window_s=window, hop_s=hop,
+                                   silence_dbfs=-55.0 if silence_skip else -math.inf)
+            if silence_skip and windows and windows[0].skip and any(not w.skip for w in windows):
+                # The head window is a half-window [0, W/2] whose Hann peak sits at
+                # t=0: passing its quiet intro through would dominate the OLA over
+                # the first half-window, so the first ~1 s sounds unenhanced. Drop
+                # it instead and let the next window cover the start with its own
+                # (enhanced) output. A wholly silent file still skips every window.
+                windows = windows[1:]
+            start_pad = _start_pad(env, sr, windows, n_region)
         total_work = max(len(windows) * nch, 1)
         if report:
             report("enhancing", windows_total=len(windows) * nch, windows_done=0,
                    window=window, hop=hop, duration=round(n_region / sr, 1),
-                   channels=nch, sample_rate=sr, progress=0.0)
+                   channels=nch, sample_rate=sr, progress=0.0, **win_info)
         step = max(1, total_work // 50)  # ~50 telemetry updates per job: a smooth meter
 
         raw_out = os.path.join(d, "out.raw")
@@ -359,13 +406,18 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                                channel=c + 1, window=window, hop=hop, duration=round(n_region / sr, 1),
                                channels=nch, sample_rate=sr,
                                progress=round((c + frac) / nch, 4),
-                               processed=round((c + frac) / nch * n_region / sr, 1))
+                               processed=round((c + frac) / nch * n_region / sr, 1),
+                               **win_info)
 
                 # write straight into the channel's strided view of out.raw:
                 # bit-identical to a per-channel temp file, without the copy
-                run_ola_engine(col_in, out[:, c], sr, windows,
-                               _StartPadEnhancer(enh, start_pad) if start_pad else enh,
-                               progress=progress)
+                enh_use = _StartPadEnhancer(enh, start_pad) if start_pad else enh
+                if use_context:
+                    run_context_ola(col_in, out[:, c], sr, windows, enh_use,
+                                    crossfade_s=crossfade_s, progress=progress)
+                else:
+                    run_ola_engine(col_in, out[:, c], sr, windows, enh_use,
+                                   progress=progress)
             out.flush()
             del out
         else:
@@ -380,11 +432,14 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                     report("enhancing", windows_total=len(windows), windows_done=done,
                            window=window, hop=hop, duration=round(n_region / sr, 1),
                            channels=1, sample_rate=sr, progress=round(frac, 4),
-                           processed=round(frac * n_region / sr, 1))
+                           processed=round(frac * n_region / sr, 1), **win_info)
 
-            run_ola_engine(inp, out, sr, windows,
-                           _StartPadEnhancer(enh, start_pad) if start_pad else enh,
-                           progress=progress)
+            enh_use = _StartPadEnhancer(enh, start_pad) if start_pad else enh
+            if use_context:
+                run_context_ola(inp, out, sr, windows, enh_use,
+                                crossfade_s=crossfade_s, progress=progress)
+            else:
+                run_ola_engine(inp, out, sr, windows, enh_use, progress=progress)
             out.flush()
             del out
         del inp
