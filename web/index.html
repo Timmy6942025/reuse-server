@@ -2898,12 +2898,16 @@
       }
       const finished = st && ['done', 'error', 'cancelled'].includes(st.stage);
       if (st && (['queued', 'running'].includes(st.stage) || (finished && !savedPaused))) {
+        const pendingRun = activeRunId ? runs.find((x) => x.id === activeRunId && x.job && !x.state) : null;
         // keep a placeholder row for every saved item so server file i stays row i
         const rows = [];
+        const skipped = [];
         for (const e of items) {
+          if (e.status === 'running' && pendingRun) { skipped.push(e); continue; }  // reattached via the active run
           const f = await idbGet(`q:${e.id}`).catch(() => null);
           if (f) {
-            rows.push({ id: e.id, file: f, status: 'queued', progress: 0, yt: e.yt || null,
+            const st0 = e.status === 'done' ? 'done' : e.status === 'error' ? 'error' : 'queued';
+            rows.push({ id: e.id, file: f, status: st0, progress: 0, yt: e.yt || null,
                         name: e.name || f.name, dur: (e.yt && e.yt.duration) || 0 });
           } else if (e.yt) {  // a YouTube item whose download had not landed: fetch it again
             rows.push({ id: e.id, yt: e.yt, status: 'resolving', progress: 0, error: '',
@@ -2913,12 +2917,14 @@
                         name: e.name || 'audio' });
           }
         }
+        if (skipped.length) dropQueueItems(skipped);
         if (rows.length) {
           queue = rows;
           queuePaused = savedPaused;
           const first = queue.find((q) => q.file);
           if (first) await pick(first.file);
           await reattachBatch(live, st);  // also collects the results of a batch that finished while closed
+          if (pendingRun) await openRun(pendingRun);  // a leftover single job that outlived the tab
           return true;
         }
       }
@@ -3372,6 +3378,9 @@
 
   const pendingDownloads = () => queue.filter((q) => q.yt && !q.file && !q._dlDone
     && (q.status === 'resolving' || q.status === 'downloading'));
+  function queueHasWork() {
+    return queue.some((q) => ['queued', 'running', 'resolving', 'downloading'].includes(q.status));
+  }
 
   function pumpDownloads() {
     const pending = pendingDownloads();
@@ -3945,7 +3954,8 @@
     $('#batchMeta').textContent = b.summary;
     logLine(`batch ${stopped ? 'stopped' : 'done'} · ${done} enhanced · ${failed} failed · ${through} · $${cost.toFixed(2)}`);
     // retire the queue: results stay downloadable, the next load must not restore it
-    queueDone = true;
+    // (unless a download or leftover item still has work to do)
+    queueDone = !queueHasWork();
     saveQueue();
     dropQueueItems(queue.filter((q) => q.status === 'done'));
     renderQueue();
@@ -3975,7 +3985,7 @@
     toast(msg);
     releaseBatchRuns(b);
     b.summary = 'stopped by an error';
-    queueDone = true;
+    queueDone = !queueHasWork();
     saveQueue();
     renderQueue();
   }

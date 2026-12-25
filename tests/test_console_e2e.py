@@ -2304,3 +2304,28 @@ def test_reload_mid_batch_with_pending_download_resumes_it(console):
     # the batch finishes, then the restored download lands and its row runs to done
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=25)
     assert console.eval("window.__errs") == []
+
+
+def test_batch_finish_keeps_queue_for_leftover_download(console):
+    files = [console.wav(f"left-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.start()
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    console.click("#ytToggle")
+    console.fill("#ytUrl", "https://youtu.be/leftdl001")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    # the batch finishes while the YouTube item is still queued: the queue must survive
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=10)
+    assert console.eval("localStorage.getItem('reuseQueue') !== null") is True
+    # the leftover item runs as a single job; a reload restores the batch rows and the job result
+    console.wait("document.querySelector('#queueList .q-item.running') !== null", timeout=10)
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 2", timeout=20)
+    console.wait("document.querySelector('#download').getAttribute('href') !== null", timeout=20)
