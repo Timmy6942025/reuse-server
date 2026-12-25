@@ -22,6 +22,7 @@ strict=True. Verified against a naive loop scan in tests.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -277,10 +278,18 @@ class MambaBlock(nn.Module):
         causal_conv1d+silu, x_proj, dt_proj, B/C copies, selective_scan and
         out_proj, with in_proj/conv/x_proj fused into one kernel and dt_proj +
         B/C fused into the patched scan's fwd_dt entry. Falls back to the stock
-        module when the kernel, the fwd_dt entry or the shape is unsupported.
+        module when the kernel, the fwd_dt entry or the shape is unsupported,
+        or when REUSE_FUSED_SCAN=0 disables the fused dt path.
         """
         B, L, _ = x.shape
-        if not (fw.d_inner == 256 and fw.d_state == 16 and fw.dt_rank == 4):
+        in_proj = getattr(fw, "in_proj", None)
+        conv1d = getattr(fw, "conv1d", None)
+        if not (fw.d_inner == 256 and fw.d_state == 16 and fw.dt_rank == 4
+                and getattr(fw, "d_conv", None) == 4
+                and in_proj is not None and getattr(in_proj, "bias", None) is None
+                and conv1d is not None and getattr(conv1d, "bias", None) is not None):
+            return fw(x)
+        if os.environ.get("REUSE_FUSED_SCAN", "1") == "0":
             return fw(x)
         if not (getattr(fused, "has_mamba_pre", False) and getattr(fused, "use_mamba_pre", True)
                 and x.is_contiguous() and x.dtype == torch.bfloat16):
@@ -516,8 +525,12 @@ class SPConvTranspose2d(nn.Module):
         self.out_channels = out_ch
         # Upstream pads the width by 1 on each side and then runs a (1, 3)
         # conv; conv padding=(0, 1) is the same zero-padded conv without the
-        # separate pad copy (and keeps channels_last on the conv input).
-        pad = (0, (kernel_size[1] - 1) // 2) if kernel_size[1] > 1 else (0, 0)
+        # separate pad copy (and keeps channels_last on the conv input). Only
+        # width 3 matches upstream: width 1 would be W+2 upstream vs W here.
+        if kernel_size[1] != 3:
+            raise ValueError(
+                f"SPConvTranspose2d matches upstream padding only for kernel width 3; got {kernel_size[1]}")
+        pad = (0, 1)
         # Keep the bias here: the sub-pixel interleave alternates r conv
         # channels along W, so the following InstanceNorm2d does not cancel it.
         self.conv = nn.Conv2d(in_ch, out_ch * r, kernel_size=kernel_size, stride=(1, 1), padding=pad)

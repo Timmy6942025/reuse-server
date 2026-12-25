@@ -16,7 +16,9 @@ CUDA kernels (``experiments/kernel_speedup/fused_ln.cu``):
                   and x_proj in one kernel, emitting the compact x_dbl
                   [B, 36, L] that the patched scan's fwd_dt entry consumes
                   (delta = x_dbl[:, :4] @ dt_proj_w^T and B/C are read inside
-                  the scan kernel, so delta and B/C copies are not materialized)
+                  the scan kernel, so delta and B/C copies are not materialized).
+                  The conv weights/bias are fp32 and the conv + silu accumulate
+                  in fp32 with one bf16 rounding, matching stock causal_conv1d
 
 ``TorchFusedLN`` is a pure-torch reference with the same interface (used by the
 CPU tests and to check the layout math); ``CudaFusedLN`` wraps the compiled
@@ -91,11 +93,14 @@ class TorchFusedLN:
                   conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int):
         """Reference for the fused pre-scan kernel (in_proj + conv + x_proj).
 
-        x: [B, L, 64] bf16; in_w: [512, 64]; conv_w: [256, 4]; conv_b: [256];
-        xp_w: [36, 256]. Returns (conv_out [B, 256, L], z [B, 256, L],
+        x: [B, L, 64] bf16; in_w: [512, 64] (cast to bf16 like autocast);
+        conv_w: [256, 4] fp32; conv_b: [256] fp32; xp_w: [36, 256] (cast to
+        bf16 like autocast). Returns (conv_out [B, 256, L], z [B, 256, L],
         x_dbl [B, 36, L] contiguous = dt_rank 4 + B 16 + C 16).
         """
         dt = x.dtype
+        in_w = in_w.to(dt)
+        xp_w = xp_w.to(dt)
         xz = (x.float() @ in_w.float().t()).to(dt)                 # [B, L, 512]
         x_part = xz[..., :256].transpose(1, 2).contiguous()        # [B, 256, L]
         z_part = xz[..., 256:].transpose(1, 2).contiguous()
@@ -119,12 +124,15 @@ class CudaFusedLN:
         self._cache: dict = {}
 
     def _bf16(self, t: torch.Tensor) -> torch.Tensor:
+        # The cache entry keeps a reference to the source tensor so its
+        # storage cannot be freed and its address reused by a different
+        # tensor while the key (data_ptr, _version) is live.
         key = ("w", t.data_ptr(), t._version, tuple(t.shape))
         v = self._cache.get(key)
         if v is None:
-            v = t.detach().to(torch.bfloat16).contiguous()
+            v = (t, t.detach().to(torch.bfloat16).contiguous())
             self._cache[key] = v
-        return v
+        return v[1]
 
     def scan_params(self, fw):
         key = ("p", fw.A_log.data_ptr(), fw.A_log._version,
@@ -133,10 +141,11 @@ class CudaFusedLN:
                fw.dt_proj.weight.data_ptr(), fw.dt_proj.weight._version)
         v = self._cache.get(key)
         if v is None:
-            v = (-torch.exp(fw.A_log.float()), fw.D.float(), fw.dt_proj.bias.float(),
-                 self._bf16(fw.dt_proj.weight))
+            v = ((fw.A_log, fw.D, fw.dt_proj.bias, fw.dt_proj.weight),
+                 (-torch.exp(fw.A_log.float()), fw.D.float(), fw.dt_proj.bias.float(),
+                  self._bf16(fw.dt_proj.weight)))
             self._cache[key] = v
-        return v
+        return v[1]
 
     def prep_input(self, x: torch.Tensor, t: int, f: int, pad_t: int):
         return tuple(self.mod.prep_input(x, t, f, pad_t))
@@ -160,5 +169,5 @@ class CudaFusedLN:
     def mamba_pre(self, x: torch.Tensor, in_w: torch.Tensor, conv_w: torch.Tensor,
                   conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int):
         return tuple(self.mod.mamba_pre(
-            x, self._bf16(in_w), self._bf16(conv_w), self._bf16(conv_b),
+            x, self._bf16(in_w), conv_w.float().contiguous(), conv_b.float().contiguous(),
             self._bf16(xp_w), B, L))

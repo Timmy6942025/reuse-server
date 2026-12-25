@@ -31,12 +31,16 @@ def _can_fuse(ext, xz, x_proj_weight, delta_proj_weight, out_proj_weight, A, B, 
         return False
     if xz.dim() != 3 or xz.dtype != torch.bfloat16 or not xz.is_cuda:
         return False
-    if A.dtype != torch.float32 or A.is_complex():
+    if xz.stride(-1) != 1:
+        return False
+    if A.dim() != 2 or A.dtype != torch.float32 or A.is_complex() or not A.is_cuda:
         return False
     dim = xz.shape[1] // 2
     L = xz.shape[2]
     dt_rank = delta_proj_weight.shape[1]
     if dt_rank != 4 or dim % 4 != 0:
+        return False
+    if A.shape[0] != dim or A.shape[1] > 256:
         return False
     if not (256 < L <= 512 or L > 1024):
         return False
@@ -44,9 +48,9 @@ def _can_fuse(ext, xz, x_proj_weight, delta_proj_weight, out_proj_weight, A, B, 
         return False
     if delta_proj_weight.shape != (dim, dt_rank) or out_proj_weight.shape[1] != dim:
         return False
-    if D is not None and D.shape != (dim,):
+    if D is not None and (D.shape != (dim,) or D.dtype != torch.float32 or not D.is_cuda):
         return False
-    if delta_bias.shape != (dim,):
+    if delta_bias.shape != (dim,) or delta_bias.dtype != torch.float32 or not delta_bias.is_cuda:
         return False
     return True
 
@@ -66,16 +70,18 @@ def _fused_inner(ext, stock, xz, conv1d_weight, conv1d_bias, x_proj_weight, delt
     dt_rank = delta_proj_weight.shape[1]
     d_state = A.shape[-1]
     x, z = xz.chunk(2, dim=1)
-    x = causal_conv1d_fn(x, conv1d_weight.reshape(conv1d_weight.shape[0], conv1d_weight.shape[2]),
-                         conv1d_bias, activation="silu")
-    x_dbl = torch.matmul(x_proj_weight.to(x.dtype), x)  # [B, dt_rank + 2*d_state, L]
+    x = causal_conv1d_fn(x, conv1d_weight.reshape(conv1d_weight.shape[0], conv1d_weight.shape[2]).contiguous(),
+                         conv1d_bias.contiguous() if conv1d_bias is not None else None,
+                         activation="silu")
+    x_dbl = torch.matmul(x_proj_weight.to(x.dtype).contiguous(), x)  # [B, dt_rank + 2*d_state, L]
     dt_x = x_dbl[:, :dt_rank]
     Bv = x_dbl[:, dt_rank:dt_rank + d_state].unsqueeze(1)
     Cv = x_dbl[:, -d_state:].unsqueeze(1)
-    out = ext.fwd_dt(x, dt_x, delta_proj_weight.to(x.dtype), A, Bv, Cv, D, z,
-                     delta_bias, delta_softplus)[0]
-    return F.linear(out.transpose(1, 2), out_proj_weight.to(x.dtype),
-                    out_proj_bias.to(x.dtype) if out_proj_bias is not None else None)
+    out = ext.fwd_dt(x, dt_x, delta_proj_weight.to(x.dtype).contiguous(), A, Bv, Cv,
+                     D.contiguous() if D is not None else None, z,
+                     delta_bias.contiguous(), delta_softplus)[0]
+    return F.linear(out.transpose(1, 2), out_proj_weight.to(x.dtype).contiguous(),
+                    out_proj_bias.to(x.dtype).contiguous() if out_proj_bias is not None else None)
 
 
 def _make_fused(stock):

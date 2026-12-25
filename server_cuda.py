@@ -103,8 +103,10 @@ def _load_fused_ln(device: torch.device | None = None):
 
     The extension (experiments/kernel_speedup/fused_ln.cu) fuses the bf16
     Mamba blocks' LayerNorm + residual add + layout transpose passes while
-    keeping the fp32 residual stream of the stock path. It is built for sm_89
-    (L40S) and mounted at FUSED_LN_SO (override: REUSE_FUSED_LN_SO). Returns a
+    keeping the fp32 residual stream of the stock path, and provides the
+    mega-fused ``mamba_pre`` kernel (in_proj + causal_conv1d + silu + z copy +
+    x_proj) used by ``MambaBlock._mamba_fused``. It is built for sm_89 (L40S)
+    and mounted at FUSED_LN_SO (override: REUSE_FUSED_LN_SO). Returns a
     CudaFusedLN wrapper, or None so the stock torch path is used.
     """
     path = Path(os.environ.get("REUSE_FUSED_LN_SO") or FUSED_LN_SO)
@@ -129,11 +131,12 @@ def _load_fused_ln(device: torch.device | None = None):
 
 
 def _load_fused_conv(device: torch.device | None = None):
-    """Load the fused InstanceNorm2d+PReLU(+cat) extension, if usable.
+    """Load the fused InstanceNorm2d+PReLU(+cat/final conv) extension, if usable.
 
     The extension (experiments/kernel_speedup/fused_conv.cu) fuses the bf16
-    conv stacks' norm + PReLU + DenseBlock concat passes. It is built for
-    sm_89 (L40S) and mounted at FUSED_CONV_SO (override:
+    conv stacks' norm + PReLU + DenseBlock concat passes and folds the
+    decoders' final 1x1 convs (and the phase decoder's atan2) into the same
+    pass. It is built for sm_89 (L40S) and mounted at FUSED_CONV_SO (override:
     REUSE_FUSED_CONV_SO). Returns a CudaFusedConv wrapper, or None so the
     stock torch path is used.
     """
@@ -253,7 +256,10 @@ class CudaEnhancer:
         """Move the model to a device (used after a memory-snapshot restore)."""
         self._graph_cache.clear()
         self._compiled_fwd = None
+        prev_device = getattr(self, "device", None)
         self.device = torch.device(device)
+        if prev_device != self.device and getattr(self, "fused_ln", None) is not None:
+            getattr(self.fused_ln, "_cache", {}).clear()
         if self.use_fused and not self.patched_scan and self.device.type == "cuda":
             self.patched_scan = _load_patched_scan(self.device)
             if self.patched_scan:
@@ -266,16 +272,23 @@ class CudaEnhancer:
                 for blk in self.model.TSMamba:
                     blk.pad_mode = 1
         self.model = self.model.to(self.device)
-        if self.use_fused and self.fused_ln is None and self.device.type == "cuda":
-            self.fused_ln = _load_fused_ln(self.device)
-            if self.fused_ln is not None:
-                print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
-        if self.use_fused and self.fused_conv is None and self.device.type == "cuda":
-            self.fused_conv = _load_fused_conv(self.device)
-            if self.fused_conv is not None:
-                print("[cuda-backend] using fused InstanceNorm+PReLU conv-stack kernels", flush=True)
-        if self.fused_conv is not None:
-            self._apply_conv_fused()
+        sm89 = (self.device.type == "cuda" and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(self.device) == (8, 9))
+        if not (self.use_fused and sm89):
+            # Drop extensions loaded for a previous device: they are sm_89-only
+            # and must not run on another GPU or on CPU.
+            self.fused_ln = None
+            self.fused_conv = None
+        else:
+            if self.fused_ln is None:
+                self.fused_ln = _load_fused_ln(self.device)
+                if self.fused_ln is not None:
+                    print("[cuda-backend] using fused LayerNorm+residual kernels", flush=True)
+            if self.fused_conv is None:
+                self.fused_conv = _load_fused_conv(self.device)
+                if self.fused_conv is not None:
+                    print("[cuda-backend] using fused InstanceNorm+PReLU conv-stack kernels", flush=True)
+        self._apply_conv_fused()
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True
             for mod in (self.model.dense_encoder, self.model.mask_decoder, self.model.phase_decoder):

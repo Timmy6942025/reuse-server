@@ -11,8 +11,14 @@ combined in fp64), applies the affine + PReLU in one pass and, for the
 DenseBlock, writes the result straight into the first channels of the
 concatenated output while copying the skip tensor into the rest. The
 decoders' final 1x1 convs (and the phase decoder's atan2) are folded into the
-same pass. Rounding matches the stock bf16 path (bf16-rounded conv bias for
-SPConvTranspose2d, norm scale/shift, PReLU slope and final conv weight/bias).
+same pass.
+
+Rounding matches the stock CUDA bf16 path: cuDNN rounds the conv output to
+bf16 and PyTorch adds the bf16 bias in a separate ``add_`` (fp32 opmath, one
+more bf16 rounding), so the fused kernels reproduce that double rounding with
+bf16-rounded conv bias for SPConvTranspose2d, norm scale/shift, PReLU slope
+and final conv weight/bias. (CPU autocast conv fuses bias in fp32 before the
+single output rounding, so CPU references differ by up to ~1 bf16 ulp.)
 
 ``TorchFusedConv`` is a pure-torch reference with the same interface (used by
 the CPU tests); ``CudaFusedConv`` wraps the compiled extension.
@@ -30,6 +36,8 @@ class TorchFusedConv:
         if bias_map is None:
             return x
         B, C, H, W = x.shape
+        # Stock CUDA conv: cuDNN rounds the conv output to bf16, then the
+        # bf16 bias is added in a separate add_ (one more bf16 rounding).
         b = bias_map.float().to(torch.bfloat16).float()  # [r, C]
         k = torch.arange(W, device=x.device) % r
         add = b[k].t().reshape(1, C, 1, W)
@@ -60,6 +68,7 @@ class TorchFusedConv:
         N, C, H, W = y.shape
         y2 = y.permute(0, 2, 3, 1).reshape(N * H * W, C).float()
         wb = w.reshape(-1).float().to(torch.bfloat16).float()
+        # Stock CUDA conv: bf16-rounded conv output, then bf16 bias add.
         dot = (y2 * wb).sum(dim=1).to(torch.bfloat16).float()
         bb = b.reshape(-1)[0].float().to(torch.bfloat16).float()
         return (dot + bb).to(torch.bfloat16).view(N, H, W)
@@ -94,10 +103,10 @@ class CudaFusedConv:
                 and x.is_contiguous(memory_format=torch.channels_last))
 
     @staticmethod
-    def _bias_map(bias_map, r: int):
+    def _bias_map(bias_map, r: int, device: torch.device):
         if bias_map is None:
-            return torch.empty(0, device="cuda", dtype=torch.float32)
-        return bias_map.float().contiguous()
+            return torch.empty(0, device=device, dtype=torch.float32)
+        return bias_map.float().to(device).contiguous()
 
     def norm_prelu(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor,
                    prelu_w: torch.Tensor, eps: float, bias_map=None, r: int = 1) -> torch.Tensor:
@@ -105,7 +114,7 @@ class CudaFusedConv:
             return self._fallback.norm_prelu(x, weight, bias, prelu_w, eps, bias_map, r)
         return self.mod.norm_prelu(x, weight.float().contiguous(), bias.float().contiguous(),
                                    prelu_w.float().contiguous(), float(eps),
-                                   self._bias_map(bias_map, r), int(r))
+                                   self._bias_map(bias_map, r, x.device), int(r))
 
     def norm_prelu_cat(self, x: torch.Tensor, skip: torch.Tensor, weight: torch.Tensor,
                        bias: torch.Tensor, prelu_w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -124,7 +133,7 @@ class CudaFusedConv:
             return self._fallback.norm_prelu_conv(x, weight, bias, prelu_w, eps, bias_map, r, conv_w, conv_b)
         return self.mod.norm_prelu_conv(x, weight.float().contiguous(), bias.float().contiguous(),
                                         prelu_w.float().contiguous(), float(eps),
-                                        self._bias_map(bias_map, r), int(r),
+                                        self._bias_map(bias_map, r, x.device), int(r),
                                         conv_w.reshape(-1).float().contiguous(),
                                         conv_b.reshape(-1).float().contiguous())
 
@@ -136,6 +145,6 @@ class CudaFusedConv:
             return self._fallback.norm_prelu_phase(x, weight, bias, prelu_w, eps, bias_map, r, wr, br, wi, bi)
         return self.mod.norm_prelu_phase(x, weight.float().contiguous(), bias.float().contiguous(),
                                          prelu_w.float().contiguous(), float(eps),
-                                         self._bias_map(bias_map, r), int(r),
+                                         self._bias_map(bias_map, r, x.device), int(r),
                                          wr.reshape(-1).float().contiguous(), br.reshape(-1).float().contiguous(),
                                          wi.reshape(-1).float().contiguous(), bi.reshape(-1).float().contiguous())

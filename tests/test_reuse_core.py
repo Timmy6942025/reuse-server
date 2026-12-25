@@ -501,19 +501,21 @@ def test_fused_mamba_pre_matches_stock_ops():
     torch.manual_seed(5)
     B, L = 2, 70
     x = torch.randn(B, L, 64).to(torch.bfloat16)
-    in_w = (torch.randn(512, 64) * 0.1).to(torch.bfloat16)
-    conv_w = (torch.randn(256, 4) * 0.2).to(torch.bfloat16)
-    conv_b = (torch.randn(256) * 0.1).to(torch.bfloat16)
-    xp_w = (torch.randn(36, 256) * 0.1).to(torch.bfloat16)
+    # fp32 checkpoint-style weights: in_proj/x_proj are cast to bf16 by
+    # autocast; conv weights/bias stay fp32 in stock causal_conv1d
+    in_w = torch.randn(512, 64) * 0.1
+    conv_w = torch.randn(256, 4) * 0.2
+    conv_b = torch.randn(256) * 0.1
+    xp_w = torch.randn(36, 256) * 0.1
     conv_out, z, x_dbl = TorchFusedLN().mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L)
 
     # stock ops: in_proj -> split -> causal conv1d+silu -> x_proj
-    xz = (x.float() @ in_w.float().t()).to(torch.bfloat16)
+    xz = (x.float() @ in_w.to(torch.bfloat16).float().t()).to(torch.bfloat16)
     x_part = xz[..., :256].transpose(1, 2).contiguous()
     z_ref = xz[..., 256:].transpose(1, 2).contiguous()
     conv_ref = F.silu(F.conv1d(F.pad(x_part.float(), (3, 0)), conv_w.float()[:, None, :],
                                conv_b.float(), groups=256)).to(torch.bfloat16)
-    x_dbl_ref = (conv_ref.transpose(1, 2).float() @ xp_w.float().t()).to(torch.bfloat16)
+    x_dbl_ref = (conv_ref.transpose(1, 2).float() @ xp_w.to(torch.bfloat16).float().t()).to(torch.bfloat16)
     assert torch.equal(conv_out, conv_ref)
     assert torch.equal(z, z_ref)
     assert torch.equal(x_dbl, x_dbl_ref.transpose(1, 2).contiguous())
@@ -522,6 +524,113 @@ def test_fused_mamba_pre_matches_stock_ops():
     assert torch.equal(x_dbl[:, :4], x_dbl_ref[..., :4].transpose(1, 2))
     assert torch.equal(x_dbl[:, 4:20], x_dbl_ref[..., 4:20].transpose(1, 2))
     assert torch.equal(x_dbl[:, 20:36], x_dbl_ref[..., 20:36].transpose(1, 2))
+
+
+def test_cuda_fused_ln_mamba_pre_passes_fp32_conv_weights():
+    torch = pytest.importorskip("torch")
+    import types
+    from reuse_core.fused_ln import CudaFusedLN
+
+    seen = {}
+
+    class Mod:
+        def mamba_pre(self, x, in_w, conv_w, conv_b, xp_w, B, L):
+            seen.update(in_w=in_w, conv_w=conv_w, conv_b=conv_b, xp_w=xp_w)
+            return x, x, x
+
+    w = CudaFusedLN(Mod())
+    x = torch.zeros(2, 8, 64, dtype=torch.bfloat16)
+    in_w = torch.randn(512, 64)
+    conv_w = torch.randn(256, 4)
+    conv_b = torch.randn(256)
+    xp_w = torch.randn(36, 256)
+    w.mamba_pre(x, in_w, conv_w, conv_b, xp_w, 2, 8)
+    assert seen["in_w"].dtype == torch.bfloat16 and seen["xp_w"].dtype == torch.bfloat16
+    assert seen["conv_w"].dtype == torch.float32 and seen["conv_w"].is_contiguous()
+    assert seen["conv_b"].dtype == torch.float32 and seen["conv_b"].is_contiguous()
+    assert torch.equal(seen["conv_w"], conv_w) and torch.equal(seen["conv_b"], conv_b)
+
+
+def test_mamba_fused_respects_control_flags_and_shape_checks(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+    import reuse_core.pytorch_model as pm
+
+    calls = {"fwd_dt": 0}
+
+    class Scan:
+        def fwd_dt(self, *args):
+            calls["fwd_dt"] += 1
+            return (args[0],)
+
+    ssi = types.ModuleType("mamba_ssm.ops.selective_scan_interface")
+    ssi.selective_scan_cuda = Scan()
+    mamba = types.ModuleType("mamba_ssm")
+    ops = types.ModuleType("mamba_ssm.ops")
+    ops.selective_scan_interface = ssi
+    mamba.ops = ops
+    ein = types.ModuleType("einops")
+    ein.rearrange = lambda x, pattern: x.transpose(1, 2)
+    for name, mod in {"mamba_ssm": mamba, "mamba_ssm.ops": ops,
+                      "mamba_ssm.ops.selective_scan_interface": ssi, "einops": ein}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class Fw:
+        d_inner, d_state, dt_rank, d_conv = 256, 16, 4, 4
+
+        def __init__(self):
+            self.in_proj = types.SimpleNamespace(weight=torch.zeros(512, 64), bias=None)
+            self.conv1d = types.SimpleNamespace(weight=torch.zeros(256, 1, 4), bias=torch.zeros(256))
+            self.x_proj = types.SimpleNamespace(weight=torch.zeros(36, 256))
+            self.out_proj = types.SimpleNamespace(weight=torch.zeros(64, 256), bias=None)
+            self.A_log = torch.nn.Parameter(torch.zeros(256, 16))
+            self.D = torch.nn.Parameter(torch.ones(256))
+            self.dt_proj = types.SimpleNamespace(bias=torch.nn.Parameter(torch.zeros(256)),
+                                                 weight=torch.nn.Parameter(torch.zeros(256, 4)))
+            self.calls = 0
+
+        def __call__(self, x):
+            self.calls += 1
+            return x + 1
+
+    class Fused:
+        has_mamba_pre = True
+        use_mamba_pre = True
+
+        def mamba_pre(self, x, *a):
+            B, L = x.shape[0], x.shape[1]
+            return (torch.zeros(B, 256, L), torch.zeros(B, 256, L), torch.zeros(B, 36, L))
+
+        def scan_params(self, fw):
+            return (torch.zeros(256, 16), torch.ones(256), torch.zeros(256),
+                    torch.zeros(256, 4, dtype=torch.bfloat16))
+
+    cfg = {"model_cfg": {"hid_feature": 64, "d_state": 16, "d_conv": 4, "expand": 4}}
+    blk = pm.MambaBlock(64, cfg)
+    x = torch.zeros(1, 8, 64, dtype=torch.bfloat16)
+    fw, fused = Fw(), Fused()
+    monkeypatch.setenv("REUSE_FUSED_SCAN", "0")
+    y = blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 0 and fw.calls == 1 and torch.equal(y, x + 1)
+    monkeypatch.delenv("REUSE_FUSED_SCAN")
+    y = blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 1 and fw.calls == 1 and y.shape == (1, 8, 64)
+    fused.use_mamba_pre = False
+    blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 1 and fw.calls == 2
+    fused.use_mamba_pre = True
+    fw.d_conv = 3
+    blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 1 and fw.calls == 3
+    fw.d_conv = 4
+    fw.in_proj.bias = torch.zeros(512)
+    blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 1 and fw.calls == 4
+    fw.in_proj.bias = None
+    fw.conv1d.bias = None
+    blk._mamba_fused(fw, x, fused)
+    assert calls["fwd_dt"] == 1 and fw.calls == 5
 
 
 def test_fused_mamba_pre_fallback_without_kernel():
@@ -584,7 +693,8 @@ def test_cuda_fused_ln_mamba_pre_flags_and_cache(monkeypatch):
     class FakeFw:
         A_log = torch.nn.Parameter(torch.zeros(4, 2))
         D = torch.nn.Parameter(torch.ones(4))
-        dt_proj = types.SimpleNamespace(bias=torch.nn.Parameter(torch.zeros(4)))
+        dt_proj = types.SimpleNamespace(bias=torch.nn.Parameter(torch.zeros(4)),
+                                        weight=torch.nn.Parameter(torch.zeros(4, 4)))
 
     fw = FakeFw()
     a1, d1, db1, w1 = w.scan_params(fw)
@@ -592,6 +702,9 @@ def test_cuda_fused_ln_mamba_pre_flags_and_cache(monkeypatch):
     assert a1 is a2 and d1 is d2 and db1 is db2 and w1 is w2
     assert torch.equal(a1, -torch.exp(fw.A_log.float()))
     assert w1.dtype == torch.bfloat16 and w1.is_contiguous()
+    # cache entries keep the source tensors alive so their addresses cannot be
+    # reused by a different tensor while the key is live
+    assert any(v[0] is t for v in w._cache.values() if isinstance(v[0], torch.Tensor))
 
 
 def test_norm_conv_drops_bias_and_norm_cancels_it():
@@ -699,6 +812,132 @@ def test_fused_conv_torch_reference_matches_stock():
         assert y_phase.shape == (2, 1, 12, 10)
         assert torch.allclose(torch.cos(y_phase.float()), torch.cos(ref_phase.float()), atol=0.05, rtol=0.05)
         assert torch.allclose(torch.sin(y_phase.float()), torch.sin(ref_phase.float()), atol=0.05, rtol=0.05)
+
+
+def test_sp_conv_transpose_rejects_non_3_width():
+    torch = pytest.importorskip("torch")
+    import reuse_core.pytorch_model as pm
+
+    for width in (1, 5):
+        try:
+            pm.SPConvTranspose2d(8, 8, (1, width), 2)
+        except ValueError as e:
+            assert "kernel width 3" in str(e)
+        else:
+            raise AssertionError(f"expected ValueError for kernel width {width}")
+
+
+def test_fused_conv_rounding_matches_cuda_stock_with_fp32_weights():
+    torch = pytest.importorskip("torch")
+    from reuse_core.fused_conv import TorchFusedConv
+
+    torch.manual_seed(11)
+    fused = TorchFusedConv()
+    x = (torch.randn(2, 8, 12, 10) * 2.0).to(torch.bfloat16).to(memory_format=torch.channels_last)
+    w = torch.randn(8) * 0.5 + 1.0
+    b = torch.randn(8) * 0.2
+    pw = torch.randn(8) * 0.3 + 0.25
+    eps = 1e-5
+    r = 4
+    bias_map = torch.randn(r, 8) * 0.2
+    # Stock CUDA bf16 rounding: cuDNN rounds the conv output to bf16, then the
+    # bf16 bias is added in a separate add_ (fp32 opmath, one more rounding).
+    k = torch.arange(10) % r
+    add = bias_map.to(torch.bfloat16).float()[k].t().reshape(1, 8, 1, 10)
+    x_eff = (x.float() + add).to(torch.bfloat16)
+    x2 = x_eff.permute(0, 2, 3, 1).reshape(2, 120, 8)
+    var, mean = torch.var_mean(x2.float(), dim=1, unbiased=False)
+    scale_f = torch.rsqrt(var + eps) * w
+    shift_f = b - mean * scale_f
+    scale = scale_f.to(torch.bfloat16).float()
+    shift = shift_f.to(torch.bfloat16).float()
+    y = (x2.float() * scale.unsqueeze(1) + shift.unsqueeze(1)).to(torch.bfloat16)
+    pw_bf = pw.to(torch.bfloat16).float()
+    yf = y.float()
+    ref = torch.where(yf > 0, yf, yf * pw_bf).to(torch.bfloat16).view(2, 12, 10, 8).permute(0, 3, 1, 2)
+    out = fused.norm_prelu(x, w, b, pw, eps, bias_map, r)
+    assert torch.equal(out, ref)
+
+    def conv1(y_in, cw, cb):
+        y2 = y_in.permute(0, 2, 3, 1).reshape(-1, 8).float()
+        wb = cw.reshape(-1).to(torch.bfloat16).float()
+        dot = (y2 * wb).sum(dim=1).to(torch.bfloat16).float()
+        bb = cb.reshape(-1)[0].to(torch.bfloat16).float()
+        return (dot + bb).to(torch.bfloat16).view(2, 12, 10)
+
+    conv_w = torch.randn(1, 8, 1, 1)
+    conv_b = torch.randn(1)
+    ref_conv = conv1(ref, conv_w, conv_b).unsqueeze(1)
+    out_conv = fused.norm_prelu_conv(x, w, b, pw, eps, bias_map, r, conv_w, conv_b)
+    assert torch.equal(out_conv, ref_conv)
+    wr, br = torch.randn(1, 8, 1, 1), torch.randn(1)
+    wi, bi = torch.randn(1, 8, 1, 1), torch.randn(1)
+    ref_phase = torch.atan2(conv1(ref, wi, bi).float(), conv1(ref, wr, br).float()).to(torch.bfloat16).unsqueeze(1)
+    out_phase = fused.norm_prelu_phase(x, w, b, pw, eps, bias_map, r, wr, br, wi, bi)
+    assert torch.equal(out_phase, ref_phase)
+
+
+def test_cuda_fused_conv_bias_map_uses_input_device():
+    torch = pytest.importorskip("torch")
+    from reuse_core.fused_conv import CudaFusedConv
+
+    dev = torch.device("cpu")
+    empty = CudaFusedConv._bias_map(None, 1, dev)
+    assert empty.numel() == 0 and empty.device == dev and empty.dtype == torch.float32
+    bm = torch.randn(4, 8)
+    out = CudaFusedConv._bias_map(bm, 4, dev)
+    assert out.device == dev and torch.equal(out, bm.float())
+
+
+def test_fused_inner_passes_contiguous_inputs_and_layout(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+    import reuse_core.fused_scan as fs
+
+    B, D, L, N, R = 1, 8, 12, 4, 4
+    seen = {}
+
+    def conv_fn(x, w, b, activation=None):
+        seen["conv"] = (x, w, b, activation)
+        return x.contiguous()
+
+    cc = types.ModuleType("causal_conv1d")
+    cc.causal_conv1d_fn = conv_fn
+    monkeypatch.setitem(sys.modules, "causal_conv1d", cc)
+    monkeypatch.setattr(fs, "_can_fuse", lambda *a: True)
+
+    class Ext:
+        def fwd_dt(self, x, dt_x, dt_w, A, Bv, Cv, D, z, db, softplus):
+            seen["fwd_dt"] = (x, dt_x, dt_w, A, Bv, Cv, D, z, db, softplus)
+            return (x,)
+
+    torch.manual_seed(12)
+    xz = torch.randn(B, 2 * D, L, dtype=torch.bfloat16)
+    conv_w = torch.randn(D, 1, 4, dtype=torch.bfloat16)
+    conv_b = torch.randn(D, dtype=torch.bfloat16)
+    xp_w = torch.randn(R + 2 * N, D, dtype=torch.bfloat16) * 0.1
+    dt_w = torch.randn(D, R, dtype=torch.bfloat16) * 0.1
+    out_w = torch.randn(D, D, dtype=torch.bfloat16) * 0.1
+    out_b = torch.randn(D, dtype=torch.bfloat16)
+    A = -torch.exp(torch.randn(D, N) * 0.1)
+    Dv = torch.randn(D)
+    db = torch.randn(D) * 0.1
+
+    out = fs._fused_inner(Ext(), lambda *a, **k: None, xz, conv_w, conv_b, xp_w, dt_w,
+                          out_w, out_b, A, D=Dv, delta_bias=db)
+    assert out.shape == (B, L, D)
+    x_in, cw, cb, act = seen["conv"]
+    assert act == "silu" and cw.shape == (D, 4) and cw.is_contiguous() and cb.is_contiguous()
+    x, dt_x, dt_w_arg, A_arg, Bv, Cv, D_arg, z, db_arg, softplus = seen["fwd_dt"]
+    assert softplus is True
+    assert dt_w_arg.dtype == torch.bfloat16 and dt_w_arg.is_contiguous()
+    assert D_arg.is_contiguous() and db_arg.is_contiguous()
+    assert dt_x.shape == (B, R, L) and Bv.shape == (B, 1, N, L) and Cv.shape == (B, 1, N, L)
+    x_dbl = torch.matmul(xp_w, x)
+    assert torch.equal(dt_x, x_dbl[:, :R])
+    assert torch.equal(Bv, x_dbl[:, R:R + N].unsqueeze(1))
+    assert torch.equal(Cv, x_dbl[:, -N:].unsqueeze(1))
 
 
 def test_fused_conv_model_path_matches_stock():
