@@ -746,7 +746,7 @@ REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
 `REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
 missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
 stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~1,000-line
-Blood 0.0.20 downloader (build with `blood build -o blood-yt` there) that uses
+Blood 0.0.22 downloader (build with `blood build -o blood-yt` there) that uses
 the VISIONOS InnerTube client and 10 MiB range requests, handles single videos,
 Shorts, playlists and channels (first page), and muxes video with `ffmpeg -c
 copy`. It does not work on "made for kids", live, members-only or
