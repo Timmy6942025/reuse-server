@@ -76,7 +76,7 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
    - `--preset quality` - adaptive rate + 24 s context-padded windows (best
      fidelity).
    - `--preset fast` - 32 kHz with auto windows, ~1.4x cheaper than 48 kHz
-     (32 kHz measured at 0.71x the GPU time of 48 kHz).
+     (32 kHz measured at 0.73x the GPU time of 48 kHz).
    - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
      process at 32 kHz (`--sr 0` - the default - or either preset picks it). The
      model synthesises the missing high band; above ~12 kHz nothing is audible,
@@ -131,9 +131,11 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
      (`pip install "reuse-server[youtube]"` or `pip install yt-dlp`); when it
      is missing or YouTube asks for a bot check, the native `blood-yt`
      downloader takes over automatically with no cookies or password prompts.
-     Build it once with `reuse youtube-setup` (installs the Blood toolchain
-     into `~/.blood` if absent and writes `~/.cache/reuse/blood-yt`; no sudo,
-     keychain or prompts). `REUSE_YT_BACKEND=blood` tries blood-yt first;
+     Build it once from a repo checkout with `reuse youtube-setup` (installs
+     the Blood toolchain into `~/.blood` if absent and writes
+     `~/.cache/reuse/blood-yt`; no sudo, keychain or prompts; `blood/yt` is
+     not in the wheel, so uvx/uv tool installs need a clone for this step).
+     `REUSE_YT_BACKEND=blood` tries blood-yt first;
      `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER` remain an advanced
      yt-dlp session option. A failed download in a playlist is reported and
      counted in `failed`/`failed_files` (keyed by the video URL) while the rest
@@ -372,11 +374,12 @@ adapter and yt-dlp, an optional extra: `pip install "reuse-server[youtube]"`
 "confirm you're not a bot" check, both resolve and download fall back
 automatically to the native `blood-yt` downloader with no cookies and no
 password prompts; the YouTube panel offers a one-click **Set up native YouTube
-downloader** button (or run `reuse youtube-setup`), which installs the Blood
-toolchain into `~/.blood` if absent and builds `~/.cache/reuse/blood-yt` with
-no sudo, keychain or prompts. `REUSE_YT_BACKEND=blood` tries blood-yt first
-(`REUSE_BLOOD_YT` or `blood-yt` on PATH, then the cached build); any blood-yt
-failure falls back to yt-dlp. The downloader is fragile: one undocumented
+downloader** button (or run `reuse youtube-setup` from a repo checkout), which
+installs the Blood toolchain into `~/.blood` if absent and builds
+`~/.cache/reuse/blood-yt` with no sudo, keychain or prompts; `blood/yt` is not
+in the wheel, so uvx/uv tool installs need a clone for this step.
+`REUSE_YT_BACKEND=blood` tries blood-yt first (`REUSE_BLOOD_YT` or `blood-yt`
+on PATH, then the cached build); any blood-yt failure falls back to yt-dlp. The downloader is fragile: one undocumented
 InnerTube client, no kids/live/members-only/age-restricted, first page only,
 no Windows target. `REUSE_YT_COOKIES=/path/to/cookies.txt` or
 `REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge` hands yt-dlp a
@@ -452,10 +455,13 @@ configured):
 - `GET /results` -> past jobs and batches (id, created, files, status, size,
   download links); `DELETE /results/{id}` -> drop a job or batch and its files
 
-The deployed console also serves the batch and YouTube API below (results on
-`/results`, batch state in Modal Dicts). The local console
-(`web/dev_server.py`, on `127.0.0.1`) serves the same batch and YouTube API
-without a token:
+The deployed console also serves the batch API and the yt-dlp YouTube routes
+below (results on `/results`, batch state in Modal Dicts; its
+`/youtube/status` returns only `available`, `backend`, `version`, `hint`,
+`mp4` and `download_available`, and there is no `/youtube/setup` route). The
+local console (`web/dev_server.py`, on `127.0.0.1`) serves the same batch and
+YouTube API without a token, plus `POST /youtube/setup` and the full
+`/youtube/status`:
 
 - `POST /batch?filename=&sr=&window=&hop=&amp=&mono=&start=&end=&gpu=&fmt=&callback_url=` ->
   `{batch, total, gpu}` (up to 500 files; `fmt=mp4` needs a CLI with
