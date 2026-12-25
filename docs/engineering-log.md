@@ -195,7 +195,8 @@ measured model, and make the web queue share the CLI's one-container batch.
   workload-dependent: measured ~1.0x-1.5x on skewed durations, better on
   uniform batches - not N-fold.
 
-**Measured constants (REUS-14, one warm L40S container, two FLAC items).**
+**Measured constants (REUS-14, one warm L40S (SM89) container, two FLAC items,
+pre-kernel stock path).**
 Steady-state GPU RTF at 48 kHz stereo bf16 50 % overlap: **0.317** (0.314 from
 progress events); **0.327** including per-file decode + FLAC encode. Per 30 s
 window pass: 2.24 s mean / 2.30 s median -> k ≈ 0.100 s per mono audio-second
