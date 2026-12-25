@@ -10,6 +10,15 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 8-48 kHz in and out. This project runs it on Modal GPUs. This skill is about
 *using* it, not training or modifying it.
 
+**Local-only: never deploy.** reuse-server is meant to run on the user's machine.
+`reuse web` is the local console (binds `127.0.0.1` only); GPU jobs run
+ephemerally via `modal run` (`reuse enhance`) and stop when the command exits.
+Never run `reuse deploy` or `modal deploy` and never create a public web
+endpoint. `reuse deploy` is disabled by default and refuses unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. `reuse deploy --stop`
+only stops an existing deployment. `--deployed` / `REUSE_DEPLOYED=1` is a read
+path that falls back to ephemeral `modal run` when nothing is deployed.
+
 ## Prerequisites
 
 - A Modal account with a payment method (Starter includes $30/month of free
@@ -220,20 +229,23 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    batches. Download failures also appear in `failed_files` keyed by the video
    URL and count in `failed`.
 
-   **Faster startup (optional):** `reuse deploy` deploys `modal_app.py` once
-   (prints the app id/URL; `reuse deploy --stop` stops it). Add
-   `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy
-   --web`) to also enable the deployed web console; plain `reuse deploy`
-   without a token leaves the web endpoint disabled (`503`). Then
-   `reuse enhance ... --deployed` (or `REUSE_DEPLOYED=1`) runs on the deployed
-   app so Modal's GPU memory snapshot applies: measured restored startup is
-   1.8-3.9 s call -> first event (first hit 10.5 s while creating the snapshot)
-   versus 8.8 s call -> first event / 12.4 s process -> first event ephemeral.
-   If the app is not deployed or unreachable, the run prints one note and falls
-   back to the ephemeral `modal run` path. Modal snapshots are per worker type,
-   so the first few calls of a fresh deployment may each create one (10-17 s);
-   later calls on a warm worker type restore in 1.8-3.9 s. A deployed app also
-   bills up to 10 s scaledown idle after its last call.
+   **Faster startup (optional, disabled by default):** reuse-server is
+   local-only and never meant to be deployed. `reuse deploy` refuses unless
+   `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy. `reuse deploy --stop`
+   stops an existing deployment. If a deployment already exists, `reuse deploy`
+   deploys `modal_app.py` once (prints the app id/URL) and `reuse deploy --web
+   --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) also enables the
+   deployed web console; plain `reuse deploy` without a token leaves the web
+   endpoint disabled (`503`). Then `reuse enhance ... --deployed` (or
+   `REUSE_DEPLOYED=1`) runs on the deployed app so Modal's GPU memory snapshot
+   applies: measured restored startup is 1.8-3.9 s call -> first event (first
+   hit 10.5 s while creating the snapshot) versus 8.8 s call -> first event /
+   12.4 s process -> first event ephemeral. If the app is not deployed or
+   unreachable, the run prints one note and falls back to the ephemeral
+   `modal run` path. Modal snapshots are per worker type, so the first few
+   calls of a fresh deployment may each create one (10-17 s); later calls on a
+   warm worker type restore in 1.8-3.9 s. A deployed app also bills up to 10 s
+   scaledown idle after its last call.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -313,6 +325,12 @@ reuse web --port 9000 --passthrough out.flac   # other knobs
 `--passthrough FILE` makes every finished job return that file as its result -
 handy with `--stub` for UI work without a GPU.
 
+**The local console is `reuse web`.** It binds `127.0.0.1` only, needs no token
+and is the supported console. reuse-server is local-only and never meant to be
+deployed; the deployed console below is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`) and must not be used to expose a public
+endpoint.
+
 The command blocks, so start it in the background and then open
 http://127.0.0.1:8765 in a browser. The console does A/B playback, waveform and
 spectrogram views, crop, precision/channel choice and a run-history drawer.
@@ -352,13 +370,17 @@ starts); private/unavailable/age-restricted/members-only/region-locked/
 not-found errors do not retry. Playlists skip unavailable entries and report a
 clear error when none are playable.
 
-**Deployed console:** `reuse deploy --web --token TOKEN` (or
-`REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same page and the full
-console API (single jobs, batch queue, server-side YouTube, `/store`) as a
-Modal web endpoint. The token is required: the server refuses to serve without
-one (`503`), compares it in constant time and returns `401` when it is missing
-or wrong. Open the printed console URL once with `?token=TOKEN` (it sets a
-cookie for the browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`.
+**Deployed console (disabled by default; do not deploy):** reuse-server is
+local-only and never meant to be deployed. `reuse deploy` and `reuse deploy
+--web` require `REUSE_ALLOW_DEPLOY=1`; without it the command exits 2 with a
+local-only error and runs nothing. If you ever opt in, `reuse deploy --web
+--token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same
+page and the full console API (single jobs, batch queue, server-side YouTube,
+`/store`) as a Modal web endpoint. The token is required: the server refuses to
+serve without one (`503`), compares it in constant time and returns `401` when
+it is missing or wrong. Open the printed console URL once with `?token=TOKEN`
+(it sets a cookie for the browser UI), or send `X-Reuse-Token` /
+`Authorization: Bearer`.
 Results persist on the `reuse-results` Volume at `/results` (single jobs
 `/results/{job_id}.{ext}`, batches under `/results/batches/{batch_id}/`,
 YouTube staging under `/results/yt/{ingest_id}/`), so they survive container
@@ -447,7 +469,11 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
 
 ## Pitfalls
 
-- **A Modal web endpoint is public.** `reuse deploy --web` requires a token
+- **Local-only: never deploy.** reuse-server is meant to run locally; `reuse web`
+  is the local console (`127.0.0.1` only) and ephemeral `modal run` is the only
+  GPU path. `reuse deploy` and `modal deploy` are disabled unless
+  `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. A Modal web endpoint
+  is public: if you ever opt in, `reuse deploy --web` requires a token
   (`--token` or `REUSE_WEB_TOKEN`), the server refuses to serve without one,
   and the token is the only gate on the public URL - keep it secret and stop
   the app when done (`reuse deploy --stop` or `modal app stop reuse-server`).

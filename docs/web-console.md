@@ -1,20 +1,34 @@
-# Deployed web console (Modal)
+# Deployed web console (Modal) - disabled by default
+
+> **reuse-server is local-only and never meant to be deployed.** The supported
+> console is `reuse web` (binds `127.0.0.1` only, no token). Ephemeral
+> `modal run` (`reuse enhance`) is the only GPU path. `reuse deploy` and
+> `modal deploy` are disabled unless `REUSE_ALLOW_DEPLOY=1` is set explicitly;
+> never expose a public web endpoint. This document describes the optional
+> deployed console for completeness; do not deploy.
 
 `reuse web` runs the console locally on `127.0.0.1`. `reuse deploy --web`
 deploys the same `web/index.html` console as a Modal web endpoint so the batch
 queue, single-file jobs and server-side YouTube downloads are usable from any
 device. The local console is unchanged.
 
-## Deploy and stop
+## Deploy and stop (disabled by default)
+
+`reuse deploy` refuses with an error unless `REUSE_ALLOW_DEPLOY=1` is set
+explicitly; `modal deploy modal_app.py` is blocked the same way. `reuse deploy
+--stop` always works to stop an existing deployment. Do not deploy reuse-server;
+use `reuse web` locally.
 
 ```bash
-reuse deploy --web --token "$(openssl rand -hex 24)"   # deploy GPU snapshot + console
-REUSE_WEB_TOKEN=... reuse deploy --web                 # token from the environment
+REUSE_ALLOW_DEPLOY=1 reuse deploy --web --token "$(openssl rand -hex 24)"   # opt-in only; deploy GPU snapshot + console
+REUSE_ALLOW_DEPLOY=1 REUSE_WEB_TOKEN=... reuse deploy --web                 # token from the environment
 reuse deploy --stop                                    # stop the app (GPU + console)
 ```
 
 `reuse deploy --web` requires a token: pass `--token TOKEN` or set
-`REUSE_WEB_TOKEN`. It passes the token to `modal deploy` as an inline Modal
+`REUSE_WEB_TOKEN`. Both `reuse deploy` and `reuse deploy --web` require
+`REUSE_ALLOW_DEPLOY=1`; without it the command exits 2 with a local-only error
+and runs nothing. It passes the token to `modal deploy` as an inline Modal
 secret attached to the `web` function. Plain `reuse deploy` (no token) still
 deploys the GPU snapshot app, but the web endpoint refuses every request with
 `503` until it is redeployed with a token. If `REUSE_WEB_TOKEN` is set in the
@@ -34,6 +48,9 @@ API clients can instead send `X-Reuse-Token: <TOKEN>` or
 
 ## Security
 
+- **reuse-server is local-only; never deploy.** The deployed console is
+  disabled by default (`REUSE_ALLOW_DEPLOY=1` is required to opt in) and is not
+  the supported path. Use `reuse web` on `127.0.0.1` instead.
 - **The Modal web endpoint is public.** Anyone with the URL reaches the server;
   the token is the only gate. Keep it secret, use HTTPS (Modal's endpoint is
   HTTPS), and rotate it by redeploying with a new token.
@@ -299,8 +316,10 @@ state cues (color, text, icons).
 ## Cost and verification
 
 The `web` and `yt_fetch` functions are CPU-only; GPU spend happens only when a
-job or batch runs on `Enhance` (L40S/H100, `max_containers=1`). Stop the app
-with `reuse deploy --stop` when finished.
+job or batch runs on `Enhance` (L40S/H100, `max_containers=1`). This deployed
+path is disabled by default (`REUSE_ALLOW_DEPLOY=1` is required); use `reuse
+web` locally instead. Stop an existing deployment with `reuse deploy --stop`
+when finished.
 
 `tests/test_web_modal.py` covers token accept/reject, missing-token refusal,
 cookie/query/header auth, single-job and batch result persistence paths,
@@ -313,7 +332,7 @@ webhook validation/delivery/retry (against a local HTTP server) and the
 and callback behavior on the local server plus the history drawer's
 server-history mode under node.
 
-### Real deploy check (Dec 2026)
+### Real deploy check (Dec 2026, historical; deployment is now disabled by default)
 
 Deployed with `reuse deploy --web --token ...` (first deploy 37.7 s including
 the new yt-dlp image layer; a redeploy of the same image 4.6 s), verified and

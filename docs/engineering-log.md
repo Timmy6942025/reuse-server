@@ -3,6 +3,13 @@
 Everything this project did, in order of area, with the numbers. Companion to
 [performance.md](performance.md) (the GPU optimization log) and the README.
 
+> **Local-only: never deploy.** reuse-server is local-only and
+> never meant to be deployed: `reuse web` is the local console (`127.0.0.1`
+> only) and ephemeral `modal run` is the only GPU path. `reuse deploy` and
+> `modal deploy` are disabled unless `REUSE_ALLOW_DEPLOY=1` is set explicitly.
+> Historical deploy entries below describe the optional snapshot/console path;
+> do not deploy.
+
 ## Backend correctness
 
 - **Per-channel processing.** The server used to force everything through a
