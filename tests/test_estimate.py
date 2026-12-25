@@ -498,3 +498,14 @@ def test_estimate_plan_is_the_shared_model(tmp_path, capsys):
     assert plan["per_file"][f]["rate"] == 48000
     assert plan["per_file"][f]["overlap"] == 0.5
     assert plan["per_file"][f]["audio_s"] == pytest.approx(4.0, abs=0.05)
+
+
+def test_gpu_name_is_case_insensitive_in_pricing(tmp_path, capsys):
+    assert batch_cost.price_seconds(3600, "h100") == pytest.approx(
+        batch_cost.GPU_PRICE["H100"] * batch_cost.CPU_RAM_FACTOR)
+    assert batch_cost.price_seconds(3600, "l40s") == pytest.approx(
+        batch_cost.GPU_PRICE["L40S"] * batch_cost.CPU_RAM_FACTOR)
+    f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
+    lower = _estimate(capsys, [f], gpu="h100")["cost_usd"]
+    upper = _estimate(capsys, [f], gpu="H100")["cost_usd"]
+    assert lower == upper

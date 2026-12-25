@@ -1023,6 +1023,23 @@ def test_upload_size_caps_are_configurable(ma, monkeypatch):
     assert r.status_code == 400 and "at most 2 files per batch" in r.json()["detail"]
 
 
+def test_non_finite_env_limits_fall_back_to_defaults(ma, monkeypatch):
+    _fake_enhance(monkeypatch, ma)
+    monkeypatch.setenv("REUSE_MAX_FILE_MB", "nan")
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "inf")
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "nan")
+    monkeypatch.setenv("REUSE_RESULT_TTL_HOURS", "nan")
+    monkeypatch.setenv("REUSE_RATE_LIMIT_RPM", "nan")
+    assert ma._max_file_bytes() == ma.MAX_BODY
+    assert ma._max_total_bytes() == 1024 * 1048576
+    assert ma._max_store_bytes() == ma.MAX_STORE
+    assert ma._result_ttl_hours() == ma.DEFAULT_RESULT_TTL_HOURS
+    assert ma._rate_limit_settings()[0] == ma.DEFAULT_RATE_LIMIT_RPM
+    client = _client(ma)
+    r = client.post("/enhance?filename=a.wav", content=b"x" * 100, headers=AUTH)
+    assert r.status_code == 200
+
+
 def test_cors_same_origin_default_and_configurable(ma, monkeypatch):
     client = _client(ma)
     assert client.get("/jobs/x", headers={**AUTH, "Origin": "http://testserver"}).status_code == 200

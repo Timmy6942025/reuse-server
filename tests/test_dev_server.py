@@ -4880,3 +4880,542 @@ process.stdout.write(JSON.stringify({
     assert "one click" in out["note"]
     assert out["urlDisabled"] is True
     assert "native downloader" in out["status"]
+
+
+# ---------------------------------------------------------------- bug sweep regressions
+class _WinProc:
+    """A Popen stand-in that behaves like Windows: SIGINT is unsupported."""
+
+    def __init__(self):
+        self.terminated = False
+        self.killed = False
+        self.signals = []
+
+    def poll(self):
+        return None
+
+    def send_signal(self, sig):
+        raise ValueError(f"Unsupported signal: {sig}")
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+
+def test_cancel_and_delete_stop_a_windows_like_process(http_server):
+    proc = _WinProc()
+    with ds.LOCK:
+        ds.JOBS["wj"] = {"stage": "running"}
+        ds.PROCS["wj"] = proc
+    code, body, _ = _request(f"{http_server}/jobs/wj/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    assert proc.terminated is True
+
+    proc = _WinProc()
+    with ds.LOCK:
+        ds.BATCHES["wb"] = {"stage": "running", "files": [], "dir": "", "params": {},
+                            "fmt": "flac", "gpu": "L40S"}
+        ds.PROCS["wb"] = proc
+    code, body, _ = _request(f"{http_server}/batch/wb/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    assert proc.terminated is True
+
+    proc = _WinProc()
+    with ds.LOCK:
+        ds.JOBS["wj2"] = {"stage": "running"}
+        ds.PROCS["wj2"] = proc
+    code, body, _ = _request(f"{http_server}/jobs/wj2", "DELETE")
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert proc.terminated is True
+
+    proc = _WinProc()
+    with ds.LOCK:
+        ds.BATCHES["wb2"] = {"stage": "running", "files": [], "dir": "", "params": {},
+                             "fmt": "flac", "gpu": "L40S"}
+        ds.PROCS["wb2"] = proc
+    code, body, _ = _request(f"{http_server}/batch/wb2", "DELETE")
+    assert code == 200 and json.loads(body)["deleted"] is True
+    assert proc.terminated is True
+
+
+def test_early_cancel_stops_a_windows_like_process(monkeypatch):
+    procs = []
+
+    class WinProc:
+        returncode = 1
+
+        def __init__(self, cmd, **kw):
+            self.terminated = False
+            self.stdout = io.StringIO("")
+            procs.append(self)
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            return 1
+
+        def send_signal(self, sig):
+            raise ValueError(f"Unsupported signal: {sig}")
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", WinProc)
+    with ds.LOCK:
+        ds.JOBS["jc"] = {"stage": "submitted", "created": time.time(), "filename": "a.wav"}
+        ds.CANCELED.add("jc")
+    ds._run_modal_job("jc", b"audio", ".wav", {})
+    assert ds.JOBS["jc"]["stage"] == "cancelled"
+    assert procs and procs[0].terminated is True
+
+
+def test_early_cancel_batch_stops_a_windows_like_process(monkeypatch):
+    procs = []
+
+    class WinProc:
+        returncode = 1
+
+        def __init__(self, cmd, **kw):
+            self.terminated = False
+            self.stdout = io.StringIO("")
+            procs.append(self)
+            with ds.LOCK:
+                ds.CANCELED.add("b1")  # the cancel endpoint ran while Popen was starting
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            return 1
+
+        def send_signal(self, sig):
+            raise ValueError(f"Unsupported signal: {sig}")
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", WinProc)
+    b = _make_batch(["a.wav"], [b"A"])
+    ds._run_modal_batch("b1")
+    assert b["stage"] == "cancelled"
+    assert procs and procs[0].terminated is True
+
+
+def test_stop_proc_arms_a_kill_backstop(monkeypatch):
+    class FakeProc:
+        def __init__(self):
+            self.signals = []
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            self.signals.append(sig)
+
+        def kill(self):
+            self.killed = True
+
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, delay, fn):
+            self.delay = delay
+            self.fn = fn
+            self.daemon = False
+            self.started = False
+            timers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(ds.threading, "Timer", FakeTimer)
+    proc = FakeProc()
+    ds._stop_proc(proc)
+    assert proc.signals == [signal.SIGINT]
+    assert len(timers) == 1 and timers[0].delay == 10.0 and timers[0].daemon is True
+    timers[0].fn()
+    assert proc.killed is True
+
+
+def test_failed_downloads_do_not_block_new_ones(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "STUB_YOUTUBE", True)
+    monkeypatch.setenv("REUSE_MAX_INGEST_ITEMS", "2")
+
+    def post(url):
+        body = json.dumps({"url": url}).encode()
+        code, raw, _ = _request(f"{http_server}/youtube/download", "POST", body,
+                                headers={"Content-Type": "application/json"})
+        return code, json.loads(raw)
+
+    for i in range(2):
+        code, data = post(f"https://youtu.be/fail-{i}")
+        assert code == 200, data
+        st = _ingest_done(http_server, data["ingest"])
+        assert st["stage"] == "error"
+    code, data = post("https://youtu.be/ok")
+    assert code == 200, data
+    st = _ingest_done(http_server, data["ingest"])
+    assert st["stage"] == "done"
+
+
+def test_ingest_eviction_prefers_failed_downloads_over_finished_ones(monkeypatch, tmp_path):
+    monkeypatch.setattr(ds, "MAX_INGEST_ITEMS", 2)
+    now = time.time()
+    with ds.LOCK:
+        ds.INGESTS["done"] = {"stage": "done", "path": str(tmp_path / "done.wav"), "size": 10,
+                              "created": now - 100, "finished": now - 100,
+                              "dir": str(tmp_path / "d")}
+        ds.INGESTS["err"] = {"stage": "error", "path": "", "size": 0,
+                             "created": now - 50, "finished": now - 50, "dir": ""}
+        ds._ingest_evict_locked()
+    assert "err" not in ds.INGESTS and "done" in ds.INGESTS
+
+
+def test_rejected_enhance_does_not_evict_finished_results(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")
+    with ds.LOCK:
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 2000
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"x" * 5000)
+    assert code == 413
+    assert "old" in ds.JOBS and "old" in ds.FILES
+
+
+def test_store_full_enhance_does_not_evict_finished_results(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    with ds.LOCK:
+        ds.JOBS["live"] = {"stage": "enhancing", "created": time.time()}
+        ds.FILES["live"] = b"L" * 1500
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 1000
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"y" * 1000)
+    assert code == 507
+    assert "old" in ds.JOBS and "old" in ds.FILES
+
+
+def test_rejected_batch_upload_does_not_evict_finished_results(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    monkeypatch.setenv("REUSE_MAX_TOTAL_MB", "0.001")
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 2000
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"y" * 5000)
+    assert code == 413
+    assert "old" in ds.JOBS and "old" in ds.FILES
+
+
+def test_store_full_batch_upload_does_not_evict_finished_results(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.JOBS["live"] = {"stage": "enhancing", "created": time.time()}
+        ds.FILES["live"] = b"L" * 1500
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 1000
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", b"y" * 1000)
+    assert code == 507
+    assert "old" in ds.JOBS and "old" in ds.FILES
+
+
+def test_batch_upload_evicts_finished_jobs_to_make_room(http_server, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav&filename=b.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 600
+        ds.BATCHES[batch]["files"][0].update(data=b"A" * 300, size=300)
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/upload?index=1", "POST", b"y" * 500)
+    assert code == 200, raw
+    assert "old" not in ds.JOBS and "old" not in ds.FILES
+    assert ds.BATCHES[batch]["files"][1]["size"] == 500
+
+
+def test_batch_ingest_evicts_finished_jobs_to_make_room(http_server, tmp_path, monkeypatch):
+    monkeypatch.setenv("REUSE_MAX_STORE_MB", "0.001")  # ~1048 bytes
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.JOBS["old"] = {"stage": "done", "finished": time.time() - 3600,
+                          "created": time.time() - 3600}
+        ds.FILES["old"] = b"x" * 900
+        ds.INGESTS["i1"] = _ingest_fixture(tmp_path, "i1", size=500)
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+    assert code == 200, payload
+    assert "old" not in ds.JOBS and "old" not in ds.FILES
+
+
+def test_evict_keeps_finished_batches_when_live_bytes_are_over_budget(monkeypatch):
+    monkeypatch.setattr(ds, "MAX_STORE", 1048)
+    d = tempfile.mkdtemp(prefix="reuse_test_fin_")
+    try:
+        with ds.LOCK:
+            ds.BATCHES["fin"] = {"stage": "done", "dir": d, "files": [],
+                                 "finished": time.time() - 3600}
+            ds.JOBS["live"] = {"stage": "enhancing", "created": time.time()}
+            ds.FILES["live"] = b"L" * 600
+            ds.BATCHES["liveb"] = {"stage": "collecting", "dir": "", "files": [
+                {"name": "b.wav", "size": 600, "data": b"B" * 600, "status": "pending"}]}
+        ds._evict_locked()
+        assert "fin" in ds.BATCHES
+    finally:
+        with ds.LOCK:
+            ds.BATCHES.clear()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_enhance_keeps_the_job_count_bounded(http_server):
+    with ds.LOCK:
+        for i in range(ds.MAX_JOBS):
+            ds.JOBS[f"j{i:03d}"] = {"stage": "done", "finished": time.time() - 3600,
+                                    "created": time.time() - 3600}
+            ds.FILES[f"j{i:03d}"] = b"x" * 10
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav", "POST", b"y" * 10)
+    assert code == 200
+    assert len(ds.JOBS) == ds.MAX_JOBS
+    assert "j000" not in ds.JOBS
+
+
+def test_upload_to_a_deleted_batch_is_404(http_server):
+    import socket
+
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    host, port = http_server.removeprefix("http://").split(":")
+    body = b"x" * 1000
+    s = socket.create_connection((host, int(port)), timeout=10)
+    try:
+        s.sendall(f"POST /batch/{batch}/upload?index=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:10])
+        time.sleep(0.1)
+        code, raw, _ = _request(f"{http_server}/batch/{batch}", "DELETE")
+        assert code == 200
+        s.sendall(body[10:])
+        resp = b""
+        s.settimeout(5)
+        while True:
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            resp += chunk
+    finally:
+        s.close()
+    assert b" 404 " in resp.split(b"\r\n")[0]
+
+
+def test_batch_ingest_racing_delete_leaves_no_orphan_dir(http_server, tmp_path, monkeypatch):
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    batch_dir = Path(ds.BATCHES[batch]["dir"])
+    with ds.LOCK:
+        ds.INGESTS["i1"] = _ingest_fixture(tmp_path, "i1")
+    orig_mkdir = Path.mkdir
+
+    def mkdir_then_delete(self, *a, **k):
+        if self.name == "src" and self.parent == batch_dir:
+            ds.Handler._delete_batch(None, batch)
+        return orig_mkdir(self, *a, **k)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_then_delete)
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+    assert code == 404
+    assert not batch_dir.exists()
+    assert (tmp_path / "i1" / "clip.wav").exists()
+
+
+def test_youtube_download_kills_the_process_when_the_record_is_gone(monkeypatch, tmp_path):
+    class FakeProc:
+        def __init__(self):
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+        def poll(self):
+            return None
+
+    proc = FakeProc()
+
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        with ds.LOCK:
+            ds.INGESTS.pop("i1", None)
+        register(proc)
+        p = Path(dest) / "clip.wav"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * 10)
+        return p
+
+    monkeypatch.setattr(ds.yt, "download", fake_download)
+    monkeypatch.setattr(ds, "_probe", lambda p: (1.0, 8000, 1))
+    d = tmp_path / "i1"
+    d.mkdir()
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(), "finished": None,
+                            "dir": str(d)}
+    ds._youtube_download("i1")
+    assert proc.killed is True
+    assert "i1" not in ds.INGESTS
+
+
+def test_stub_batch_reports_the_stub_gpu(http_server):
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/upload?index=0", "POST", _wav_bytes(0.1))
+    assert code == 200
+    code, raw, _ = _request(f"{http_server}/batch/{batch}/start", "POST", b"")
+    assert code == 200
+    st = _wait_stage(http_server, batch)
+    assert st["gpu"] == "stub"
+
+
+@pytest.mark.parametrize("query", [
+    "sr=abc", "sr=-1", "sr=48000.0", "window=abc", "window=-1", "window=nan",
+    "window=inf", "hop=-0.5", "start=abc", "end=inf", "amp=fp16",
+])
+def test_invalid_enhance_params_are_400(http_server, query):
+    code, body, _ = _request(f"{http_server}/batch?filename=a.wav&{query}", "POST", b"")
+    assert code == 400, (query, body)
+    assert "detail" in json.loads(body)
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav&{query}", "POST", b"x" * 10)
+    assert code == 400, (query, body)
+    assert "detail" in json.loads(body)
+
+
+def test_valid_enhance_params_are_accepted(http_server):
+    code, body, _ = _request(
+        f"{http_server}/batch?filename=a.wav&sr=0&window=30&hop=15&amp=none&mono=true"
+        f"&start=0&end=10&gpu=H100&fmt=flac", "POST", b"")
+    assert code == 200, body
+
+
+def test_enhance_reports_the_gpu_it_will_use(http_server, monkeypatch):
+    monkeypatch.setattr(ds, "MODAL_MODE", True)
+    monkeypatch.setattr(ds, "_run_modal_job", lambda *a, **k: None)
+    code, body, _ = _request(f"{http_server}/enhance?filename=a.wav&gpu=A100", "POST", b"x" * 10)
+    assert code == 200 and json.loads(body)["gpu"] == "L40S"
+
+
+def test_stub_job_keeps_its_metadata_while_running(monkeypatch):
+    monkeypatch.setattr(ds, "STUB_TICK", 0.02)
+    with ds.LOCK:
+        ds.JOBS["j1"] = {"stage": "submitted", "elapsed": 0.0, "created": 123.0,
+                         "filename": "clip.wav", "callback_url": "https://example.com/hook",
+                         "base_url": "http://127.0.0.1:8765"}
+        ds.FILES["j1"] = b"x" * 100
+    th = threading.Thread(target=ds._walk_job, args=("j1", 1.0, "wav"), daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 5
+        st = {}
+        while time.monotonic() < deadline:
+            with ds.LOCK:
+                st = dict(ds.JOBS.get("j1") or {})
+            if st.get("stage") in ("decoding", "enhancing", "encoding"):
+                break
+            time.sleep(0.01)
+        assert st.get("stage") in ("decoding", "enhancing", "encoding"), st
+        assert st.get("filename") == "clip.wav"
+        assert st.get("created") == 123.0
+        assert st.get("callback_url") == "https://example.com/hook"
+        assert st.get("base_url") == "http://127.0.0.1:8765"
+    finally:
+        th.join(5)
+
+
+def test_modal_job_keeps_its_log_when_done(monkeypatch):
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **kw):
+            i = cmd.index("enhance")
+            Path(cmd[i + 2]).write_bytes(b"FLACDATA")
+            self.stdout = io.StringIO("decoding audio\n[1/1] ████ 100.0%\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(ds, "_probe", lambda p: (1.0, 48000, 2))
+    with ds.LOCK:
+        ds.JOBS["j1"] = {"stage": "submitted", "created": time.time(), "filename": "a.wav"}
+    ds._run_modal_job("j1", b"audio", ".wav", {})
+    st = ds.JOBS["j1"]
+    assert st["stage"] == "done"
+    assert any("decoding audio" in line for line in st.get("log", []))
+
+
+def test_result_ttl_cleanup_removes_expired_downloads(http_server, tmp_path):
+    old = time.time() - 7 * 3600
+    d = tmp_path / "old_ingest"
+    d.mkdir()
+    (d / "clip.wav").write_bytes(b"x")
+    with ds.LOCK:
+        ds.INGESTS["old"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                             "quality": "audio", "title": "", "duration": 1.0, "size": 1,
+                             "path": str(d / "clip.wav"), "error": "", "created": old,
+                             "finished": old, "dir": str(d)}
+        ds.INGESTS["live"] = {"stage": "downloading", "progress": 0.5, "url": "https://youtu.be/y",
+                              "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                              "path": "", "error": "", "created": old, "finished": None,
+                              "dir": str(tmp_path / "live")}
+    code, body, _ = _request(f"{http_server}/results")
+    assert code == 200
+    with ds.LOCK:
+        assert "old" not in ds.INGESTS and "live" in ds.INGESTS
+    assert not d.exists()
+
+
+def test_cancelled_collecting_batch_leaves_no_cancel_marker(http_server):
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    code, body, _ = _request(f"{http_server}/batch/{batch}/cancel", "POST", b"")
+    assert code == 200 and json.loads(body)["cancelled"] is True
+    assert batch not in ds.CANCELED
+    assert ds.BATCHES[batch]["stage"] == "cancelled"
+
+
+def test_cancelled_batch_reports_cancelled_message(http_server):
+    code, raw, _ = _request(f"{http_server}/batch?filename=a.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    _request(f"{http_server}/batch/{batch}/cancel", "POST", b"")
+    st = json.loads(_request(f"{http_server}/batch/{batch}")[1])
+    assert st["stage"] == "cancelled" and st["message"] == "cancelled"
+    results = json.loads(_request(f"{http_server}/results")[1])
+    entry = next(b for b in results["batches"] if b["id"] == batch)
+    assert entry["error"] == "cancelled"

@@ -881,3 +881,95 @@ def test_single_file_upload_error_is_reported_without_a_job(tmp_path, monkeypatc
     assert "cannot read" in captured.err
     assert backend.ephemeral_stream_calls == []
     assert not dst.exists()
+
+
+def test_deployed_batch_falls_back_when_a_file_fails_preflight(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "good.wav")
+    (folder / "bad.wav").write_bytes(b"not audio")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _fake_modal(
+        monkeypatch, payload,
+        deployed_error=NotFoundError(
+            "Lookup failed for Cls 'Enhance' from the 'reuse-server' app: not found"),
+        batch=lambda kw: _batch_ok(kw, payload, elapsed=3.0, gpu_s=2.0))
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--deployed", "--json"])
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 1  # bad.wav failed locally; good.wav still ran
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["deployed"] is False
+    assert backend.app_runs == 1
+    assert len(backend.ephemeral_batch_calls) == 1
+    assert "falling back to ephemeral" in captured.err
+    assert (out / "good.enhanced.flac").read_bytes() == payload
+    failed = data["failed_files"]
+    assert any(Path(p).name == "bad.wav" and "unreadable" in msg
+               for p, msg in failed.items())
+
+
+def test_deployed_parallel_falls_back_when_a_file_fails_preflight(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "good.wav")
+    (folder / "bad.wav").write_bytes(b"not audio")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _fake_modal(
+        monkeypatch, payload,
+        deployed_error=NotFoundError(
+            "Lookup failed for Cls 'Enhance' from the 'reuse-server' app: not found"),
+        stream=lambda a, kw: _stream_ok(a, kw, payload, elapsed=3.0))
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--parallel", "2",
+                   "--deployed", "--json"])
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 1
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["deployed"] is False
+    assert backend.app_runs == 1
+    assert len(backend.ephemeral_stream_calls) == 1
+    assert "falling back to ephemeral" in captured.err
+    assert (out / "good.enhanced.flac").read_bytes() == payload
+
+
+def test_deployed_batch_falls_back_when_a_prefetch_fails(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "good.wav", "bad.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _fake_modal(
+        monkeypatch, payload,
+        deployed_error=NotFoundError(
+            "Lookup failed for Cls 'Enhance' from the 'reuse-server' app: not found"),
+        batch=lambda kw: _batch_ok(kw, payload, elapsed=3.0, gpu_s=2.0))
+    real_upload = cli._upload_payload
+
+    def upload(path, out_ext="flac"):
+        if path.name == "bad.wav":
+            raise OSError(5, "Input/output error", str(path))
+        return real_upload(path, out_ext)
+
+    monkeypatch.setattr(cli, "_upload_payload", upload)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--deployed", "--json"])
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 1
+    assert data["done"] == 1 and data["failed"] == 1
+    assert data["deployed"] is False
+    assert backend.app_runs == 1
+    assert len(backend.ephemeral_batch_calls) == 1
+    assert (out / "good.enhanced.flac").read_bytes() == payload
+    assert any(Path(p).name == "bad.wav" and "unreadable" in msg
+               for p, msg in data["failed_files"].items())
+
+
+def test_deployed_lowercase_l40s_uses_the_base_class(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _fake_modal(
+        monkeypatch, payload,
+        batch=lambda kw: _batch_ok(kw, payload, elapsed=3.0, gpu_s=2.0))
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--deployed",
+                   "--gpu", "l40s", "--json"])
+    assert rc == 0
+    assert backend.deployed_options == [{}]
+    assert backend.deployed_batch_calls[0][0] == {}

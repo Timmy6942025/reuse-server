@@ -1008,3 +1008,35 @@ def test_content_report_rounds_crop_outward_never_cuts_speech():
              "intro_speech_ratio": 0.0, "outro_speech_ratio": 0.0}
     rep = cli._content_report(noisy, 5.1)
     assert rep["suggested_crop"] == {"start": 1.1, "end": 4.1}
+
+
+def test_analyze_non_finite_input_is_finite_and_strict_json(tmp_path, capsys):
+    """NaN samples used to leak into analyze() and print literal NaN in --json."""
+    import soundfile as sf
+
+    t = np.arange(SR) / SR
+    x = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    x[100] = np.nan
+    x[200] = np.inf
+    path = tmp_path / "bad.wav"
+    sf.write(path, x, SR, subtype="FLOAT")
+    a = analyze(path)
+    assert all(np.isfinite(v) for v in (a["bandwidth_hz"], a["noise_floor_dbfs"],
+                                        a["clipped_frac"], a["speech_ratio"]))
+    assert a["clipped_frac"] == pytest.approx(1.0 / len(x))
+    json.dumps(a, allow_nan=False)
+    rc = cli.main(["analyze", str(path), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    rows = json.loads(out, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert rows and rows[0]["file"] == str(path)
+
+
+def test_speech_metrics_sanitizes_non_finite_samples():
+    t = np.arange(SR) / SR
+    x = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    x[100] = np.nan
+    x[200] = np.inf
+    m = speech_metrics(x, SR)
+    assert all(np.isfinite(v) for v in (m["speech_ratio"], m["speech_seconds"],
+                                        m["non_speech_seconds"], m["analyzed_seconds"]))

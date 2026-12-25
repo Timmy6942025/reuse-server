@@ -6,10 +6,12 @@ pub const RANGE_CHUNK_BYTES: u64 = 10 * 1024 * 1024
 priv fn resolve_location(base: str, loc: str) -> str {
     if loc.starts_with("http://") || loc.starts_with("https://") { return loc.clone() }
     let scheme_end = base.find("://") ?? 0
+    let scheme = base[0..scheme_end].clone()
     let host_start = scheme_end + 3
     let rest = base[host_start..]
     let slash = rest.find("/") ?? rest.len
     let origin = base[0..host_start + slash].clone()
+    if loc.starts_with("//") { return "${scheme}:${loc}" }
     if loc.starts_with("/") { "${origin}${loc}" } else { "${origin}/${loc}" }
 }
 
@@ -100,22 +102,22 @@ pub fn download_file(url: str, path: str, expected_len: u64) -> u64
     total
 }
 
+pub fn mux_args(video_path: str, audio_path: str, out_path: str, faststart: bool) -> Vec<str> {
+    let args: Vec<str> = ["-y", "-loglevel", "error", "-i", video_path.clone(), "-i", audio_path.clone(),
+                          "-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
+    if faststart {
+        args.push("-movflags")
+        args.push("+faststart")
+    }
+    args.push(out_path.clone())
+    args
+}
+
 pub fn mux(video_path: str, audio_path: str, out_path: str, faststart: bool) needs { std.sys.Process } fails { Fault } {
     let cmd = std.sys.command("ffmpeg")
-    std.sys.arg(mut cmd, "-y")
-    std.sys.arg(mut cmd, "-loglevel")
-    std.sys.arg(mut cmd, "error")
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, video_path)
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, audio_path)
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "copy")
-    if faststart {
-        std.sys.arg(mut cmd, "-movflags")
-        std.sys.arg(mut cmd, "+faststart")
+    for a in mux_args(video_path, audio_path, out_path, faststart) {
+        std.sys.arg(mut cmd, a)
     }
-    std.sys.arg(mut cmd, out_path)
     let out = match try { std.sys.Process.run_status(cmd)? } {
         .Ok(o) => o,
         .Err(e) => fail Fault.Tool { detail: "ffmpeg: ${e}" },
