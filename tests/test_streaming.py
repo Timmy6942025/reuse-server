@@ -234,7 +234,7 @@ def test_streaming_context_overshoot_restarts_and_matches(tmp_path):
     assert any(c[2] > 0 for c in chunks)
 
 
-def test_streaming_context_fallback_keeps_context_windowing(tmp_path):
+def test_streaming_context_keeps_context_windowing_for_mp3(tmp_path):
     src = make_wav(tmp_path / "ctx_mp3.wav", seconds=8.0)
     data = src.read_bytes()
     prod = tmp_path / "ctx_mp3.prod.mp3"
@@ -243,8 +243,8 @@ def test_streaming_context_fallback_keeps_context_windowing(tmp_path):
     got, res, chunks = stream_result(FakeEnh(), data, ".wav", tmp_path / "ctx_mp3.stream.mp3",
                                      window=4.0, hop=0.0, out_fmt="mp3")
     assert got == prod.read_bytes()
-    assert res["gpu_pass_s"] is None
-    assert chunks and all(c[2] > 0 for c in chunks)
+    assert res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
 
 
 def test_streaming_context_single_window_matches(tmp_path):
@@ -274,17 +274,18 @@ def test_streaming_falls_back_for_dual_mono(tmp_path):
     assert chunks and all(c[2] > 0 for c in chunks)
 
 
-def test_streaming_falls_back_for_mp3(tmp_path):
+def test_streaming_streams_mp3_and_matches_process_audio(tmp_path):
     res, chunks = compare(tmp_path, "mp3", out_fmt="mp3")
     assert res["restarted"] is False
-    assert res["gpu_pass_s"] is None
-    assert chunks and all(c[2] > 0 for c in chunks)
+    assert res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
 
 
-def test_streaming_falls_back_for_m4a(tmp_path):
+def test_streaming_streams_m4a_and_matches_process_audio(tmp_path):
     res, chunks = compare(tmp_path, "m4a", out_fmt="m4a")
     assert res["restarted"] is False
-    assert chunks and all(c[2] > 0 for c in chunks)
+    assert res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] == 0 for c in chunks)
 
 
 def test_streaming_resamples_to_the_source_rate(tmp_path):
@@ -544,8 +545,12 @@ def test_streaming_fallback_emits_each_stage_once(tmp_path):
     """The fallback used to emit decoding/enhancing 0.0 before delegating to
     process_audio, which emitted the whole sequence again."""
     src = make_wav(tmp_path / "in.wav", seconds=2.0, channels=1)
+    tagged = tmp_path / "tagged.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+                    "-metadata", "title=Evening Talk", "-c", "copy", str(tagged)],
+                   check=True, timeout=120)
     events: list = []
-    stream_result(FakeEnh(), src.read_bytes(), ".wav", tmp_path / "out.mp3",
+    stream_result(FakeEnh(), tagged.read_bytes(), ".wav", tmp_path / "out.mp3",
                   out_fmt="mp3", events=events)
     stages = _stages(events)
     assert stages[0] == "decoding"

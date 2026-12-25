@@ -589,7 +589,8 @@ class _StreamEncoder:
         self._sink_error: str | None = None
         self._err = tempfile.TemporaryFile()
         self._q: queue.Queue = queue.Queue(maxsize=8)
-        codec = {"flac": "flac", "wav": "pcm_f32le"}[out_fmt]
+        codec = {"flac": "flac", "wav": "pcm_f32le",
+                 "mp3": "libmp3lame", "m4a": "aac"}[out_fmt]
         resamp = []
         if out_rate and out_rate != sr:
             resamp = ["-ar", str(out_rate)]
@@ -778,7 +779,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
     (hop <= 0) and Hann overlap-add for an explicit hop.
 
     Falls back to the non-streaming process_audio for formats/inputs that do
-    not stream (lossy outputs, dual mono, tagged sources) and emits the
+    not stream (mp4, dual mono, tagged sources) and emits the
     finished file's chunks with a known total. Resampled output (processing
     rate != source rate) streams too: the encoder resamples and trims/pads to
     the exact source duration. Pass `out_path` when the encoded file should
@@ -847,7 +848,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
                              f"video ({video_end:.2f} s)")
         tags = _source_tags(src)
-        can_stream = out_fmt in ("flac", "wav") and nch == nch_in and not tags
+        can_stream = out_fmt in ("flac", "wav", "mp3", "m4a") and nch == nch_in and not tags
         if not can_stream:
             # fall back to the existing encoder and stream the finished file;
             # process_audio emits the whole progress sequence itself

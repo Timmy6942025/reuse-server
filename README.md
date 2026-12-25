@@ -1101,8 +1101,10 @@ is tailed so chunks reach the client while the pass is still running
 (`process_audio_stream`); the client patches the final FLAC/WAV header (total
 samples, MD5, RIFF sizes) from the `done` event. An overshoot (> 1.0) aborts
 the encoder, finishes the pass, applies `_limit_peak` and re-encodes with a
-`restart` event; mp3/m4a/mp4, dual mono and tagged sources fall
-back to the existing encoder and stream the finished file. `stream=False`
+`restart` event; mp3/m4a output streams the same way (the lossy encoder
+consumes finalized blocks while the GPU pass continues), while mp4, dual mono
+and tagged sources fall back to the existing encoder and stream the finished
+file. `stream=False`
 defaults and the `_accepts_stream` probe keep older deployed apps and clients
 working. With no overlap (hop = window): 49.8 s wall (RTF 0.083), 19.4 s GPU
 pass (GPU-only RTF 0.032), ~$0.029 end-to-end (~$0.011 GPU-only)
