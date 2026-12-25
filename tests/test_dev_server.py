@@ -1103,7 +1103,7 @@ if opt("-o"):
     for pct in cfg.get("progress", [12.5, 100.0]):
         print("[download] %5.1f%% of %d bytes at  1.23MiB/s ETA 00:01"
               % (pct, cfg.get("size", 4096)), flush=True)
-    ext = "mp4" if "--merge-output-format" in args else "wav"
+    ext = "mp4" if "--merge-output-format" in args else "m4a"
     out = opt("-o").replace("%(id)s", "dQw4w9WgXcQ").replace("%(ext)s", ext)
     p = Path(out)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1199,10 +1199,10 @@ def test_youtube_resolve_uses_flat_playlist_for_a_list(fake_ytdlp):
 
 def test_youtube_download_picks_audio_or_video_format(fake_ytdlp, tmp_path):
     audio = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "a", "audio")
-    assert audio.suffix == ".wav" and audio.read_bytes()           # decoded for a lossless hand-off
+    assert audio.suffix == ".m4a" and audio.read_bytes()          # native m4a, no transcode
     a_args = fake_ytdlp.calls()[-1]
-    assert "-x" in a_args and a_args[a_args.index("--audio-format") + 1] == "wav"
-    assert "-f" in a_args and "bestaudio" in a_args[a_args.index("-f") + 1]
+    assert "-x" not in a_args and "--audio-format" not in a_args
+    assert a_args[a_args.index("-f") + 1] == "bestaudio[ext=m4a]/bestaudio/best"
 
     video = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "v", "video")
     assert video.suffix == ".mp4"                                   # the picture survives
@@ -1348,10 +1348,10 @@ def test_youtube_download_lifecycle(http_server, fake_ytdlp):
             break
         time.sleep(0.02)
     assert st["stage"] == "done", st
-    assert st["size"] > 0 and st["progress"] == 1.0
-    assert st["duration"] == pytest.approx(0.4, abs=0.05)   # ffprobe of the downloaded wav
+    assert st["size"] > 0 and st["progress"] == 1.0 and st["ext"] == "m4a"
+    assert st["duration"] == pytest.approx(0.4, abs=0.05)   # ffprobe of the downloaded audio
     code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
-    assert code == 200 and src[:4] == b"RIFF" and headers["Content-Type"] == "audio/wav"
+    assert code == 200 and src[:4] == b"RIFF" and headers["Content-Type"] == "audio/mp4"
     assert _request(f"{http_server}/youtube/download/{ingest}/nope")[0] == 404
 
 
@@ -1659,14 +1659,14 @@ def test_youtube_blood_falls_back_to_ytdlp_when_the_binary_is_missing(fake_ytdlp
     monkeypatch.setattr(yt, "blood_command", lambda: None)
     info = {}
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
-    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+    assert path.suffix == ".m4a" and info == {"backend": "yt-dlp"}
 
 
 def test_youtube_blood_falls_back_on_a_nonzero_exit(fake_blood, fake_ytdlp, tmp_path):
     fake_blood.configure(exit=1)
     info = {}
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
-    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+    assert path.suffix == ".m4a" and info == {"backend": "yt-dlp"}
 
 
 def test_youtube_blood_falls_back_when_a_row_failed(fake_blood, fake_ytdlp, tmp_path):
@@ -1674,7 +1674,7 @@ def test_youtube_blood_falls_back_when_a_row_failed(fake_blood, fake_ytdlp, tmp_
                                   "downloaded": [], "failed": [{"id": "x", "error": "UNPLAYABLE"}]})
     info = {}
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
-    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+    assert path.suffix == ".m4a" and info == {"backend": "yt-dlp"}
 
 
 def test_youtube_blood_falls_back_when_the_path_escapes_the_output_folder(fake_blood, fake_ytdlp,
@@ -1686,7 +1686,7 @@ def test_youtube_blood_falls_back_when_the_path_escapes_the_output_folder(fake_b
                                   "failed": []})
     info = {}
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
-    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+    assert path.suffix == ".m4a" and info == {"backend": "yt-dlp"}
 
 
 def test_youtube_status_and_ingest_report_the_blood_backend(http_server, fake_blood):

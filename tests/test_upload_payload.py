@@ -119,6 +119,14 @@ def test_upload_payload_keeps_already_compressed_audio_raw(tmp_path, monkeypatch
     assert data == src.read_bytes()
 
 
+def test_upload_payload_keeps_audio_only_webm_raw(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_UPLOAD_MIN_BYTES", 1)
+    src = _tone(tmp_path / "audio.webm", codec="libopus")
+    data, up_suffix = cli._upload_payload(src, "flac")
+    assert up_suffix == ".webm"
+    assert data == src.read_bytes()
+
+
 def test_upload_payload_extracts_video_audio_to_flac(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_UPLOAD_MIN_BYTES", 1)
     src = tmp_path / "clip.mkv"

@@ -365,7 +365,7 @@ at a time, and the batch deadline scales from total audio (floor 30 min, cap
 **YouTube input**: under the drop zone, **or upload from YouTube** expands a
 single paste box for a video, playlist/series or channel link; press Enter and
 the box splits into **Video · MP4** (MP4 hand-off, keeps the picture) and
-**Audio only** (WAV hand-off from yt-dlp, m4a from Blood) buttons. Playlists
+**Audio only** (native m4a hand-off from yt-dlp and Blood; no WAV transcode) buttons. Playlists
 and channels resolve first with select-all/per-item checkboxes; downloads run
 server-side and join the same batch. The CLI takes the same links with
 `reuse enhance <url>`. Resolution and downloading use the shared `youtube.py`

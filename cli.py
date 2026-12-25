@@ -2459,8 +2459,20 @@ def _accepts_stream(fn) -> bool:
 
 _PCM_CODECS = {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_u8", "pcm_s8"}
 _COMPRESSED_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma",
-                    ".wv", ".ape", ".alac"}
+                    ".wv", ".ape", ".alac", ".webm"}
 _UPLOAD_MIN_BYTES = 1024 * 1024
+
+
+def _has_video_stream(path: Path) -> bool:
+    """Whether `path` carries a picture (a .webm audio-only download does not)."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+        return bool(r.stdout.strip())
+    except Exception:
+        return True
 
 
 def _upload_payload(path: Path, out_ext: str = "flac") -> tuple[bytes, str]:
@@ -2479,6 +2491,8 @@ def _upload_payload(path: Path, out_ext: str = "flac") -> tuple[bytes, str]:
     if size < _UPLOAD_MIN_BYTES:
         return path.read_bytes(), suffix
     is_video = suffix in _VIDEO_EXTS
+    if is_video and suffix == ".webm" and not _has_video_stream(path):
+        is_video = False  # YouTube audio-only webm: already compressed, send as-is
     if is_video and out_ext == "mp4":
         return path.read_bytes(), suffix
     if not is_video and suffix in _COMPRESSED_EXTS:
@@ -4035,9 +4049,9 @@ def cmd_enhance(args) -> int:
             placeholders: dict[Path, dict] = {}
             files = list(local_files)
             for i, item in enumerate(yt_plan):
-                ph = Path(f"_youtube_{item['id'] or i}.wav")
+                ph = Path(f"_youtube_{item['id'] or i}.m4a")
                 while ph in placeholders or ph in files:
-                    ph = Path(f"_youtube_{item['id'] or i}_{len(placeholders)}.wav")
+                    ph = Path(f"_youtube_{item['id'] or i}_{len(placeholders)}.m4a")
                 placeholders[ph] = {"duration_s": item["duration"], "channels": 2,
                                     "rate": 48000, "has_video": ext == "mp4",
                                     "identical": False}
@@ -4097,7 +4111,7 @@ def cmd_enhance(args) -> int:
                         yt_sources[item["source_index"]]["failed"].append(
                             {"url": item["url"], "title": label, "error": msg})
                         continue
-                    suffix = path.suffix.lower() or (".mp4" if quality == "video" else ".wav")
+                    suffix = path.suffix.lower() or (".mp4" if quality == "video" else ".m4a")
                     target = dest / f"{item['stem']}{suffix}"
                     try:
                         path.replace(target)

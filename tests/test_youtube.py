@@ -71,7 +71,7 @@ if opt("-o"):
     if step.get("error_after_progress"):
         print("ERROR: " + step["error_after_progress"], file=sys.stderr)
         sys.exit(1)
-    ext = "mp4" if "--merge-output-format" in args else "wav"
+    ext = "mp4" if "--merge-output-format" in args else "m4a"
     out = opt("-o").replace("%(id)s", "dQw4w9WgXcQ").replace("%(ext)s", ext)
     p = Path(out)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -888,7 +888,7 @@ def test_download_falls_back_when_blood_cannot_execute(fake_ytdlp, tmp_path, mon
     monkeypatch.setattr(yt, "blood_command", lambda: [str(bad)])
     info = {}
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio", info=info)
-    assert path.suffix == ".wav" and info == {"backend": "yt-dlp"}
+    assert path.suffix == ".m4a" and info == {"backend": "yt-dlp"}
 
 
 def test_download_keeps_the_bot_check_error_when_blood_cannot_execute(fake_ytdlp, tmp_path,
