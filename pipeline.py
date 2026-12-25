@@ -41,6 +41,7 @@ from reuse_core.audio import (
 from reuse_core.chunking import (
     _window_weight,
     context_seconds,
+    context_weights_unity,
     plan_context_windows,
     plan_windows,
     run_context_ola,
@@ -503,12 +504,14 @@ _STREAM_BLK = 1 << 20
 
 
 class _StreamEncoder:
-    """ffmpeg reading float32 from stdin, writing the encoded file; a reader
+    """ffmpeg reading float32 from stdin, writing the encoded file; a writer
+    thread feeds ffmpeg so the GPU pass never blocks on the pipe, and a reader
     thread tails the file and emits chunks as they appear."""
 
     def __init__(self, out_path: str, sr: int, channels: int, out_fmt: str,
                  chunk_sink, chunk_size: int | None = None,
                  out_rate: int | None = None, expected_out_frames: int | None = None):
+        import queue
         import threading
 
         self.out_path = out_path
@@ -521,6 +524,7 @@ class _StreamEncoder:
         self._failed = False
         self._sink_error: str | None = None
         self._err = tempfile.TemporaryFile()
+        self._q: queue.Queue = queue.Queue(maxsize=8)
         codec = {"flac": "flac", "wav": "pcm_f32le"}[out_fmt]
         resamp = []
         if out_rate and out_rate != sr:
@@ -533,8 +537,36 @@ class _StreamEncoder:
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL,
                                      stderr=self._err)
+        self._writer = threading.Thread(target=self._write_loop, daemon=True)
+        self._writer.start()
         self._reader = threading.Thread(target=self._tail, daemon=True)
         self._reader.start()
+
+    def _write_loop(self):
+        while True:
+            arr = self._q.get()
+            if arr is None:
+                break
+            with self._lock:
+                if self._aborted:
+                    continue
+            try:
+                a = np.ascontiguousarray(arr, dtype=np.float32)
+                self.proc.stdin.write(memoryview(a).cast("B"))
+            except (BrokenPipeError, OSError):
+                with self._lock:
+                    if not self._aborted:
+                        self._failed = True
+                    self._aborted = True
+                break
+            except ValueError:
+                with self._lock:
+                    self._aborted = True
+                break
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
 
     def _tail(self):
         import time
@@ -574,13 +606,10 @@ class _StreamEncoder:
         with self._lock:
             if self._aborted:
                 return
-            try:
-                self.proc.stdin.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
-            except (BrokenPipeError, OSError):
-                self._failed = True
-                self._aborted = True
-            except ValueError:
-                self._aborted = True
+        try:
+            self._q.put(arr)
+        except Exception:
+            pass
 
     @property
     def failed(self) -> bool:
@@ -597,15 +626,17 @@ class _StreamEncoder:
         with self._lock:
             first = not self._aborted
             self._aborted = True
-            if first:
-                try:
-                    self.proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    self.proc.terminate()
-                except Exception:
-                    pass
+        if first:
+            # terminate first: it closes the pipe's read end, so a writer
+            # blocked on a full pipe fails instead of holding the stdin lock
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        try:
+            self._q.put_nowait(None)  # unblock the writer if it is waiting for work
+        except Exception:
+            pass
         try:
             self.proc.wait(timeout=5)
         except Exception:
@@ -614,6 +645,11 @@ class _StreamEncoder:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
+        self._writer.join(timeout=5)
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
         self._stop.set()
         self._reader.join(timeout=5)
         try:
@@ -623,11 +659,13 @@ class _StreamEncoder:
 
     def finish(self) -> bytes:
         with self._lock:
-            if not self._aborted:
-                try:
-                    self.proc.stdin.close()
-                except Exception:
-                    pass
+            aborted = self._aborted
+        if not aborted:
+            try:
+                self._q.put(None)
+            except Exception:
+                pass
+        self._writer.join()
         rc = self.proc.wait()
         err = self.error_text()
         self._stop.set()
@@ -831,32 +869,38 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             if len(windows) == 1:
                 F = 0
             hann_full = None
+            unity = context_weights_unity(windows, n_region, F)
         else:
             W = windows[0].end - windows[0].start if windows else 0
             if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
                 hann_full = np.ones(W, dtype=np.float32)
             else:
                 hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
-        fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
-        os.close(fd)
-        wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
+            unity = False
+        wsum = None
+        wsum_path = None
+        if not unity:
+            fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
+            os.close(fd)
+            wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
 
         def finalize(s0, s1):
             for b0 in range(s0, s1, _STREAM_BLK):
                 b1 = min(s1, b0 + _STREAM_BLK)
-                ws = np.asarray(wsum[b0:b1])
                 seg = np.asarray(out[b0:b1])
-                zero = ws < 1e-8
-                if zero.any():
-                    seg = seg.copy()
-                    ws = ws.copy()
-                    seg[zero] = np.asarray(inp[b0:b1])[zero]
-                    ws[zero] = 1.0
-                if nch > 1:
-                    seg = (seg / ws[:, None]).astype(np.float32)
-                else:
-                    seg = (seg / ws).astype(np.float32)
-                out[b0:b1] = seg
+                if not unity:
+                    ws = np.asarray(wsum[b0:b1])
+                    zero = ws < 1e-8
+                    if zero.any():
+                        seg = seg.copy()
+                        ws = ws.copy()
+                        seg[zero] = np.asarray(inp[b0:b1])[zero]
+                        ws[zero] = 1.0
+                    if nch > 1:
+                        seg = (seg / ws[:, None]).astype(np.float32)
+                    else:
+                        seg = (seg / ws).astype(np.float32)
+                    out[b0:b1] = seg
                 if not overshoot[0]:
                     if float(np.abs(seg).max()) > 1.0:
                         overshoot[0] = True
@@ -868,12 +912,11 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                                 f"ffmpeg encode failed: {encoder.error_text()}")
 
         try:
-            out[:] = 0
             enhs = [_StartPadEnhancer(enh, start_pad) if start_pad else enh
                     for _ in range(nch)]
             done_work = 0
             finalized = 0
-            t_gpu = time.monotonic()
+            t_gpu = time.perf_counter()
             for idx, win in enumerate(windows):
                 check_cancel()
                 a, b = max(win.start, 0), min(win.end, n_region)
@@ -916,7 +959,7 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                         if nch > 1:
                             info["channel"] = c + 1
                         report("enhancing", **info)
-                if hi > lo:
+                if hi > lo and not unity:
                     wsum[lo:hi] += w
                 nxt = windows[idx + 1].start if idx + 1 < len(windows) else n_region
                 end_f = min(n_region, max(0, nxt))
@@ -925,17 +968,19 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                     finalized = end_f
             if finalized < n_region:
                 finalize(finalized, n_region)
-            gpu_pass_s = time.monotonic() - t_gpu
+            gpu_pass_s = time.perf_counter() - t_gpu
             out.flush()
         except BaseException:
             encoder.abort()
             raise
         finally:
-            del wsum
-            try:
-                os.unlink(wsum_path)
-            except OSError:
-                pass
+            if wsum is not None:
+                del wsum
+            if wsum_path:
+                try:
+                    os.unlink(wsum_path)
+                except OSError:
+                    pass
             del inp
             del out
             del raw_in

@@ -29,6 +29,36 @@ FUSED_CONV_SO = "/kernel/ship/reuse_fused_conv.so"
 _STOCK_SCAN_CUDA = None
 
 
+def _import_mamba():
+    """Import mamba_ssm's Mamba without executing its package __init__.
+
+    mamba_ssm/__init__.py imports mamba2 and mixer_seq_simple, which pulls in
+    transformers (~0.6 s of cold start) even though RE-USE only uses the fused
+    Mamba block. A stub package with the real __path__ lets the submodule
+    import run without the unused top-level imports; any unexpected layout
+    falls back to the normal import.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    if "mamba_ssm" not in sys.modules:
+        spec = importlib.util.find_spec("mamba_ssm")
+        if spec is not None and spec.submodule_search_locations:
+            pkg = types.ModuleType("mamba_ssm")
+            pkg.__path__ = list(spec.submodule_search_locations)
+            sys.modules["mamba_ssm"] = pkg
+            try:
+                from mamba_ssm.modules.mamba_simple import Mamba
+                return Mamba
+            except Exception:
+                for name in [n for n in sys.modules
+                             if n == "mamba_ssm" or n.startswith("mamba_ssm.")]:
+                    sys.modules.pop(name, None)
+    from mamba_ssm import Mamba
+    return Mamba
+
+
 def _restore_stock_scan() -> None:
     """Put mamba_ssm's stock selective_scan extension back after a patch."""
     if _STOCK_SCAN_CUDA is None:
@@ -188,7 +218,7 @@ class CudaEnhancer:
         self._graph_cache: dict = {}
         self._requested_pad_mode = pad_mode
         try:
-            from mamba_ssm import Mamba
+            Mamba = _import_mamba()
         except Exception as e:  # ImportError or ABI mismatch (undefined symbol)
             print(f"[cuda-backend] mamba_ssm unavailable ({type(e).__name__}: {e}); using pure-torch loop", flush=True)
             Mamba = None
@@ -208,15 +238,21 @@ class CudaEnhancer:
         cfg = json.load(open(wd / "config.json"))
         model = SEMamba(cfg)
         if use_fused:
+            # The fused Mamba blocks are overwritten by the checkpoint right
+            # after this: build them on the meta device so their random init
+            # costs no CPU time or memory (~1 s of cold-start saved), then
+            # assign the loaded weights directly.
             for blk in model.TSMamba:
                 for mb in (blk.time_mamba, blk.freq_mamba):
                     for attr in ("forward_blocks", "backward_blocks"):
                         old = getattr(mb, attr)
                         new = Mamba(d_model=old.d_model, d_state=old.d_state,
-                                    d_conv=old.d_conv, expand=old.d_inner // old.d_model)
+                                    d_conv=old.d_conv, expand=old.d_inner // old.d_model,
+                                    device="meta")
                         setattr(mb, attr, new)
         from safetensors.torch import load_file
-        model.load_state_dict(load_file(str(wd / "model.safetensors")), strict=True)
+        model.load_state_dict(load_file(str(wd / "model.safetensors")), strict=True,
+                              assign=use_fused)
         if pad_mode:
             for blk in model.TSMamba:
                 blk.pad_mode = pad_mode

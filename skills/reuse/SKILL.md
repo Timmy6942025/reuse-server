@@ -280,7 +280,10 @@ REUS-74 2 s-context default on current main `510931a1` measures 44.6 s /
 $0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and
 71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s, GPU-only RTF
 0.076); explicit `--hop 15` on the same branch measures 56.1 s / $0.0312 mono
-and 99.3 s / $0.0577 stereo (REUS-73). With `--deployed` /
+and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77 wall-overhead changes the REUS-74 config
+measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo in batch mode
+(4-run means; server-side elapsed 22.2 s / 44.1 s, outputs byte-identical).
+With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.

@@ -8,6 +8,7 @@ video containers (audio track is extracted).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,48 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
     # operating level. Mean mixdown is deterministic and matches torchaudio.
     dec_ch = info.channels if channels == 1 else channels
     ac = ["-ac", str(dec_ch)] if dec_ch != info.channels else []
+    if dec_ch == channels:
+        # ffmpeg writes the raw file directly (no Python pipe copy); the RMS
+        # envelope is computed from the memmap in the same frame-wise order.
+        cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0",
+               "-f", "f32le", *ac, "-ar", str(target_sr), "-y", str(dst_raw)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"ffmpeg decode failed for {src}")
+        n_frames = os.path.getsize(dst_raw) // (dec_ch * 4)
+        if n_frames == 0:
+            return AudioInfo(duration_s=0.0, sample_rate=target_sr,
+                             channels=channels), np.zeros(0, dtype=np.float64), 0
+        x = np.memmap(dst_raw, dtype=np.float32, mode="r")
+        x = x[:n_frames * dec_ch].reshape(n_frames, dec_ch) if dec_ch > 1 else x[:n_frames]
+        for s0 in range(0, n_frames, block_frames):
+            s1 = min(n_frames, s0 + block_frames)
+            arr = np.asarray(x[s0:s1])
+            if dec_ch > 1:
+                # envelope = cross-channel RMS, not the mixdown: out-of-phase
+                # or one-sided content must not look like silence
+                acc = arr[:, 0].astype(np.float64)
+                sq = acc * acc
+                for c in range(1, dec_ch):
+                    acc = arr[:, c].astype(np.float64)
+                    sq += acc * acc
+                arr = np.sqrt(sq / dec_ch)
+            idx = 0
+            while idx < len(arr):
+                take = min(env_frames - acc_frames, len(arr) - idx)
+                seg = arr[idx:idx + take]
+                acc_sq += float((seg.astype(np.float64) ** 2).sum())
+                acc_frames += take
+                idx += take
+                if acc_frames == env_frames:
+                    env_sq.append(acc_sq / env_frames)
+                    acc_sq, acc_frames = 0.0, 0
+        del x
+        if acc_frames > 0:
+            env_sq.append(acc_sq / acc_frames)
+        env = np.sqrt(np.array(env_sq, dtype=np.float64))
+        return AudioInfo(duration_s=n_frames / target_sr, sample_rate=target_sr,
+                         channels=channels), env, n_frames
     cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0",
            "-f", "f32le", *ac, "-ar", str(target_sr), "-"]
     with open(dst_raw, "wb") as fout, subprocess.Popen(

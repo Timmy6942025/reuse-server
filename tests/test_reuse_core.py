@@ -1478,3 +1478,22 @@ def test_context_ola_uses_the_shared_temp_prefix(tmp_path, monkeypatch):
     chunking.run_context_ola(inp, out, 8000, [chunking.CWindow(0, 16, 0, 16)],
                              lambda x, sr: x, crossfade_s=0.0)
     assert seen == ["reuse_wsum_"]
+
+
+def test_context_weights_unity_accepts_plans_and_rejects_gaps():
+    from reuse_core import chunking
+
+    sr = 1000
+    for n in (20_000, 30_000, 30_001, 52_000, 60_000, 60_001, 599_000):
+        wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
+        H = wins[0].keep_end - wins[0].keep_start
+        F = min(int(round(4.0 * sr)), H) if len(wins) > 1 else 0
+        assert chunking.context_weights_unity(wins, n, F), n
+    wins = _ctx_plan(60_000, sr, window_s=30.0, context_s=2.0)
+    assert not chunking.context_weights_unity([], 60_000, 0)
+    assert not chunking.context_weights_unity(wins, 60_001, 4000)  # uncovered tail
+    assert not chunking.context_weights_unity(wins, 60_000, 30_000)  # F > hop
+    gapped = [wins[0], chunking.CWindow(wins[1].start, wins[1].end,
+                                        wins[1].keep_start + 1, wins[1].keep_end)]
+    assert not chunking.context_weights_unity(gapped, 60_000, 4000)
+    assert not chunking.context_weights_unity(wins, 0, 4000)
