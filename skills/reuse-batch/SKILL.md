@@ -11,6 +11,15 @@ What follows is the batch part: what to check for free before spending
 anything, how to split a mixed archive, what it will cost, and how to launch it
 so an interruption is not a disaster.
 
+**Local-only: never deploy.** reuse-server is meant to run on the user's machine.
+`reuse web` is the local console (binds `127.0.0.1` only); GPU jobs run
+ephemerally via `modal run` (`reuse enhance`) and stop when the command exits.
+Never run `reuse deploy` or `modal deploy` and never create a public web
+endpoint. `reuse deploy` is disabled by default and refuses unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. `reuse deploy --stop`
+only stops an existing deployment. `--deployed` / `REUSE_DEPLOYED=1` is a read
+path that falls back to ephemeral `modal run` when nothing is deployed.
+
 ## Audit first (free and local)
 
 Never start a batch blind. Run the bundled audit over the target:
@@ -58,7 +67,8 @@ may silence music or noise, so check flagged files before spending GPU time.
 The per-file settings are automatic now: `--sr 0` is the default and picks
 32 kHz for band-limited content and the file's own rate otherwise, identical
 channels are processed once, windows default to the largest safe size with
-context-padded chunks (2 s context each side, 4 s crossfade), and bf16 is the
+context-padded chunks (4 s context each side, 8 s crossfade, balanced edge
+keeps), and bf16 is the
 precision. So the audit is not for picking flags - it
 is for sizing and de-risking the job:
 
@@ -122,9 +132,9 @@ audit script:
 - Channels run sequentially: mono output, mono files and identical channels
   cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
   passes (the table is stereo). `--amp none` costs **1.12x**. With no explicit
-  hop the default is context-padded chunks (window W, context C = min(2 s,
-  W/4) each side, hop W - 2C): a 30 s window has a 26 s hop, 1.154 passes =
-  0.577 of the 50 % table. An explicit hop selects Hann overlap-add and scales
+  hop the default is context-padded chunks (window W, context C = min(4 s,
+  W/4) each side, hop W - 2C): a 30 s window has a 22 s hop, 1.364 passes =
+  0.682 of the 50 % table. An explicit hop selects Hann overlap-add and scales
   linearly with `(window / hop) / 2` (floor 0.1). A file whose duration fits in
   one window (including the automatic window for files up to 30 s) runs one
   exact pass, so its overlap factor is 0.5.
@@ -138,10 +148,12 @@ audit script:
   a 55 MB upload; 1.8-3.9 s call -> first event on a snapshot-restored
   deployed app, first hit 10.5 s while creating the snapshot). A container is
   reused for the files it holds in a group, so startup is billed per
-  container, not per file. `--deployed` / `REUSE_DEPLOYED=1` runs on the
-  deployed app (`reuse deploy`) and prices startup at the 4 s snapshot
-  constant instead of 16 s; `--dry-run` and the summary agree, and both note
-  the 10 s scaledown idle a deployed app bills after its last call.
+  container, not per file. `--deployed` / `REUSE_DEPLOYED=1` is a read path
+  that runs on a deployed app if one already exists and prices startup at the
+  4 s snapshot constant instead of 16 s; `--dry-run` and the summary agree, and
+  both note the 10 s scaledown idle a deployed app bills after its last call.
+  reuse-server is local-only and never meant to be deployed: `reuse deploy`
+  refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy.
   `scaledown_window=10` idle billing is not in the model: a deployed app stays
   billed for up to 10 s after its last call.
 - Output size: 2-channel 48 kHz GB/hour - wav 1.38, flac 0.38, mp3 0.06,
@@ -155,31 +167,34 @@ then to dollars at $1.99/h for L40S (×1.05 for CPU/RAM):
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| wideband, stereo, 48 kHz, context-padded default | 0.179 | ~1.8 GPU-h, ~$3.7 | ~9.0 GPU-h, ~$19 |
-| `--mono` (48 kHz), context-padded default | 0.089 | ~0.9 GPU-h, ~$1.9 | ~4.5 GPU-h, ~$9.3 |
-| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.127 | ~1.3 GPU-h, ~$2.7 | ~6.4 GPU-h, ~$13 |
-| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.064 | ~0.6 GPU-h, ~$1.3 | ~3.2 GPU-h, ~$6.6 |
-| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.202 | ~2.0 GPU-h, ~$4.2 | ~10.1 GPU-h, ~$21 |
+| wideband, stereo, 48 kHz, context-padded default | 0.211 | ~2.1 GPU-h, ~$4.4 | ~10.6 GPU-h, ~$22 |
+| `--mono` (48 kHz), context-padded default | 0.106 | ~1.1 GPU-h, ~$2.2 | ~5.3 GPU-h, ~$11 |
+| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.150 | ~1.5 GPU-h, ~$3.1 | ~7.5 GPU-h, ~$16 |
+| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.076 | ~0.8 GPU-h, ~$1.6 | ~3.8 GPU-h, ~$7.9 |
+| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.239 | ~2.4 GPU-h, ~$5.0 | ~12.0 GPU-h, ~$25 |
 | explicit `--hop` (Hann 50 % overlap), stereo, 48 kHz | 0.31 | ~3.1 GPU-h, ~$6.5 | ~15.5 GPU-h, ~$32 |
 
 These come from the measured RTF table in `docs/performance.md` and
 `batch_cost.py`: 32 kHz is 0.71x of 48 kHz, fp32 is 1.12x, and mono is 0.5x
-(channels run sequentially); the context-padded default prices at 0.577 of the
-50 % table (30 s window, 2 s context each side, 26 s hop). `--sr 0` is the
+(channels run sequentially); the context-padded default prices at 0.682 of the
+50 % table (30 s window, 4 s context each side, 22 s hop). `--sr 0` is the
 default - the rate comes from the content, so wideband files run at their own
 rate (the estimate assumes 48 kHz) and band-limited ones at 32 kHz. These are
 pre-kernel L40S (SM89) model numbers; the Dec 24-25 sm_89-only kernels are
 faster (measured mono 48 kHz bf16 25 % overlap: 0.062 GPU-only, 57.4 s
 end-to-end wall for a 600 s file, ~$0.033 with the pipeline-efficiency
 integration; production 77.0 s / $0.045 on current main; see
-`docs/performance.md`). The context-padded default on current main `510931a1`
-measures 44.6 s / $0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only
-RTF 0.039) and 71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s,
-GPU-only RTF 0.076); explicit `--hop 15` on the same branch measures 56.1 s /
-$0.0312 mono and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77
-wall-overhead changes the same batch-mode runs measure 44.3 s / $0.0242 mono
-and 66.2 s / $0.0364 stereo (4-run means; server-side elapsed 22.2 s / 44.1 s,
-outputs byte-identical). H100 (SM90) falls back to
+`docs/performance.md`). The balanced context default (REUS-78: 4 s context,
+8 s crossfade, 22 s hop, 27 windows) measures 43.3 s / $0.0242 for the 600 s
+mono file (GPU pass 25.1 s, GPU-only RTF 0.042); the REUS-74 2 s-context
+default on current main `510931a1` measures 44.6 s / $0.0232 for the 600 s
+mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and 71.8 s / $0.0388 for the
+600 s stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15`
+on the same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
+(REUS-73). With the REUS-77 wall-overhead changes the REUS-74 config
+measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo in batch mode
+(4-run means; server-side elapsed 22.2 s / 44.1 s, outputs byte-identical).
+H100 (SM90) falls back to
 the stock path (the sm_89-only kernels do not load there) and costs about
 twice as much, so stay on the L40S default.
 
@@ -216,9 +231,11 @@ not promise N-fold: measured wall-time gains are about 1.0x-1.5x on skewed
 durations, better on uniform batches. Every parallel container pays its own
 startup; a call that reuses an idle container within `SCALEDOWN_S = 10` s is
 billed its measured wall instead of a second startup. For repeated batches,
-`reuse deploy` once and pass `--deployed` (or `REUSE_DEPLOYED=1`) to use the
-GPU memory snapshot: startup is priced at 4 s instead of 16 s, and the run
-falls back to ephemeral with one note if the app is not deployed.
+`--deployed` (or `REUSE_DEPLOYED=1`) is a read path that uses a deployed app's
+GPU memory snapshot if one already exists (startup priced at 4 s instead of
+16 s) and falls back to ephemeral with one note if the app is not deployed.
+reuse-server is local-only and never meant to be deployed: `reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy.
 
 The GPU line is most of the bill, but not all of it: Modal also bills CPU and
 RAM while the container runs (the model folds this in as ×1.05), and egress
@@ -288,13 +305,15 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `-1`, `-2` on the filesystem's own case/Unicode-folded name. Previous outputs
   (`*.enhanced.*`, or inside a folder holding `.reuse-batch.json`) are skipped
   with one note.
-- For a big archive or repeated runs, `reuse deploy` once and add `--deployed`
-  (or `REUSE_DEPLOYED=1`): the deployed app restores from a GPU memory snapshot
+- For a big archive or repeated runs, `--deployed` (or `REUSE_DEPLOYED=1`) is a
+  read path that uses a deployed app's GPU memory snapshot if one already exists
   (measured 1.8-3.9 s call -> first event vs 8.8 s ephemeral; Modal snapshots
   are per worker type, so the first few calls of a fresh deployment may each
   create one, 10-17 s), and the cost model prices startup at 4 s instead of
-  16 s. Stop it with `reuse deploy --stop` when done (a deployed app bills up
-  to 10 s scaledown idle after its last call).
+  16 s. reuse-server is local-only and never meant to be deployed: `reuse
+  deploy` refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not
+  deploy. `reuse deploy --stop` stops an existing deployment (a deployed app
+  bills up to 10 s scaledown idle after its last call).
 - Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`,
   `--trust-existing`) are a usage error in single-file mode; `--parallel` there
   is a note. `--force` is the single-file overwrite guard (an existing OUTPUT is
@@ -387,16 +406,20 @@ console.
 
 ## Web console batch and YouTube
 
-The console's queue runs more than one file as one batch job through the local
-batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
+The local console is `reuse web` (binds `127.0.0.1` only, no token); it is the
+supported console and reuse-server is local-only and never meant to be
+deployed. The console's queue runs more than one file as one batch job through
+the local batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
 `POST /batch/{id}/start`, `GET /batch/{id}`, `GET /batch/{id}/file/{i}/result`,
 `POST /batch/{id}/cancel`, `DELETE /batch/{id}`), one CLI batch invocation on
-one warm container. The same queue works from any device on the deployed
-console: `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse
-deploy --web`) deploys the page and the full batch/YouTube API behind token
-auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the `reuse_token`
-cookie; the server refuses to serve without a token and returns `401` on a
-missing/wrong one). Deployed batches run as one `Enhance.run_web_batch` call
+one warm container. The deployed console is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly) and must not be used to
+expose a public endpoint; if you ever opt in, `reuse deploy --web --token TOKEN`
+(or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the page and the full
+batch/YouTube API behind token auth (`X-Reuse-Token`, `Authorization: Bearer`,
+`?token=` or the `reuse_token` cookie; the server refuses to serve without a
+token and returns `401` on a missing/wrong one). Deployed batches run as one
+`Enhance.run_web_batch` call
 on one GPU container, with inputs/outputs persisted on the `reuse-results`
 Volume at `/results/batches/{batch_id}/` so results survive container
 restarts; YouTube downloads stage under `/results/yt/{ingest_id}/` and join a
@@ -429,11 +452,14 @@ stop the app when done with `reuse deploy --stop`; see
 from the CLI bar (`[i/N] ... %`),
 results are served from disk with range support, "Download all (this batch)"
 zips with CLI-style `-1`/`-2` naming, three consecutive failed files stop the
-batch, and a reload reattaches to a live batch. The store holds at most 1 GiB
-in memory, 500 files per batch and 20 batches (oldest finished evicted, 60 s
-grace); the batch deadline scales from total audio (floor 30 min, cap 4 h).
-MP4 batches need a CLI with `--out-ext mp4` (this checkout has it; older CLIs
-refuse `fmt=mp4` with 400 and run video one at a time).
+batch, and a reload reattaches to a live batch. The local server holds at most
+1 GiB of single-job results in memory, 16 GiB of batch/download staging on
+disk (`REUSE_MAX_TOTAL_MB`/`REUSE_MAX_STORE_MB`/`REUSE_MAX_INGEST_MB`), 500
+files per batch, 500 waiting YouTube downloads (`REUSE_MAX_INGEST_ITEMS`) and
+20 batches (oldest finished evicted, 60 s grace); YouTube downloads run at
+most 3 at a time, and the batch deadline scales from total audio (floor 30
+min, cap 4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has
+it; older CLIs refuse `fmt=mp4` with 400 and run video one at a time).
 
 YouTube input: "or upload from YouTube" expands a single paste box for a
 video, playlist/series or channel link; Enter splits it into Video · MP4 and

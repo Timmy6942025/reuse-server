@@ -8,6 +8,14 @@ project runs it on Modal with NVIDIA's fused `mamba_ssm` selective-scan kernel,
 handles files of any length with bounded memory, keeps stereo stereo, and gives
 you three ways in: a `reuse` command, a local web console, and an HTTP API.
 
+> **Local-only: never deploy.** reuse-server is meant to run on your own machine.
+> `reuse web` is the local web console (binds `127.0.0.1` only); GPU jobs run
+> ephemerally through `modal run` (`reuse enhance`) and stop when the command
+> exits. Do not deploy it: `reuse deploy` is disabled by default and refuses
+> unless `REUSE_ALLOW_DEPLOY=1` is set explicitly, and `modal deploy` is blocked
+> the same way. Never create a public web endpoint. See [`AGENTS.md`](AGENTS.md)
+> for the rule agents working on this repo must follow.
+
 ## Let your agent do it
 
 Most people don't set this up by hand anymore. Paste this into your coding agent:
@@ -80,9 +88,9 @@ reuse enhance in.wav out.wav --loudness -16        # normalize to -16 LUFS, true
 reuse analyze in.wav                              # inspect a file, suggest settings (local, free)
 reuse analyze recordings/ --json                   # folder audit: buckets, dual mono, JSON
 reuse calibrate enhanced/                          # compare recorded GPU-seconds with the cost model (local)
-reuse deploy                                      # deploy modal_app.py so jobs use the GPU memory snapshot
-reuse deploy --web --token TOKEN                  # deploy the GPU snapshot + public web console
-reuse deploy --stop                               # stop the deployed app when done
+reuse deploy                                      # disabled by default (local-only); requires REUSE_ALLOW_DEPLOY=1
+reuse deploy --web --token TOKEN                  # disabled by default; public console, requires REUSE_ALLOW_DEPLOY=1
+reuse deploy --stop                               # stop a deployed app if one exists
 reuse doctor                                      # check ffmpeg, Modal sign-in, bundled engine
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
@@ -98,7 +106,7 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 |---|---|---|
 | `--preset quality\|fast` | - | shortcut for rate (quality also pins 24 s context-padded windows) |
 | `--sr` | 0 | processing rate; `0` (default) picks it from the content: the file's rate, or 32 kHz for band-limited input |
-| `--window` / `--hop` | auto / auto | window per pass; by default context-padded chunks (30 s window, 2 s context each side, 4 s crossfade, 26 s hop = 1.154 passes). An explicit `--hop` selects Hann overlap-add with that hop (default window/2 = 50 % overlap) |
+| `--window` / `--hop` | auto / auto | window per pass; by default context-padded chunks (30 s window, 4 s context each side, 8 s crossfade, 22 s hop = 1.364 passes, balanced edge keeps). An explicit `--hop` selects Hann overlap-add with that hop (default window/2 = 50 % overlap) |
 | `--amp` | bf16 | `bf16` (fast) or `none` (exact fp32) |
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
 | `--mono` | off | mix to mono instead of per-channel |
@@ -106,7 +114,7 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 | `--force` | off | single file: overwrite an existing OUTPUT (without it an existing output is refused) |
 | `--json` | off | machine-readable result on stdout (progress stays on stderr) |
 | `--progress` | off | keep the live progress bar even when stderr is not a terminal (for UIs that parse it) |
-| `--deployed` | off | run on the deployed app (`reuse deploy`) so GPU memory snapshots apply; `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
+| `--deployed` | off | run on a deployed app if one exists (reuse-server is local-only and never deployed by default); `REUSE_DEPLOYED=1` does the same; falls back to ephemeral `modal run` when the app is not deployed |
 | `--loudness LUFS` | off | opt-in loudness normalization of the enhanced output to an integrated target (-70 to -5 LUFS, e.g. `-16` for podcasts, `-14` for streaming) |
 | `--true-peak dBTP` | -1.0 | true-peak ceiling for `--loudness` (-9 to 0 dBTP; requires `--loudness`) |
 
@@ -205,7 +213,7 @@ Every file in a batch shares **one container per group**: model load, CUDA
 init and kernel JIT are paid once for the files the container holds, not once
 per file - that is where the savings come from, and they matter most for short
 files (startup is 16 s in the cost model; measured 8.8 s call -> first event
-ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed; a
+ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed (optional, disabled by default); a
 10-minute stereo 48 kHz file is ~190 s of GPU time in the pre-kernel L40S
 model). `REUSE_BATCH_MB` (default
 256, a float; `0` = one file
@@ -279,13 +287,18 @@ every extra container pays its own startup, so parallel is faster but not
 cheaper per file. GPU choice does not change with batching: L40S stays
 cheapest per audio-hour.
 
-**Deployed snapshot path.** `reuse deploy` runs `modal deploy modal_app.py`
-(prints the app id and URL) and `reuse deploy --stop` stops the deployed app.
+**Deployed snapshot path (disabled by default).** reuse-server is local-only and
+never meant to be deployed. `reuse deploy` refuses with an error unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly, and `modal deploy modal_app.py` is
+blocked the same way. `reuse deploy --stop` always works to stop an existing
+deployment. If a deployment already exists, `reuse deploy` runs
+`modal deploy modal_app.py` (prints the app id and URL) and
 `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
 also enables the deployed web console; plain `reuse deploy` without a token
 leaves the web endpoint disabled (`503`) so it cannot be used by strangers.
-See [`docs/web-console.md`](docs/web-console.md) for the console, token auth,
-persistence on `/results` and the security notes.
+Do not deploy: use `reuse web` for the local console and ephemeral `modal run`
+for GPU jobs. See [`docs/web-console.md`](docs/web-console.md) for the console,
+token auth, persistence on `/results` and the security notes.
 With `--deployed` (or `REUSE_DEPLOYED=1`, which the web console inherits) the
 CLI calls the deployed `Enhance` class via `modal.Cls.from_name("reuse-server",
 "Enhance")` instead of the ephemeral `with app.run()` context, so Modal's GPU
@@ -508,8 +521,8 @@ from one module, `batch_cost.py`:
   channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
   stereo passes (the table is stereo). `--amp none` costs
   `AMP_FACTOR_NONE = 1.12`. With no explicit hop the default is context-padded
-  chunks (window W, context C = min(2 s, W/4) each side, hop W - 2C): a 30 s
-  window has a 26 s hop, 1.154 passes = 0.577 of the 50 % table. An explicit
+  chunks (window W, context C = min(4 s, W/4) each side, hop W - 2C): a 30 s
+  window has a 22 s hop, 1.364 passes = 0.682 of the 50 % table. An explicit
   hop selects Hann overlap-add and scales linearly with `(window / hop) / 2`
   (floor 0.1). A file whose duration fits in one window (including the
   automatic window for files up to 30 s) runs one exact pass, so its overlap
@@ -573,8 +586,11 @@ does not exist exits 2). It only suggests constants - it never edits
 
 `reuse enhance --help` lists everything. The equivalent one-off without the
 installed command is `modal run modal_app.py --input in.wav --output out.wav`.
-Deploy once with `reuse deploy` to use the GPU memory snapshot (`--deployed` /
-`REUSE_DEPLOYED=1`); stop it with `reuse deploy --stop`.
+reuse-server is local-only: ephemeral `modal run` is the only GPU path. A
+deployed snapshot app is optional and disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`); `--deployed` / `REUSE_DEPLOYED=1` is a
+read path that falls back to ephemeral when nothing is deployed. Stop an
+existing deployment with `reuse deploy --stop`.
 
 ## Web console
 
@@ -594,7 +610,10 @@ behind the logo button, protected while a batch is in flight. On the deployed
 console the same drawer switches to the server-side results library
 (`GET /results`), so past jobs and batches are listed from `/results` with
 their download links and deleted through `DELETE /results/{id}`; the local
-dev server keeps the browser-local history.
+dev server keeps the browser-local history. The topbar **Errors** button opens
+a persisted error-history panel (last 200 failures with timestamps, **Copy
+all** and **Clear**); long WAV previews decode a bounded prefix (up to 120 s)
+and unpreviewable files show a non-error `preview skipped` state.
 
 Queued rows can be reordered before starting with the `↑`/`↓` buttons on each
 row (keyboard accessible; the order is saved across reloads). **pause** in the
@@ -616,18 +635,25 @@ the shortcuts dialog. The `⌘ ↵` button in the Run dock opens the full list.
 The console has a skip link, visible focus rings, screen-reader status and
 progress announcements, and light/dark themes that meet WCAG AA contrast.
 
+**The local console is `reuse web`.** It binds `127.0.0.1` only, needs no token
+and is the supported console. reuse-server is local-only and never meant to be
+deployed; the deployed console below is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`) and must not be used to expose a public
+endpoint.
+
 ```bash
 reuse web                         # local console, real GPU jobs through your account
 reuse web --stub                  # UI preview, fake backend (free, instant)
 reuse web --port 9000 --passthrough out.flac  # other knobs
-reuse deploy --web --token TOKEN  # deployed console (GPU snapshot + public web endpoint)
-REUSE_WEB_TOKEN=... reuse deploy --web  # token from the environment
-reuse deploy --stop               # stop the deployed app (GPU + console)
+reuse deploy --web --token TOKEN  # disabled by default (local-only); public console, requires REUSE_ALLOW_DEPLOY=1
+REUSE_WEB_TOKEN=... reuse deploy --web  # token from the environment (still requires REUSE_ALLOW_DEPLOY=1)
+reuse deploy --stop               # stop a deployed app if one exists (GPU + console)
 ```
 
-The deployed console serves the same page and the full console API (single
-jobs, batch queue, server-side YouTube, `/store`, `/results`) from Modal, with
-token auth and results persisted on the `reuse-results` Volume at `/results`.
+If you explicitly opt in with `REUSE_ALLOW_DEPLOY=1`, the deployed console
+serves the same page and the full console API (single jobs, batch queue,
+server-side YouTube, `/store`, `/results`) from Modal, with token auth and
+results persisted on the `reuse-results` Volume at `/results`.
 Open the printed console URL once with `?token=TOKEN` (it sets a cookie for the
 browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`. Without a token
 the server refuses every request (`503`); wrong or missing tokens get `401`.
@@ -679,6 +705,9 @@ there writes the normal Modal config, so your terminal is signed in too.
 fakes YouTube resolve/download (no network or yt-dlp needed), fails any
 filename containing `fail` on its first attempt (so retry and the failure
 breaker can be exercised), and `--stub-tick` scales the fake progress timing.
+Stub playlists accept `count=N` (1-200, default 3) for big-playlist testing;
+YouTube URLs containing `fail` always fail and URLs containing `flaky` fail
+once then succeed on retry.
 
 The browser-level end-to-end tests drive the real `web/index.html` against
 `web/dev_server.py --stub` in headless Chrome through the DevTools protocol
@@ -689,12 +718,17 @@ The browser-level end-to-end tests drive the real `web/index.html` against
 python -m pytest tests/test_console_e2e.py -q
 ```
 
-The local server keeps at most 1 GiB of results in memory, 500 files per batch
-and 20 batches (the oldest finished batch and its temp dirs are evicted, with a
-60 s grace period before a just-finished result can go). A batch's kill
-deadline scales from its total audio (floor 30 min, cap 4 h). MP4 batches need
-a CLI with `--out-ext mp4` (this checkout has it); an older CLI refuses
-`fmt=mp4` with a 400 and the console runs video items one at a time.
+The local server keeps at most 1 GiB of single-job results in memory, 16 GiB
+of batch/download staging on disk (`REUSE_MAX_TOTAL_MB`, `REUSE_MAX_STORE_MB`
+and `REUSE_MAX_INGEST_MB`), 500 files per batch, 500 waiting YouTube downloads
+(`REUSE_MAX_INGEST_ITEMS`) and 20 batches (the oldest finished batch and its
+temp dirs are evicted, with a 60 s grace period before a just-finished result
+can go). YouTube downloads run at most 3 at a time, and a 120-item playlist
+queues, restores across reloads and batches without hitting the connection
+backlog. A batch's kill deadline scales from its total audio (floor 30 min, cap
+4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has it); an
+older CLI refuses `fmt=mp4` with a 400 and the console runs video items one at
+a time.
 
 ### YouTube input
 
@@ -752,7 +786,7 @@ REUSE_YT_BACKEND=blood REUSE_BLOOD_YT=/path/to/blood-yt reuse web
 `REUSE_BLOOD_YT` defaults to `blood-yt` on `PATH`. Any blood-yt failure - a
 missing binary, a non-zero exit, a failed entry - falls back to yt-dlp, which
 stays the default. The prototype lives in [`blood/yt/`](blood/yt/): a ~1,000-line
-Blood 0.0.22 downloader (build with `blood build -o blood-yt` there) that uses
+Blood 0.0.23 downloader (build with `blood build -o blood-yt` there) that uses
 the VISIONOS InnerTube client and 10 MiB range requests, handles single videos,
 Shorts, playlists and channels (first page), and muxes video with `ffmpeg -c
 copy`. It does not work on "made for kids", live, members-only or
@@ -760,13 +794,16 @@ age-restricted videos, has no Windows target, and depends on one undocumented
 YouTube client, so it stays opt-in; see [`blood/yt/README.md`](blood/yt/README.md).
 
 > **A Modal web endpoint is public.** Anyone with the URL reaches the server;
-> the console token is the only gate. `reuse deploy --web` requires a token
-> (`--token` or `REUSE_WEB_TOKEN`), the server compares it in constant time and
-> refuses to serve without one (`503`), and `/health` is the only public route.
-> Keep the token secret, use the HTTPS console URL, and stop the app when done:
-> `reuse deploy --stop` (or `modal app stop reuse-server`). The GPU class is
-> capped at one container (`max_containers=1`). The local console (`reuse web`)
-> stays on `127.0.0.1` and needs no token.
+> the console token is the only gate. reuse-server is local-only and never meant
+> to be deployed: `reuse deploy` and `reuse deploy --web` are disabled by
+> default and require `REUSE_ALLOW_DEPLOY=1`. If you ever opt in,
+> `reuse deploy --web` requires a token (`--token` or `REUSE_WEB_TOKEN`), the
+> server compares it in constant time and refuses to serve without one (`503`),
+> and `/health` is the only public route. Keep the token secret, use the HTTPS
+> console URL, and stop the app when done: `reuse deploy --stop` (or
+> `modal app stop reuse-server`). The GPU class is capped at one container
+> (`max_containers=1`). The local console (`reuse web`) stays on `127.0.0.1`
+> and needs no token.
 
 ## HTTP API
 
@@ -833,12 +870,13 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (con
   processed one at a time, and blended by a normalized overlap-save /
   overlap-add engine; silent windows skip the model entirely. By default the
   file is split into context-padded chunks: a 30 s window is fed to the model
-  but only its central 26 s is kept (2 s of context at each end is discarded),
-  adjacent kept regions are blended over a 4 s raised-cosine crossfade, and
-  the first/last chunks are full-length 30 s windows. Every output sample is
-  dominated by a window in which it sits at least 2 s from the edge, for
-  1.154 passes instead of 2 (the old 50 % Hann overlap, still selected by an
-  explicit `--hop`). Results stream back in 8 MB chunks, so the client writes
+  but only its central 22 s is kept (4 s of context at each end is discarded),
+  adjacent kept regions are blended over an 8 s raised-cosine crossfade, and
+  the first/last chunks are full-length 30 s windows whose kept regions are
+  shortened evenly so the window grid is centered on the file. Every output
+  sample is dominated by a window in which it sits at least 4 s from the edge,
+  for 1.364 passes instead of 2 (the old 50 % Hann overlap, still selected by
+  an explicit `--hop`). Results stream back in 8 MB chunks, so the client writes
   the file as it arrives instead of holding it in memory.
 - **Channels** - per channel by default (stereo stays stereo), except that
   identical channels are detected and processed once - lossless, and it halves
@@ -903,10 +941,20 @@ GPU-only RTF 0.039) vs 37.0 s mean for Hann 30/15 (`gpu_pass_s` 37.9 / 36.2 s;
 GPU-only RTF 0.062). The rest is startup + the 20.45 MB FLAC upload + decode +
 the overlapped FLAC encode/transfer.
 
+**Balanced context edges (REUS-78, real CLI on the branch):** the same 600 s
+mono 48 kHz WAV with the default flags (`--sr 48000`, no `--hop`: 30 s
+window, 4 s context each side, 8 s crossfade, 22 s hop, 27 windows) measures
+**43.3 s mean (43.7 / 42.8 s), RTF 0.072, $0.0242** per 10-min file
+($0.145/audio-hour end-to-end), GPU pass 25.1 s mean (`gpu_only_seconds`
+25.2 / 25.0 s; GPU-only RTF 0.042) - within noise of the REUS-74 2 s-context
+default (44.6 s / $0.0232, GPU pass 23.4 s; +1.7 s / +7 % GPU pass for 27 vs
+24 windows) and still 34 % below Hann 30/15's 41 windows.
+
 **Non-GPU wall overhead (REUS-77, this branch):** the same 600 s mono and
 stereo 48 kHz WAVs in batch mode (`--out-dir`, `--sr 48000 --amp bf16`, FLAC,
 L40S SM89, ephemeral `modal run`), 4 interleaved runs each on main `60b5384a`
-vs this branch: mono **44.63 s mean → 44.31 s** (median 45.72 → 44.35 s, RTF
+vs the REUS-77 commit `526d8356` (measured before REUS-78 changed the default
+context to 4 s; the changes apply to both defaults): mono **44.63 s mean → 44.31 s** (median 45.72 → 44.35 s, RTF
 0.074 → 0.074, $0.0239 → $0.0242), stereo **70.13 s mean → 66.19 s** (median
 69.81 → 66.00 s, RTF 0.117 → 0.110, $0.0380 → $0.0364); combined mean
 57.38 → 55.25 s (-2.1 s, -3.7%). Modal's upload + scheduling + container boot
@@ -985,6 +1033,22 @@ kept region [78, 104] s, not a crossfade), where the candidate reaches 1.574
 vs production's 1.356, so `_limit_peak` scales the candidate more (gain 0.635
 vs 0.737) and the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886).
 
+**Quality of the balanced context edges (REUS-78):** on the 9-condition 60 s
+clean-ground-truth suite vs production (`48 kHz bf16 hann`, same container,
+`cudnn.benchmark=False`): SI-SDR mean delta **+0.075 dB**, worst delta
+**-0.034 dB** (`clean`), `clipped` **+0.056 dB** (9.823 → 9.879 dB), `reverb`
++0.722 dB; PESQ worst -0.0077 (`reverb`), STOI worst -0.0018 (`clipped`), LSD
+worst +0.068 (`codec`), hf_db worst -0.385 (`clipped`), SNR worst +0.022
+(`reverb`). Every eval_compare metric tolerance passes on all 9 conditions
+(SI-SDR 0.5, LSD 0.1, STOI 0.005, PESQ 0.05, HF 0.5, SNR 0.5); the old 2 s
+context default's -0.575 dB clipped delta is gone. On the 20-clip
+real-recording suite (`scripts/eval_quality.py --suite real --run
+--compare-production --production-config "48 kHz bf16 hann"`): gate PASS,
+worst-clip SI-SDR **42.69 dB** vs the fp32 reference
+(`reverb-librispeech-large`), worst LSD 0.26 (`noisy-real-car`); candidate vs
+production worst-clip SI-SDR **137.96 dB**, worst LSD 0.00 (identical outputs
+up to GPU nondeterminism; all clips ≤ 8 s take the single-window flat pass).
+
 **What changed:** (1) **lossless local upload compression** - PCM WAV/AIFF
 (16/24-bit) and video audio tracks are transcoded locally to FLAC before
 upload (`_upload_payload`); already-compressed audio, float/32-bit PCM,
@@ -1017,6 +1081,23 @@ output (processing rate != source rate) now streams too: `_StreamEncoder`
 applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
 auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
 instead of transferring after it.
+
+**What changed (balanced context edges, REUS-78):** the default context is now
+4 s each side (`DEFAULT_CONTEXT_S = 4.0`, `context_seconds(window) = min(4 s,
+window / 4)`), with an 8 s raised-cosine crossfade (`DEFAULT_CROSSFADE_S = 2 *
+context`) and a 22 s hop (1.364 passes, 0.682 of the 50 % table).
+`plan_context_windows` now balances the edge keeps: the file is covered by the
+minimum number of full-length 30 s windows and the extra coverage beyond the
+middle 22 s keeps is split evenly between the first and last windows, so the
+window grid is centered on the file (the first and last kept regions are
+equal) instead of the first window keeping a full 26 s and the last only the
+remainder. The old 2 s context / 4 s crossfade default had a -0.575 dB
+SI-SDR delta on the clipped condition (the middle window [24, 54] was
+intrinsically worse on clipped speech than the production blend of [15, 45]
+and [30, 60]); 4 s context with balanced edges removes the regression
+(clipped +0.056 dB, worst condition -0.034 dB) while still running 27 windows
+per 600 s vs 41 for Hann 30/15 (-34 % GPU pass). `--preset quality` still pins
+24 s context-padded windows (4 s context, 16 s hop).
 
 **What changed (non-GPU wall overhead, REUS-77):** (1) **container load** -
 `server_cuda._import_mamba()` imports `mamba_ssm.modules.mamba_simple.Mamba`
@@ -1082,7 +1163,8 @@ sequentially: mono input (or identical/dual-mono channels) is 0.5x, and
 ~10-11 s for 3 MB batches; 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s
 call -> first event on a snapshot-restored deployed app, first hit 10.5 s while
 creating the snapshot). `reuse deploy` + `--deployed` (or `REUSE_DEPLOYED=1`)
-runs on the deployed snapshot app and prices startup at 4 s instead of 16 s.
+runs on the deployed snapshot app and prices startup at 4 s instead of 16 s
+(deploying is disabled by default: reuse-server is local-only).
 
 ## Pricing (Modal, Dec 2026)
 
@@ -1093,14 +1175,22 @@ egress $0.04/GiB. The Starter plan includes **$30/month of free compute**.
 
 ## Deployment notes
 
+**reuse-server is local-only and never meant to be deployed.** Ephemeral
+`modal run` (`reuse enhance`) is the only GPU path; `reuse web` is the local
+console. `reuse deploy` and `modal deploy` are disabled unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly, and no public web endpoint should be
+created. The notes below describe the optional snapshot path for completeness;
+do not deploy.
+
 - Memory snapshots - CPU and (alpha) GPU - cut cold start from ~20 s to
   1.8-3.9 s call -> first event on restored containers (first hit 10.5 s while
   creating the snapshot; deploy 3.0 s cached), but only apply to deployed apps:
-  `modal deploy modal_app.py`, not `modal run`. The GPU class enables GPU
-  snapshots (`experimental_options={"enable_gpu_snapshot": True}`); deploying
-  is what re-exposes the public web endpoint, so stop deployments you don't
-  need. `scaledown_window=10` means a deployed app stays billed for up to 10 s
-  after its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
+  `modal deploy modal_app.py`, not `modal run` (deploying is disabled by default
+  and never intended for reuse-server). The GPU class enables GPU snapshots
+  (`experimental_options={"enable_gpu_snapshot": True}`); deploying is what
+  re-exposes the public web endpoint, so stop deployments you don't need.
+  `scaledown_window=10` means a deployed app stays billed for up to 10 s after
+  its last call (measured 3 calls active ~19.4 s, billed L40S-equivalent
   52.6 s).
 - The image ships the bundled `reuse_core` package from this repo
   (`.add_local_python_source("reuse_core")`), so fixes to the audio core are

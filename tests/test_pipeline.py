@@ -762,7 +762,7 @@ def test_default_hop_uses_context_chunks(tmp_path):
     enh = Doubler()
     out = tmp_path / "out.wav"
     _process(src, out, enh=enh, window=2.0, hop=0.0)
-    assert enh.calls == [(2 * SR, SR)] * 4  # 4 full 2 s chunks
+    assert enh.calls == [(2 * SR, SR)] * 3  # 3 full 2 s chunks
     _, _, frames = read_wav(out)
     x = _signal(4.0, SR, freq=440)
     assert np.allclose(frames[:, 0], 2.0 * x, atol=2e-3)
@@ -799,7 +799,7 @@ def test_context_stereo_processes_both_channels(tmp_path):
     enh = Doubler()
     out = tmp_path / "out.wav"
     _process(src, out, enh=enh, window=2.0, hop=0.0)
-    assert len(enh.calls) == 8  # 4 chunks x 2 channels
+    assert len(enh.calls) == 6  # 3 chunks x 2 channels
     assert all(c == (2 * SR, SR) for c in enh.calls)
     _, sr, ch = probe_audio(out)
     assert (sr, ch) == (SR, 2)
@@ -866,7 +866,7 @@ def test_context_progress_events_and_windowing_info(tmp_path):
     assert enh[0]["windowing"] == "context"
     assert enh[0]["window"] == 2.0 and enh[0]["hop"] == 1.0
     assert enh[0]["context"] == 0.5 and enh[0]["crossfade"] == 1.0
-    assert enh[0]["windows_total"] == 8  # 4 chunks x 2 channels
+    assert enh[0]["windows_total"] == 6  # 3 chunks x 2 channels
 
     hann_events = []
     _process(src, tmp_path / "hann.wav", enh=StubEnhancer(), window=2.0, hop=1.0,
@@ -909,7 +909,7 @@ def test_context_crop_and_dual_mono(tmp_path):
     enh = Doubler()
     out = tmp_path / "out.wav"
     _process(src, out, enh=enh, window=2.0, hop=0.0, start=1.0, end=4.0)
-    assert len(enh.calls) == 3  # dual mono: one channel, 3 chunks
+    assert len(enh.calls) == 2  # dual mono: one channel, 2 chunks
     assert all(c == (2 * SR, SR) for c in enh.calls)
     dur, sr, ch = probe_audio(out)
     assert (sr, ch) == (SR, 2) and dur == pytest.approx(3.0, abs=0.05)

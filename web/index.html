@@ -211,6 +211,67 @@
   @media (hover: hover) { .top-link:hover { color: var(--text); background-size: 100% 1px; } }
   .top-link:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 2px; }
 
+  /* ================= error history ================= */
+  .err-toggle {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    min-height: 24px; padding: 2px 7px; border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted);
+    transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+  }
+  @media (hover: hover) { .err-toggle:hover { color: var(--text); border-color: var(--control-line); background: var(--panel); } }
+  .err-toggle:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .err-toggle.has-errors { color: var(--red); }
+  .err-count {
+    display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 8px; background: var(--red); color: #fff;
+    font-size: 9px; font-weight: 600; letter-spacing: 0; font-variant-numeric: tabular-nums;
+  }
+  .err-count[hidden] { display: none; }
+  .err-panel {
+    position: fixed; top: 54px; right: 16px; z-index: 55;
+    width: min(620px, calc(100vw - 24px)); max-height: min(72vh, 560px);
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 12px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: 0 18px 48px rgba(0, 0, 0, .22);
+  }
+  .err-panel[hidden] { display: none; }
+  .err-head {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding-bottom: 8px; border-bottom: 1px solid var(--line-soft);
+  }
+  .err-title { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .err-meta { flex: 1; min-width: 90px; font-family: var(--mono); font-size: 9px; color: var(--faint); }
+  .err-head .btn.ghost { min-height: 26px; padding: 0 9px; font-size: 9.5px; }
+  .err-list {
+    list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; align-content: start;
+    overflow: auto; scrollbar-width: thin; user-select: text;
+  }
+  .err-item {
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 3px 8px;
+    padding: 7px 8px; border-radius: var(--radius-sm);
+    background: var(--bg-2); border-left: 2px solid var(--red);
+  }
+  .err-item time {
+    font-family: var(--mono); font-size: 9px; color: var(--muted);
+    white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .err-kind {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .04em; text-transform: uppercase;
+    color: var(--red); white-space: nowrap;
+  }
+  .err-what { font-size: 11px; color: var(--text); overflow-wrap: anywhere; }
+  .err-msg {
+    grid-column: 1 / -1; font-family: var(--mono); font-size: 10px; line-height: 1.5;
+    color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap;
+  }
+  .err-empty { margin: 0; padding: 22px 10px; text-align: center; font-size: 11px; line-height: 1.7; color: var(--faint); }
+  .err-empty[hidden] { display: none; }
+  @media (max-width: 560px) {
+    .err-panel { top: 50px; right: 8px; left: 8px; width: auto; max-height: 78vh; }
+  }
+
   /* ================= run history drawer ================= */
   .drawer-scrim {
     position: fixed; inset: 0; z-index: 45;
@@ -1011,7 +1072,7 @@
   }
   .scope-frame {
     position: relative;
-    flex: 1; min-height: 200px;
+    flex: 1; min-height: 280px;  /* scope-top + the 220px scope: never clip the lower lane */
     display: flex; flex-direction: column;
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
@@ -1079,6 +1140,9 @@
     text-align: center; padding: 20px;
     pointer-events: none;
     transition: opacity var(--dur-2) var(--ease), transform var(--dur-2) var(--ease-out), visibility 0s linear 0s;
+  }
+  @supports (align-content: safe center) {
+    .scope .empty { align-content: safe center; }
   }
   .scope.has .empty { opacity: 0; visibility: hidden; transform: translateY(-4px) scale(.98); transition: opacity var(--dur-2) var(--ease), transform var(--dur-2) var(--ease-out), visibility 0s linear var(--dur-2); }
   .empty-inner {
@@ -1500,6 +1564,11 @@
     <span class="brand-tag">Enhancement console</span>
   </div>
   <div class="topbar-right">
+    <button class="err-toggle" id="errToggle" type="button" aria-expanded="false" aria-controls="errPanel" title="Error history">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4m0 4h.01"/><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+      <span>Errors</span>
+      <span class="err-count" id="errCount" hidden>0</span>
+    </button>
     <span class="api" id="apiState" role="status">ready</span>
     <span class="top-sep" aria-hidden="true"></span>
     <button class="theme-toggle" id="theme" type="button" aria-label="Toggle dark mode" title="Toggle theme">
@@ -1510,6 +1579,18 @@
     <a class="top-link" href="https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE">Model</a>
   </div>
 </header>
+
+<div class="err-panel" id="errPanel" role="dialog" aria-label="Error history" hidden>
+  <div class="err-head">
+    <span class="err-title">Error history</span>
+    <span class="err-meta" id="errMeta">0 errors · last 200 kept</span>
+    <button class="btn ghost" id="errCopy" type="button">Copy all</button>
+    <button class="btn ghost" id="errClear" type="button">Clear</button>
+    <button class="btn ghost" id="errClose" type="button" aria-label="Close error history">Close</button>
+  </div>
+  <ol class="err-list" id="errList"></ol>
+  <p class="err-empty" id="errEmpty">No errors yet. Failures from downloads, previews and batches show up here with timestamps.</p>
+</div>
 
 <div class="drawer-scrim" id="drawerScrim" hidden></div>
 <aside class="drawer" id="drawerHistory" aria-label="Previous runs" aria-hidden="true" inert>
@@ -2016,6 +2097,35 @@
   const errText = (err, fallback) => (err && err.name === 'TypeError')
     ? 'Could not reach the server - is it still running?'
     : ((err && err.message) || fallback);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const transientStatus = (status) => status === 408 || status === 429 || status >= 500;
+  async function fetchWithRetry(url, opts = {}, { tries = 4, baseMs = 400, maxMs = 8000, onRetry = null } = {}) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < tries; attempt++) {
+      let res;
+      try {
+        res = await fetch(url, opts);
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        lastErr = err;
+        if (attempt + 1 >= tries) break;
+        const wait = Math.min(maxMs, baseMs * 2 ** attempt);
+        if (onRetry) onRetry(attempt + 1, wait, err);
+        await sleep(wait);
+        continue;
+      }
+      if (!transientStatus(res.status) || attempt + 1 >= tries) return res;
+      const ra = res.headers && res.headers.get ? Number(res.headers.get('Retry-After')) : NaN;
+      const wait = Number.isFinite(ra) && ra > 0 ? Math.min(maxMs, ra * 1000)
+        : Math.min(maxMs, baseMs * 2 ** attempt);
+      if (onRetry) onRetry(attempt + 1, wait, new Error(`HTTP ${res.status}`));
+      await sleep(wait);
+    }
+    if (lastErr && lastErr.name === 'TypeError') {
+      throw new Error('Could not reach the server - is it still running?');
+    }
+    throw lastErr || new Error('the server did not respond');
+  }
   let apiErrTimer = null;
   function flashApiError() {
     apiState.classList.add('err');
@@ -2042,6 +2152,117 @@
     clearTimeout(toast.hide);
     toast.hide = setTimeout(() => { toastEl.classList.remove('show'); toastEl.textContent = ''; }, 6500);
   }
+
+  /* ---------- error history (persisted, bounded, copyable) ---------- */
+  const ERRORS_KEY = 'reuseErrors';
+  const MAX_ERRORS = 200;
+  let errorLog = [];
+  const fmtWhen = (ms) => {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  const errorLine = (e) => {
+    const kind = e.kind || 'error';
+    const act = e.action && e.action !== kind ? `/${e.action}` : '';
+    return `[${fmtWhen(e.at)}] ${kind}${act}${e.item ? ` · ${e.item}` : ''}: ${e.message}`;
+  };
+  function loadErrors() {
+    try {
+      const raw = JSON.parse(lsGet(ERRORS_KEY) || '[]');
+      errorLog = Array.isArray(raw)
+        ? raw.filter((e) => e && typeof e === 'object' && e.message).slice(0, MAX_ERRORS).map((e) => ({
+            at: Number(e.at) || Date.now(),
+            kind: String(e.kind || 'error'),
+            action: String(e.action || ''),
+            item: String(e.item || ''),
+            message: String(e.message || ''),
+          }))
+        : [];
+      if (!Array.isArray(raw) || errorLog.length !== raw.length) saveErrors();
+    } catch { errorLog = []; }
+  }
+  function saveErrors() {
+    if (!lsSet(ERRORS_KEY, JSON.stringify(errorLog.slice(0, MAX_ERRORS)))) storageWarn();
+  }
+  function recordError(kind, action, item, message) {
+    errorLog.unshift({
+      at: Date.now(),
+      kind: String(kind || 'error'),
+      action: String(action || ''),
+      item: String(item || '').slice(0, 200),
+      message: String(message || 'unknown error').slice(0, 500),
+    });
+    if (errorLog.length > MAX_ERRORS) errorLog.length = MAX_ERRORS;
+    saveErrors();
+    renderErrors();
+  }
+  function renderErrors() {
+    const count = $('#errCount'), list = $('#errList'), empty = $('#errEmpty'), meta = $('#errMeta');
+    if (!count) return;
+    count.textContent = String(errorLog.length);
+    count.hidden = errorLog.length === 0;
+    $('#errToggle').classList.toggle('has-errors', errorLog.length > 0);
+    if (meta) meta.textContent = `${errorLog.length} error${errorLog.length === 1 ? '' : 's'} · last ${MAX_ERRORS} kept`;
+    if (!list) return;
+    list.innerHTML = errorLog.map((e) => {
+      const what = [e.action && e.action !== e.kind ? e.action : '', e.item].filter(Boolean).join(' · ');
+      return `<li class="err-item"><time datetime="${new Date(e.at).toISOString()}">${esc(fmtWhen(e.at))}</time><span class="err-kind">${esc(e.kind || 'error')}</span><span class="err-what">${esc(what)}</span><span class="err-msg">${esc(e.message)}</span></li>`;
+    }).join('');
+    if (empty) empty.hidden = errorLog.length > 0;
+  }
+  function openErrors() {
+    const panel = $('#errPanel'), btn = $('#errToggle');
+    panel.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    renderErrors();
+    $('#errCopy').focus();
+  }
+  function closeErrors() {
+    const panel = $('#errPanel'), btn = $('#errToggle');
+    if (!panel || panel.hidden) return;
+    const hadFocus = panel.contains(document.activeElement);
+    panel.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+    if (hadFocus) btn.focus();
+  }
+  $('#errToggle').addEventListener('click', () => {
+    $('#errPanel').hidden ? openErrors() : closeErrors();
+  });
+  $('#errClose').addEventListener('click', closeErrors);
+  document.addEventListener('click', (e) => {
+    const panel = $('#errPanel'), btn = $('#errToggle');
+    if (!panel || panel.hidden) return;
+    if (panel.contains(e.target) || btn.contains(e.target)) return;
+    closeErrors();
+  });
+  let errCopyTimer = null;
+  $('#errCopy').addEventListener('click', async () => {
+    const text = errorLog.map(errorLine).join('\n');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* clipboard blocked */ }
+      ta.remove();
+    }
+    const btn = $('#errCopy');
+    btn.textContent = 'Copied';
+    clearTimeout(errCopyTimer);
+    errCopyTimer = setTimeout(() => { btn.textContent = 'Copy all'; }, 1600);
+  });
+  $('#errClear').addEventListener('click', () => {
+    errorLog = [];
+    saveErrors();
+    renderErrors();
+    $('#errClose').focus();
+  });
 
   /* ---------- waveform ---------- */
   let waveZoom = 1, wavePan = 0;
@@ -2126,38 +2347,155 @@
   // multi-hour file (which the backend handles fine) cannot OOM the tab.
   const DECODE_CAP = 96 * 1048576;
   const tooBig = (bytes) => bytes > DECODE_CAP;
+  const WAV_PREVIEW_S = 120;  // long WAVs decode a bounded prefix for the preview
 
-  async function decode(url) {
+  function parseWavHeader(buf) {
+    if (!buf || buf.byteLength < 12) return null;
+    const dv = new DataView(buf);
+    const tag = (off) => String.fromCharCode(dv.getUint8(off), dv.getUint8(off + 1), dv.getUint8(off + 2), dv.getUint8(off + 3));
+    if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
+    let off = 12, fmt = null, data = null;
+    while (off + 8 <= buf.byteLength) {
+      const id = tag(off);
+      const size = dv.getUint32(off + 4, true);
+      const body = off + 8;
+      if (id === 'fmt ') {
+        if (size < 16 || size > 4096 || body + 16 > buf.byteLength) return null;
+        const audioFormat = dv.getUint16(body, true);
+        const channels = dv.getUint16(body + 2, true);
+        const sampleRate = dv.getUint32(body + 4, true);
+        const byteRate = dv.getUint32(body + 8, true);
+        const blockAlign = dv.getUint16(body + 12, true);
+        const bitsPerSample = dv.getUint16(body + 14, true);
+        if (!channels || !sampleRate || !bitsPerSample) return null;
+        fmt = { audioFormat, channels, sampleRate, byteRate, blockAlign, bitsPerSample, chunkStart: off, chunkSize: size };
+      } else if (id === 'data') {
+        data = { offset: body, size };
+        break;
+      }
+      const next = body + size + (size & 1);
+      if (next <= off) break;
+      off = next;
+    }
+    if (!fmt || !data) return null;
+    return { fmt, data, head: buf };
+  }
+
+  async function wavPrefix(wav, blob, maxSeconds) {
+    const fmt = wav.fmt;
+    const bytesPerSec = fmt.byteRate || (fmt.sampleRate * fmt.channels * fmt.bitsPerSample / 8);
+    const blockAlign = fmt.blockAlign || Math.max(1, Math.floor(fmt.channels * fmt.bitsPerSample / 8));
+    if (!(bytesPerSec > 0) || !(blockAlign > 0) || wav.data.offset >= blob.size) return null;
+    const remaining = blob.size - wav.data.offset;
+    const dataBytes = Math.max(0, Math.min(wav.data.size || remaining, remaining));
+    let take = Math.min(dataBytes, Math.floor(maxSeconds * bytesPerSec));
+    take -= take % blockAlign;
+    if (take <= 0) return null;
+    const fmtLen = 8 + fmt.chunkSize + (fmt.chunkSize & 1);
+    let fmtBytes;
+    if (fmt.chunkStart + fmtLen <= wav.head.byteLength) {
+      fmtBytes = new Uint8Array(wav.head, fmt.chunkStart, fmtLen);
+    } else {
+      fmtBytes = new Uint8Array(await blob.slice(fmt.chunkStart, fmt.chunkStart + fmtLen).arrayBuffer());
+    }
+    const dataBuf = await blob.slice(wav.data.offset, wav.data.offset + take).arrayBuffer();
+    const dataLen = take + (take & 1);
+    const total = 12 + fmtLen + 8 + dataLen;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    const writeTag = (off, s) => { for (let i = 0; i < 4; i++) out[off + i] = s.charCodeAt(i); };
+    writeTag(0, 'RIFF'); dv.setUint32(4, total - 8, true); writeTag(8, 'WAVE');
+    out.set(fmtBytes, 12);
+    writeTag(12 + fmtLen, 'data'); dv.setUint32(12 + fmtLen + 4, take, true);
+    out.set(new Uint8Array(dataBuf), 12 + fmtLen + 8);
+    return { buffer: out.buffer, previewSeconds: take / bytesPerSec, partial: take < dataBytes };
+  }
+
+  async function decodeAudio(source) {
+    let blob = source;
+    if (typeof source === 'string') {
+      try { blob = await (await fetch(source)).blob(); }
+      catch { return { ok: false, reason: 'error', message: 'could not read the file' }; }
+    }
+    if (!blob || typeof blob.arrayBuffer !== 'function') {
+      return { ok: false, reason: 'error', message: 'no file to decode' };
+    }
     let ac = null;
     try {
-      const buf = await (await fetch(url)).arrayBuffer();
-      if (tooBig(buf.byteLength)) return null;
-      ac = new (window.AudioContext || window.webkitAudioContext)();
-      const data = await ac.decodeAudioData(buf);
-      // the byte cap above is the cheap pre-check; this caps what decode actually allocated
-      if (data.length * data.numberOfChannels * 4 > DECODE_CAP) return null;
-      const d = data.getChannelData(0);
-      const lanes = [];
-      for (let c = 0; c < data.numberOfChannels; c++) {
-        const src = data.getChannelData(c);
-        const stride = Math.max(1, Math.floor(src.length / 4000));
-        const cnt = Math.floor(src.length / stride);
-        const pmin = new Float32Array(cnt), pmax = new Float32Array(cnt);
-        for (let i = 0; i < cnt; i++) {
-          let lo = 0, hi = 0;
-          for (let j = i * stride; j < (i + 1) * stride; j++) {
-            const v = src[j];
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
-          }
-          pmin[i] = lo; pmax[i] = hi;
-        }
-        lanes.push({ min: pmin, max: pmax });
+      let wav = null;
+      if (blob.size >= 12) {
+        const headLen = Math.min(blob.size, 1048576);
+        wav = parseWavHeader(await blob.slice(0, headLen).arrayBuffer());
       }
-      return { min: lanes[0].min, max: lanes[0].max, lanes, duration: data.duration,
-               rate: data.sampleRate, ch: data.numberOfChannels,
-               edge: contentEdge(d, data.sampleRate) };
-    } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
+      let buf = null, fullDuration = 0, previewSeconds = 0, partial = false;
+      if (wav) {
+        const fmt = wav.fmt;
+        const bytesPerSec = fmt.byteRate || (fmt.sampleRate * fmt.channels * fmt.bitsPerSample / 8);
+        const remaining = Math.max(0, blob.size - wav.data.offset);
+        const dataBytes = Math.max(0, Math.min(wav.data.size || remaining, remaining));
+        fullDuration = bytesPerSec > 0 ? dataBytes / bytesPerSec : 0;
+        const decodedBytes = fullDuration * fmt.sampleRate * fmt.channels * 4;
+        if (blob.size <= DECODE_CAP && decodedBytes <= DECODE_CAP) {
+          buf = await blob.arrayBuffer();
+        } else {
+          const maxSeconds = Math.max(5, Math.min(WAV_PREVIEW_S,
+            Math.floor((DECODE_CAP * 0.5) / Math.max(1, fmt.sampleRate * fmt.channels * 4))));
+          const prefix = await wavPrefix(wav, blob, maxSeconds);
+          if (!prefix) return { ok: false, reason: 'unsupported', message: 'could not read the WAV header' };
+          buf = prefix.buffer;
+          previewSeconds = prefix.previewSeconds;
+          partial = prefix.partial;
+        }
+      } else {
+        if (blob.size > DECODE_CAP) {
+          return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+        }
+        buf = await blob.arrayBuffer();
+      }
+      if (!buf || buf.byteLength > DECODE_CAP) {
+        return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+      }
+      ac = new (window.AudioContext || window.webkitAudioContext)();
+      let data;
+      try { data = await ac.decodeAudioData(buf); }
+      catch { return { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' }; }
+      if (data.length * data.numberOfChannels * 4 > DECODE_CAP) {
+        return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+      }
+      return { ok: true, data, fullDuration: fullDuration || data.duration,
+               previewSeconds: partial ? previewSeconds : data.duration, partial };
+    } catch (err) {
+      return { ok: false, reason: 'error', message: (err && err.message) || 'could not decode this file' };
+    } finally { if (ac) ac.close().catch(() => {}); }
+  }
+
+  async function decode(source) {
+    const res = await decodeAudio(source);
+    if (!res.ok) return res;
+    const data = res.data;
+    const d = data.getChannelData(0);
+    const lanes = [];
+    for (let c = 0; c < data.numberOfChannels; c++) {
+      const src = data.getChannelData(c);
+      const stride = Math.max(1, Math.floor(src.length / 4000));
+      const cnt = Math.floor(src.length / stride);
+      const pmin = new Float32Array(cnt), pmax = new Float32Array(cnt);
+      for (let i = 0; i < cnt; i++) {
+        let lo = 0, hi = 0;
+        for (let j = i * stride; j < (i + 1) * stride; j++) {
+          const v = src[j];
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        pmin[i] = lo; pmax[i] = hi;
+      }
+      lanes.push({ min: pmin, max: pmax });
+    }
+    return { ok: true, min: lanes[0].min, max: lanes[0].max, lanes,
+             duration: res.fullDuration || data.duration,
+             previewSeconds: res.previewSeconds, partial: res.partial,
+             rate: data.sampleRate, ch: data.numberOfChannels,
+             edge: contentEdge(d, data.sampleRate) };
   }
 
   /* ---------- monitor ---------- */
@@ -2287,7 +2625,10 @@
   let pickSeq = 0, runGen = 0;
   async function pick(f) {
     if (!f) return;
-    if (f.size > 512 * 1048576) return toast('File is larger than 512 MB.');
+    if (f.size > 512 * 1048576) {
+      recordError('preview', 'preview', f.name, 'File is larger than 512 MB.');
+      return toast('File is larger than 512 MB.');
+    }
     if (busy) {  // don't yank the file out of a running job: queue it
       const item = { id: qid(), file: f, status: 'queued', progress: 0 };
       queue.push(item);
@@ -2331,16 +2672,26 @@
     releaseInURL();
     inURL = URL.createObjectURL(f);
     updateEstimate();
-    const info = await decode(inURL);
+    const info = await decode(f);
     if (seq !== pickSeq) return false;  // a newer pick won
     slot.classList.remove('loading');
-    if (info) {
-      inPeaks = info; inInfo = { rate: info.rate, ch: info.ch, duration: info.duration, edge: info.edge };
-      fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch`;
+    if (info && info.ok !== false) {
+      inPeaks = info;
+      inInfo = { rate: info.rate, ch: info.ch, duration: info.duration, edge: info.edge,
+                 previewSeconds: info.previewSeconds, partial: info.partial };
+      const preview = info.partial ? ` · preview ${Math.round(info.previewSeconds)} s` : '';
+      fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch${preview}`;
       drawWave($('#filewave'), info, WAVE_FILE);
     } else {
-      fspecs.textContent = `${fmtBytes(f.size)} · no preview`;
-      toast('Could not preview this file in the browser - the server may still decode it.');
+      const reason = (info && info.reason) || 'error';
+      const msg = (info && info.message) || 'could not decode this file';
+      if (reason === 'too-big' || reason === 'unsupported') {
+        fspecs.textContent = `${fmtBytes(f.size)} · preview skipped (${reason === 'too-big' ? 'large file' : 'format not supported'})`;
+        recordError('preview', 'preview', f.name, `preview skipped: ${msg}`);
+      } else {
+        fspecs.textContent = `${fmtBytes(f.size)} · no preview`;
+        recordError('preview', 'preview', f.name, msg);
+      }
     }
     updateOutSizes();
     runBtn.disabled = false;  // busy shows 'Stop', it never disables
@@ -2390,6 +2741,9 @@
   }
 
   const QUEUE_KEY = 'reuseQueue';
+  const YT_DL_CONCURRENCY = 3;  // bounded yt-dlp downloads: a 120-item playlist must not fire 120 at once
+  let ytActive = 0;
+  let queueAutoStart = false;  // Enhance was pressed while downloads were still pending
   const qid = () => Math.random().toString(36).slice(2, 10);
   let batch = null;        // {id, apiBase, gen, items, results: Map(i -> {blob, fmt, url}), fetching, started}
   let queueDone = false;   // the visible queue is a finished batch: it must not restore on load
@@ -2406,8 +2760,8 @@
     : `${safeName(q.yt ? q.yt.title : (q.name || 'audio'))}.${q.yt && q.yt.quality === 'video' ? 'mp4' : 'wav'}`);
   const qIsVideo = (q) => !!(q.yt && q.yt.quality === 'video');
   const qState = (q) => {
-    if (q.status === 'resolving') return 'resolving';
-    if (q.status === 'downloading') return `downloading ${Math.round(q.progress || 0)}%`;
+    if (q.status === 'resolving') return q._note || (q._waiting ? 'waiting' : 'resolving');
+    if (q.status === 'downloading') return q._note || `downloading ${Math.round(q.progress || 0)}%`;
     if (q.status === 'queued') return 'queued';
     if (q.status === 'running') return 'enhancing';
     if (q.status === 'done') return 'done';
@@ -2451,8 +2805,7 @@
         fetch(`${live.apiBase}/batch/${live.id}`, { method: 'DELETE' }).catch(() => {});
         lsDel(QUEUE_KEY);
         const rows = [];
-        const resume = [];
-        for (const e of items.slice(0, 50)) {
+        for (const e of items) {
           const f = await idbGet(`q:${e.id}`).catch(() => null);
           if (f) {
             rows.push({ id: e.id, file: f, status: 'queued', progress: 0, yt: e.yt || null,
@@ -2461,14 +2814,13 @@
             const q = { id: e.id, yt: e.yt, status: 'resolving', progress: 0, error: '',
                         name: e.name || e.yt.title || 'audio' };
             rows.push(q);
-            resume.push(q);
           }
         }
         queue = rows;
         queuePaused = savedPaused;
         renderQueue();
         if (!queue.length) return false;
-        resume.forEach((q) => downloadYouTube(q));
+        pumpDownloads();
         saveQueue();
         notice('The unfinished upload was cancelled - press Enhance to start the queue again.');
         const first = queue.find((q) => q.file);
@@ -2478,7 +2830,7 @@
       if (st && ['queued', 'running'].includes(st.stage)) {
         // keep a placeholder row for every saved item so server file i stays row i
         const rows = [];
-        for (const e of items.slice(0, 50)) {
+        for (const e of items) {
           const f = await idbGet(`q:${e.id}`).catch(() => null);
           rows.push({ id: e.id, file: f || null, status: 'queued', progress: 0, yt: e.yt || null,
                       name: e.name || (f ? f.name : (e.yt ? e.yt.title : 'audio')) });
@@ -2502,8 +2854,7 @@
       // and restore the remaining items paused instead of retiring the queue
     }
     const rows = [];
-    const resume = [];
-    for (const e of items.slice(0, 50)) {
+    for (const e of items) {
       if (savedPaused && e.status === 'done') continue;  // finished results live in history, not this queue
       const f = await idbGet(`q:${e.id}`).catch(() => null);
       if (f) {
@@ -2513,7 +2864,6 @@
         const q = { id: e.id, yt: e.yt, status: e.status === 'error' ? 'error' : 'resolving', progress: 0, error: '',
                     name: e.name || e.yt.title || 'audio' };
         rows.push(q);
-        if (q.status !== 'error') resume.push(q);
       }
     }
     queue = rows;
@@ -2521,7 +2871,7 @@
     renderQueue();
     if (!queue.length) { queuePaused = false; return false; }
     saveQueue();
-    resume.forEach((q) => downloadYouTube(q));
+    pumpDownloads();
     const first = queue.find((q) => q.file);
     return first ? (await pick(first.file)) ? true : false : false;
   }
@@ -2691,7 +3041,7 @@
       const status = q.status === 'running' ? 'processing'
         : (queuePaused && q.status === 'queued' ? 'queued (paused)' : q.status);
       const srStatus = q.status === 'error' ? 'failed' : status;
-      const busyRow = q.status === 'running' || q.status === 'downloading' || q.status === 'resolving';
+      const busyRow = q.status === 'running' || q.status === 'downloading' || (q.status === 'resolving' && !q._waiting);
       const bar2 = busyRow
         ? `<span class="q-bar" role="progressbar" aria-label="${esc(name)} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(q.progress || 0)}"><i style="width:${Math.max(2, q.progress || 0)}%"></i></span>`
         : '';
@@ -2742,15 +3092,17 @@
       const q = queue[i];
       if (!q) return;
       if (q.yt && !q.file) {  // a failed download: fetch it again
-        q.status = 'resolving'; q.progress = 0; q.error = '';
+        q.status = 'resolving'; q.progress = 0; q.error = ''; q._errLogged = false; q._note = '';
+        q._dlDone = false;
         renderQueue();
         saveQueue();
-        downloadYouTube(q);
+        pumpDownloads();
         return;
       }
       q.status = 'queued';
       q.progress = 0;
       q.error = '';
+      q._errLogged = false;
       queueDone = false;
       renderQueue();
       saveQueue();
@@ -2768,8 +3120,10 @@
       const hadFocus = document.activeElement === b;
       dropQueueItems([queue[i]]);
       queue.splice(i, 1);
+      if (!queue.length) queueAutoStart = false;
       renderQueue();
       saveQueue();
+      pumpDownloads();
       if (hadFocus) {
         const btns = [...$('#queueList').querySelectorAll('.q-x')].filter((el) => !el.closest('.q-leave'));
         (btns[Math.min(i, btns.length - 1)] || $('#queueClear')).focus();
@@ -2791,7 +3145,7 @@
   }
 
   function renderPause() {
-    const active = queue.some((q) => q.status === 'queued' || q.status === 'running')
+    const active = queue.some((q) => ['queued', 'running', 'resolving', 'downloading'].includes(q.status))
       || !!(batch && batch.paused);
     if (queuePaused && !active) queuePaused = false;  // nothing left to pause
     const btn = $('#queuePause'), tag = $('#queuePausedTag');
@@ -2806,9 +3160,10 @@
   }
 
   function pauseQueue() {
-    if (!queue.some((q) => q.status === 'queued' || q.status === 'running')) return;
+    if (!queue.some((q) => ['queued', 'running', 'resolving', 'downloading'].includes(q.status))) return;
     if (queuePaused) { resumeQueue(); return; }
     queuePaused = true;
+    queueAutoStart = false;
     pendingDrive = false;
     if (batch && batch.id && busy && batch.items.some((q) => q.status === 'running')) {
       batch.pauseAt = batch.items.findIndex((q) => q.status === 'running');
@@ -2875,7 +3230,10 @@
   }
 
   async function enqueue(files) {
-    if (!files.length) return toast('No audio files in that selection.');
+    if (!files.length) {
+      recordError('queue', 'add', '', 'No audio files in that selection.');
+      return toast('No audio files in that selection.');
+    }
     const items = files.map((f) => ({ id: qid(), file: f, status: 'queued', progress: 0 }));
     items.forEach((q) => idbPut(`q:${q.id}`, q.file));
     if (busy || starting) {  // adding while a batch runs or starts appends instead of clobbering it
@@ -2887,6 +3245,7 @@
     batch = null;  // a new selection starts a new batch
     queueDone = false;
     queuePaused = false;
+    queueAutoStart = false;
     dropQueueItems(queue.filter((q) => q.yt));  // downloads nobody will claim
     // upload only queues: nothing runs until Enhance is pressed, then the
     // queue goes out as ONE batch (one container, one startup)
@@ -2897,8 +3256,49 @@
     if (!ok) { queue[0].status = 'error'; renderQueue(); }
   }
 
+  const pendingDownloads = () => queue.filter((q) => q.yt && !q.file && !q._dlDone
+    && (q.status === 'resolving' || q.status === 'downloading'));
+
+  function pumpDownloads() {
+    const pending = pendingDownloads();
+    for (const q of pending) if (!q._dl) q._waiting = true;
+    while (ytActive < YT_DL_CONCURRENCY) {
+      const q = pending.find((x) => !x._dl);
+      if (!q) break;
+      q._dl = true;
+      q._waiting = false;
+      ytActive++;
+      let p;
+      try { p = Promise.resolve(downloadYouTube(q)); } catch (err) { p = Promise.reject(err); }
+      p.catch(() => {}).finally(() => {
+        q._dl = false;
+        ytActive = Math.max(0, ytActive - 1);
+        if (q.yt && !q.file && (q.status === 'resolving' || q.status === 'downloading')) q._dlDone = true;
+        pumpDownloads();
+      });
+    }
+    maybeAutoStart();
+  }
+
+  function maybeAutoStart() {
+    if (!queueAutoStart) return;
+    if (busy || starting || queuePaused || otherTabBusy) return;
+    if (pendingDownloads().length) return;
+    queueAutoStart = false;
+    driveQueue();
+  }
+
   function driveQueue() {
     if (busy || starting || queuePaused || otherTabBusy) return;
+    const pending = pendingDownloads();
+    if (pending.length) {
+      if (!queueAutoStart) {
+        queueAutoStart = true;
+        notice(`Waiting for ${pending.length} download${pending.length === 1 ? '' : 's'} to finish before starting the queue.`);
+      }
+      pumpDownloads();
+      return;
+    }
     const queued = queue.filter((q) => q.status === 'queued');
     if (!queued.length) return;
     // video items keep the picture (MP4): they batch only when the CLI can write MP4
@@ -2913,6 +3313,7 @@
     if (busy || starting || otherTabBusy) return;
     const item = queue.find((q) => q.status === 'queued');
     if (!item) return;
+    if (item.yt && !item.file) { queueAutoStart = true; pumpDownloads(); return; }
     starting = true;
     item.status = 'running';
     renderQueue();
@@ -2940,7 +3341,8 @@
       const crop = cropInfo();
       if (!crop.ok) {
         const bad = queue.find((q) => q.status === 'running') || queue.find((q) => q.status === 'queued' && q.file === file);
-        if (bad) { bad.status = 'error'; bad.error = 'crop outside the file'; }
+        if (bad) { bad.status = 'error'; bad.error = 'crop outside the file'; bad._errLogged = true; }
+        recordError('enhance', 'enhance', bad ? qName(bad) : (file ? file.name : ''), 'crop outside the file');
         renderQueue();
         saveQueue();
         starting = false;
@@ -3008,9 +3410,10 @@
         }
       } catch (err) {
         if (err && err.name === 'AbortError') return;
-        finishQueueItem('error');
+        const msg = errText(err, 'Is the server deployed? Try `modal serve modal_app.py`.');
+        finishQueueItem('error', msg);
         flashApiError();
-        toast(errText(err, 'Is the server deployed? Try `modal serve modal_app.py`.'));
+        toast(msg);
       } finally {
         setBusy(false);
         starting = false;
@@ -3022,9 +3425,18 @@
     }
   }
 
-  function finishQueueItem(status) {
+  function finishQueueItem(status, message = '') {
     const item = queue.find((q) => q.status === 'running');
-    if (item) item.status = status;
+    if (item) {
+      item.status = status;
+      if (status === 'error' && message) {
+        item.error = message;
+        if (!item._errLogged) {
+          item._errLogged = true;
+          recordError('enhance', 'enhance', qName(item), message);
+        }
+      }
+    }
     renderQueue();
     saveQueue();
   }
@@ -3036,13 +3448,13 @@
     const hadFocus = document.activeElement === $('#batchRetry');
     const downloads = failed.filter((q) => q.yt && !q.file);  // never reached the batch
     const ready = failed.filter((q) => !downloads.includes(q));
-    downloads.forEach((q) => { q.status = 'resolving'; q.progress = 0; q.error = ''; });
-    ready.forEach((q) => { q.status = 'queued'; q.progress = 0; q.error = ''; });
+    downloads.forEach((q) => { q.status = 'resolving'; q.progress = 0; q.error = ''; q._errLogged = false; q._note = ''; q._dlDone = false; });
+    ready.forEach((q) => { q.status = 'queued'; q.progress = 0; q.error = ''; q._errLogged = false; });
     if (batch) batch.summary = '';  // earlier results stay downloadable
     queueDone = false;
     renderQueue();
     saveQueue();
-    downloads.forEach((q) => downloadYouTube(q));
+    pumpDownloads();
     if (hadFocus) $('#run').focus();
     driveQueue();
   }
@@ -3092,7 +3504,9 @@
     await fetch(`${base}/store/clear`, { method: 'POST' }).catch(() => {});
     const after = await fetch(`${base}/store`).then((x) => x.json()).catch(() => null);
     if (after && after.bytes + need <= after.max * 0.95) return true;
-    toast(`The server holds ${fmtBytes(st.max)} of results and this batch needs ${fmtBytes(need)}. Download and clear old results, or split the batch.`);
+    const msg = `The server holds ${fmtBytes(st.max)} of results and this batch needs ${fmtBytes(need)}. Download and clear old results, or split the batch.`;
+    recordError('batch', 'batch', '', msg);
+    toast(msg);
     return false;
   }
 
@@ -3112,7 +3526,8 @@
     const base = batchBase(endpoint);
     const crop = cropInfo();
     if (!crop.ok) {
-      items.forEach((q) => { q.status = 'error'; q.error = 'crop outside the file'; });
+      items.forEach((q) => { q.status = 'error'; q.error = 'crop outside the file'; q._errLogged = true; });
+      recordError('batch', 'batch', '', 'crop outside the file');
       renderQueue();
       starting = false;
       return;
@@ -3135,7 +3550,7 @@
       batch = { id: null, apiBase: base, gen, items, results: kept, fetching: new Set(),
                 started: Date.now(), summary: '' };
       queueDone = false;
-      items.forEach((q) => { q.status = 'running'; q.progress = 0; q.error = ''; });
+      items.forEach((q) => { q.status = 'running'; q.progress = 0; q.error = ''; q._errLogged = false; });
       lastKey = '';
       resetResult();
       setBusy(true, 'batch');
@@ -3237,12 +3652,21 @@
       if (q.status !== next) { q.status = next; changed = true; }
       if (f.status === 'cancelled') q.error = '';  // stopped, not a failed enhancement
       else if (f.error) q.error = f.error;
+      if (q.status === 'error' && q.error && !q._errLogged) {
+        q._errLogged = true;
+        recordError('enhance', 'enhance', qName(q), q.error);
+      }
       q.progress = f.status === 'done' ? 100 : Math.max(q.progress || 0, Math.min(100, (f.progress || 0) * 100));
       if (f.status === 'done' && !b.results.has(q.id) && !b.fetching.has(q.id)) {
         b.fetching.add(q.id);
         changed = true;
         collectBatchResult(i, f, b).catch((e) => {
-          if (batch === b) { q.status = 'error'; q.error = `result: ${e.message}`; renderQueue(); }
+          if (batch === b) {
+            q.status = 'error';
+            q.error = `result: ${e.message}`;
+            if (!q._errLogged) { q._errLogged = true; recordError('enhance', 'result', qName(q), q.error); }
+            renderQueue();
+          }
         }).finally(() => { b.fetching.delete(q.id); });
       }
     });
@@ -3329,6 +3753,12 @@
   async function finishBatch(st) {
     if (!batch) return;
     while (batch.fetching.size) await new Promise((r) => setTimeout(r, 100));
+    for (const q of batch.items) {
+      if (q.status === 'error' && q.error && !q._errLogged) {
+        q._errLogged = true;
+        recordError('enhance', 'enhance', qName(q), q.error);
+      }
+    }
     const files = st.files || [];
     const done = files.filter((f) => f.status === 'done').length;
     const failed = files.filter((f) => f.status === 'error').length;
@@ -3406,11 +3836,13 @@
 
   async function failBatch(err) {
     if (!err || err.name === 'AbortError') return;
+    const msg = errText(err, 'The batch failed. Is the server running? `reuse web --stub` for UI work.');
     queue.forEach((q) => {
-      if (q.status === 'running') { q.status = 'error'; q.error = err.message || 'batch failed'; }
+      if (q.status === 'running') { q.status = 'error'; q.error = err.message || 'batch failed'; q._errLogged = true; }
     });
+    recordError('batch', 'batch', batch && batch.id ? batch.id : '', msg);
     flashApiError();
-    toast(errText(err, 'The batch failed. Is the server running? `reuse web --stub` for UI work.'));
+    toast(msg);
     if (batch) { batch.summary = 'stopped by an error'; queueDone = true; saveQueue(); }
     renderQueue();
   }
@@ -3471,7 +3903,11 @@
         const r = rowResult(q);
         if (!r) continue;
         total += r.blob.size;
-        if (total > 512 * 1048576) return toast('Results are too large to zip in the browser (512 MB) - download them one by one.');
+        if (total > 512 * 1048576) {
+          const msg = 'Results are too large to zip in the browser (512 MB) - download them one by one.';
+          recordError('download', 'zip', '', msg);
+          return toast(msg);
+        }
         entries.push({ name: outName(q, r), data: new Uint8Array(await r.blob.arrayBuffer()) });
       }
       const url = URL.createObjectURL(zipStore(dedupeNames(entries)));
@@ -3638,9 +4074,9 @@
     ytResolved = null;
     ytStatus('resolving…');
     try {
-      const r = await fetch('/youtube/resolve', {
+      const r = await fetchWithRetry('/youtube/resolve', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
-      });
+      }, { tries: 3, baseMs: 500 });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
         throw new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
@@ -3659,8 +4095,10 @@
       }
     } catch (err) {
       if (gen !== ytGen) return;
+      const msg = errText(err, 'could not resolve that link');
+      recordError('youtube', 'resolve', url, msg);
       $('#ytUrl').setAttribute('aria-invalid', 'true');
-      ytStatus(esc(err.message || 'could not resolve that link'), true);
+      ytStatus(esc(msg), true);
       setYtStage('input');
       $('#ytUrl').focus();
     } finally {
@@ -3679,33 +4117,47 @@
       for (const r of (batch ? batch.results.values() : [])) if (r.url) URL.revokeObjectURL(r.url);
       batch = null;
       queue = added;
+      queueAutoStart = false;
     } else {
       queue = queue.concat(added);
     }
     queueDone = false;
-    renderQueue();
+    if (added.some((q) => q.yt.quality === 'video') && outfmtSel.value !== 'mp4') {
+      outfmtSel.value = 'mp4';
+      updateEstimate();
+    }
     saveQueue();
-    added.forEach((q) => downloadYouTube(q));
+    pumpDownloads();
+    renderQueue();
     return added;
   }
 
-  async function downloadYouTube(q) {
-    if (!q.yt || q._dl) return;
-    q._dl = true;
-    q.status = 'resolving'; q.progress = 0; q.error = '';
+  function downloadYouTube(q) {
+    if (!q.yt) return;
+    return runDownload(q);
+  }
+
+  async function runDownload(q) {
+    q.status = 'resolving'; q.progress = 0; q.error = ''; q._note = ''; q._waiting = false;
     renderQueue();
     saveQueue();
     try {
       let id = q.yt.ingest;
-      let st = id ? await fetch(`/youtube/download/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : null;
+      let st = null;
+      if (id) {
+        const r0 = await fetchWithRetry(`/youtube/download/${id}`, {}, { tries: 2, baseMs: 300 }).catch(() => null);
+        st = r0 && r0.ok ? await r0.json().catch(() => null) : null;
+      }
       if (!st || ['unknown', 'error', 'cancelled'].includes(st.stage)) {
-        const r = await fetch('/youtube/download', {
+        const r = await fetchWithRetry('/youtube/download', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: q.yt.url, quality: q.yt.quality, title: q.yt.title }),
-        });
+        }, { tries: 4, baseMs: 500, onRetry: (n) => { q._note = `retrying (${n})…`; renderQueue(); } });
+        q._note = '';
         if (!r.ok) {
           const d = await r.json().catch(() => ({}));
-          throw new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
+          const detail = d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`);
+          throw new Error(r.status === 429 ? `the server is busy (429): ${detail}` : detail);
         }
         id = (await r.json()).ingest;
         q.yt.ingest = id;
@@ -3713,17 +4165,21 @@
         st = { stage: 'queued', progress: 0 };
       }
       while (!['done', 'error', 'cancelled', 'unknown'].includes(st.stage)) {
-        await new Promise((res) => setTimeout(res, 350));
+        await sleep(350);
         if (!queue.includes(q)) return;  // removed while downloading
-        const r = await fetch(`/youtube/download/${id}`);
-        if (!r.ok) throw new Error('the download is gone from the server');
+        const r = await fetchWithRetry(`/youtube/download/${id}`, {}, {
+          tries: 3, baseMs: 300, onRetry: (n) => { q._note = `reconnecting (${n})…`; renderQueue(); },
+        });
+        q._note = '';
+        if (r.status === 404) throw new Error('the download is gone from the server - retry it');
+        if (!r.ok) throw new Error(await serverError(r));
         st = await r.json();
         q.status = st.stage === 'downloading' ? 'downloading' : 'resolving';
         q.progress = Math.round((st.progress || 0) * 100);
         renderQueue();
       }
       if (st.stage !== 'done') throw new Error(st.error || 'the download failed');
-      const src = await fetch(`/youtube/download/${id}/source`);
+      const src = await fetchWithRetry(`/youtube/download/${id}/source`, {}, { tries: 3, baseMs: 300 });
       if (!src.ok) throw new Error(await serverError(src));
       const blob = await src.blob();
       if (!queue.includes(q)) return;
@@ -3735,7 +4191,7 @@
         { type: mime[ext] || (video ? 'video/mp4' : 'audio/wav') });
       q.dur = st.duration || q.yt.duration || 0;
       q.size = blob.size;
-      q.status = 'queued'; q.progress = 0;
+      q.status = 'queued'; q.progress = 0; q.error = ''; q._errLogged = false;
       // stored before the queue says it is ready; a blocked IndexedDB must not stall the queue
       await Promise.race([idbPut(`q:${q.id}`, q.file), new Promise((r) => setTimeout(r, 1500))]);
       renderQueue();
@@ -3748,11 +4204,14 @@
     } catch (err) {
       if (!queue.includes(q)) return;
       q.status = 'error';
-      q.error = (err && err.message) || 'the download failed';
+      q.error = errText(err, 'the download failed');
+      q._errLogged = true;
+      recordError('download', 'download', qName(q), q.error);
       renderQueue();
       saveQueue();
     } finally {
-      q._dl = false;
+      q._note = '';
+      q._waiting = false;
     }
   }
 
@@ -3813,6 +4272,7 @@
     pickSeq++;
     runGen++;
     queuePaused = false;
+    queueAutoStart = false;
     pendingDrive = false;
     try { runAbort.abort(); } catch { /* already aborted */ }
     if (busy) cancelRemote();  // never leave a GPU job running behind a cleared UI
@@ -3857,7 +4317,11 @@
     const hadFocus = $('#queuePanel').contains(document.activeElement);
     dropQueueItems(queue.filter((q) => q.status !== 'running'));
     queue = queue.filter((q) => q.status === 'running');
-    if (!queue.some((q) => q.status === 'queued' || q.status === 'running')) { queuePaused = false; pendingDrive = false; }
+    queueAutoStart = false;
+    if (!queue.some((q) => ['queued', 'running', 'resolving', 'downloading'].includes(q.status))) {
+      queuePaused = false;
+      pendingDrive = false;
+    }
     if (!queue.length && batch) {  // results stay in the run history and in IndexedDB
       for (const r of batch.results.values()) if (r.url) URL.revokeObjectURL(r.url);
       batch = null;
@@ -3865,6 +4329,7 @@
     }
     renderQueue();
     saveQueue();
+    pumpDownloads();
     if (hadFocus && $('#queuePanel').hidden) (drop.style.display === 'none' ? runBtn : fileInput).focus();
   });
   $('#queuePause').addEventListener('click', () => {
@@ -4441,9 +4906,13 @@
     copyReceipt.setAttribute('aria-disabled', 'false');
     copyReceipt.classList.remove('copied');
     $('#copyLabel').textContent = 'Copy';
-    const info = await decode(outURL);
+    const info = await decode(blob);
     if (outURL !== mine) return;  // a newer result replaced this one while decoding
-    if (info) { outPeaks = info; outInfo = { rate: info.rate, ch: info.ch }; }
+    if (info && info.ok !== false) {
+      outPeaks = info;
+      outInfo = { rate: info.rate, ch: info.ch, duration: info.duration,
+                  previewSeconds: info.previewSeconds, partial: info.partial };
+    }
     tabOut.disabled = false;
     active = 'out';
     renderMonitor();
@@ -4462,6 +4931,7 @@
     try { runAbort.abort(); } catch { /* already aborted */ }
     runGen++;  // the poll loop and any pending result stop here
     queuePaused = false;
+    queueAutoStart = false;
     pendingDrive = false;
     if (batch) { batch.paused = false; batch.pauseSent = false; }
     if (batch && batch.id) {  // a batch stops on the server, not one file at a time
@@ -4480,7 +4950,6 @@
 
   runBtn.addEventListener('click', async () => {
     if (busy) { stopRun(); return; }
-    if (!file) { fileInput.click(); return; }
     if (starting) return;  // a queue item is already being picked
     if (queuePaused) { resumeQueue(); return; }
     if (otherTabBusy) {
@@ -4488,8 +4957,10 @@
       notice('Another tab is running a batch - this queue will start when it finishes.');
       return;
     }
+    const pending = pendingDownloads();
     const queued = queue.filter((q) => q.status === 'queued');
-    if (queued.length > 1) { driveQueue(); return; }  // one container for the queue
+    if (pending.length || queued.length > 1) { driveQueue(); return; }  // wait for downloads, then one batch
+    if (!file) { fileInput.click(); return; }
     if (queued.length === 1 && queued[0].file !== file) { startNext(); return; }
     if (queue.some((q) => q.status === 'running')) return;  // never start a second job
     starting = true;
@@ -4744,8 +5215,10 @@
       return;
     }
     const canvas = $('#spec');
-    const duration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
-    canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(duration)}`);
+    const fullDuration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
+    const meta = active === 'out' ? outInfo : inInfo;
+    const duration = meta && meta.partial && meta.previewSeconds ? meta.previewSeconds : fullDuration;
+    canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(duration)}${meta && meta.partial ? ` (preview of ${fmtClock(fullDuration)})` : ''}`);
     // never leave the previous file's spectrogram on screen while this one computes
     canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
     const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -4819,14 +5292,8 @@
 
   async function decodeSamples(url) {
     if (!url) return null;
-    let ac = null;
-    try {
-      ac = new (window.AudioContext || window.webkitAudioContext)();
-      const buf = await (await fetch(url)).arrayBuffer();
-      if (tooBig(buf.byteLength)) return null;
-      const data = await ac.decodeAudioData(buf);
-      return data.getChannelData(0);
-    } catch { return null; } finally { if (ac) ac.close().catch(() => {}); }
+    const res = await decodeAudio(url);
+    return res.ok ? res.data.getChannelData(0) : null;
   }
 
   /* ---------- theme ---------- */
@@ -5257,6 +5724,11 @@
   $('#drawerClose').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (!$('#errPanel').hidden) {
+      e.preventDefault();
+      closeErrors();
+      return;
+    }
     closeDrawer();
     const wrap = $('#ytWrap');
     if (wrap.dataset.open === 'true') {
@@ -5278,6 +5750,8 @@
 
   /* ---------- init ---------- */
   loadSettings();
+  loadErrors();
+  renderErrors();
   drawWave(wave, null, WAVE_IN, true);
   syncClock();
   updateEstimate();

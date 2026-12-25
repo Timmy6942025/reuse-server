@@ -6,9 +6,13 @@ Runs the RE-USE pipeline on server GPUs with NVIDIA's fused mamba_ssm kernel.
     modal run modal_app.py --input in.wav --output out.wav --gpu L40S --window 24 --hop 12
     modal run modal_app.py --input in.wav --output out.wav --amp bf16 --sr 0
 
+reuse-server is local-only and never meant to be deployed: ephemeral
+`modal run` is the only GPU path, `reuse web` is the local console, and
+`modal deploy` is blocked unless REUSE_ALLOW_DEPLOY=1 is set explicitly.
+
 Defaults: per-channel (stereo stays stereo), bf16 compute (--amp none for
-exact fp32, ~10 % slower), context-padded chunks (30 s window, 2 s context
-each side, 4 s crossfade, full-length edge windows; an explicit --hop selects
+exact fp32, ~10 % slower), context-padded chunks (30 s window, 4 s context
+each side, 8 s crossfade, full-length edge windows; an explicit --hop selects
 50 %-overlapping Hann windows instead), and the output keeps the source rate.
 
 Transport: the *compressed* source audio is shipped to the container (ffmpeg
@@ -24,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 from pathlib import Path
 
@@ -32,6 +37,26 @@ import modal
 ROOT = Path(__file__).resolve().parent
 
 from pipeline import OUTPUT_FORMATS, process_audio, process_audio_stream
+
+
+def _deploy_opt_in() -> bool:
+    return os.environ.get("REUSE_ALLOW_DEPLOY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _refuse_direct_deploy() -> None:
+    """reuse-server is local-only: block `modal deploy` unless explicitly opted in."""
+    argv = [str(a) for a in sys.argv]
+    if len(argv) >= 2 and argv[1] == "deploy" and "modal" in argv[0].lower():
+        if not _deploy_opt_in():
+            raise SystemExit(
+                "error: reuse-server is local-only and never meant to be deployed; "
+                "`modal deploy` is disabled. Use `reuse web` for the local console and "
+                "ephemeral `modal run` for GPU jobs. To stop an existing deployment: "
+                "`reuse deploy --stop`. Explicit opt-in: REUSE_ALLOW_DEPLOY=1."
+            )
+
+
+_refuse_direct_deploy()
 
 app = modal.App("reuse-server")
 

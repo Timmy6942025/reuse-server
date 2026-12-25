@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the Blood 0.0.22 native audio front-end / metrics prototype against
+"""Compare the Blood 0.0.23 native audio front-end / metrics prototype against
 the production Python/ffmpeg path on the same recordings and settings.
 
     python experiments/blood/bench_compare.py \
@@ -232,7 +232,7 @@ def main() -> int:
     blood_eval = str(Path(a.blood_eval).resolve())
     if not Path(blood_eval).is_file():
         print(f"error: blood-eval binary not found at {blood_eval}; build it with:\n"
-              f"  export PATH=\"$HOME/.blood/toolchains/v0.0.22:$PATH\" && (cd blood/audio-eval && blood build -o blood-eval)",
+              f"  export PATH=\"$HOME/.blood/toolchains/v0.0.23:$PATH\" && (cd blood/audio-eval && blood build -o blood-eval)",
               file=sys.stderr)
         return 2
     repeat = max(1, a.repeat)
@@ -374,7 +374,7 @@ def main() -> int:
 def render_md(r: dict) -> str:
     f = r["files"]
     lines = []
-    lines.append("# Blood 0.0.22 native audio front-end / metrics prototype — comparison\n")
+    lines.append("# Blood 0.0.23 native audio front-end / metrics prototype — comparison\n")
     lines.append(f"- Platform: {r['platform']['system']} {r['platform']['machine']} (local device, not the Modal L40S container)")
     lines.append(f"- Clip: `{f['wav']}` — {f['sample_rate']} Hz, {f['channels']} ch, {f['frames']} frames, {f['audio_s']:.3f} s; WAV {f['wav_bytes']} bytes; FLAC {f['flac_bytes']} bytes")
     lines.append(f"- Repeats: {r['repeat']} (median reported)\n")

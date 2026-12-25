@@ -1,5 +1,12 @@
 # Server GPU deployment (Modal)
 
+> **reuse-server is local-only and never meant to be deployed.** Ephemeral
+> `modal run` (`reuse enhance`) is the only GPU path; `reuse web` is the local
+> console (binds `127.0.0.1` only). `reuse deploy` and `modal deploy` are
+> disabled unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; never expose a
+> public web endpoint. The deployed snapshot/console sections below are
+> historical and optional; do not deploy.
+
 Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
 `mamba_ssm` kernel. Local side: send the compressed audio; GPU side: decode,
 run the model, encode (the bundled `reuse_core` engine handles decode/encode).
@@ -32,8 +39,9 @@ Starter plan includes **$30/month free credits** (Team: $100).
 
 **Hardware: NVIDIA L40S (SM89).** Every headline number below uses the
 sm_89-only custom kernels (patched selective-scan, fused LayerNorm+residual /
-`mamba_pre`, fused conv-stack) when the `.so` files are present; other GPUs
-fall back to the stock path - see [Hardware portability](#hardware-portability).
+`mamba_pre` / `mamba_post`, fused conv-stack) when the `.so` files are present;
+other GPUs fall back to the stock path - see
+[Hardware portability](#hardware-portability).
 
 **GPU-only / per-window (isolated model work):** one 30 s / 48 kHz bf16 window
 takes **0.907 s** on current main `e186a4c1` (L40S, SM89; blocks ~0.82 s).
@@ -44,6 +52,36 @@ pass). Re-measured on current main `bc0351d1` with the integrated pipeline
 (streaming `gpu_pass_s`) vs 38.5 s (production incl. OLA) mono, 74.8 vs
 75.4 s stereo - unchanged within run-to-run noise.
 
+**Fused post-scan kernel (REUS-76, `mamba_post` in `reuse_fused_ln.so`, L40S
+SM89):** one kernel per Mamba block replaces `out_proj` (both branches) +
+branch residual adds + concat + `output_proj` + LayerNorm + residual + layout
+transpose/pad/flip (the old glue was 7.12 ms/block = 213 ms per 30 s window;
+`mamba_post` measures 2.05 ms/call = 120.7 ms/window). On the 30 s / 48 kHz
+probe (`speech30.wav`, shipped config): same-container interleaved A/B
+**0.8863 -> 0.8284 s (1.070x)**; fresh-process A/B (2 runs each) base mean
+0.8891 s (0.8874 / 0.8909) vs candidate mean **0.8286 s (0.8229 / 0.8344) =
+1.073x (-60.5 ms)**; a second fresh-process profile run 0.886 -> 0.8141 s
+(-72 ms, 1.088x). Part of the ~90 ms glue saving is eaten by `mamba_pre`
+address sensitivity: the candidate holds 4 live ~378 MB buffers vs 3, and
+`mamba_pre` is ~+21 ms slower (302 -> 323 ms/window). **Quality: bit-identical
+to production** - real-recording suite (20 clips) candidate vs production
+max abs diff 0.0 on every clip, worst-clip SI-SDR 42.69 dB vs the fp32
+reference (production 42.69, gate PASS), worst LSD 0.26; 9-condition
+clean-GT suite (`eval_compare.py --run --control`) candidate vs production
+max abs 0.000 on all 9 clips, all metric deltas 0.000, measured container
+noise floor 0.0000; 600 s mono/stereo CLI outputs byte-identical (FLAC md5
+equal, max abs 0.0). **600 s e2e (real CLI, default context-padded, `--sr
+48000 --amp bf16 --out-ext flac`, 2 runs each, main `83ad7e63` vs candidate):**
+mono GPU pass 23.4 / 23.4 s (mean 23.4) -> 22.9 / 21.9 s (mean 22.4, **-1.0 s,
+-4.3%**; `gpu_only` 22.65 -> 21.65 s); stereo GPU pass 45.7 / 46.6 s (mean
+46.15) -> 43.4 / 43.1 s (mean 43.25, **-2.9 s, -6.3%**; `gpu_only` 44.85 ->
+41.95 s), stereo wall 70.3 -> 64.05 s mean and cost $0.0378 -> $0.0344
+(-9.0%); mono wall is startup-dominated (44.5 / 52.2 s base vs 42.4 / 88.2 s
+candidate, one container-startup outlier). 9-condition suite isolated GPU
+31.50 -> 28.90 s (1.09x), GPU-only RTF 0.0583 -> 0.0535, s per 30 s window
+1.750 -> 1.606 s. `REUSE_MAMBA_POST=0` disables it; the new `.so` with
+`REUSE_MAMBA_POST=0` is bit-identical to the previous `.so` (max abs 0.0).
+
 **Context-padded default (REUS-74, integrated `process_audio`, L40S SM89):**
 the 600 s mono 48 kHz file runs 24 windows (720 s of model input, 1.154
 passes) in **21.5 / 20.5 s** of enhancer time (two runs; in-container wall
@@ -52,6 +90,15 @@ for Hann 30/15 (wall 37.5 / 37.4 s, peak 8.6 GB). The 600 s stereo 48 kHz
 file runs 48 windows (1440 s input) in **43.1 / 43.1 s** (wall 47.4 / 47.4 s,
 peak 6.8 GB). GPU-only RTF (enhancer time / audio time): **0.036 mono /
 0.072 stereo** for context chunks vs 0.060 mono for Hann 30/15.
+
+**Balanced context edges (REUS-78, real CLI on the branch):** the 600 s mono
+48 kHz WAV with the default flags (`--sr 48000`, no `--hop`: 30 s window, 4 s
+context each side, 8 s crossfade, 22 s hop, 27 windows) measures **43.3 s
+mean (43.7 / 42.8 s), RTF 0.072, $0.0242** per 10-min file
+($0.145/audio-hour end-to-end), GPU pass 25.1 s mean (`gpu_only_seconds`
+25.2 / 25.0 s; GPU-only RTF 0.042) - within noise of the REUS-74 2 s-context
+default (44.6 s / $0.0232, GPU pass 23.4 s; +1.7 s / +7 % GPU pass for 27 vs
+24 windows) and still 34 % below Hann 30/15's 41 windows.
 
 **End-to-end (real CLI wall time and cost):** 10-minute file (600 s mono
 48 kHz 16-bit WAV, 20× tiled 30 s speech clip, 57.6 MB), L40S (SM89), bf16,
@@ -88,7 +135,8 @@ the overlapped FLAC encode/transfer.
 **Non-GPU wall overhead (REUS-77, this branch):** the same 600 s mono and
 stereo 48 kHz WAVs in batch mode (`--out-dir`, `--sr 48000 --amp bf16`, FLAC,
 L40S SM89, ephemeral `modal run`), 4 interleaved runs each on main `60b5384a`
-vs this branch: mono **44.63 s mean → 44.31 s** (median 45.72 → 44.35 s, RTF
+vs the REUS-77 commit `526d8356` (measured before REUS-78 changed the default
+context to 4 s; the changes apply to both defaults): mono **44.63 s mean → 44.31 s** (median 45.72 → 44.35 s, RTF
 0.074 → 0.074, $0.0239 → $0.0242), stereo **70.13 s mean → 66.19 s** (median
 69.81 → 66.00 s, RTF 0.117 → 0.110, $0.0380 → $0.0364); combined mean
 57.38 → 55.25 s (-2.1 s, -3.7%). Modal's upload + scheduling + container boot
@@ -168,6 +216,22 @@ kept region [78, 104] s, not a crossfade), where the candidate reaches 1.574
 vs production's 1.356, so `_limit_peak` scales the candidate more (gain 0.635
 vs 0.737) and the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886).
 
+**Quality of the balanced context edges (REUS-78):** on the 9-condition 60 s
+clean-ground-truth suite vs production (`48 kHz bf16 hann`, same container,
+`cudnn.benchmark=False`): SI-SDR mean delta **+0.075 dB**, worst delta
+**-0.034 dB** (`clean`), `clipped` **+0.056 dB** (9.823 → 9.879 dB), `reverb`
++0.722 dB; PESQ worst -0.0077 (`reverb`), STOI worst -0.0018 (`clipped`), LSD
+worst +0.068 (`codec`), hf_db worst -0.385 (`clipped`), SNR worst +0.022
+(`reverb`). Every eval_compare metric tolerance passes on all 9 conditions
+(SI-SDR 0.5, LSD 0.1, STOI 0.005, PESQ 0.05, HF 0.5, SNR 0.5); the old 2 s
+context default's -0.575 dB clipped delta is gone. On the 20-clip
+real-recording suite (`scripts/eval_quality.py --suite real --run
+--compare-production --production-config "48 kHz bf16 hann"`): gate PASS,
+worst-clip SI-SDR **42.69 dB** vs the fp32 reference
+(`reverb-librispeech-large`), worst LSD 0.26 (`noisy-real-car`); candidate vs
+production worst-clip SI-SDR **137.96 dB**, worst LSD 0.00 (identical outputs
+up to GPU nondeterminism; all clips ≤ 8 s take the single-window flat pass).
+
 **What changed (pipeline efficiency, REUS-69/73):** (1) **lossless local
 upload compression** - PCM WAV/AIFF (16/24-bit) and video audio tracks are
 transcoded locally to FLAC before upload (`_upload_payload`); already-compressed
@@ -207,6 +271,23 @@ applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
 auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
 instead of transferring after it.
 
+**What changed (balanced context edges, REUS-78):** the default context is now
+4 s each side (`DEFAULT_CONTEXT_S = 4.0`, `context_seconds(window) = min(4 s,
+window / 4)`), with an 8 s raised-cosine crossfade (`DEFAULT_CROSSFADE_S = 2 *
+context`) and a 22 s hop (1.364 passes, 0.682 of the 50 % table).
+`plan_context_windows` balances the edge keeps: the file is covered by the
+minimum number of full-length 30 s windows and the extra coverage beyond the
+middle 22 s keeps is split evenly between the first and last windows, so the
+window grid is centered on the file (the first and last kept regions are
+equal) instead of the first window keeping a full 26 s and the last only the
+remainder. The old 2 s context / 4 s crossfade default had a -0.575 dB
+SI-SDR delta on the clipped condition (the middle window [24, 54] was
+intrinsically worse on clipped speech than the production blend of [15, 45]
+and [30, 60]); 4 s context with balanced edges removes the regression
+(clipped +0.056 dB, worst condition -0.034 dB) while still running 27 windows
+per 600 s vs 41 for Hann 30/15 (-34 % GPU pass). `--preset quality` still pins
+24 s context-padded windows (4 s context, 16 s hop).
+
 **What changed (non-GPU wall overhead, REUS-77):** (1) **container load** -
 `server_cuda._import_mamba()` imports `mamba_ssm.modules.mamba_simple.Mamba`
 through a stub package with the real `__path__`, skipping `mamba_ssm`'s
@@ -239,7 +320,8 @@ overlap.
 | GPU | kernels | config | RTF (GPU-only) | RTF (end-to-end wall) | $ per audio-minute (GPU-only) | 10-min file (wall, cost) |
 |---|---|---|---|---|---|---|
 | L40S (SM89) | sm_89 custom | 30 s windows, 25 % overlap, bf16 | **0.062** | **0.096** | ~$0.0021 | 57.4 s, ~$0.033 end-to-end (~$0.021 GPU-only) |
-| L40S (SM89) | sm_89 custom | 30 s context chunks (26 s hop), bf16 | **0.039** | **0.074** | ~$0.0013 | 44.3 s mono / 66.2 s stereo (REUS-77 4-run means), ~$0.024 / ~$0.036 end-to-end (~$0.014 / ~$0.027 GPU-only) |
+| L40S (SM89) | sm_89 custom | 30 s context chunks (22 s hop, 4 s context, balanced edges), bf16 | **0.042** | **0.072** | ~$0.0014 | 43.3 s mono, ~$0.024 end-to-end (~$0.015 GPU-only) |
+| L40S (SM89) | sm_89 custom | 30 s context chunks (26 s hop, 2 s context; REUS-74), bf16 | **0.039** | **0.074** | ~$0.0013 | 44.6 s mono / 71.8 s stereo (44.3 s / 66.2 s with the REUS-77 wall-overhead changes, 4-run means), ~$0.023 / ~$0.039 end-to-end (~$0.014 / ~$0.027 GPU-only) |
 | L40S (SM89) | sm_89 custom | 30 s windows, no overlap, bf16 | 0.032 | 0.083 | ~$0.0011 | 49.8 s, ~$0.029 end-to-end (~$0.011 GPU-only) |
 | H100 | pre-kernel, not re-measured | 30 s windows, no overlap, bf16 | 0.130* | — | ~$0.009* | ~1.3 min, ~$0.09* |
 
@@ -337,7 +419,7 @@ volume at `/kernel`, so the files live at `/kernel/ship/`:
 | kernel (`.so`) | what it replaces | gate / env override | fallback when not loaded |
 |---|---|---|---|
 | `selective_scan_cuda_patched.so` | `mamba_ssm`'s selective-scan extension: warp-per-row forward kernel + `fwd_dt` (fused dt_proj + B/C into the scan) | sm_89 + file present; `REUSE_SCAN_SO` overrides the path; `REUSE_FUSED_SCAN=0` disables the `fwd_dt` wrapper (and the `_mamba_fused` direct `fwd_dt` path) | stock `mamba_ssm` wheel kernel + `pad_mode=1` (or the pure-torch loop + `pad_mode=1` when `mamba_ssm` is unavailable); `pad_mode=3` is downgraded to 1 |
-| `reuse_fused_ln.so` | bf16 Mamba-block LayerNorm + residual add + layout transposes (`prep_input`, `branch_add_cat`, `norm_residual`) and the mega-fused `mamba_pre` (in_proj + causal_conv1d + silu + z copy + x_proj) | sm_89 + file present + bf16 at use time (`_fused_arg()` returns it only for `amp == "bf16"`); `REUSE_FUSED_LN_SO` overrides the path; `REUSE_MAMBA_PRE=0` disables only `mamba_pre` | stock torch LayerNorm/residual path (fp32/fp16 always use it); `mamba_pre` falls back to the stock `mamba_ssm` module when the kernel, `fwd_dt`, `REUSE_FUSED_SCAN=0` or the shape (`d_inner 256`, `d_state 16`, `dt_rank 4`, `d_conv 4`, contiguous bf16) is unsupported |
+| `reuse_fused_ln.so` | bf16 Mamba-block LayerNorm + residual add + layout transposes (`prep_input`, `branch_add_cat`, `norm_residual`), the mega-fused `mamba_pre` (in_proj + causal_conv1d + silu + z copy + x_proj) and the fused post-scan `mamba_post` (out_proj of both branches + branch residual adds + concat + output_proj + LayerNorm + residual + layout transpose/pad/flip) | sm_89 + file present + bf16 at use time (`_fused_arg()` returns it only for `amp == "bf16"`); `REUSE_FUSED_LN_SO` overrides the path; `REUSE_MAMBA_PRE=0` disables only `mamba_pre`; `REUSE_MAMBA_POST=0` disables only `mamba_post` | stock torch LayerNorm/residual path (fp32/fp16 always use it); `mamba_pre` falls back to the stock `mamba_ssm` module when the kernel, `fwd_dt`, `REUSE_FUSED_SCAN=0` or the shape (`d_inner 256`, `d_state 16`, `dt_rank 4`, `d_conv 4`, contiguous bf16) is unsupported; `mamba_post` falls back to the stock out_proj/branch_add_cat/output_proj/norm_residual path when the kernel, `REUSE_MAMBA_POST=0`, `REUSE_FUSED_SCAN=0`, the scan pair is unavailable or the shape (`c == 64`, fp32 residual, bf16 scan outputs) is unsupported |
 | `reuse_fused_conv.so` | bf16 conv-stack InstanceNorm2d + PReLU (+ DenseBlock concat, decoder final 1x1 convs + phase atan2) | sm_89 + file present + bf16/channels_last inputs; `REUSE_FUSED_CONV_SO` overrides the path | stock torch conv/norm path (fp32/fp16 always use it); `CudaFusedConv` also falls back per call to the pure-torch reference when the input is not bf16/channels_last or the channel count is unsupported |
 
 `CudaEnhancer` loads the patched scan first; if `pad_mode=3` was requested
@@ -418,6 +500,7 @@ the scan-kernel and conv/LN gains, not the full non-sm_89 path.
 | fused dt_proj + selective scan (`fwd_dt` in `selective_scan_cuda_patched.so`, `reuse_core/fused_scan.py`) | **-10 %** per 30 s window on the shipped config: 1.245 -> 1.118 s (1.114x, median of 4 interleaved runs, L40S, bf16, patched scan + `pad_mode=3` + fused LayerNorm + conv-stack fixes; an earlier run 1.244 -> 1.135 s). **Quality parity**: SI-SDR 44.72 dB vs the fp32 reference (base 44.73; 47.52 dB vs the base bf16 output, max abs 0.0050); `scripts/eval_quality.py --run` worst SI-SDR 45.66 dB (mono 46.51, stereo 45.66; full-stereo SI-SDR), LSD 0.06/0.07, REX 1.63, $0.021, PASS (the eval clips are 3 s / 2.5 s; the mega-fused pre-scan path calls `fwd_dt` directly for all bf16 shapes, so they exercise the fused path too, and the 30 s probe is the full-window check). The stock `mamba_inner_fn` materializes `delta = dt_proj(x_proj(conv(x)))` as a [B, 256, L] bf16 tensor (369 MB per scan at 30 s / 48 kHz), transposes conv1d_out before x_proj (369 MB copy), copies B/C into contiguous [B, 1, 16, L] tensors, and the scan kernel reads delta back. The fused path computes `x_dbl = x_proj_weight @ conv1d_out` directly in the [B, dt_rank + 2*d_state, L] layout (no transpose copy), passes `x_dbl[:, :4]`, `x_dbl[:, 4:20]`, `x_dbl[:, 20:36]` as views to the new `fwd_dt` extension entry, and the scan kernel computes delta = x_dbl[:, :4] @ dt_proj_weight^T + delta_bias (dt_rank 4, fp32 accumulation) and softplus in registers, reads B/C directly from the x_dbl layout, and skips writing the scan-intermediate `x` tensor. `CudaEnhancer` installs the wrapper when the patched extension exposes `fwd_dt` and the call is bf16 inference with dt_rank 4 and the warp-kernel sequence buckets; everything else (fp32/fp16, training/backward, other shapes) falls back to the stock `mamba_inner_fn` (`REUSE_FUSED_SCAN=0` disables both the wrapper and the `_mamba_fused` direct `fwd_dt` path). Padded vs unpadded bf16 outputs stay bitwise identical (max abs diff 0); backward gradients match the stock kernel (max abs diff <= 3e-5) |
 | conv-stack torch path: drop the conv bias where InstanceNorm2d cancels it, SPConvTranspose2d conv padding instead of the pad copy, channels_last across the decoder H/W permute, skip the dead last DenseBlock concat (`reuse_core/pytorch_model.py`) | **-9 %** per 30 s window on the shipped config: 1.100 -> 0.999 s (1.102x, median of 4 interleaved runs, L40S, bf16, patched scan + `pad_mode=3` + fused LayerNorm + fused dt_proj+scan + mega-fused pre-scan kernel; earlier runs on 7bc48ff2 1.170 -> 1.067 s, 1.097x and 1.154 -> 1.051 s). Encoder 134 -> 106 ms, decoders 137 -> 62 ms. **Quality**: SI-SDR 44.77 dB vs the fp32 reference (base 44.71; 44.68 dB vs the base bf16 output, max abs 0.0072; on 7bc48ff2 44.89 vs 44.73); on the eval clips (mono-mix SI-SDR) mono 47.42 vs 46.84 dB, stereo 42.62 vs 42.82 dB. Four fixes: (1) `_NormConv2d` passes bias=None: every dense/encoder conv is followed by InstanceNorm2d, which subtracts the per-channel mean and cancels a constant bias, so PyTorch's separate bias-add kernel over the full conv output (18.6 ms of the 227 ms conv-stack profile) is skipped; the bias parameter stays for checkpoint compatibility. SPConvTranspose2d keeps its bias because the sub-pixel interleave alternates r conv channels along W. (2) `SPConvTranspose2d` folds the upstream ConstantPad2d((1,1,0,0)) into the conv's padding=(0,1): same zero-padded conv without the pad fill+copy, and the conv input stays channels_last. (3) `_DecoderBase._up` makes the H/W permute channels_last (`contiguous(memory_format=channels_last)`) so up_conv2's conv output stays channels_last and the sub-pixel reshape is a view instead of a 740 MB NCHW copy; the norm then runs on channels_last. (4) `DenseBlock` skips the last `torch.cat`: its output was never used (the loop returns x), saving the largest cat (320 channels, 16.5 ms in the encoder) |
 | fused InstanceNorm2d + PReLU (+ DenseBlock concat, decoder final 1x1 convs + phase atan2) kernels (`experiments/kernel_speedup/fused_conv.cu`, shipped as `reuse_fused_conv.so`) | **-17 %** per 30 s window on the shipped config: 1.100 -> 0.915 s (1.202x, median of 4 interleaved runs, L40S, bf16, patched scan + `pad_mode=3` + fused LayerNorm + fused dt_proj+scan + mega-fused pre-scan kernel; earlier runs on 7bc48ff2 1.170 -> 0.985 s, 1.188x and 1.001 -> 0.858 s, 1.167x). Encoder 134 -> 60 ms, decoders 137 -> 25 ms; the non-scan stages drop from 271 ms (base: encoder 134 + decoders 137) to 168 ms (torch-only: 106 + 62) to 85 ms (fused: 60 + 25); 227 ms before the conv-stack fixes (REUS-57: encoder 132 + decoders 95). **Quality parity**: SI-SDR 44.72 dB vs the fp32 reference (base 44.71; 44.68 dB vs base, max abs 0.0074; identical to the torch-only path above; on 7bc48ff2 44.89 vs 44.73); `scripts/eval_quality.py --run` worst SI-SDR 45.08 dB (mono 46.98, stereo 45.08; full-stereo SI-SDR), LSD 0.05/0.07, REX 1.63, $0.021, PASS (PR #48's bf16-conv-weight build scored 45.64; the fp32 conv weights are 0.56 dB lower on the stereo eval clip but improve the model-level stereo eval clip 43.94 vs 41.86 full-stereo SI-SDR); on the eval clips (mono-mix SI-SDR) mono 46.87 vs 46.81 dB, stereo 43.80 vs 42.45 dB. Three kernels per norm: a stats pass reads the bf16 conv output once (per-block fp32 partials, fp64 finalize) and folds the InstanceNorm affine into bf16-rounded scale/shift; an apply pass computes prelu(bf16(x*scale+shift)) with the stock bf16 rounding and either writes the tensor, writes the normalized channels into the first C channels of the concatenated output while copying the skip tensor into the rest (DenseBlock), or computes the decoder's final 1x1 conv (and atan2 for the phase decoder) in a warp reduction. SPConvTranspose2d's conv bias (which the norm does not cancel) is added per output column w % r inside the same kernels, matching the stock CUDA bf16 rounding (cuDNN conv output rounded to bf16, then bf16 bias added in a separate `add_`; verified bitwise on L40S with real fp32 checkpoint weights; CPU autocast conv adds bias in fp32 before rounding, so CPU references differ by up to ~1 bf16 ulp). Kernel checks vs the pure-torch reference are bitwise identical (C=64/8, B=1/2, cat/bias_map/conv/phase), deterministic, channels_last-preserving; CUDA-graph capture matches eager bitwise (max abs 0); on L40S, the stock wheel scan kernel + `pad_mode=1` fallback also gains 1.124x (1.668 -> 1.484 s, SI-SDR 44.76 vs base); fp32 path matches the base within 1.6e-4 (SI-SDR 79.2 dB). The 0.915 s is the bf16-conv-weight build; current main `e186a4c1` (fp32 conv weights, #50) measures 0.907 s per window. `CudaEnhancer` loads it on sm_89 (regardless of `amp`) and uses it only for bf16, falling back to the stock torch path otherwise (`REUSE_FUSED_CONV_SO` overrides the path) |
+| fused post-scan kernel (`mamba_post` in `reuse_fused_ln.so`, `reuse_core/fused_ln.py`, `MambaBlock._mamba_scan_pair` / `TFMambaBlock.forward_fused`) | **-7 %** per 30 s window on the shipped config: same-container interleaved A/B 0.8863 -> 0.8284 s (1.070x); fresh-process A/B (2 runs each) base mean 0.8891 s (0.8874 / 0.8909) vs candidate mean 0.8286 s (0.8229 / 0.8344) = 1.073x (-60.5 ms); a second fresh-process profile run 0.886 -> 0.8141 s (-72 ms, 1.088x). **Quality: bit-identical to production** - real-recording suite (20 clips) candidate vs production max abs diff 0.0 on every clip, worst-clip SI-SDR 42.69 dB vs the fp32 reference (production 42.69, gate PASS), worst LSD 0.26; 9-condition clean-GT suite (`eval_compare.py --run --control`) candidate vs production max abs 0.000 on all 9 clips, all metric deltas 0.000, measured container noise floor 0.0000; 600 s mono/stereo CLI outputs byte-identical (FLAC md5 equal, max abs 0.0). 600 s e2e (real CLI, default context-padded, `--sr 48000 --amp bf16 --out-ext flac`, 2 runs each, main `83ad7e63` vs candidate): mono GPU pass 23.4 / 23.4 s -> 22.9 / 21.9 s (mean 23.4 -> 22.4, -1.0 s, -4.3%; `gpu_only` 22.65 -> 21.65 s); stereo GPU pass 45.7 / 46.6 s -> 43.4 / 43.1 s (mean 46.15 -> 43.25, -2.9 s, -6.3%; `gpu_only` 44.85 -> 41.95 s), stereo wall 70.3 -> 64.05 s mean and cost $0.0378 -> $0.0344 (-9.0%); mono wall is startup-dominated (44.5 / 52.2 s base vs 42.4 / 88.2 s candidate, one container-startup outlier). 9-condition suite isolated GPU 31.50 -> 28.90 s (1.09x), GPU-only RTF 0.0583 -> 0.0535, s per 30 s window 1.750 -> 1.606 s. One kernel per Mamba block replaces `out_proj` of both branches (WMMA bf16, fp32 accumulate, 64×64 tiles), the branch residual adds + flip + concat, `output_proj` (WMMA), LayerNorm + residual and the layout transpose/pad/flip: the old glue was 7.12 ms/block = 213 ms per 30 s window (out_proj 2.62 + branch_add_cat 1.55 + output_proj 0.87 + norm_residual 2.08), `mamba_post` measures 2.05 ms/call = 120.7 ms/window (2 calls per block: time + freq). Block tile (scan batch row j, 64-step sequence tile), 256 threads, 128 regs, 0 spills, 44032 B smem; handles plain mode (last block) and zero-padding rows jp in [J, Lp_next). Rounding matches stock autocast `F.linear` per layout: `out_proj`'s strided transposed input double-rounds the bias (bf16 GEMM result rounded to bf16, then the bf16 bias added in fp32 opmath and rounded again), `output_proj`'s contiguous input fuses the bf16 bias into the fp32 epilogue (single rounding); `out_proj` bias None is supported. Kernel checks vs stock on L40S: y_bf16 765 / 49M diffs (0.0016%, max abs 0.015625 = 1 ulp, mean abs 1.8e-8), y_fp32 max abs 9.5e-7 (fp32 accumulation order only), small case bit-identical, all shapes (time 1501×481, freq 481×1501, plain, small) pass. The new `.so` with `REUSE_MAMBA_POST=0` is bit-identical to the previous `.so` (SI-SDR 165.28 dB, max abs 0.0). `REUSE_MAMBA_POST=0` disables it; falls back to the stock path when the kernel, `REUSE_MAMBA_POST=0`, `REUSE_FUSED_SCAN=0`, the scan pair or the shape (`c == 64`, fp32 residual, bf16 scan outputs) is unsupported. Part of the ~90 ms glue saving is eaten by `mamba_pre` address sensitivity: the candidate holds 4 live ~378 MB buffers vs 3, and `mamba_pre` is ~+21 ms slower (302 -> 323 ms/window). Follow-ups not shipped: eliminate `y_flip` (flip flag in `mamba_pre`, ~17-25 ms/window) and WMMA `x_proj` in `mamba_pre` (~36 ms/window) |
 
 Fresh profile of one 30 s window at 48 kHz, bf16 on the shipped path (L40S
 SM89; patched scan + `pad_mode=3` + fused LayerNorm + conv-stack fixes + fused
@@ -433,7 +516,10 @@ non-scan stages dropped from 516 ms (encoder 325 + decoders 191) to 227 ms
 (REUS-57) to 85 ms. One MambaBlock (two scans) at the padded 1536-slot time
 length takes 15.9 ms and the freq block 16.6 ms (glue_probe, same-container
 before/after: 17.96/18.69 ms -> 15.87/16.62 ms, -12 %; these are older PR #43
-measurements, before the mamba_pre and conv-stack kernels).
+measurements, before the mamba_pre and conv-stack kernels). With the fused
+post-scan kernel (REUS-76) the same 30 s probe measures 0.8286 s mean
+fresh-process (base 0.8891 s, 1.073x; same-container 0.8863 -> 0.8284 s,
+1.070x), blocks ~0.72 s.
 
 The remaining structural idea is converting Mamba-1 to the Mamba-2/SSD
 (matmul/tensor-core) form, which requires weight conversion + short
@@ -534,23 +620,23 @@ loss on wideband material - yet still bought the best value.
 
 For a 10-minute file on L40S (SM89, sm_89 custom kernels) the GPU pass is
 already under a minute: **37.4 s** (GPU-only RTF 0.062, 30 s / 25 %),
-**23.4 s** with the context-padded default (GPU-only RTF 0.039, 30 s / 26 s
-hop, 1.154 passes) and **19.4 s** with no overlap (hop = window, GPU-only RTF
-0.032). End-to-end wall on ephemeral `modal run` is now **44.6 s** (RTF 0.074)
-for the context-padded mono file on current main `510931a1` (stereo 71.8 s,
-RTF 0.120; with the REUS-77 wall-overhead changes 44.3 s mono / 66.2 s
-stereo, 4-run means), **57.4 s** (RTF 0.096) for the 25 %-overlap mono file
-with the pipeline-efficiency integration (production on current main
-`bc0351d1`: 77.0 s, RTF 0.128; pre-integration baseline 69.0 s, RTF 0.115)
-and **49.8 s** (RTF 0.083) with no overlap (pre-integration). The remaining
-~21 s of the context-padded mono wall is Modal startup + the 20.45 MB FLAC
-upload (the 57.6 MB WAV transcode is overlapped with `app.run()` since
-REUS-77), decode (~0.3 s) and the overlapped encode + result transfer (chunks
-start ~3.2 s into the pass; post-GPU tail ~0.04 s). A snapshot-restored
-deployed app (4 s startup) would put the context-padded run at ~33 s
-end-to-end, the no-overlap run at ~31 s and the 25 %-overlap run at ~38 s.
-For 1-minute inputs it is already comfortably achieved. (The 600 s runs were
-measured on `bcb68882` / `bc0351d1` at 0.915 / 0.907 s per window; the
+**25.1 s** with the balanced context default (GPU-only RTF 0.042, 30 s / 22 s
+hop, 1.364 passes; 23.4 s with the REUS-74 2 s context) and **19.4 s** with no
+overlap (hop = window, GPU-only RTF 0.032). End-to-end wall on ephemeral
+`modal run` is now **43.3 s** (RTF 0.072) for the balanced context mono file
+(44.6 s / RTF 0.074 with the REUS-74 2 s context on current main `510931a1`;
+stereo 71.8 s, RTF 0.120; with the REUS-77 wall-overhead changes the
+REUS-74 config measures 44.3 s mono / 66.2 s stereo, 4-run means), **57.4 s** (RTF 0.096) for the 25 %-overlap mono
+file with the pipeline-efficiency integration (production on current main
+`bc0351d1`: 77.0 s, RTF 0.128; pre-integration baseline 69.0 s, RTF 0.115) and
+**49.8 s** (RTF 0.083) with no overlap (pre-integration). The remaining ~18 s
+of the context-padded mono wall is Modal startup + the 20.45 MB FLAC upload
+(the 57.6 MB WAV transcode is overlapped with `app.run()` since REUS-77),
+decode (~0.3 s) and the overlapped encode + result transfer (chunks start ~3.2 s into the pass; post-GPU tail ~0.04 s). A
+snapshot-restored deployed app (4 s startup) would put the context-padded run
+at ~31 s end-to-end, the no-overlap run at ~31 s and the 25 %-overlap run at
+~38 s. For 1-minute inputs it is already comfortably achieved. (The 600 s runs
+were measured on `bcb68882` / `bc0351d1` at 0.915 / 0.907 s per window; the
 integrated same-container A/B on `bc0351d1` measures 0.899-0.918 s per
 window.)
 
@@ -579,8 +665,8 @@ configs: L40S (SM89, sm_89 custom kernels) $0.124 (mono, 25 % overlap, Dec 25
 kernels; ≈ £0.097), H100 $0.56, L4 $1.24, A100-40GB $1.24 (the H100/L4/A100
 rows predate the kernel work and are not re-measured; H100 SM90 and A100 SM80
 fall back to the stock path, L4 is SM89 and loads the custom kernels); the
-default stereo 48 kHz context-padded config is 0.31 × 0.577 × $1.99 ≈
-$0.36/audio-hour GPU-only (≈$0.38 with the 1.05 CPU/RAM factor, pre-kernel
+default stereo 48 kHz context-padded config is 0.31 × 0.682 × $1.99 ≈
+$0.42/audio-hour GPU-only (≈$0.44 with the 1.05 CPU/RAM factor, pre-kernel
 `RTF_48K` constant; the old 50 % overlap config is 0.31 × $1.99 ≈
 $0.62/audio-hour). L40S stays the value pick; H100 costs ~2x as much and falls
 back to the stock path (the sm_89-only kernels do not load on sm_90).
@@ -617,7 +703,8 @@ GPU memory snapshots capture the CUDA context and compiled kernels as well, so
 restored containers start much faster - and the first window itself is faster
 too (cuDNN plan selection and kernel JIT already happened inside the snapshot): the
 30 s clip's job time dropped from ~15 s to ~7.8 s. Memory snapshots only apply
-to deployed apps: `modal deploy modal_app.py`, not `modal run`. The jobs Dict
+to deployed apps: `modal deploy modal_app.py`, not `modal run` (deploying is
+disabled by default: reuse-server is local-only). The jobs Dict
 and the results Volume expire entries older than 7 days on each run.
 
 Direct measurement (Dec 2026, L40S, 2 s / 384 KB file, `run_stream` call ->
@@ -636,32 +723,38 @@ time):
 calls were active ~19.4 s but billed L40S-equivalent 52.6 s (two ~10 s idle
 periods plus stop overhead).
 
-### Deployed snapshot path (`reuse deploy` + `--deployed`)
+### Deployed snapshot path (`reuse deploy` + `--deployed`) - disabled by default
 
-`reuse deploy` runs `modal deploy modal_app.py` (prints the app id and URL;
-`reuse deploy --stop` stops it). With `--deployed` or `REUSE_DEPLOYED=1` the
-CLI calls `modal.Cls.from_name("reuse-server", "Enhance")` instead of the
-ephemeral `with app.run()` context, so the GPU memory snapshot applies to
-single-file runs, serial batches and `--parallel`. L40S single/serial runs use
-the base class (one shared snapshot); `--parallel` and `--gpu H100` use a
-`with_options` variant. If the app is not deployed or unreachable
-(NotFound/connection error), the run prints one note and falls back to the
-ephemeral path. The cost model uses the deployed snapshot startup constant
-(4 s) instead of `STARTUP_S` (16 s) for deployed dry runs and batch summaries,
-and both note that a deployed app also bills up to 10 s scaledown idle after
-its last call.
+reuse-server is local-only and never meant to be deployed. `reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; `modal deploy` is
+blocked the same way. `reuse deploy --stop` still stops an existing deployment.
+If a deployment already exists, `reuse deploy` runs `modal deploy modal_app.py`
+(prints the app id and URL; `reuse deploy --stop` stops it). With `--deployed`
+or `REUSE_DEPLOYED=1` the CLI calls `modal.Cls.from_name("reuse-server",
+"Enhance")` instead of the ephemeral `with app.run()` context, so the GPU
+memory snapshot applies to single-file runs, serial batches and `--parallel`.
+L40S single/serial runs use the base class (one shared snapshot); `--parallel`
+and `--gpu H100` use a `with_options` variant. If the app is not deployed or
+unreachable (NotFound/connection error), the run prints one note and falls back
+to the ephemeral path. The cost model uses the deployed snapshot startup
+constant (4 s) instead of `STARTUP_S` (16 s) for deployed dry runs and batch
+summaries, and both note that a deployed app also bills up to 10 s scaledown
+idle after its last call.
 
-### Deployed web console (`reuse deploy --web`)
+### Deployed web console (`reuse deploy --web`) - disabled by default
 
-`reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
-deploys the same `web/index.html` console as a Modal web endpoint alongside the
-GPU snapshot app. The `web` function is CPU-only (FastAPI ASGI) and requires
-the token on every route except `/health`: the token is compared in constant
-time (`SHA-256` + `hmac.compare_digest`), accepted via `X-Reuse-Token`,
-`Authorization: Bearer`, `?token=` or the `reuse_token` cookie, and the server
-refuses to serve (`503`) when `REUSE_WEB_TOKEN` is not configured. Plain
-`reuse deploy` without a token leaves the console disabled. The endpoint is
-public - keep the token secret and stop the app with `reuse deploy --stop`.
+The deployed console is disabled by default and not intended for use;
+reuse-server is local-only. Use `reuse web` on `127.0.0.1` instead. If you
+explicitly opt in with `REUSE_ALLOW_DEPLOY=1`, `reuse deploy --web --token
+TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same
+`web/index.html` console as a Modal web endpoint alongside the GPU snapshot
+app. The `web` function is CPU-only (FastAPI ASGI) and requires the token on
+every route except `/health`: the token is compared in constant time (`SHA-256`
++ `hmac.compare_digest`), accepted via `X-Reuse-Token`, `Authorization:
+Bearer`, `?token=` or the `reuse_token` cookie, and the server refuses to serve
+(`503`) when `REUSE_WEB_TOKEN` is not configured. Plain `reuse deploy` without
+a token leaves the console disabled. The endpoint is public - keep the token
+secret and stop the app with `reuse deploy --stop`.
 
 Single jobs write `/results/{job_id}.{ext}`; deployed batches upload inputs to
 `/results/batches/{batch_id}/in/`, run one `Enhance.run_web_batch` call on one
@@ -704,8 +797,9 @@ periods) versus $0.0049 for one ephemeral startup call.
 - The port is numerically verified against NVIDIA's ONNX export output
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
 - Defaults: per-channel stereo (`mono=False`), bf16 compute, context-padded
-  chunks (30 s window, 2 s context each side, 4 s crossfade; an explicit
-  `--hop` selects Hann overlap-add), output restored to the source rate.
+  chunks (30 s window, 4 s context each side, 8 s crossfade, balanced edge
+  keeps; an explicit `--hop` selects Hann overlap-add), output restored to the
+  source rate.
   `--amp none` switches to exact fp32
   (~12 % slower; the bf16 and fp32 outputs are 44.3 dB SI-SDR apart, measured
   on L40S SM89 pre-kernel; listening tests on the sermon found no difference),
@@ -742,8 +836,8 @@ the headline table). The dry run, the batch summary and the audit script share
   stereo). A 5.1 file is 3x stereo unless its channels are identical.
 - `--amp none` is `AMP_FACTOR_NONE = 1.12` (measured 0.515 -> 0.461 single
   pass, ~12 %). With no explicit hop the default is context-padded chunks
-  (window W, context C = min(2 s, W/4) each side, hop W - 2C): a 30 s window
-  has a 26 s hop, 1.154 passes = 0.577 of the 50 % table. An explicit hop
+  (window W, context C = min(4 s, W/4) each side, hop W - 2C): a 30 s window
+  has a 22 s hop, 1.364 passes = 0.682 of the 50 % table. An explicit hop
   selects Hann overlap-add and scales linearly with `(window / hop) / 2`
   relative to the measured 50 % overlap (floor 0.1). A file whose duration
   fits in one window (including the automatic window for files up to 30 s)
@@ -833,9 +927,10 @@ stereo bf16 50 % overlap rate is measured (0.317 steady state / 0.327 incl.
 decode + FLAC encode); the other baseline rows apply the measured factors
 from `batch_cost.py`: mono/identical channels 0.5x (channels run
 sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. The
-context-padded default (30 s window, 2 s context each side, 26 s hop) prices
-at 0.577 of the 50 % table (0.179 stereo 48 kHz, 0.089 mono) and is measured
-on current main `510931a1`: 44.6 s / $0.0232 mono, 71.8 s / $0.0388 stereo.
+context-padded default (30 s window, 4 s context each side, 22 s hop) prices
+at 0.682 of the 50 % table (0.211 stereo 48 kHz, 0.106 mono) and is measured
+on current main `510931a1`: 44.6 s / $0.0232 mono, 71.8 s / $0.0388 stereo
+(REUS-74, 2 s context; REUS-78 4 s context measured below).
 Wall and cost include 16 s startup and
 per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a single 10-min file. The
 16 s startup is conservative: measured ephemeral startup is 8.8-11 s and a
@@ -856,8 +951,9 @@ recalibrated.
 | config | RTF | 10-min file | cost |
 |---|---|---|---|
 | old default: mono, 48 k, bf16, 25 % overlap | 0.062 GPU-only / 0.096 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `bc0351d1`; production 0.128 wall) | 37 s GPU / 57.4 s wall (production 77.0 s) | $0.021 GPU-only / $0.033 end-to-end (production $0.045) |
-| context-padded default, mono, 48 k, bf16 | 0.039 GPU-only / 0.074 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 23.4 s GPU / 44.6 s wall | $0.014 GPU-only / $0.023 end-to-end |
-| context-padded default, stereo, 48 k, bf16 | 0.076 GPU-only / 0.120 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 45.5 s GPU / 71.8 s wall | $0.027 GPU-only / $0.039 end-to-end |
+| context-padded default (balanced edges, 4 s context), mono, 48 k, bf16 | 0.042 GPU-only / 0.072 wall (measured Dec 25, L40S SM89 custom kernels, real CLI on the REUS-78 branch) | 25.1 s GPU / 43.3 s wall | $0.015 GPU-only / $0.024 end-to-end |
+| context-padded default (REUS-74, 2 s context), mono, 48 k, bf16 | 0.039 GPU-only / 0.074 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 23.4 s GPU / 44.6 s wall | $0.014 GPU-only / $0.023 end-to-end |
+| context-padded default (REUS-74, 2 s context), stereo, 48 k, bf16 | 0.076 GPU-only / 0.120 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 45.5 s GPU / 71.8 s wall | $0.027 GPU-only / $0.039 end-to-end |
 | `RTF_48K` baseline: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317, pre-kernel) | ~186 s GPU / ~205 s wall | ~$0.12 |
 | `RTF_48K` baseline, mono source | 0.155 (pre-kernel model) | ~93 s GPU / ~112 s wall | ~$0.06 |
 | `RTF_48K` baseline + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |

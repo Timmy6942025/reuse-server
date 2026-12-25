@@ -206,7 +206,7 @@ def test_streaming_context_default_matches_process_audio(tmp_path):
     enh = [info for stage, info in events if stage == "enhancing"]
     assert enh and enh[0]["windowing"] == "context"
     assert enh[0]["context"] == 1.0 and enh[0]["crossfade"] == 2.0
-    assert enh[0]["hop"] == 2.0 and enh[0]["windows_total"] == 4
+    assert enh[0]["hop"] == 2.0 and enh[0]["windows_total"] == 3
 
 
 def test_streaming_context_stereo_matches_process_audio(tmp_path):

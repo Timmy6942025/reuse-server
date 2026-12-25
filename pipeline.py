@@ -9,10 +9,11 @@ kind of output:
   `mono=True` forces a mean mixdown instead,
 - silence-skipping windows pass through untouched,
 - by default the file is split into context-padded chunks (window W, context
-  C = min(2 s, W/4) each side, raised-cosine crossfade F = 2C, full-length
-  edge windows; 30 s window -> 26 s hop = 1.154 passes instead of 2), blended
-  by the shared overlap-save engine; an explicit `hop` selects the legacy
-  50 %-overlapping Hann windows instead,
+  C = min(4 s, W/4) each side, raised-cosine crossfade F = 2C, full-length
+  edge windows with the extra coverage split evenly between the two edges;
+  30 s window -> 22 s hop = 1.364 passes instead of 2), blended by the shared
+  overlap-save engine; an explicit `hop` selects the legacy 50 %-overlapping
+  Hann windows instead,
 - the output is resampled back to the source sample rate and trimmed to the
   source length, so the file keeps its original rate/channel layout.
 

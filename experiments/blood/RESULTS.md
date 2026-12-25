@@ -81,3 +81,25 @@ Note: GPU-only seconds are the model pass; container seconds include startup, de
 - Local device timings (macOS arm64) are not the Modal Linux container; the container's CPU and the network transfer dominate the end-to-end wall.
 - The 40 dB SI-SDR guardrail against fp32 is a floor, not proof of quality parity; this prototype's lossless paths are verified by exact PCM equality, and listening samples are saved separately.
 - Isolated kernel/operation timings are not end-to-end improvements; judge on the real CLI wall time and $/audio-minute above.
+
+## 0.0.23 re-check (2026-12-25)
+
+Both Blood packages were upgraded to `v0.0.23` (commit `f3fc22c`). `pkg/flac`
+is unchanged between 0.0.22 and 0.0.23 (same `blake3` hash `5a656833...`), and
+`pkg/audio` only made `Chord.notes` public and added `Chord.count` (no QA/FFT
+changes). Re-ran `blood-eval bench` on a fresh 600 s mono 16-bit synthetic clip
+(48 kHz, 28.8 M frames, 57,600,044-byte WAV, 42,712,644-byte ffmpeg FLAC;
+local arm64, median of 3):
+
+| operation | audio s | Blood ms | production ms | production tool | Blood vs production |
+|---|---:|---:|---:|---|---|
+| flac_encode | 600.0 | 474.81 | 1111.0 | ffmpeg -c:a flac | 2.34x faster |
+| flac_encode | 600.0 | 474.81 | 579.9 | soundfile.write FLAC | 1.22x faster |
+| flac_decode | 600.0 | 525.61 | 275.0 | ffmpeg -f f32le | 0.52x faster |
+| flac_decode | 600.0 | 525.61 | 445.9 | soundfile.read | 0.85x faster |
+
+Blood FLAC output 42,625,350 bytes vs ffmpeg 42,712,644 bytes; WAV -> FLAC ->
+WAV round-trip is bit-exact (max_abs_diff 0 over 28.8 M frames). The ratio
+differs from the 0.0.22 speech clip (2.98x vs ffmpeg) because this synthetic
+clip is noisier and compresses less (42.7 MB vs 19.1 MB FLAC); `pkg/flac` code
+is identical, so there is no regression.

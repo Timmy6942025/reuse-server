@@ -1,4 +1,4 @@
-/// blood-eval: native Blood 0.0.22 audio quality evaluation, listening export and
+/// blood-eval: native Blood 0.0.23 audio quality evaluation, listening export and
 /// front-end benchmark prototype for RE-USE.
 namespace blood_audio_eval
 
@@ -370,7 +370,7 @@ pub fn run(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } 
         return 0
     }
     if o.cmd == "version" {
-        std.sys.Stdio.write_out("blood-eval 0.1.0 (Blood 0.0.22 prototype)\n") ?? ()
+        std.sys.Stdio.write_out("blood-eval 0.1.0 (Blood 0.0.23 prototype)\n") ?? ()
         return 0
     }
     if o.cmd == "metrics" { return cmd_metrics(o)? }

@@ -75,22 +75,22 @@ def test_constants_are_the_measured_values():
 def test_overlap_factor_is_one_pass_when_the_file_fits_in_one_window():
     assert batch_cost.overlap_factor(0.0, 0.0, 15.0) == 0.5
     assert batch_cost.overlap_factor(0.0, 0.0, 30.0) == 0.5
-    # just over one 30 s window: context-padded chunks (30 s window, 2 s
-    # context each side, 26 s hop) = 30/26 passes = 0.577 of the 50 % table
-    assert batch_cost.overlap_factor(0.0, 0.0, 30.1) == pytest.approx(30 / 26 / 2)
+    # just over one 30 s window: context-padded chunks (30 s window, 4 s
+    # context each side, 22 s hop) = 30/22 passes = 0.682 of the 50 % table
+    assert batch_cost.overlap_factor(0.0, 0.0, 30.1) == pytest.approx(30 / 22 / 2)
     assert batch_cost.overlap_factor(24.0, 12.0, 10.0) == 0.5
     assert batch_cost.overlap_factor(30.0, 12.0, 60.0) == 1.25
 
 
 def test_context_windowing_is_the_default_pass_count():
-    assert batch_cost.context_seconds(30.0) == 2.0
-    assert batch_cost.context_seconds(24.0) == 2.0
+    assert batch_cost.context_seconds(30.0) == 4.0
+    assert batch_cost.context_seconds(24.0) == 4.0
     assert batch_cost.context_seconds(6.0) == 1.5
-    assert batch_cost.window_hop(0.0, 0.0, 600.0) == (30.0, 26.0)
-    assert batch_cost.window_hop(24.0, 0.0, 600.0) == (24.0, 20.0)
+    assert batch_cost.window_hop(0.0, 0.0, 600.0) == (30.0, 22.0)
+    assert batch_cost.window_hop(24.0, 0.0, 600.0) == (24.0, 16.0)
     assert batch_cost.window_hop(0.0, 15.0, 600.0) == (30.0, 15.0)
-    assert batch_cost.overlap_factor(0.0, 0.0, 600.0) == pytest.approx(30 / 26 / 2)
-    assert batch_cost.overlap_factor(24.0, 0.0, 600.0) == pytest.approx(24 / 20 / 2)
+    assert batch_cost.overlap_factor(0.0, 0.0, 600.0) == pytest.approx(30 / 22 / 2)
+    assert batch_cost.overlap_factor(24.0, 0.0, 600.0) == pytest.approx(24 / 16 / 2)
     assert batch_cost.overlap_factor(0.0, 15.0, 600.0) == pytest.approx(1.0)
     assert batch_cost.overlap_factor(0.0, 22.5, 600.0) == pytest.approx(30 / 22.5 / 2)
 
@@ -187,7 +187,7 @@ def test_window_hop_scales_the_pass_count(tmp_path, capsys):
                       cfg={"sr": 0, "window": 30.0, "hop": 12.0})["gpu_seconds"]
     assert half == pytest.approx(60 * RTF48, abs=0.06)       # 30/15 = 50 % overlap is the table
     assert tight == pytest.approx(half * 1.25, abs=0.12)     # 30/12 = 2.5 passes -> /2
-    assert default == pytest.approx(half * (30 / 26 / 2), abs=0.06)  # context-padded default
+    assert default == pytest.approx(half * (30 / 22 / 2), abs=0.06)  # context-padded default
 
 
 def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
@@ -196,7 +196,7 @@ def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
     base = _estimate(capsys, [f], durations=dur, single=False)
     hop = _estimate(capsys, [f], durations=dur, single=False,
                     cfg={"sr": 0, "window": 0.0, "hop": 6.0})
-    assert base["gpu_seconds"] == pytest.approx(60 * RTF48 * (30 / 26 / 2), abs=0.06)
+    assert base["gpu_seconds"] == pytest.approx(60 * RTF48 * (30 / 22 / 2), abs=0.06)
     assert hop["gpu_seconds"] == pytest.approx(60 * RTF48 * 2.5, abs=0.2)
 
 
@@ -462,9 +462,9 @@ def test_model_rtf_and_file_gpu_seconds_match_the_estimate_formula():
         10.0 * RTF48 * 0.5)
     assert batch_cost.file_gpu_seconds(10.0, 48000, 1, "bf16", 24.0, 12.0) == pytest.approx(
         10.0 * RTF48 * MONO * 0.5)
-    # 60 s tiles context-padded chunks by default: 30/26 passes = 0.577 of the table
+    # 60 s tiles context-padded chunks by default: 30/22 passes = 0.682 of the table
     assert batch_cost.file_gpu_seconds(60.0, 48000, 2, "bf16", 0.0, 0.0) == pytest.approx(
-        60.0 * RTF48 * (30 / 26 / 2))
+        60.0 * RTF48 * (30 / 22 / 2))
     # explicit hop 15 s = 50 % Hann overlap: full table rate
     assert batch_cost.file_gpu_seconds(60.0, 48000, 2, "bf16", 30.0, 15.0) == pytest.approx(
         60.0 * RTF48)

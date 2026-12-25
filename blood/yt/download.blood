@@ -1,7 +1,7 @@
 /// Streaming HTTP range downloader and ffmpeg muxing.
 namespace blood_yt
 
-const RANGE_CHUNK_BYTES: u64 = 10 * 1024 * 1024
+pub const RANGE_CHUNK_BYTES: u64 = 10 * 1024 * 1024
 
 priv fn resolve_location(base: str, loc: str) -> str {
     if loc.starts_with("http://") || loc.starts_with("https://") { return loc.clone() }

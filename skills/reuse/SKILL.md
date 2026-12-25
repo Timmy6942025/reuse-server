@@ -10,6 +10,15 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 8-48 kHz in and out. This project runs it on Modal GPUs. This skill is about
 *using* it, not training or modifying it.
 
+**Local-only: never deploy.** reuse-server is meant to run on the user's machine.
+`reuse web` is the local console (binds `127.0.0.1` only); GPU jobs run
+ephemerally via `modal run` (`reuse enhance`) and stop when the command exits.
+Never run `reuse deploy` or `modal deploy` and never create a public web
+endpoint. `reuse deploy` is disabled by default and refuses unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. `reuse deploy --stop`
+only stops an existing deployment. `--deployed` / `REUSE_DEPLOYED=1` is a read
+path that falls back to ephemeral `modal run` when nothing is deployed.
+
 ## Prerequisites
 
 - A Modal account with a payment method (Starter includes $30/month of free
@@ -62,7 +71,8 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 2. **Pick settings.** Defaults are good for most speech:
    - `reuse enhance in.wav out.wav` - adaptive rate (the file's own rate; 32 kHz
      for band-limited input), auto window (up to 30 s), context-padded chunks
-     (2 s context each side, 4 s crossfade), stereo per channel, bf16.
+     (4 s context each side, 8 s crossfade, balanced edge keeps), stereo per
+     channel, bf16.
    - `--preset quality` - adaptive rate + 24 s context-padded windows (best
      fidelity).
    - `--preset fast` - 32 kHz with auto windows, ~1.4x cheaper than 48 kHz
@@ -220,20 +230,23 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
    batches. Download failures also appear in `failed_files` keyed by the video
    URL and count in `failed`.
 
-   **Faster startup (optional):** `reuse deploy` deploys `modal_app.py` once
-   (prints the app id/URL; `reuse deploy --stop` stops it). Add
-   `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy
-   --web`) to also enable the deployed web console; plain `reuse deploy`
-   without a token leaves the web endpoint disabled (`503`). Then
-   `reuse enhance ... --deployed` (or `REUSE_DEPLOYED=1`) runs on the deployed
-   app so Modal's GPU memory snapshot applies: measured restored startup is
-   1.8-3.9 s call -> first event (first hit 10.5 s while creating the snapshot)
-   versus 8.8 s call -> first event / 12.4 s process -> first event ephemeral.
-   If the app is not deployed or unreachable, the run prints one note and falls
-   back to the ephemeral `modal run` path. Modal snapshots are per worker type,
-   so the first few calls of a fresh deployment may each create one (10-17 s);
-   later calls on a warm worker type restore in 1.8-3.9 s. A deployed app also
-   bills up to 10 s scaledown idle after its last call.
+   **Faster startup (optional, disabled by default):** reuse-server is
+   local-only and never meant to be deployed. `reuse deploy` refuses unless
+   `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy. `reuse deploy --stop`
+   stops an existing deployment. If a deployment already exists, `reuse deploy`
+   deploys `modal_app.py` once (prints the app id/URL) and `reuse deploy --web
+   --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) also enables the
+   deployed web console; plain `reuse deploy` without a token leaves the web
+   endpoint disabled (`503`). Then `reuse enhance ... --deployed` (or
+   `REUSE_DEPLOYED=1`) runs on the deployed app so Modal's GPU memory snapshot
+   applies: measured restored startup is 1.8-3.9 s call -> first event (first
+   hit 10.5 s while creating the snapshot) versus 8.8 s call -> first event /
+   12.4 s process -> first event ephemeral. If the app is not deployed or
+   unreachable, the run prints one note and falls back to the ephemeral
+   `modal run` path. Modal snapshots are per worker type, so the first few
+   calls of a fresh deployment may each create one (10-17 s); later calls on a
+   warm worker type restore in 1.8-3.9 s. A deployed app also bills up to 10 s
+   scaledown idle after its last call.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -251,8 +264,8 @@ These come from the shared `batch_cost.py` model, measured on L40S (SM89)
 before the Dec 24-25 sm_89-only kernels (stock path): RTF 0.31 at 48 kHz, 0.22
 at 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap,
 measured 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
-context-padded chunks (30 s window, 2 s context each side, 26 s hop) price at
-0.577 of that table (0.179 for stereo 48 kHz); per-file CPU
+context-padded chunks (30 s window, 4 s context each side, 22 s hop) price at
+0.682 of that table (0.211 for stereo 48 kHz); per-file CPU
 1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
 upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
@@ -260,14 +273,17 @@ snapshot-restored deployed app) dominates very short clips. With the sm_89-only
 kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
 (L40S, Dec 25: 37.4 s GPU pass, 57.4 s end-to-end wall, ~$0.033 for a 600 s
 file with the pipeline-efficiency integration; production 77.0 s / $0.045 on
-current main; see `docs/performance.md`). The context-padded default on
-current main `510931a1` measures 44.6 s / $0.0232 for the 600 s mono file
-(GPU pass 23.4 s, GPU-only RTF 0.039) and 71.8 s / $0.0388 for the 600 s
-stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15` on the
-same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
-(REUS-73). With the REUS-77 wall-overhead changes the same batch-mode runs
-measure 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo (4-run means;
-server-side elapsed 22.2 s / 44.1 s, outputs byte-identical). With `--deployed` /
+current main; see `docs/performance.md`). The balanced context default
+(REUS-78: 4 s context, 8 s crossfade, 22 s hop, 27 windows) measures 43.3 s /
+$0.0242 for the 600 s mono file (GPU pass 25.1 s, GPU-only RTF 0.042); the
+REUS-74 2 s-context default on current main `510931a1` measures 44.6 s /
+$0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and
+71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s, GPU-only RTF
+0.076); explicit `--hop 15` on the same branch measures 56.1 s / $0.0312 mono
+and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77 wall-overhead changes the REUS-74 config
+measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo in batch mode
+(4-run means; server-side elapsed 22.2 s / 44.1 s, outputs byte-identical).
+With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.
@@ -315,6 +331,12 @@ reuse web --port 9000 --passthrough out.flac   # other knobs
 `--passthrough FILE` makes every finished job return that file as its result -
 handy with `--stub` for UI work without a GPU.
 
+**The local console is `reuse web`.** It binds `127.0.0.1` only, needs no token
+and is the supported console. reuse-server is local-only and never meant to be
+deployed; the deployed console below is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1`) and must not be used to expose a public
+endpoint.
+
 The command blocks, so start it in the background and then open
 http://127.0.0.1:8765 in a browser. The console does A/B playback, waveform and
 spectrogram views, crop, precision/channel choice and a run-history drawer.
@@ -324,10 +346,13 @@ container, per-row progress parsed from the CLI bar, per-row download links,
 "Download all (this batch)" zip with CLI-style `-1`/`-2` naming, one cost
 confirmation per batch, a batch receipt (done/failed, elapsed, ETA, audio,
 throughput, cost), a stop after three consecutive failed files, and reload
-reattach to a live batch. The store holds at most 1 GiB in memory, 500 files
-per batch and 20 batches (oldest finished evicted, 60 s grace); the batch
-deadline scales from total audio (floor 30 min, cap 4 h). MP4 batches need a
-CLI with `--out-ext mp4` (this checkout has it).
+reattach to a live batch. The local server holds at most 1 GiB of single-job
+results in memory, 16 GiB of batch/download staging on disk
+(`REUSE_MAX_TOTAL_MB`/`REUSE_MAX_STORE_MB`/`REUSE_MAX_INGEST_MB`), 500 files
+per batch, 500 waiting YouTube downloads (`REUSE_MAX_INGEST_ITEMS`) and 20
+batches (oldest finished evicted, 60 s grace); YouTube downloads run at most 3
+at a time, and the batch deadline scales from total audio (floor 30 min, cap
+4 h). MP4 batches need a CLI with `--out-ext mp4` (this checkout has it).
 
 **YouTube input**: under the drop zone, **or upload from YouTube** expands a
 single paste box for a video, playlist/series or channel link; press Enter and
@@ -354,13 +379,17 @@ starts); private/unavailable/age-restricted/members-only/region-locked/
 not-found errors do not retry. Playlists skip unavailable entries and report a
 clear error when none are playable.
 
-**Deployed console:** `reuse deploy --web --token TOKEN` (or
-`REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same page and the full
-console API (single jobs, batch queue, server-side YouTube, `/store`) as a
-Modal web endpoint. The token is required: the server refuses to serve without
-one (`503`), compares it in constant time and returns `401` when it is missing
-or wrong. Open the printed console URL once with `?token=TOKEN` (it sets a
-cookie for the browser UI), or send `X-Reuse-Token` / `Authorization: Bearer`.
+**Deployed console (disabled by default; do not deploy):** reuse-server is
+local-only and never meant to be deployed. `reuse deploy` and `reuse deploy
+--web` require `REUSE_ALLOW_DEPLOY=1`; without it the command exits 2 with a
+local-only error and runs nothing. If you ever opt in, `reuse deploy --web
+--token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same
+page and the full console API (single jobs, batch queue, server-side YouTube,
+`/store`) as a Modal web endpoint. The token is required: the server refuses to
+serve without one (`503`), compares it in constant time and returns `401` when
+it is missing or wrong. Open the printed console URL once with `?token=TOKEN`
+(it sets a cookie for the browser UI), or send `X-Reuse-Token` /
+`Authorization: Bearer`.
 Results persist on the `reuse-results` Volume at `/results` (single jobs
 `/results/{job_id}.{ext}`, batches under `/results/batches/{batch_id}/`,
 YouTube staging under `/results/yt/{ingest_id}/`), so they survive container
@@ -449,7 +478,11 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
 
 ## Pitfalls
 
-- **A Modal web endpoint is public.** `reuse deploy --web` requires a token
+- **Local-only: never deploy.** reuse-server is meant to run locally; `reuse web`
+  is the local console (`127.0.0.1` only) and ephemeral `modal run` is the only
+  GPU path. `reuse deploy` and `modal deploy` are disabled unless
+  `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. A Modal web endpoint
+  is public: if you ever opt in, `reuse deploy --web` requires a token
   (`--token` or `REUSE_WEB_TOKEN`), the server refuses to serve without one,
   and the token is the only gate on the public URL - keep it secret and stop
   the app when done (`reuse deploy --stop` or `modal app stop reuse-server`).
@@ -457,8 +490,9 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
   (`503`). CLI runs are ephemeral and private unless `--deployed` /
   `REUSE_DEPLOYED=1` is used.
 - Window is capped at 30 s - bigger windows can OOM the GPU. By default the
-  file is split into context-padded chunks (window W, 2 s context each side,
-  hop W - 4 s, 4 s crossfade, full-length edge windows); an explicit `--hop`
+  file is split into context-padded chunks (window W, 4 s context each side,
+  hop W - 8 s, 8 s crossfade, full-length edge windows with balanced keeps);
+  an explicit `--hop`
   selects Hann overlap-add. With an explicit `--window`, a larger `--hop` is
   clamped to window/2; with an automatic window, `--hop` over 30 s or over a
   file's automatic window is rejected (exit 2).

@@ -10,6 +10,12 @@
 Needs a Modal account signed in on this machine (`modal setup`, or the web
 console's "Sign in with Modal" when running `web/dev_server.py --modal`).
 Jobs run on the GPU through your account and stop when the command exits.
+
+reuse-server is local-only and never meant to be deployed: `reuse web` is the
+local console (127.0.0.1 only), ephemeral `modal run` (`reuse enhance`) is the
+only GPU path, and `reuse deploy` / `modal deploy` are disabled unless
+REUSE_ALLOW_DEPLOY=1 is set explicitly. `reuse deploy --stop` still stops an
+existing deployment.
 """
 from __future__ import annotations
 
@@ -87,7 +93,7 @@ PRESETS = {
     "quality": dict(sr=0, window=24.0),
     # fast: the cheap rate for band-limited speech. Windows stay auto (up to
     # 30 s): pinning 12/6 s costs ~6 dB SI-SDR and more passes (context
-    # windowing: 12 s window = 1.5 passes vs 1.15 at 30 s).
+    # windowing: 12 s window = 2.0 passes vs 1.36 at 30 s).
     "fast": dict(sr=32000),
 }
 
@@ -123,6 +129,14 @@ def _env_flag(name: str) -> bool:
 def _deployed_mode(args) -> bool:
     """Run against the deployed app (GPU memory snapshot): --deployed or REUSE_DEPLOYED=1."""
     return bool(getattr(args, "deployed", False)) or _env_flag("REUSE_DEPLOYED")
+
+
+ALLOW_DEPLOY_ENV = "REUSE_ALLOW_DEPLOY"
+
+
+def _deploy_allowed() -> bool:
+    """reuse-server is local-only: deploying requires an explicit opt-in."""
+    return _env_flag(ALLOW_DEPLOY_ENV)
 
 
 CONFIG_ENV = "REUSE_CONFIG"
@@ -294,7 +308,7 @@ def _fmt_s(x: float) -> str:
 
 
 _GPU_PRICE = GPU_PRICE  # legacy name: the single-file path prices with it
-APP_NAME = "reuse-server"  # modal_app.py's App name: `reuse deploy` and the snapshot path
+APP_NAME = "reuse-server"  # modal_app.py's App name: `reuse deploy` (disabled by default) and the snapshot path
 
 _ANALYZE_LIMIT = 50       # content checks per file: sample bigger batches instead
 _VIDEO_CONTAINERS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -1562,7 +1576,7 @@ def _deployed_app_id() -> str:
 
 
 def cmd_deploy(args) -> int:
-    """Deploy modal_app.py so jobs use the GPU memory snapshot, or stop it."""
+    """Deploy modal_app.py (disabled by default: reuse-server is local-only), or stop it."""
     if args.stop:
         try:
             r = _run_modal_cli("app", "stop", APP_NAME, "-y", timeout=120)
@@ -1576,6 +1590,18 @@ def cmd_deploy(args) -> int:
             return 0
         print(err or out or f"error: modal app stop failed (exit {r.returncode})", file=sys.stderr)
         return r.returncode or 1
+    if not _deploy_allowed():
+        print(
+            "error: reuse-server is local-only and never meant to be deployed; "
+            "`reuse deploy` is disabled.\n"
+            "  The local console is `reuse web` (127.0.0.1 only); GPU jobs run "
+            "ephemerally via `modal run` (`reuse enhance`).\n"
+            "  `reuse deploy --web` (public console) is disabled too; use `reuse web` locally.\n"
+            "  To stop an existing deployment: reuse deploy --stop\n"
+            f"  To deploy anyway, opt in explicitly: {ALLOW_DEPLOY_ENV}=1 reuse deploy",
+            file=sys.stderr,
+        )
+        return 2
     root = Path(__file__).resolve().parent
     app_file = root / "modal_app.py"
     if not app_file.is_file():
@@ -3587,7 +3613,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     run_all()
                 except _DeployedMissing:
                     print(f"note: deployed app '{APP_NAME}' not found or unreachable - "
-                          "falling back to ephemeral modal run (deploy it with: reuse deploy)",
+                          "falling back to ephemeral modal run "
+                          "(reuse-server is local-only; no deployment expected)",
                           file=sys.stderr)
                     deployed = False
                     startup_s = STARTUP_S
@@ -4225,7 +4252,8 @@ def cmd_enhance(args) -> int:
                 if not _is_deployed_missing(e):
                     raise
                 print(f"note: deployed app '{APP_NAME}' not found or unreachable - "
-                      "falling back to ephemeral modal run (deploy it with: reuse deploy)",
+                      "falling back to ephemeral modal run "
+                      "(reuse-server is local-only; no deployment expected)",
                       file=sys.stderr)
                 deployed = False
                 call_ephemeral()
@@ -4718,6 +4746,7 @@ _reuse_complete() {
             COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
             ;;
         deploy)
+            # deploy is disabled by default (local-only); --stop works; REUSE_ALLOW_DEPLOY=1 opts in
             COMPREPLY=( $(compgen -W "--stop --web --token -h --help" -- "${cur}") )
             ;;
         web)
@@ -4743,7 +4772,7 @@ _reuse() {
         'calibrate:compare recorded GPU-seconds with the cost model'
         'update:update a git checkout to the latest main'
         'doctor:check the local setup'
-        'deploy:deploy or stop the Modal app'
+        'deploy:deploy or stop the Modal app (disabled by default: local-only)'
         'web:serve the local web console'
         'watch:watch a folder and enhance new files'
         'quick-action:install or remove the macOS Finder Quick Action'
@@ -4776,7 +4805,7 @@ _reuse() {
                 '--end[crop end in seconds]:seconds:' \
                 '--json[machine-readable output]' \
                 '--progress[keep the live progress bar]' \
-                '--deployed[run on the deployed app]' \
+                '--deployed[run on a deployed app if one exists (local-only; falls back to ephemeral)]' \
                 '--loudness[target integrated loudness in LUFS]:lufs:' \
                 '--true-peak[true-peak ceiling in dBTP]:dbtp:' \
                 '*:input file:_files'
@@ -4798,7 +4827,7 @@ _reuse() {
                 '--out-ext[output format]:format:(flac wav mp3 m4a mp4)' \
                 '--parallel[run up to N files at once]:n:' \
                 '--progress[keep the live progress bar]' \
-                '--deployed[run on the deployed app]' \
+                '--deployed[run on a deployed app if one exists (local-only; falls back to ephemeral)]' \
                 '--loudness[target integrated loudness in LUFS]:lufs:' \
                 '--true-peak[true-peak ceiling in dBTP]:dbtp:' \
                 '1:folder:_files -/'
@@ -4810,7 +4839,7 @@ _reuse() {
             _arguments '--check[report only]' '--json[machine-readable output]'
             ;;
         deploy)
-            _arguments '--stop[stop the deployed app]' '--web[deploy the web console]' '--token[console access token]:token:'
+            _arguments '--stop[stop an existing deployment]' '--web[deploy the public web console (disabled by default)]' '--token[console access token]:token:'
             ;;
         web)
             _arguments '--port[port on 127.0.0.1]:port:' '--stub[fake backend]' '--passthrough[file returned for every job]:file:_files'
@@ -4833,7 +4862,7 @@ complete -c reuse -n "__fish_use_subcommand" -a analyze -d "inspect files and su
 complete -c reuse -n "__fish_use_subcommand" -a calibrate -d "compare recorded GPU-seconds with the cost model"
 complete -c reuse -n "__fish_use_subcommand" -a update -d "update a git checkout to the latest main"
 complete -c reuse -n "__fish_use_subcommand" -a doctor -d "check the local setup"
-complete -c reuse -n "__fish_use_subcommand" -a deploy -d "deploy or stop the Modal app"
+complete -c reuse -n "__fish_use_subcommand" -a deploy -d "deploy or stop the Modal app (disabled by default: local-only)"
 complete -c reuse -n "__fish_use_subcommand" -a web -d "serve the local web console"
 complete -c reuse -n "__fish_use_subcommand" -a watch -d "watch a folder and enhance new files"
 complete -c reuse -n "__fish_use_subcommand" -a quick-action -d "install or remove the macOS Finder Quick Action"
@@ -4859,7 +4888,7 @@ complete -c reuse -n "__fish_seen_subcommand_from enhance" -l start -x -d "crop 
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l end -x -d "crop end in seconds"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l json -d "machine-readable output"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l progress -d "keep the live progress bar"
-complete -c reuse -n "__fish_seen_subcommand_from enhance" -l deployed -d "run on the deployed app"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l deployed -d "run on a deployed app if one exists (local-only; falls back to ephemeral)"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l loudness -x -d "target integrated loudness in LUFS"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l true-peak -x -d "true-peak ceiling in dBTP"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -F
@@ -4879,7 +4908,7 @@ complete -c reuse -n "__fish_seen_subcommand_from watch" -l no-silence-skip -d "
 complete -c reuse -n "__fish_seen_subcommand_from watch" -l out-ext -xa "flac wav mp3 m4a mp4" -d "output format"
 complete -c reuse -n "__fish_seen_subcommand_from watch" -l parallel -x -d "run up to N files at once"
 complete -c reuse -n "__fish_seen_subcommand_from watch" -l progress -d "keep the live progress bar"
-complete -c reuse -n "__fish_seen_subcommand_from watch" -l deployed -d "run on the deployed app"
+complete -c reuse -n "__fish_seen_subcommand_from watch" -l deployed -d "run on a deployed app if one exists (local-only; falls back to ephemeral)"
 complete -c reuse -n "__fish_seen_subcommand_from watch" -l loudness -x -d "target integrated loudness in LUFS"
 complete -c reuse -n "__fish_seen_subcommand_from watch" -l true-peak -x -d "true-peak ceiling in dBTP"
 complete -c reuse -n "__fish_seen_subcommand_from watch" -F
@@ -4890,8 +4919,8 @@ complete -c reuse -n "__fish_seen_subcommand_from calibrate" -l json -d "machine
 complete -c reuse -n "__fish_seen_subcommand_from calibrate" -F
 complete -c reuse -n "__fish_seen_subcommand_from update" -l check -d "report only"
 complete -c reuse -n "__fish_seen_subcommand_from update" -l json -d "machine-readable output"
-complete -c reuse -n "__fish_seen_subcommand_from deploy" -l stop -d "stop the deployed app"
-complete -c reuse -n "__fish_seen_subcommand_from deploy" -l web -d "deploy the web console"
+complete -c reuse -n "__fish_seen_subcommand_from deploy" -l stop -d "stop an existing deployment"
+complete -c reuse -n "__fish_seen_subcommand_from deploy" -l web -d "deploy the public web console (disabled by default)"
 complete -c reuse -n "__fish_seen_subcommand_from deploy" -l token -x -d "console access token"
 complete -c reuse -n "__fish_seen_subcommand_from web" -l port -x -d "port on 127.0.0.1"
 complete -c reuse -n "__fish_seen_subcommand_from web" -l stub -d "fake backend"
@@ -4927,7 +4956,7 @@ def main(argv=None) -> int:
                    help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     e.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content: native rate, or 32 kHz for band-limited input; the default)")
     e.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    e.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
+    e.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.36 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     e.add_argument("--amp", choices=["bf16", "none"], default=None,
                    help="compute precision (default bf16)")
     e.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
@@ -4958,9 +4987,9 @@ def main(argv=None) -> int:
                    help="keep the live progress bar even when stderr is not a terminal "
                         "(for UIs that parse it)")
     e.add_argument("--deployed", action="store_true",
-                   help="run on the deployed app (reuse deploy) so GPU memory snapshots apply; "
-                        "falls back to ephemeral modal run when it is not deployed "
-                        "(also: REUSE_DEPLOYED=1)")
+                   help="run on a deployed app if one exists (reuse-server is local-only and "
+                        "never deployed by default); falls back to ephemeral modal run when "
+                        "it is not deployed (also: REUSE_DEPLOYED=1)")
     e.add_argument("--loudness", type=float, default=None, metavar="LUFS",
                    help="normalize the enhanced output to this integrated loudness "
                         "(e.g. -16; off by default)")
@@ -4991,11 +5020,19 @@ def main(argv=None) -> int:
     d.set_defaults(func=cmd_doctor)
 
     dp = sub.add_parser("deploy",
-                        help="deploy modal_app.py so jobs use the GPU memory snapshot and the "
-                             "web console (or --stop it)")
-    dp.add_argument("--stop", action="store_true", help="stop the deployed reuse-server app")
+                        help="disabled by default (reuse-server is local-only); stop an "
+                             "existing deployment with --stop; deploying requires "
+                             "REUSE_ALLOW_DEPLOY=1",
+                        description="reuse-server is local-only and never meant to be "
+                                    "deployed; `reuse deploy` is disabled unless "
+                                    "REUSE_ALLOW_DEPLOY=1 is set explicitly. Use `reuse web` "
+                                    "for the local console and ephemeral `modal run` for GPU "
+                                    "jobs. `reuse deploy --stop` stops an existing deployment.")
+    dp.add_argument("--stop", action="store_true",
+                    help="stop the deployed reuse-server app (if any)")
     dp.add_argument("--web", action="store_true",
-                    help="deploy the public web console (requires --token or REUSE_WEB_TOKEN)")
+                    help="deploy the public web console (disabled by default; requires "
+                         "REUSE_ALLOW_DEPLOY=1 and --token or REUSE_WEB_TOKEN)")
     dp.add_argument("--token", default=None,
                     help="console access token for --web (or set REUSE_WEB_TOKEN)")
     dp.set_defaults(func=cmd_deploy)
@@ -5019,7 +5056,7 @@ def main(argv=None) -> int:
                     help="quality: adaptive rate + 24 s context-padded windows \u00b7 fast: 32 kHz, auto windows")
     wa.add_argument("--sr", type=int, help="processing rate in Hz (0 = pick from content)")
     wa.add_argument("--window", type=_secs, help="window in seconds (default: auto, max 30)")
-    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.15 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
+    wa.add_argument("--hop", type=_secs, help="hop in seconds (default: context-padded chunks, ~1.36 passes; an explicit --hop selects Hann overlap-add, default window / 2 = 50 %% overlap)")
     wa.add_argument("--amp", choices=["bf16", "none"], default=None,
                     help="compute precision (default bf16)")
     wa.add_argument("--gpu", default=None, help="L40S (default, best value) or H100")
@@ -5033,7 +5070,8 @@ def main(argv=None) -> int:
     wa.add_argument("--progress", action="store_true",
                     help="keep the live progress bar even when stderr is not a terminal")
     wa.add_argument("--deployed", action="store_true",
-                    help="run on the deployed app (reuse deploy) so GPU memory snapshots apply")
+                    help="run on a deployed app if one exists (reuse-server is local-only and "
+                         "never deployed by default); falls back to ephemeral modal run")
     wa.add_argument("--loudness", type=float, default=None, metavar="LUFS",
                     help="normalize the enhanced output to this integrated loudness (e.g. -16)")
     wa.add_argument("--true-peak", type=float, default=None, metavar="DBTP",
