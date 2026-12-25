@@ -11,6 +11,11 @@ container (48 kHz stereo, auto 30/15 s windows): 0.317 steady state, 0.327
 including decode and FLAC encode; the table below rounds that to 0.31. A file
 whose duration fits in one window (including the automatic window for files up
 to 30 s) runs one exact pass, so `overlap_factor` is 0.5 for it.
+
+With no explicit hop the server uses context-padded chunks: window W, context
+C = min(2 s, W/4) each side, hop W - 2C (30 s window -> 26 s hop -> 1.154
+passes, 0.577 of the 50 % table). An explicit hop selects Hann overlap-add
+with (W / hop) / 2.
 """
 from __future__ import annotations
 
@@ -61,19 +66,33 @@ def file_gpu_seconds(audio_s: float, rate: int, channels: int = 2, amp: str = "b
             * overlap_factor(window, hop, audio_s))
 
 
+def context_seconds(window: float) -> float:
+    """Context per side for the default context-padded windowing (2 s, scaled
+    down for short windows so the hop stays at least half the window)."""
+    return min(2.0, float(window) / 4.0)
+
+
 def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, float]:
-    """The window/hop the server will actually use (0 = auto up to 30 s)."""
+    """The window/hop the server will actually use (0 = auto up to 30 s).
+
+    No explicit hop means context-padded chunks (hop = W - 2C); an explicit
+    hop means Hann overlap-add with that hop.
+    """
     if window <= 0:
         w = min(max(6.0, float(duration_s)), 30.0)
-        return w, (hop if hop > 0 else w / 2)
-    return window, (hop if hop > 0 else window / 2)
+        if hop > 0:
+            return w, hop
+        return w, w - 2 * context_seconds(w)
+    if hop > 0:
+        return window, hop
+    return window, window - 2 * context_seconds(window)
 
 
 def overlap_factor(window: float, hop: float, duration_s: float) -> float:
     """Pass count relative to the 50 % overlap the GPU rates were measured at."""
     w, h = window_hop(window, hop, duration_s)
     if duration_s <= w:
-        return 0.5  # the whole file fits in one window: plan_windows runs one exact pass
+        return 0.5  # the whole file fits in one window: one exact pass
     return max(0.1, (w / h) / 2.0)
 
 

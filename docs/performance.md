@@ -44,32 +44,67 @@ pass). Re-measured on current main `bc0351d1` with the integrated pipeline
 (streaming `gpu_pass_s`) vs 38.5 s (production incl. OLA) mono, 74.8 vs
 75.4 s stereo - unchanged within run-to-run noise.
 
+**Context-padded default (REUS-74, integrated `process_audio`, L40S SM89):**
+the 600 s mono 48 kHz file runs 24 windows (720 s of model input, 1.154
+passes) in **21.5 / 20.5 s** of enhancer time (two runs; in-container wall
+23.4 / 22.5 s, peak 6.8 GB) vs 41 windows (1200 s input) in **35.9 / 35.9 s**
+for Hann 30/15 (wall 37.5 / 37.4 s, peak 8.6 GB). The 600 s stereo 48 kHz
+file runs 48 windows (1440 s input) in **43.1 / 43.1 s** (wall 47.4 / 47.4 s,
+peak 6.8 GB). GPU-only RTF (enhancer time / audio time): **0.036 mono /
+0.072 stereo** for context chunks vs 0.060 mono for Hann 30/15.
+
 **End-to-end (real CLI wall time and cost):** 10-minute file (600 s mono
-48 kHz 16-bit WAV, 20× tiled 30 s speech clip, 57.6 MB), L40S (SM89), 30 s
-windows / hop 15 s (25 % overlap), bf16, FLAC output, ephemeral `modal run`.
-Production on current main `bc0351d1` measures **77.0 s wall (RTF 0.128),
-$0.0447** per 10-min file ($0.268/audio-hour end-to-end, 1.05 CPU/RAM factor
-included). With the pipeline-efficiency integration (lossless local upload
-compression + streaming the result during the GPU pass, below) the same file
-measures **57.4 s mean (58.1 / 56.7 s), RTF 0.096, $0.0333** per 10-min file
-($0.200/audio-hour end-to-end) - **19.6 s (25.5%) faster and 25.5% cheaper**
-than production on current main; against the REUS-69 production baseline
-(69.0 s / $0.0400 / $0.240 per audio-hour; A/B runs 70.5 / 84.0 s) the
-integrated mean is 11.6 s (16.8%) faster. The GPU pass is 38.6 s of the
-integrated wall (`gpu_pass_s` 38.5 / 38.7 s; GPU-only RTF 0.064, the
-documented 0.062 / 37.4 s unchanged within noise). The rest is ephemeral
-`modal run` startup + the 20.45 MB FLAC upload (57.6 MB WAV transcoded
-locally in 0.47 s; decoded PCM md5 identical), decode (~0.4 s), and the
-overlapped FLAC encode + 53.6 MB result transfer (chunks start arriving
-~3.2 s into the pass; post-GPU tail ~0.04 s in the same-container A/B).
+48 kHz 16-bit WAV, 20× tiled 30 s speech clip, 57.6 MB), L40S (SM89), bf16,
+FLAC output, ephemeral `modal run`. With an explicit `--hop 15` (Hann 30/15,
+25 % overlap), production on current main `bc0351d1` measures **77.0 s wall
+(RTF 0.128), $0.0447** per 10-min file ($0.268/audio-hour end-to-end, 1.05
+CPU/RAM factor included). With the pipeline-efficiency integration (lossless
+local upload compression + streaming the result during the GPU pass, below)
+the same file measures **57.4 s mean (58.1 / 56.7 s), RTF 0.096, $0.0333** per
+10-min file ($0.200/audio-hour end-to-end) - **19.6 s (25.5%) faster and
+25.5% cheaper** than production on current main; against the REUS-69
+production baseline (69.0 s / $0.0400 / $0.240 per audio-hour; A/B runs
+70.5 / 84.0 s) the integrated mean is 11.6 s (16.8%) faster. The GPU pass is
+38.6 s of the integrated wall (`gpu_pass_s` 38.5 / 38.7 s; GPU-only RTF
+0.064, the documented 0.062 / 37.4 s unchanged within noise). The rest is
+ephemeral `modal run` startup + the 20.45 MB FLAC upload (57.6 MB WAV
+transcoded locally in 0.47 s; decoded PCM md5 identical), decode (~0.4 s),
+and the overlapped FLAC encode + 53.6 MB result transfer (chunks start
+arriving ~3.2 s into the pass; post-GPU tail ~0.04 s in the same-container
+A/B).
+
+**Context-padded default (REUS-74, real CLI on current main `510931a1`):**
+the same 600 s mono 48 kHz WAV with the default flags (`--sr 48000`, no
+`--hop`: 30 s window, 2 s context each side, 4 s crossfade, 26 s hop) measures
+**44.6 s mean (48.1 / 41.2 s), RTF 0.074, $0.0232** per 10-min file
+($0.140/audio-hour end-to-end) - **11.5 s (20.5%) faster and 25.6% cheaper**
+than the same branch's explicit `--hop 15` run (**56.1 s mean (57.3 / 55.0 s),
+RTF 0.094, $0.0312** per 10-min file, $0.188/audio-hour; REUS-73 measured
+57.4 s / $0.0333). The GPU pass is 23.4 s mean (`gpu_pass_s` 23.2 / 23.6 s;
+GPU-only RTF 0.039) vs 37.0 s mean for Hann 30/15 (`gpu_pass_s` 37.9 / 36.2 s;
+GPU-only RTF 0.062). The rest is startup + the 20.45 MB FLAC upload + decode +
+the overlapped FLAC encode/transfer.
 
 **Default stereo 10-minute file** (600 s stereo 48 kHz 16-bit WAV, 115.2 MB,
-30 s windows / hop 15 s, bf16, FLAC, L40S SM89, ephemeral): production on
-current main `bc0351d1` **119.6 s (RTF 0.199), $0.0694** per 10-min file
-($0.416/audio-hour); integrated **99.3 s mean (99.0 / 99.7 s), RTF 0.166,
-$0.0577** per 10-min file ($0.346/audio-hour) - **20.2 s (16.9%) faster and
-16.9% cheaper**. Upload 115.2 MB → 40.91 MB FLAC (2.82x, lossless); GPU pass
-76.3 s mean (`gpu_pass_s` 75.3 / 77.2 s; GPU-only RTF 0.127).
+bf16, FLAC, L40S SM89, ephemeral): with an explicit `--hop 15` (Hann 30/15),
+production on current main `bc0351d1` **119.6 s (RTF 0.199), $0.0694** per
+10-min file ($0.416/audio-hour); the REUS-73 integration **99.3 s mean
+(99.0 / 99.7 s), RTF 0.166, $0.0577** per 10-min file ($0.346/audio-hour) -
+**20.2 s (16.9%) faster and 16.9% cheaper**. Upload 115.2 MB → 40.91 MB FLAC
+(2.82x, lossless); GPU pass 76.3 s mean (`gpu_pass_s` 75.3 / 77.2 s; GPU-only
+RTF 0.127). With the context-padded default (`--sr 48000`, no `--hop`), the
+same file measures **71.8 s mean (66.8 / 76.8 s), RTF 0.120, $0.0388** per
+10-min file ($0.233/audio-hour) - **27.5 s (27.7%) faster and 32.8% cheaper**
+than the Hann 30/15 mean; GPU pass 45.5 s mean (`gpu_pass_s` 44.2 / 46.7 s;
+GPU-only RTF 0.076). With the automatic rate (`--amp bf16`, no `--sr`), the
+band-limited benchmark picks 32 kHz: the server pass is 38.6 s mean (`gpu_s`
+38.5 / 38.8 s). Before the resampled-streaming follow-up the 32 kHz → 48 kHz
+output could not stream during the pass, so the 83.6 MB FLAC transferred
+after it and the wall was **94.1 s mean (96.8 / 91.4 s), RTF 0.157, $0.0516**
+per 10-min file ($0.310/audio-hour); `process_audio_stream` now resamples in
+the streaming encoder (same ffmpeg resample/trim/pad chain as `process_audio`,
+byte-identical in tests), so auto-rate output streams during the pass like the
+48 kHz run (end-to-end re-measurement pending Modal credits).
 
 **Quality:** same-container A/B on current main is **byte-identical**:
 mono 53,620,718 bytes (SI-SDR 178.33 dB, max abs 0.0), stereo 107,209,971
@@ -79,6 +114,41 @@ of cuDNN autotuning; since `cudnn.benchmark=False` (REUS-75) separate-container
 outputs are byte-identical too (see Determinism across containers below). The
 8-clip held-out suite (REUS-71 `eval_compare.py`) is objective parity `pass`;
 listening sign-off is pending.
+
+**Quality of the context-padded default (REUS-74):** on the 20-clip
+real-recording suite (`scripts/eval_quality.py --suite real --run
+--compare-production --production-config "48 kHz bf16 hann"`, 157.9 s, all
+clips ≤ 8 s so both configs take the single-window flat pass) the gate passes:
+worst-clip SI-SDR **42.45 dB** vs the fp32 reference (`reverb-librispeech-large`),
+worst LSD 0.26 (`noisy-real-car`); candidate vs production worst-clip SI-SDR
+**59.22 dB**, worst LSD 0.04 - the same output up to GPU nondeterminism. On
+the 9-condition clean-ground-truth suite (60 s clips: clean, noisy, reverb,
+clipped, codec, wideband, quiet_intro, stereo, 16 kHz; REUS-66 clips), the
+context default vs production vs clean ground truth: SI-SDR mean delta
+-0.086 dB, worst delta **-0.575 dB** on `clipped` (9.820 → 9.245 dB; within
+the ±0.6 dB envelope REUS-66 documented for this candidate, 0.075 dB beyond
+the harness's 0.5 dB default tolerance), PESQ worst delta -0.007 (reverb),
+STOI worst delta -0.0016 (noisy), LSD worst delta -0.118 (better), hf_db
+worst delta -0.268 (noisy), SNR worst delta -0.184 (clipped); all other
+conditions within ±0.21 dB SI-SDR. Re-run in the same container/process
+(L40S SM89, on pre-REUS-75 main `510931a1` with the then-default
+`cudnn.benchmark=True`, two repeats each):
+production and candidate repeats are bit-identical, and the clipped delta
+persists at -0.575 dB (PESQ 0.000, STOI -0.0009, LSD -2.443 better, SNR
+-0.186), so it is a deterministic windowing difference (production's 15 s
+half-windows at the edges vs the candidate's full-length 30 s edge windows),
+not cross-container noise; the `cudnn.benchmark=False` variant (now the
+production default since REUS-75) is pending Modal credits. On a 162.9 s concatenated real-recording file (20 clips,
+48 kHz, exercises multi-window blending) candidate vs production is SI-SDR
+14.13 dB, LSD 6.30 dB, STOI 0.9947, hf_db -1.23 dB, max abs 0.485: the model
+is not shift-equivariant, so different chunk boundaries give different
+waveforms even when both are close to clean. The candidate's pre-limit RMS is
++0.54 dB vs production and the context weight sum is exactly 1.0 (min
+0.99999997, max 1.00000003), so blending adds no gain; both configs peak at
+84.4258 s inside the `clipped-librispeech-heavy` clip (context window 3's
+kept region [78, 104] s, not a crossfade), where the candidate reaches 1.574
+vs production's 1.356, so `_limit_peak` scales the candidate more (gain 0.635
+vs 0.737) and the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886).
 
 **What changed (pipeline efficiency, REUS-69/73):** (1) **lossless local
 upload compression** - PCM WAV/AIFF (16/24-bit) and video audio tracks are
@@ -90,7 +160,7 @@ and the growing output file is tailed so chunks reach the client while the
 pass is still running (`process_audio_stream`); the client patches the final
 FLAC/WAV header (total samples, MD5, RIFF sizes) from the `done` event. An
 overshoot (> 1.0) aborts the encoder, finishes the pass, applies `_limit_peak`
-and re-encodes with a `restart` event; mp3/m4a/mp4, resampling, dual mono and
+and re-encodes with a `restart` event; mp3/m4a/mp4, dual mono and
 tagged sources fall back to the existing encoder and stream the finished file.
 `stream=False` defaults and the `_accepts_stream` probe keep older deployed
 apps and clients working. The old 93.3 s / RTF 0.151 headline (616 s, L40S
@@ -103,9 +173,26 @@ or result transfer), so the like-for-like GPU time per audio-second is 2.4x
 lower (93.3 s for 616 s → 37.4 s for 600 s), while ~46 % of the pre-integration
 end-to-end wall was startup/CPU/transfer.
 
+**What changed (context-padded default, REUS-74):** the default windowing is
+now context-padded overlap-save (`reuse_core.chunking.plan_context_windows` /
+`run_context_ola`): a 30 s window is fed to the model but only its central
+26 s is kept (2 s of context each side is discarded), adjacent kept regions
+are blended over a 4 s raised-cosine crossfade, and the first/last chunks are
+full-length 30 s windows (`full_edges`). A file that fits in one window is a
+single flat pass, identical to before. An explicit `--hop` selects the legacy
+Hann overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset
+quality` pins 24 s context-padded windows. `batch_cost.overlap_factor` prices
+the context default at 0.577 of the 50 % table (30/26/2), and the streaming
+path (`process_audio_stream`) uses the same planner and weights. Resampled
+output (processing rate != source rate) now streams too: `_StreamEncoder`
+applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
+auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
+instead of transferring after it.
+
 | GPU | kernels | config | RTF (GPU-only) | RTF (end-to-end wall) | $ per audio-minute (GPU-only) | 10-min file (wall, cost) |
 |---|---|---|---|---|---|---|
 | L40S (SM89) | sm_89 custom | 30 s windows, 25 % overlap, bf16 | **0.062** | **0.096** | ~$0.0021 | 57.4 s, ~$0.033 end-to-end (~$0.021 GPU-only) |
+| L40S (SM89) | sm_89 custom | 30 s context chunks (26 s hop), bf16 | **0.039** | **0.074** | ~$0.0013 | 44.6 s mono / 71.8 s stereo, ~$0.023 / ~$0.039 end-to-end (~$0.014 / ~$0.027 GPU-only) |
 | L40S (SM89) | sm_89 custom | 30 s windows, no overlap, bf16 | 0.032 | 0.083 | ~$0.0011 | 49.8 s, ~$0.029 end-to-end (~$0.011 GPU-only) |
 | H100 | pre-kernel, not re-measured | 30 s windows, no overlap, bf16 | 0.130* | — | ~$0.009* | ~1.3 min, ~$0.09* |
 
@@ -399,20 +486,24 @@ loss on wideband material - yet still bought the best value.
 ## What "under one minute" would take
 
 For a 10-minute file on L40S (SM89, sm_89 custom kernels) the GPU pass is
-already under a minute: **37.4 s** (GPU-only RTF 0.062, 30 s / 25 %) and
-**19.4 s** with no overlap (hop = window, GPU-only RTF 0.032). End-to-end wall
-on ephemeral `modal run` is now **57.4 s** (RTF 0.096) for the 25 %-overlap
-mono file with the pipeline-efficiency integration (production on current main
-`bc0351d1`: 77.0 s, RTF 0.128; pre-integration baseline 69.0 s, RTF 0.115) and
-**49.8 s** (RTF 0.083) with no overlap (pre-integration). The remaining ~19 s
-of the integrated 25 %-overlap wall is startup + 20.45 MB FLAC upload (57.6 MB
-WAV transcoded locally in 0.47 s), decode (~0.4 s) and the overlapped encode +
+already under a minute: **37.4 s** (GPU-only RTF 0.062, 30 s / 25 %),
+**23.4 s** with the context-padded default (GPU-only RTF 0.039, 30 s / 26 s
+hop, 1.154 passes) and **19.4 s** with no overlap (hop = window, GPU-only RTF
+0.032). End-to-end wall on ephemeral `modal run` is now **44.6 s** (RTF 0.074)
+for the context-padded mono file on current main `510931a1` (stereo 71.8 s,
+RTF 0.120), **57.4 s** (RTF 0.096) for the 25 %-overlap mono file with the
+pipeline-efficiency integration (production on current main `bc0351d1`:
+77.0 s, RTF 0.128; pre-integration baseline 69.0 s, RTF 0.115) and **49.8 s**
+(RTF 0.083) with no overlap (pre-integration). The remaining ~21 s of the
+context-padded mono wall is startup + 20.45 MB FLAC upload (57.6 MB WAV
+transcoded locally in 0.47 s), decode (~0.4 s) and the overlapped encode +
 result transfer (chunks start ~3.2 s into the pass; post-GPU tail ~0.04 s). A
-snapshot-restored deployed app (4 s startup) would put the no-overlap run at
-~31 s end-to-end and the 25 %-overlap run at ~38 s. For 1-minute inputs it is
-already comfortably achieved. (The 600 s runs were measured on `bcb68882` /
-`bc0351d1` at 0.915 / 0.907 s per window; the integrated same-container A/B
-on `bc0351d1` measures 0.899-0.918 s per window.)
+snapshot-restored deployed app (4 s startup) would put the context-padded run
+at ~33 s end-to-end, the no-overlap run at ~31 s and the 25 %-overlap run at
+~38 s. For 1-minute inputs it is already comfortably achieved. (The 600 s runs
+were measured on `bcb68882` / `bc0351d1` at 0.915 / 0.907 s per window; the
+integrated same-container A/B on `bc0351d1` measures 0.899-0.918 s per
+window.)
 
 ## Batches and GPU choice
 
@@ -439,10 +530,11 @@ configs: L40S (SM89, sm_89 custom kernels) $0.124 (mono, 25 % overlap, Dec 25
 kernels; ≈ £0.097), H100 $0.56, L4 $1.24, A100-40GB $1.24 (the H100/L4/A100
 rows predate the kernel work and are not re-measured; H100 SM90 and A100 SM80
 fall back to the stock path, L4 is SM89 and loads the custom kernels); the
-default stereo 48 kHz 50 % overlap config is 0.31 × $1.99 ≈ $0.62/audio-hour
-GPU-only (≈$0.65 with the 1.05 CPU/RAM factor, pre-kernel `RTF_48K`
-constant). L40S stays the value pick; H100 costs ~2x as much and falls back to
-the stock path (the sm_89-only kernels do not load on sm_90).
+default stereo 48 kHz context-padded config is 0.31 × 0.577 × $1.99 ≈
+$0.36/audio-hour GPU-only (≈$0.38 with the 1.05 CPU/RAM factor, pre-kernel
+`RTF_48K` constant; the old 50 % overlap config is 0.31 × $1.99 ≈
+$0.62/audio-hour). L40S stays the value pick; H100 costs ~2x as much and falls
+back to the stock path (the sm_89-only kernels do not load on sm_90).
 
 ## Startup / cold start
 
@@ -561,8 +653,10 @@ periods) versus $0.0049 for one ephemeral startup call.
   as the offline engine (shared `reuse_core` package).
 - The port is numerically verified against NVIDIA's ONNX export output
   (100 dB waveform SI-SDR); on CUDA the original fused kernel is used directly.
-- Defaults: per-channel stereo (`mono=False`), bf16 compute, 50 % overlap,
-  output restored to the source rate. `--amp none` switches to exact fp32
+- Defaults: per-channel stereo (`mono=False`), bf16 compute, context-padded
+  chunks (30 s window, 2 s context each side, 4 s crossfade; an explicit
+  `--hop` selects Hann overlap-add), output restored to the source rate.
+  `--amp none` switches to exact fp32
   (~12 % slower; the bf16 and fp32 outputs are 44.3 dB SI-SDR apart, measured
   on L40S SM89 pre-kernel; listening tests on the sermon found no difference),
   `--mono`/`--window`/`--hop` override the rest.
@@ -597,11 +691,13 @@ the headline table). The dry run, the batch summary and the audit script share
   channels (`MONO_FACTOR`), else `channels / 2` stereo passes (the table is
   stereo). A 5.1 file is 3x stereo unless its channels are identical.
 - `--amp none` is `AMP_FACTOR_NONE = 1.12` (measured 0.515 -> 0.461 single
-  pass, ~12 %). Overlap is linear in `(window / hop) / 2` relative to the
-  measured 50 % overlap (floor 0.1); auto window/hop is 50 % overlap. A file
-  whose duration fits in one window (including the automatic window for files
-  up to 30 s) runs one exact pass (`plan_windows` returns a single window), so
-  its overlap factor is 0.5.
+  pass, ~12 %). With no explicit hop the default is context-padded chunks
+  (window W, context C = min(2 s, W/4) each side, hop W - 2C): a 30 s window
+  has a 26 s hop, 1.154 passes = 0.577 of the 50 % table. An explicit hop
+  selects Hann overlap-add and scales linearly with `(window / hop) / 2`
+  relative to the measured 50 % overlap (floor 0.1). A file whose duration
+  fits in one window (including the automatic window for files up to 30 s)
+  runs one exact pass, so its overlap factor is 0.5.
 - Per-file CPU/encode: `FIXED_FILE_S = 1.2` s + `CPU_S_PER_AUDIO_S` per
   audio-second - wav 0.0015, flac 0.0025, mp3 0.010, m4a 0.013, mp4 0.010,
   opus 0.010, ogg 0.0025. Measured: 1.5 s for a 30 s FLAC file, 2.5 s for
@@ -681,12 +777,16 @@ automatically - update `RTF_48K` by hand after reviewing the suggestion.
 
 ### Cost of the default settings (from the measured RTF table)
 
-All rows are L40S (SM89); the Dec 25 row uses the sm_89-only custom kernels,
-the other rows are the pre-kernel stock-path model. The 48 kHz stereo bf16
-50 % overlap rate is measured (0.317 steady state / 0.327 incl. decode + FLAC
-encode); the other rows apply the measured factors from `batch_cost.py`:
-mono/identical channels 0.5x (channels run sequentially), 32 kHz 0.71x
-(0.22 / 0.31), `--amp none` 1.12x. Wall and cost include 16 s startup and
+All rows are L40S (SM89); the Dec 25 rows use the sm_89-only custom kernels,
+the `RTF_48K` baseline rows are the pre-kernel stock-path model. The 48 kHz
+stereo bf16 50 % overlap rate is measured (0.317 steady state / 0.327 incl.
+decode + FLAC encode); the other baseline rows apply the measured factors
+from `batch_cost.py`: mono/identical channels 0.5x (channels run
+sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. The
+context-padded default (30 s window, 2 s context each side, 26 s hop) prices
+at 0.577 of the 50 % table (0.179 stereo 48 kHz, 0.089 mono) and is measured
+on current main `510931a1`: 44.6 s / $0.0232 mono, 71.8 s / $0.0388 stereo.
+Wall and cost include 16 s startup and
 per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a single 10-min file. The
 16 s startup is conservative: measured ephemeral startup is 8.8-11 s and a
 snapshot-restored deployed app is 1.8-3.9 s call -> first event (plus up to
@@ -706,9 +806,11 @@ recalibrated.
 | config | RTF | 10-min file | cost |
 |---|---|---|---|
 | old default: mono, 48 k, bf16, 25 % overlap | 0.062 GPU-only / 0.096 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `bc0351d1`; production 0.128 wall) | 37 s GPU / 57.4 s wall (production 77.0 s) | $0.021 GPU-only / $0.033 end-to-end (production $0.045) |
-| new default: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317, pre-kernel) | ~186 s GPU / ~205 s wall | ~$0.12 |
-| new default, mono source | 0.155 (pre-kernel model) | ~93 s GPU / ~112 s wall | ~$0.06 |
-| new default + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |
+| context-padded default, mono, 48 k, bf16 | 0.039 GPU-only / 0.074 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 23.4 s GPU / 44.6 s wall | $0.014 GPU-only / $0.023 end-to-end |
+| context-padded default, stereo, 48 k, bf16 | 0.076 GPU-only / 0.120 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 45.5 s GPU / 71.8 s wall | $0.027 GPU-only / $0.039 end-to-end |
+| `RTF_48K` baseline: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317, pre-kernel) | ~186 s GPU / ~205 s wall | ~$0.12 |
+| `RTF_48K` baseline, mono source | 0.155 (pre-kernel model) | ~93 s GPU / ~112 s wall | ~$0.06 |
+| `RTF_48K` baseline + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |
 | same, mono source | 0.11 | ~66 s GPU / ~85 s wall | ~$0.05 |
 | 24 kHz stereo | 0.16 | ~96 s GPU / ~115 s wall | ~$0.07 |
 | 16 kHz stereo | 0.105 | ~63 s GPU / ~82 s wall | ~$0.05 |

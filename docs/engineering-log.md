@@ -581,3 +581,101 @@ for the implementation PRs; the one RTF measurement cost $0.0602.
   protocol, `gpu_pass_s` accounting, single-file `--json`) and
   `tests/test_cli_helpers.py` (`_calibrate` prefers `gpu_only_s`). Full suite:
   916 passed, 28 skipped.
+
+## Context-padded overlap-save windowing (REUS-74)
+
+- **Default windowing (`reuse_core/chunking.py`, `pipeline.py`).** The default
+  (`hop <= 0`) is now context-padded overlap-save (`ctx_c2_full`): a 30 s
+  window is fed to the model but only its central 26 s is kept (2 s of context
+  each side is discarded), adjacent kept regions are blended over a 4 s
+  raised-cosine crossfade, and the first/last chunks are full-length 30 s
+  windows (`full_edges`). A file that fits in one window is a single flat pass
+  (identical to before). `context_seconds(window) = min(2 s, window / 4)` keeps
+  the hop at least half the window for short windows; `plan_context_windows`
+  and `run_context_ola` share the RMS-envelope silence skip, start-pad logic
+  (`_start_pad_context`) and bounded-memory window sum. An explicit `--hop`
+  selects the legacy Hann overlap-add (`plan_windows` / `run_ola_engine`), so
+  `--window 30 --hop 15` and `--hop 22.5` keep working; `--preset quality`
+  pins 24 s context-padded windows. `process_audio_stream` (REUS-73) uses the
+  same planner and per-window weights, so streaming output stays byte-identical
+  to `process_audio` in context mode; its non-streaming fallback passes the
+  original `window`/`hop` so context mode survives the fallback.
+- **Cost model (`batch_cost.py`).** `window_hop` returns `(W, W - 2C)` for the
+  context default; `overlap_factor` prices it at 0.577 of the 50 % table
+  (30/26/2). `RTF_48K` constants are unchanged (pre-kernel, conservative).
+- **Measured on current main `510931a1` (L40S SM89, ephemeral `modal run`,
+  600 s 48 kHz WAV, bf16, FLAC).** Mono context default (`--sr 48000`, no
+  `--hop`): 48.1 / 41.2 s wall (mean 44.6 s, RTF 0.074), $0.0231 / $0.0234
+  (mean $0.0232, $0.140/audio-hour), GPU pass 23.2 / 23.6 s (`gpu_pass_s`;
+  GPU-only RTF 0.039); explicit `--hop 15` on the same branch: 57.3 / 55.0 s
+  (mean 56.1 s, RTF 0.094), $0.0317 / $0.0308 (mean $0.0312, $0.188/audio-hour),
+  GPU pass 37.9 / 36.2 s (GPU-only RTF 0.062) -> context is 11.5 s (20.5%)
+  faster and 25.6% cheaper. Stereo context default (`--sr 48000`): 66.8 /
+  76.8 s (mean 71.8 s, RTF 0.120), $0.0358 / $0.0419 (mean $0.0388,
+  $0.233/audio-hour), GPU pass 44.2 / 46.7 s (GPU-only RTF 0.076) vs REUS-73's
+  Hann 30/15 mean 99.3 s / $0.0577 (27.5 s / 27.7% faster, 32.8% cheaper).
+  Stereo auto-rate (`--amp bf16`, no `--sr`): the band-limited benchmark picks
+  32 kHz; server pass 38.5 / 38.8 s (`gpu_s`), wall 96.8 / 91.4 s (mean
+  94.1 s, RTF 0.157), $0.0531 / $0.0501 (mean $0.0516, $0.310/audio-hour) -
+  the 32 kHz -> 48 kHz resampled output could not stream during the pass
+  (`can_stream` required `out_rate == sr`), so the 83.6 MB FLAC transferred
+  after it. Fixed in the follow-up: `_StreamEncoder` now resamples with the
+  same `aresample`/`atrim`/`apad` chain as `process_audio` (byte-identical in
+  tests for down/up-sampling, context mode and overshoot restart), so
+  auto-rate output streams during the pass; end-to-end re-measurement pending
+  Modal credits.
+- **Integrated GPU pass (`process_audio` with a timed enhancer, L40S SM89).**
+  Mono Hann 30/15: 41 windows / 1200 s input, 35.9 / 35.9 s enhancer time,
+  wall 37.5 / 37.4 s, peak 8.6 GB. Mono context: 24 windows / 720 s input,
+  21.5 / 20.5 s enhancer time, wall 23.4 / 22.5 s, peak 6.8 GB. Stereo context
+  (48 kHz): 48 windows / 1440 s input, 43.1 / 43.1 s enhancer time, wall
+  47.4 / 47.4 s, peak 6.8 GB.
+- **Quality.** Real-recording suite (20 clips, 157.9 s, all <= 8 s so both
+  configs take the single-window flat pass; `scripts/eval_quality.py --suite
+  real --run --compare-production --production-config "48 kHz bf16 hann"`):
+  gate PASS, worst-clip SI-SDR 42.45 dB vs the fp32 reference
+  (`reverb-librispeech-large`), worst LSD 0.26 (`noisy-real-car`); candidate
+  vs production worst-clip SI-SDR 59.22 dB, worst LSD 0.04 (same output up to
+  GPU nondeterminism). 9-condition clean-ground-truth suite (60 s clips,
+  REUS-66 clips): SI-SDR vs clean mean delta -0.086 dB, worst delta -0.575 dB
+  on `clipped` (9.820 -> 9.245 dB; within the +/-0.6 dB envelope REUS-66
+  documented for this candidate, 0.075 dB beyond the harness's 0.5 dB default
+  tolerance); PESQ worst delta -0.007 (reverb), STOI worst delta -0.0016
+  (noisy), LSD worst delta -0.118 (better), hf_db worst delta -0.268 (noisy),
+  SNR worst delta -0.184 (clipped); all other conditions within +/-0.21 dB
+  SI-SDR. 162.9 s concatenated real-recording file (20 clips, 48 kHz,
+  multi-window blending): candidate vs production SI-SDR 14.13 dB, LSD
+  6.30 dB, STOI 0.9947, hf_db -1.23 dB, max abs 0.485; the model is not
+  shift-equivariant, so different chunk boundaries give different waveforms
+  even when both are close to clean.
+- **Follow-up: same-container clipped delta and real_long peak.** Re-ran
+  production and candidate in the same container/process (L40S SM89,
+  on pre-REUS-75 main `510931a1` with the then-default
+  `cudnn.benchmark=True`, two repeats each, all 9 clips +
+  real_long): repeats are bit-identical and the clipped SI-SDR delta persists
+  at -0.575 dB (PESQ 0.000, STOI -0.0009, LSD -2.443 better, SNR -0.186), so
+  it is a deterministic windowing difference (production's 15 s half-windows
+  at the edges vs the candidate's full-length 30 s edge windows), not
+  cross-container noise; the `cudnn.benchmark=False` variant (now the
+  production default since REUS-75) is pending Modal credits (workspace spend
+  limit). The context weight sum is exactly 1.0
+  (min 0.99999997, max 1.00000003) on every clip, and the candidate's
+  pre-limit RMS is +0.03 to +0.13 dB vs production on the 9 clips (+0.54 dB
+  on real_long), so blending adds no gain. On real_long both configs peak at
+  84.4258 s inside the `clipped-librispeech-heavy` clip (context window 3's
+  kept region [78, 104] s, not a crossfade): candidate 1.574 vs production
+  1.356, so `_limit_peak` scales the candidate more (gain 0.635 vs 0.737) and
+  the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886); the higher peak
+  is a legitimate signal difference from different window context, not a
+  normalization bug.
+- **Tests.** New coverage in `tests/test_reuse_core.py` (context planner
+  contiguity/full edges/single/short/validation/silence skip, weight sum,
+  identity/doubler, progress, strided stereo view, temp prefix),
+  `tests/test_pipeline.py` (default hop context chunks, short-file flat pass,
+  true stereo, 8 kHz auto window, silence skip, peak guard, progress events,
+  start pad, crop + dual mono), `tests/test_streaming.py` (context byte
+  identity mono/stereo/overshoot/fallback/single-window/silence, resampled
+  streaming down/up-sampling in Hann and context modes, WAV, overshoot
+  restart) and `tests/test_estimate.py` (pinned default overlap 30/26/2,
+  context pass count, explicit hop pricing). Full suite: 970 passed, 34
+  skipped.

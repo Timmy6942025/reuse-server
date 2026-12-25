@@ -75,9 +75,24 @@ def test_constants_are_the_measured_values():
 def test_overlap_factor_is_one_pass_when_the_file_fits_in_one_window():
     assert batch_cost.overlap_factor(0.0, 0.0, 15.0) == 0.5
     assert batch_cost.overlap_factor(0.0, 0.0, 30.0) == 0.5
-    assert batch_cost.overlap_factor(0.0, 0.0, 30.1) == 1.0
+    # just over one 30 s window: context-padded chunks (30 s window, 2 s
+    # context each side, 26 s hop) = 30/26 passes = 0.577 of the 50 % table
+    assert batch_cost.overlap_factor(0.0, 0.0, 30.1) == pytest.approx(30 / 26 / 2)
     assert batch_cost.overlap_factor(24.0, 12.0, 10.0) == 0.5
     assert batch_cost.overlap_factor(30.0, 12.0, 60.0) == 1.25
+
+
+def test_context_windowing_is_the_default_pass_count():
+    assert batch_cost.context_seconds(30.0) == 2.0
+    assert batch_cost.context_seconds(24.0) == 2.0
+    assert batch_cost.context_seconds(6.0) == 1.5
+    assert batch_cost.window_hop(0.0, 0.0, 600.0) == (30.0, 26.0)
+    assert batch_cost.window_hop(24.0, 0.0, 600.0) == (24.0, 20.0)
+    assert batch_cost.window_hop(0.0, 15.0, 600.0) == (30.0, 15.0)
+    assert batch_cost.overlap_factor(0.0, 0.0, 600.0) == pytest.approx(30 / 26 / 2)
+    assert batch_cost.overlap_factor(24.0, 0.0, 600.0) == pytest.approx(24 / 20 / 2)
+    assert batch_cost.overlap_factor(0.0, 15.0, 600.0) == pytest.approx(1.0)
+    assert batch_cost.overlap_factor(0.0, 22.5, 600.0) == pytest.approx(30 / 22.5 / 2)
 
 
 def test_mono_file_is_priced_one_pass_at_native_rate(tmp_path, capsys):
@@ -165,13 +180,14 @@ def test_amp_none_costs_twelve_percent_more(tmp_path, capsys):
 def test_window_hop_scales_the_pass_count(tmp_path, capsys):
     f = _media(tmp_path / "st.wav", secs=4.0, ch=2)
     dur = {f: 60.0}  # long enough that the window/hop actually tiles the file
-    half = _estimate(capsys, [f], durations=dur, single=False)["gpu_seconds"]
-    quarter = _estimate(capsys, [f], durations=dur, single=False,
-                        cfg={"sr": 0, "window": 30.0, "hop": 15.0})["gpu_seconds"]
+    default = _estimate(capsys, [f], durations=dur, single=False)["gpu_seconds"]
+    half = _estimate(capsys, [f], durations=dur, single=False,
+                     cfg={"sr": 0, "window": 30.0, "hop": 15.0})["gpu_seconds"]
     tight = _estimate(capsys, [f], durations=dur, single=False,
                       cfg={"sr": 0, "window": 30.0, "hop": 12.0})["gpu_seconds"]
-    assert quarter == pytest.approx(half, abs=0.06)          # 50 % overlap is the table
+    assert half == pytest.approx(60 * RTF48, abs=0.06)       # 30/15 = 50 % overlap is the table
     assert tight == pytest.approx(half * 1.25, abs=0.12)     # 30/12 = 2.5 passes -> /2
+    assert default == pytest.approx(half * (30 / 26 / 2), abs=0.06)  # context-padded default
 
 
 def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
@@ -180,8 +196,8 @@ def test_explicit_hop_with_an_automatic_window_is_priced(tmp_path, capsys):
     base = _estimate(capsys, [f], durations=dur, single=False)
     hop = _estimate(capsys, [f], durations=dur, single=False,
                     cfg={"sr": 0, "window": 0.0, "hop": 6.0})
-    assert base["gpu_seconds"] == pytest.approx(60 * RTF48, abs=0.06)  # 30/15 = 50 %
-    assert hop["gpu_seconds"] == pytest.approx(base["gpu_seconds"] * 2.5, abs=0.2)
+    assert base["gpu_seconds"] == pytest.approx(60 * RTF48 * (30 / 26 / 2), abs=0.06)
+    assert hop["gpu_seconds"] == pytest.approx(60 * RTF48 * 2.5, abs=0.2)
 
 
 # ---------------------------------------------------------------- CPU and cost
@@ -222,7 +238,9 @@ def test_parallel_trades_startup_for_wall_time(tmp_path, capsys):
     assert wide["parallel_effective"] == 4
 
 
-def _per_file_work(secs: float = 60.0, overlap: float = 1.0) -> float:
+def _per_file_work(secs: float = 60.0, overlap: float | None = None) -> float:
+    if overlap is None:
+        overlap = batch_cost.overlap_factor(0.0, 0.0, secs)
     return (secs * RTF48 * overlap + batch_cost.FIXED_FILE_S
             + secs * batch_cost.CPU_S_PER_AUDIO_S["flac"])
 
@@ -444,8 +462,11 @@ def test_model_rtf_and_file_gpu_seconds_match_the_estimate_formula():
         10.0 * RTF48 * 0.5)
     assert batch_cost.file_gpu_seconds(10.0, 48000, 1, "bf16", 24.0, 12.0) == pytest.approx(
         10.0 * RTF48 * MONO * 0.5)
-    # 60 s tiles 30/15 s windows at 50 % overlap: full table rate
+    # 60 s tiles context-padded chunks by default: 30/26 passes = 0.577 of the table
     assert batch_cost.file_gpu_seconds(60.0, 48000, 2, "bf16", 0.0, 0.0) == pytest.approx(
+        60.0 * RTF48 * (30 / 26 / 2))
+    # explicit hop 15 s = 50 % Hann overlap: full table rate
+    assert batch_cost.file_gpu_seconds(60.0, 48000, 2, "bf16", 30.0, 15.0) == pytest.approx(
         60.0 * RTF48)
 
 

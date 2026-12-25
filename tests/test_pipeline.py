@@ -741,3 +741,179 @@ def test_untagged_input_skips_the_tag_remux(tmp_path):
                   out_fmt="flac", out_path=str(out))
     assert out.stat().st_size > 0
     assert not list(tmp_path.glob("*.tagged*"))
+
+
+# ---------------------------------------------------------------- context chunks
+class Doubler:
+    """Linear enhancer: output is 2x the input, so blending is exact."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, wav, sr):
+        self.calls.append((int(len(wav)), int(sr)))
+        return np.asarray(wav, dtype=np.float32) * 2.0
+
+
+def test_default_hop_uses_context_chunks(tmp_path):
+    """hop=0 (auto) selects context-padded chunks: 2 s window, 0.5 s context
+    each side, 1 s hop, 1 s crossfade, full-length edge windows."""
+    src = make_wav(tmp_path / "in.wav", seconds=4.0, channels=1, freq=440)
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0)
+    assert enh.calls == [(2 * SR, SR)] * 4  # 4 full 2 s chunks
+    _, _, frames = read_wav(out)
+    x = _signal(4.0, SR, freq=440)
+    assert np.allclose(frames[:, 0], 2.0 * x, atol=2e-3)
+
+
+def test_context_short_file_is_one_flat_pass(tmp_path):
+    src = make_wav(tmp_path / "short.wav", seconds=1.0, channels=1, freq=440)
+    enh = Doubler()
+    out = tmp_path / "ctx.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0)
+    assert enh.calls == [(SR, SR)]
+    _, _, frames = read_wav(out)
+    assert np.allclose(frames[:, 0], 2.0 * _signal(1.0, SR, freq=440), atol=2e-3)
+    # the same short file through the Hann path is the same flat pass
+    hann = tmp_path / "hann.wav"
+    _process(src, hann, enh=Doubler(), window=2.0, hop=1.0)
+    assert out.read_bytes() == hann.read_bytes()
+
+
+def _write_true_stereo(path: Path, left: np.ndarray, right: np.ndarray, sr=SR) -> Path:
+    pcm = np.clip(np.round(np.stack([left, right], axis=1) * 32767), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return path
+
+
+def test_context_stereo_processes_both_channels(tmp_path):
+    left = _signal(4.0, SR, freq=440)
+    right = _signal(4.0, SR, freq=660)
+    src = _write_true_stereo(tmp_path / "st.wav", left, right)
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0)
+    assert len(enh.calls) == 8  # 4 chunks x 2 channels
+    assert all(c == (2 * SR, SR) for c in enh.calls)
+    _, sr, ch = probe_audio(out)
+    assert (sr, ch) == (SR, 2)
+    _, _, frames = read_wav(out)
+    assert np.allclose(frames[:, 0], 2.0 * left, atol=2e-3)
+    assert np.allclose(frames[:, 1], 2.0 * right, atol=2e-3)
+
+
+def test_context_auto_window_scales_with_the_sample_rate(tmp_path):
+    """Band-limited 8 kHz file: auto window 30 s, context 2 s, hop 26 s."""
+    sr = 8000
+    src = make_wav(tmp_path / "long8k.wav", sr=sr, seconds=40.0, channels=1, freq=440)
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, sr=sr, window=0.0, hop=0.0)
+    assert enh.calls == [(30 * sr, sr), (30 * sr, sr)]  # full-length edge windows
+    _, out_sr, ch = probe_audio(out)
+    assert (out_sr, ch) == (sr, 1)
+    _, _, frames = read_wav(out)
+    x = _signal(40.0, sr, freq=440)
+    assert np.allclose(frames[:, 0], 2.0 * x, atol=2e-3)
+
+
+def test_context_silence_skip_passes_silent_chunks_through(tmp_path):
+    t = np.arange(int(6.0 * SR)) / SR
+    x = np.where(t < 2.5, 0.001 * np.sin(2 * np.pi * 440 * t),
+                 0.3 * np.sin(2 * np.pi * 880 * t)).astype(np.float32)
+    src = _write_mono(tmp_path / "quiet_then_speech.wav", x)
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0)
+    # chunks 0 and 1 are silent (inputs [0,2] and [0.5,2.5]); 2..5 are enhanced
+    assert len(enh.calls) == 4
+    _, _, frames = read_wav(out)
+    y = frames[:, 0]
+    assert np.allclose(y[:int(1.5 * SR)], x[:int(1.5 * SR)], atol=2e-3)
+    assert np.allclose(y[int(3.0 * SR):], 2.0 * x[int(3.0 * SR):], atol=2e-3)
+
+
+def test_context_peak_guard_scales_an_overshoot(tmp_path):
+    class Hot:
+        def __call__(self, wav, sr):
+            return np.asarray(wav, dtype=np.float32) * 5.0
+
+    src = make_wav(tmp_path / "in.wav", seconds=4.0, channels=1, freq=440)
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=Hot(), window=2.0, hop=0.0)
+    _, _, frames = read_wav(out)
+    peak = float(np.max(np.abs(frames)))
+    assert 0.9 < peak <= 1.0
+
+
+def test_context_progress_events_and_windowing_info(tmp_path):
+    src = _write_true_stereo(tmp_path / "tone.wav", _signal(4.0, SR, freq=440),
+                             _signal(4.0, SR, freq=660))
+    events = []
+    _process(src, tmp_path / "out.wav", enh=StubEnhancer(), window=2.0, hop=0.0,
+             report=lambda stage, **info: events.append({"stage": stage, **info}))
+    stages = [e["stage"] for e in events]
+    assert stages.index("decoding") < stages.index("enhancing") < stages.index("encoding")
+    progress = [e["progress"] for e in events if "progress" in e]
+    assert progress[0] == 0.0 and progress[-1] == 1.0 and progress == sorted(progress)
+    enh = [e for e in events if e["stage"] == "enhancing"]
+    assert enh[0]["windowing"] == "context"
+    assert enh[0]["window"] == 2.0 and enh[0]["hop"] == 1.0
+    assert enh[0]["context"] == 0.5 and enh[0]["crossfade"] == 1.0
+    assert enh[0]["windows_total"] == 8  # 4 chunks x 2 channels
+
+    hann_events = []
+    _process(src, tmp_path / "hann.wav", enh=StubEnhancer(), window=2.0, hop=1.0,
+             report=lambda stage, **info: hann_events.append({"stage": stage, **info}))
+    hann = [e for e in hann_events if e["stage"] == "enhancing"]
+    assert hann[0]["windowing"] == "hann" and hann[0]["hop"] == 1.0
+
+
+def test_context_start_pad_only_when_the_window_has_room(tmp_path):
+    t = np.arange(int(1.0 * SR)) / SR
+    quiet = (0.01 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)  # -40 dBFS
+    src = _write_mono(tmp_path / "quiet_short.wav", quiet)
+    enh = StartMute()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0)
+    assert enh.calls == [int(1.5 * SR)]  # 1 s file + 0.5 s pad (ceiling 1 s)
+    _, _, frames = read_wav(out)
+    y = frames[:, 0]
+    assert np.sqrt(np.mean(y[:int(0.1 * SR)] ** 2)) > 0.5 * np.sqrt(
+        np.mean(quiet[:int(0.1 * SR)] ** 2))
+
+    # a long file's first chunk is a full 2 s edge window: no room for a pad
+    t = np.arange(int(4.0 * SR)) / SR
+    long_quiet = (0.01 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    src2 = _write_mono(tmp_path / "quiet_long.wav", long_quiet)
+    enh2 = StartMute()
+    _process(src2, tmp_path / "out2.wav", enh=enh2, window=2.0, hop=0.0)
+    assert enh2.calls[0] == int(2.0 * SR)
+
+
+def test_context_crop_and_dual_mono(tmp_path):
+    x = _signal(4.0, SR, freq=440)
+    pcm = np.clip(np.round(x * 32767), -32768, 32767).astype("<i2")
+    src = tmp_path / "dual.wav"
+    with wave.open(str(src), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(np.ascontiguousarray(np.stack([pcm, pcm], axis=1)).tobytes())
+    enh = Doubler()
+    out = tmp_path / "out.wav"
+    _process(src, out, enh=enh, window=2.0, hop=0.0, start=1.0, end=4.0)
+    assert len(enh.calls) == 3  # dual mono: one channel, 3 chunks
+    assert all(c == (2 * SR, SR) for c in enh.calls)
+    dur, sr, ch = probe_audio(out)
+    assert (sr, ch) == (SR, 2) and dur == pytest.approx(3.0, abs=0.05)
+    _, _, frames = read_wav(out)
+    crop = x[SR:4 * SR]
+    assert np.allclose(frames[:, 0], 2.0 * crop, atol=2e-3)
+    assert np.allclose(frames[:, 1], 2.0 * crop, atol=2e-3)

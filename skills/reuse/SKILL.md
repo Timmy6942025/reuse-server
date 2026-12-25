@@ -61,9 +61,10 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 
 2. **Pick settings.** Defaults are good for most speech:
    - `reuse enhance in.wav out.wav` - adaptive rate (the file's own rate; 32 kHz
-     for band-limited input), auto window (up to 30 s), 50 % overlap, stereo
-     per channel, bf16.
-   - `--preset quality` - adaptive rate + 24/12 s windows (best fidelity).
+     for band-limited input), auto window (up to 30 s), context-padded chunks
+     (2 s context each side, 4 s crossfade), stereo per channel, bf16.
+   - `--preset quality` - adaptive rate + 24 s context-padded windows (best
+     fidelity).
    - `--preset fast` - 32 kHz with auto windows, ~1.4x cheaper than 48 kHz
      (32 kHz measured at 0.71x the GPU time of 48 kHz).
    - **Band-limited input** (content edge below ~7 kHz, phones/old recordings):
@@ -242,13 +243,16 @@ it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 ## Cost
 
 L40S (SM89) is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
-including container startup, a 10-minute stereo file is ~$0.12 at 48 kHz
-(~$0.09 at 32 kHz - where band-limited speech runs by default), and a mono
+including container startup, a 10-minute stereo file is ~$0.04 at 48 kHz with
+the context-padded default (~$0.06 with explicit `--hop 15` Hann 30/15;
+~$0.09 at 32 kHz - where band-limited speech runs by default), and a mono
 source is 0.5x that (channels run sequentially). `--amp none` adds ~12 %.
 These come from the shared `batch_cost.py` model, measured on L40S (SM89)
 before the Dec 24-25 sm_89-only kernels (stock path): RTF 0.31 at 48 kHz, 0.22
 at 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap,
-measured 0.317 steady state / 0.327 incl. decode + FLAC encode); per-file CPU
+measured 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
+context-padded chunks (30 s window, 2 s context each side, 26 s hop) price at
+0.577 of that table (0.179 for stereo 48 kHz); per-file CPU
 1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
 upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
@@ -256,7 +260,12 @@ snapshot-restored deployed app) dominates very short clips. With the sm_89-only
 kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
 (L40S, Dec 25: 37.4 s GPU pass, 57.4 s end-to-end wall, ~$0.033 for a 600 s
 file with the pipeline-efficiency integration; production 77.0 s / $0.045 on
-current main; see `docs/performance.md`). With `--deployed` /
+current main; see `docs/performance.md`). The context-padded default on
+current main `510931a1` measures 44.6 s / $0.0232 for the 600 s mono file
+(GPU pass 23.4 s, GPU-only RTF 0.039) and 71.8 s / $0.0388 for the 600 s
+stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15` on the
+same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
+(REUS-73). With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.
@@ -445,9 +454,12 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
   Plain `reuse deploy` without a token leaves the web endpoint disabled
   (`503`). CLI runs are ephemeral and private unless `--deployed` /
   `REUSE_DEPLOYED=1` is used.
-- Window is capped at 30 s - bigger windows can OOM the GPU. With an explicit
-  `--window`, a larger `--hop` is clamped to window/2; with an automatic window,
-  `--hop` over 30 s or over a file's automatic window is rejected (exit 2).
+- Window is capped at 30 s - bigger windows can OOM the GPU. By default the
+  file is split into context-padded chunks (window W, 2 s context each side,
+  hop W - 4 s, 4 s crossfade, full-length edge windows); an explicit `--hop`
+  selects Hann overlap-add. With an explicit `--window`, a larger `--hop` is
+  clamped to window/2; with an automatic window, `--hop` over 30 s or over a
+  file's automatic window is rejected (exit 2).
 - The model is not gain-invariant: enhance at the original level. Don't
   normalize, limit or compress first, and don't power-normalize a downmix
   (the tool mean-mixes on purpose). If the user wants a loudness target, use
