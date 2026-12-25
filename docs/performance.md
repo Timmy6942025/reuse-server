@@ -1,5 +1,12 @@
 # Server GPU deployment (Modal)
 
+> **reuse-server is local-only and never meant to be deployed.** Ephemeral
+> `modal run` (`reuse enhance`) is the only GPU path; `reuse web` is the local
+> console (binds `127.0.0.1` only). `reuse deploy` and `modal deploy` are
+> disabled unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; never expose a
+> public web endpoint. The deployed snapshot/console sections below are
+> historical and optional; do not deploy.
+
 Run the same RE-USE pipeline on rented NVIDIA GPUs with NVIDIA's fused
 `mamba_ssm` kernel. Local side: send the compressed audio; GPU side: decode,
 run the model, encode (the bundled `reuse_core` engine handles decode/encode).
@@ -611,7 +618,8 @@ GPU memory snapshots capture the CUDA context and compiled kernels as well, so
 restored containers start much faster - and the first window itself is faster
 too (cuDNN plan selection and kernel JIT already happened inside the snapshot): the
 30 s clip's job time dropped from ~15 s to ~7.8 s. Memory snapshots only apply
-to deployed apps: `modal deploy modal_app.py`, not `modal run`. The jobs Dict
+to deployed apps: `modal deploy modal_app.py`, not `modal run` (deploying is
+disabled by default: reuse-server is local-only). The jobs Dict
 and the results Volume expire entries older than 7 days on each run.
 
 Direct measurement (Dec 2026, L40S, 2 s / 384 KB file, `run_stream` call ->
@@ -630,32 +638,38 @@ time):
 calls were active ~19.4 s but billed L40S-equivalent 52.6 s (two ~10 s idle
 periods plus stop overhead).
 
-### Deployed snapshot path (`reuse deploy` + `--deployed`)
+### Deployed snapshot path (`reuse deploy` + `--deployed`) - disabled by default
 
-`reuse deploy` runs `modal deploy modal_app.py` (prints the app id and URL;
-`reuse deploy --stop` stops it). With `--deployed` or `REUSE_DEPLOYED=1` the
-CLI calls `modal.Cls.from_name("reuse-server", "Enhance")` instead of the
-ephemeral `with app.run()` context, so the GPU memory snapshot applies to
-single-file runs, serial batches and `--parallel`. L40S single/serial runs use
-the base class (one shared snapshot); `--parallel` and `--gpu H100` use a
-`with_options` variant. If the app is not deployed or unreachable
-(NotFound/connection error), the run prints one note and falls back to the
-ephemeral path. The cost model uses the deployed snapshot startup constant
-(4 s) instead of `STARTUP_S` (16 s) for deployed dry runs and batch summaries,
-and both note that a deployed app also bills up to 10 s scaledown idle after
-its last call.
+reuse-server is local-only and never meant to be deployed. `reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; `modal deploy` is
+blocked the same way. `reuse deploy --stop` still stops an existing deployment.
+If a deployment already exists, `reuse deploy` runs `modal deploy modal_app.py`
+(prints the app id and URL; `reuse deploy --stop` stops it). With `--deployed`
+or `REUSE_DEPLOYED=1` the CLI calls `modal.Cls.from_name("reuse-server",
+"Enhance")` instead of the ephemeral `with app.run()` context, so the GPU
+memory snapshot applies to single-file runs, serial batches and `--parallel`.
+L40S single/serial runs use the base class (one shared snapshot); `--parallel`
+and `--gpu H100` use a `with_options` variant. If the app is not deployed or
+unreachable (NotFound/connection error), the run prints one note and falls back
+to the ephemeral path. The cost model uses the deployed snapshot startup
+constant (4 s) instead of `STARTUP_S` (16 s) for deployed dry runs and batch
+summaries, and both note that a deployed app also bills up to 10 s scaledown
+idle after its last call.
 
-### Deployed web console (`reuse deploy --web`)
+### Deployed web console (`reuse deploy --web`) - disabled by default
 
-`reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`)
-deploys the same `web/index.html` console as a Modal web endpoint alongside the
-GPU snapshot app. The `web` function is CPU-only (FastAPI ASGI) and requires
-the token on every route except `/health`: the token is compared in constant
-time (`SHA-256` + `hmac.compare_digest`), accepted via `X-Reuse-Token`,
-`Authorization: Bearer`, `?token=` or the `reuse_token` cookie, and the server
-refuses to serve (`503`) when `REUSE_WEB_TOKEN` is not configured. Plain
-`reuse deploy` without a token leaves the console disabled. The endpoint is
-public - keep the token secret and stop the app with `reuse deploy --stop`.
+The deployed console is disabled by default and not intended for use;
+reuse-server is local-only. Use `reuse web` on `127.0.0.1` instead. If you
+explicitly opt in with `REUSE_ALLOW_DEPLOY=1`, `reuse deploy --web --token
+TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the same
+`web/index.html` console as a Modal web endpoint alongside the GPU snapshot
+app. The `web` function is CPU-only (FastAPI ASGI) and requires the token on
+every route except `/health`: the token is compared in constant time (`SHA-256`
++ `hmac.compare_digest`), accepted via `X-Reuse-Token`, `Authorization:
+Bearer`, `?token=` or the `reuse_token` cookie, and the server refuses to serve
+(`503`) when `REUSE_WEB_TOKEN` is not configured. Plain `reuse deploy` without
+a token leaves the console disabled. The endpoint is public - keep the token
+secret and stop the app with `reuse deploy --stop`.
 
 Single jobs write `/results/{job_id}.{ext}`; deployed batches upload inputs to
 `/results/batches/{batch_id}/in/`, run one `Enhance.run_web_batch` call on one

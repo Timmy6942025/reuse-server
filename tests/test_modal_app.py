@@ -611,3 +611,27 @@ def test_batch_stream_mode_matches_the_non_streaming_output(ma, tmp_path, monkey
         assert done[name]["size"] == len(ref_bytes[name])
         assert "gpu_pass_s" in done[name] and done[name]["gpu_pass_s"] >= 0
         assert done[name]["restarted"] is False
+
+
+# ---------------------------------------------------------------- local-only deploy guard
+def test_modal_deploy_is_refused_without_opt_in(ma, monkeypatch):
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["modal", "deploy", "modal_app.py"])
+    with pytest.raises(SystemExit) as exc:
+        ma._refuse_direct_deploy()
+    msg = str(exc.value)
+    assert "local-only" in msg
+    assert "modal deploy" in msg
+    assert "REUSE_ALLOW_DEPLOY=1" in msg
+
+
+def test_modal_deploy_allowed_with_opt_in(ma, monkeypatch):
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
+    monkeypatch.setattr(sys, "argv", ["modal", "deploy", "modal_app.py"])
+    ma._refuse_direct_deploy()
+
+
+def test_modal_run_is_not_blocked(ma, monkeypatch):
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["modal", "run", "modal_app.py", "--input", "a.wav"])
+    ma._refuse_direct_deploy()

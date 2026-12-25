@@ -767,6 +767,7 @@ def _deploy_fake_run(calls, stdout):
 def test_deploy_web_requires_a_token(monkeypatch, capsys):
     import cli
 
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
     monkeypatch.setattr(cli, "_modal_cli", lambda: ["modal"])
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append(a))
@@ -781,6 +782,7 @@ def test_deploy_web_requires_a_token(monkeypatch, capsys):
 def test_deploy_web_passes_the_token_and_prints_the_console(monkeypatch, capsys):
     import cli
 
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
     out = ("App deployed in 3.0s!\n"
            "View Deployment: https://modal.com/apps/timmy6942025/main/deployed/ap-ABC123\n"
@@ -801,6 +803,7 @@ def test_deploy_web_passes_the_token_and_prints_the_console(monkeypatch, capsys)
 def test_deploy_web_reads_token_from_environment(monkeypatch, capsys):
     import cli
 
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
     out = "Web endpoints:\n  https://x--reuse-server-web.modal.run\nApp deployed!\n"
     monkeypatch.setenv("REUSE_WEB_TOKEN", "envtok")
@@ -815,6 +818,7 @@ def test_deploy_web_reads_token_from_environment(monkeypatch, capsys):
 def test_deploy_without_web_token_keeps_the_console_disabled(monkeypatch, capsys):
     import cli
 
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
     out = "View Deployment: https://modal.com/apps/x/deployed/ap-ABC123\n"
     monkeypatch.delenv("REUSE_WEB_TOKEN", raising=False)
@@ -831,6 +835,7 @@ def test_deploy_without_web_token_keeps_the_console_disabled(monkeypatch, capsys
 def test_deploy_with_env_token_enables_web_without_the_flag(monkeypatch, capsys):
     import cli
 
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
     out = "Web endpoints:\n  https://x--reuse-server-web.modal.run\n"
     monkeypatch.setenv("REUSE_WEB_TOKEN", "envtok")

@@ -162,6 +162,7 @@ def _json(capsys) -> dict:
 
 # ---------------------------------------------------------------- deploy command
 def test_deploy_runs_modal_deploy_and_prints_app_id_url_and_hint(monkeypatch, capsys):
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     seen = {}
 
     class R:
@@ -190,6 +191,7 @@ def test_deploy_runs_modal_deploy_and_prints_app_id_url_and_hint(monkeypatch, ca
 
 
 def test_deploy_looks_up_the_app_id_when_modal_prints_only_the_url(monkeypatch, capsys):
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     calls = []
 
     class R:
@@ -220,6 +222,7 @@ def test_deploy_looks_up_the_app_id_when_modal_prints_only_the_url(monkeypatch, 
 
 
 def test_deploy_stop_runs_modal_app_stop(monkeypatch, capsys):
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
     seen = {}
 
     class R:
@@ -241,6 +244,8 @@ def test_deploy_stop_runs_modal_app_stop(monkeypatch, capsys):
 
 
 def test_deploy_failure_reports_the_modal_error(monkeypatch, capsys):
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
+
     class R:
         returncode = 1
         stdout = ""
@@ -255,6 +260,8 @@ def test_deploy_failure_reports_the_modal_error(monkeypatch, capsys):
 
 
 def test_deploy_stop_failure_reports_the_modal_error(monkeypatch, capsys):
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
+
     class R:
         returncode = 2
         stdout = ""
@@ -269,11 +276,121 @@ def test_deploy_stop_failure_reports_the_modal_error(monkeypatch, capsys):
 
 
 def test_deploy_without_a_checkout_explains(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
     monkeypatch.setattr(cli, "__file__", str(tmp_path / "cli.py"))
     rc = cli.main(["deploy"])
     err = capsys.readouterr().err
     assert rc == 2
     assert "checkout" in err
+
+
+def test_deploy_refused_by_default_with_local_only_message(monkeypatch, capsys):
+    calls = []
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
+    monkeypatch.setattr(cli, "_modal_cli", lambda: ["modal"])
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append(a))
+    rc = cli.main(["deploy"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert calls == []
+    assert "local-only" in err
+    assert "never meant to be deployed" in err
+    assert "REUSE_ALLOW_DEPLOY=1" in err
+    assert "reuse web" in err
+    assert "modal run" in err
+    assert "reuse deploy --stop" in err
+
+
+def test_deploy_web_refused_by_default(monkeypatch, capsys):
+    calls = []
+    monkeypatch.delenv("REUSE_ALLOW_DEPLOY", raising=False)
+    monkeypatch.setattr(cli, "_modal_cli", lambda: ["modal"])
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append(a))
+    rc = cli.main(["deploy", "--web", "--token", "s3cret"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert calls == []
+    assert "local-only" in err
+    assert "REUSE_ALLOW_DEPLOY=1" in err
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", ""])
+def test_deploy_opt_in_rejects_falsey_values(monkeypatch, capsys, value):
+    calls = []
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", value)
+    monkeypatch.setattr(cli, "_modal_cli", lambda: ["modal"])
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append(a))
+    rc = cli.main(["deploy"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert calls == []
+    assert "local-only" in err
+
+
+def test_deploy_allowed_with_opt_in(monkeypatch, capsys):
+    calls = []
+
+    class R:
+        returncode = 0
+        stdout = "App deployed in 1.0s!\n"
+        stderr = ""
+
+    def fake_run(cmd, **k):
+        calls.append(cmd)
+        return R()
+
+    monkeypatch.setenv("REUSE_ALLOW_DEPLOY", "1")
+    monkeypatch.setattr(cli, "_modal_cli", lambda: ["modal"])
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    rc = cli.main(["deploy"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert calls[0][:2] == ["modal", "deploy"]
+    assert "deployed reuse-server" in out
+
+
+def test_deploy_help_states_local_only(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["deploy", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "local-only" in out
+    assert "REUSE_ALLOW_DEPLOY=1" in out
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
+def test_completions_note_deploy_is_local_only(shell, capsys):
+    rc = cli.main(["completion", shell])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "local-only" in out
+
+
+def test_agents_md_states_local_only_rule():
+    text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "local-only" in text.lower()
+    assert "never meant to be deployed" in text
+    assert "reuse web" in text
+    assert "modal run" in text
+    assert "REUSE_ALLOW_DEPLOY=1" in text
+    assert "reuse deploy --stop" in text
+
+
+@pytest.mark.parametrize("doc", [
+    "README.md",
+    "docs/web-console.md",
+    "docs/performance.md",
+    "docs/engineering-log.md",
+    "skills/reuse/SKILL.md",
+    "skills/reuse-batch/SKILL.md",
+])
+def test_docs_state_local_only_rule(doc):
+    text = (ROOT / doc).read_text(encoding="utf-8")
+    assert "local-only" in text.lower()
+    assert "never meant to be deployed" in text
+    assert "reuse web" in text
+    assert "modal run" in text
+    assert "REUSE_ALLOW_DEPLOY=1" in text
 
 
 def test_modal_cli_prefers_the_binary_then_the_module(monkeypatch):
@@ -431,7 +548,8 @@ def test_deployed_batch_falls_back_to_ephemeral_on_not_found(tmp_path, monkeypat
     assert backend.app_runs == 1
     assert len(backend.ephemeral_batch_calls) == 1
     assert "falling back to ephemeral" in captured.err
-    assert "reuse deploy" in captured.err
+    assert "local-only" in captured.err
+    assert "deploy it with" not in captured.err
     assert data["containers"] == 1 and data["distinct_containers"] == 1
     assert data["container_seconds"] == pytest.approx(3.0 + cli.STARTUP_S, abs=0.5)
     assert (out / "a.enhanced.flac").read_bytes() == payload

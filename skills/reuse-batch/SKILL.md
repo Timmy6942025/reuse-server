@@ -11,6 +11,15 @@ What follows is the batch part: what to check for free before spending
 anything, how to split a mixed archive, what it will cost, and how to launch it
 so an interruption is not a disaster.
 
+**Local-only: never deploy.** reuse-server is meant to run on the user's machine.
+`reuse web` is the local console (binds `127.0.0.1` only); GPU jobs run
+ephemerally via `modal run` (`reuse enhance`) and stop when the command exits.
+Never run `reuse deploy` or `modal deploy` and never create a public web
+endpoint. `reuse deploy` is disabled by default and refuses unless
+`REUSE_ALLOW_DEPLOY=1` is set explicitly; do not set it. `reuse deploy --stop`
+only stops an existing deployment. `--deployed` / `REUSE_DEPLOYED=1` is a read
+path that falls back to ephemeral `modal run` when nothing is deployed.
+
 ## Audit first (free and local)
 
 Never start a batch blind. Run the bundled audit over the target:
@@ -139,10 +148,12 @@ audit script:
   a 55 MB upload; 1.8-3.9 s call -> first event on a snapshot-restored
   deployed app, first hit 10.5 s while creating the snapshot). A container is
   reused for the files it holds in a group, so startup is billed per
-  container, not per file. `--deployed` / `REUSE_DEPLOYED=1` runs on the
-  deployed app (`reuse deploy`) and prices startup at the 4 s snapshot
-  constant instead of 16 s; `--dry-run` and the summary agree, and both note
-  the 10 s scaledown idle a deployed app bills after its last call.
+  container, not per file. `--deployed` / `REUSE_DEPLOYED=1` is a read path
+  that runs on a deployed app if one already exists and prices startup at the
+  4 s snapshot constant instead of 16 s; `--dry-run` and the summary agree, and
+  both note the 10 s scaledown idle a deployed app bills after its last call.
+  reuse-server is local-only and never meant to be deployed: `reuse deploy`
+  refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy.
   `scaledown_window=10` idle billing is not in the model: a deployed app stays
   billed for up to 10 s after its last call.
 - Output size: 2-channel 48 kHz GB/hour - wav 1.38, flac 0.38, mp3 0.06,
@@ -217,9 +228,11 @@ not promise N-fold: measured wall-time gains are about 1.0x-1.5x on skewed
 durations, better on uniform batches. Every parallel container pays its own
 startup; a call that reuses an idle container within `SCALEDOWN_S = 10` s is
 billed its measured wall instead of a second startup. For repeated batches,
-`reuse deploy` once and pass `--deployed` (or `REUSE_DEPLOYED=1`) to use the
-GPU memory snapshot: startup is priced at 4 s instead of 16 s, and the run
-falls back to ephemeral with one note if the app is not deployed.
+`--deployed` (or `REUSE_DEPLOYED=1`) is a read path that uses a deployed app's
+GPU memory snapshot if one already exists (startup priced at 4 s instead of
+16 s) and falls back to ephemeral with one note if the app is not deployed.
+reuse-server is local-only and never meant to be deployed: `reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy.
 
 The GPU line is most of the bill, but not all of it: Modal also bills CPU and
 RAM while the container runs (the model folds this in as ×1.05), and egress
@@ -289,13 +302,15 @@ reuse enhance recordings/ --out-dir enhanced/ --skip-existing --parallel 4 --pre
   `-1`, `-2` on the filesystem's own case/Unicode-folded name. Previous outputs
   (`*.enhanced.*`, or inside a folder holding `.reuse-batch.json`) are skipped
   with one note.
-- For a big archive or repeated runs, `reuse deploy` once and add `--deployed`
-  (or `REUSE_DEPLOYED=1`): the deployed app restores from a GPU memory snapshot
+- For a big archive or repeated runs, `--deployed` (or `REUSE_DEPLOYED=1`) is a
+  read path that uses a deployed app's GPU memory snapshot if one already exists
   (measured 1.8-3.9 s call -> first event vs 8.8 s ephemeral; Modal snapshots
   are per worker type, so the first few calls of a fresh deployment may each
   create one, 10-17 s), and the cost model prices startup at 4 s instead of
-  16 s. Stop it with `reuse deploy --stop` when done (a deployed app bills up
-  to 10 s scaledown idle after its last call).
+  16 s. reuse-server is local-only and never meant to be deployed: `reuse
+  deploy` refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not
+  deploy. `reuse deploy --stop` stops an existing deployment (a deployed app
+  bills up to 10 s scaledown idle after its last call).
 - Batch-only flags (`--out-ext`, `--skip-existing`, `--preserve-tree`,
   `--trust-existing`) are a usage error in single-file mode; `--parallel` there
   is a note. `--force` is the single-file overwrite guard (an existing OUTPUT is
@@ -388,16 +403,20 @@ console.
 
 ## Web console batch and YouTube
 
-The console's queue runs more than one file as one batch job through the local
-batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
+The local console is `reuse web` (binds `127.0.0.1` only, no token); it is the
+supported console and reuse-server is local-only and never meant to be
+deployed. The console's queue runs more than one file as one batch job through
+the local batch API (`POST /batch`, `POST /batch/{id}/upload?index=N`,
 `POST /batch/{id}/start`, `GET /batch/{id}`, `GET /batch/{id}/file/{i}/result`,
 `POST /batch/{id}/cancel`, `DELETE /batch/{id}`), one CLI batch invocation on
-one warm container. The same queue works from any device on the deployed
-console: `reuse deploy --web --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse
-deploy --web`) deploys the page and the full batch/YouTube API behind token
-auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the `reuse_token`
-cookie; the server refuses to serve without a token and returns `401` on a
-missing/wrong one). Deployed batches run as one `Enhance.run_web_batch` call
+one warm container. The deployed console is disabled by default (`reuse deploy`
+refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly) and must not be used to
+expose a public endpoint; if you ever opt in, `reuse deploy --web --token TOKEN`
+(or `REUSE_WEB_TOKEN=... reuse deploy --web`) deploys the page and the full
+batch/YouTube API behind token auth (`X-Reuse-Token`, `Authorization: Bearer`,
+`?token=` or the `reuse_token` cookie; the server refuses to serve without a
+token and returns `401` on a missing/wrong one). Deployed batches run as one
+`Enhance.run_web_batch` call
 on one GPU container, with inputs/outputs persisted on the `reuse-results`
 Volume at `/results/batches/{batch_id}/` so results survive container
 restarts; YouTube downloads stage under `/results/yt/{ingest_id}/` and join a
