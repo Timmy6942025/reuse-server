@@ -713,3 +713,48 @@ listening comparison. Every SI-SDR/LSD number compares outputs against the
 fp32 reference output (or production output for the vs-production columns),
 not against clean ground truth; the 40 dB gate is a floor, not proof of
 parity.
+
+## Comprehensive quality and performance comparison (`scripts/eval_compare.py`)
+
+`scripts/eval_quality.py` is the fast fp32-vs-candidate gate. The
+comprehensive harness (`scripts/eval_metrics.py` + `scripts/eval_compare.py`,
+documented in [docs/quality-evaluation.md](quality-evaluation.md)) compares a
+candidate directly against the current production implementation on the same
+held-out recordings, conditions and settings: SI-SDR, LSD, STOI, PESQ,
+high-band delta, max abs diff and SNR, each labelled with the reference it
+compares against (clean ground truth, fp32 reference output or production
+output), with worst-case clips, per-condition breakdowns, listening samples
+(production vs candidate WAVs, notes template and an A/B player) and a parity
+verdict. The 40 dB SI-SDR guardrail against fp32 is a floor, not proof of
+parity; the overall verdict is `pass` only when objective parity passes and
+the listening notes are signed off.
+
+Isolated GPU/window numbers (`gpu_seconds`, GPU-only RTF, s per 30 s window)
+are reported separately from real end-to-end CLI time and cost (wall seconds,
+startup/upload/decode/encode/transfer overhead, $ per audio-minute/hour).
+
+Validation runs on L40S, Dec 25 2026, main e186a4c1 (8 clips x 4 s synthetic
+TTS speech: en/it x clean/noisy/reverb/clipped, 48 kHz mono, with clean ground
+truth; ~$0.13 total Modal spend across the validation and control runs):
+
+| run | GPU pass | GPU-only RTF | CLI wall | cost | $/audio-min | $/audio-hour |
+|---|---|---|---|---|---|---|
+| production (`--sr 48000`) | 6.4 s | 0.200 | 24.2 s | $0.0128 | $0.024 | $1.44 |
+| candidate (`--sr 32000`) | 5.8 s | 0.181 | 41.8 s | $0.0215 | $0.040 | $2.42 |
+| fp32 reference (`--amp none --sr 48000`) | 9.9 s | 0.309 | 23.7 s | $0.0150 | $0.028 | $1.69 |
+
+The 32 kHz candidate is 1.10x faster on the isolated GPU pass but slower
+end-to-end on this short suite (cold-start variance dominates: 73.6 % vs
+86.1 % of wall outside the GPU pass), which is why the harness reports both.
+Quality: the 32 kHz candidate fails parity against production - SI-SDR vs fp32
+mean -10.98 dB (worst -15.71 dB on `en-clipped`; worst candidate 27.15 dB on
+`it-reverb`, below the 40 dB floor), high-band delta vs fp32 -3.16 dB mean
+(lost highs), PESQ vs fp32 worst -0.103 on `it-reverb`, LSD vs fp32 +2.58 dB
+mean; vs clean, LSD regressed on 3 clips (worst +0.84 dB on `it-clean`) and
+PESQ on `it-clipped` (-0.052). The built-in control run (production vs an
+identical candidate on the 2-clip synthetic set, 5.5 s) passes objective
+parity (worst SI-SDR vs fp32 45.00 dB, no regressions) and stays
+`pending_listening` until the listening notes are signed off.
+
+Full reports, JSON results and listening samples are kept in the swarm
+handoff (not committed).

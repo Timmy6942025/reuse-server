@@ -1,0 +1,227 @@
+namespace blood_audio_eval
+
+@derive(std.Json)
+pub struct BenchOp {
+    pub name: str
+    pub ms_median: f64
+    pub ms_min: f64
+    pub ms_max: f64
+    pub runs: u64
+    pub audio_s: f64
+    pub rtf: f64
+    pub mb_per_s: f64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub note: str
+}
+
+@derive(std.Json)
+pub struct BenchResult {
+    pub wav: str
+    pub flac: str
+    pub ref: str
+    pub audio_s: f64
+    pub sample_rate: u32
+    pub channels: u64
+    pub frames: u64
+    pub ops: Vec<BenchOp>
+}
+
+priv fn median_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    let n = samples.len()
+    if n == 0 { return (0.0, 0.0, 0.0) }
+    samples.sort()
+    let med = if n % 2 == 1 { samples[n / 2] } else { 0.5 * (samples[n / 2 - 1] + samples[n / 2]) }
+    (med, samples[0], samples[n - 1])
+}
+
+priv fn make_op(name: str, mut samples: Vec<f64>, audio_s: f64, bytes_in: u64, bytes_out: u64, note: str) -> BenchOp {
+    let (med, lo, hi) = median_ms(mut samples)
+    let rtf = if audio_s > 0.0 { (med / 1000.0) / audio_s } else { 0.0 }
+    let mb_s = if med > 0.0 { (bytes_in.to_f64() / 1_000_000.0) / (med / 1000.0) } else { 0.0 }
+    BenchOp {
+        name: name.clone()
+        ms_median: med
+        ms_min: lo
+        ms_max: hi
+        runs: samples.len()
+        audio_s
+        rtf
+        mb_per_s: mb_s
+        bytes_in
+        bytes_out
+        note: note.clone()
+    }
+}
+
+/// Times the native front-end and metric operations on one clip. Each operation runs one
+/// warmup pass followed by `repeat` timed passes; median/min/max are reported.
+pub fn bench_clip(
+    wav_path: str,
+    flac_path: str,
+    ref_path: str,
+    repeat: u64,
+) -> BenchResult needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let runs = std.num.max<u64>(1, repeat)
+    let wav_bytes = std.sys.Fs.read(wav_path)?
+    let clip = decode_wav(wav_bytes.view_of())?
+    let audio_s = clip.duration_s()
+    let ref_clip = if ref_path.is_empty() { clip } else { load_clip(ref_path)? }
+    let ops: Vec<BenchOp> = []
+
+    // WAV decode
+    let ts: Vec<f64> = []
+    let _ = decode_wav(wav_bytes.view_of())?
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let _ = decode_wav(wav_bytes.view_of())?
+        let t1 = std.sys.Clock.now()
+        ts.push((t1 - t0).to_f64() / 1_000_000.0)
+    }
+    ops.push(make_op("wav_decode", mut ts, audio_s, wav_bytes.len(), clip.samples.len() * 4u64, "our WAV parser -> f32 interleaved"))
+
+    // WAV encode 16-bit
+    let ts16: Vec<f64> = []
+    let _ = encode_wav_pcm16(clip)?
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let out = encode_wav_pcm16(clip)?
+        let t1 = std.sys.Clock.now()
+        ts16.push((t1 - t0).to_f64() / 1_000_000.0)
+        if out.len() == 0 { fail err("empty WAV encode") }
+    }
+    let w16 = encode_wav_pcm16(clip)?
+    ops.push(make_op("wav_encode_pcm16", mut ts16, audio_s, clip.samples.len() * 4u64, w16.len(), "our 16-bit PCM WAV writer"))
+
+    // WAV encode 24-bit
+    let ts24: Vec<f64> = []
+    let _ = encode_wav_pcm24(clip)?
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let out = encode_wav_pcm24(clip)?
+        let t1 = std.sys.Clock.now()
+        ts24.push((t1 - t0).to_f64() / 1_000_000.0)
+        if out.len() == 0 { fail err("empty WAV encode") }
+    }
+    let w24 = encode_wav_pcm24(clip)?
+    ops.push(make_op("wav_encode_pcm24", mut ts24, audio_s, clip.samples.len() * 4u64, w24.len(), "our 24-bit PCM WAV writer"))
+
+    // WAV encode f32
+    let tsf: Vec<f64> = []
+    let _ = encode_wav_f32(clip)?
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let out = encode_wav_f32(clip)?
+        let t1 = std.sys.Clock.now()
+        tsf.push((t1 - t0).to_f64() / 1_000_000.0)
+        if out.len() == 0 { fail err("empty WAV encode") }
+    }
+    let wf = encode_wav_f32(clip)?
+    ops.push(make_op("wav_encode_f32", mut tsf, audio_s, clip.samples.len() * 4u64, wf.len(), "our 32-bit float WAV writer"))
+
+    // FLAC decode + encode (pkg/flac)
+    if !flac_path.is_empty() {
+        let flac_bytes = std.sys.Fs.read(flac_path)?
+        let tsd: Vec<f64> = []
+        let _ = decode_flac(flac_bytes.view_of())?
+        for _ in 0..runs {
+            let t0 = std.sys.Clock.now()
+            let _ = decode_flac(flac_bytes.view_of())?
+            let t1 = std.sys.Clock.now()
+            tsd.push((t1 - t0).to_f64() / 1_000_000.0)
+        }
+        let fclip = decode_flac(flac_bytes.view_of())?
+        ops.push(make_op("flac_decode", mut tsd, audio_s, flac_bytes.len(), fclip.samples.len() * 4u64, "pkg/flac probe + decode -> f32"))
+
+        let info = match try { flac.probe(flac_bytes.view_of())? } {
+            .Ok(i) => i,
+            .Err(e) => fail err("FLAC probe failed: $e"),
+        }
+        let stride = match try { info.format.frame_bytes()? } {
+            .Ok(s) => s,
+            .Err(e) => fail err("FLAC format invalid: $e"),
+        }
+        let max_bytes = if info.samples_per_channel > 0 { info.samples_per_channel * stride } else { 1u64 << 40 }
+        let decoded = match try { flac.decode(flac_bytes.view_of(), max_bytes)? } {
+            .Ok(a) => a,
+            .Err(e) => fail err("FLAC decode failed: $e"),
+        }
+        let tse: Vec<f64> = []
+        let _ = match try { flac.encode(decoded.format, decoded.pcm_le.view_of())? } {
+            .Ok(b) => b,
+            .Err(e) => fail err("FLAC encode failed: $e"),
+        }
+        for _ in 0..runs {
+            let t0 = std.sys.Clock.now()
+            let out = match try { flac.encode(decoded.format, decoded.pcm_le.view_of())? } {
+                .Ok(b) => b,
+                .Err(e) => fail err("FLAC encode failed: $e"),
+            }
+            let t1 = std.sys.Clock.now()
+            tse.push((t1 - t0).to_f64() / 1_000_000.0)
+            if out.len() == 0 { fail err("empty FLAC encode") }
+        }
+        let enc = match try { flac.encode(decoded.format, decoded.pcm_le.view_of())? } {
+            .Ok(b) => b,
+            .Err(e) => fail err("FLAC encode failed: $e"),
+        }
+        ops.push(make_op("flac_encode", mut tse, audio_s, decoded.pcm_le.len(), enc.len(), "pkg/flac encode (same PCM as input FLAC)"))
+    }
+
+    // QA metrics (LUFS, true peak, LRA, spectral balance, clicks)
+    let tsq: Vec<f64> = []
+    let _ = analyze_qa_clip(clip)?
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let _ = analyze_qa_clip(clip)?
+        let t1 = std.sys.Clock.now()
+        tsq.push((t1 - t0).to_f64() / 1_000_000.0)
+    }
+    ops.push(make_op("qa_analyze", mut tsq, audio_s, clip.samples.len() * 4u64, 0u64, "pkg/audio analyze_qa via f32 WAV round-trip"))
+
+    // SI-SDR
+    let tss: Vec<f64> = []
+    let _ = si_sdr_clip(clip, ref_clip)
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let _ = si_sdr_clip(clip, ref_clip)
+        let t1 = std.sys.Clock.now()
+        tss.push((t1 - t0).to_f64() / 1_000_000.0)
+    }
+    ops.push(make_op("si_sdr", mut tss, audio_s, clip.samples.len() * 8u64, 0u64, "cand vs ref, interleaved all channels"))
+
+    // LSD
+    let cm = clip.mono()
+    let rm = ref_clip.mono()
+    let tsl: Vec<f64> = []
+    let _ = lsd_db(cm.view_of(), rm.view_of())
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let _ = lsd_db(cm.view_of(), rm.view_of())
+        let t1 = std.sys.Clock.now()
+        tsl.push((t1 - t0).to_f64() / 1_000_000.0)
+    }
+    ops.push(make_op("lsd", mut tsl, audio_s, cm.len() * 8u64, 0u64, "cand vs ref mono mix, Hann 2048/512, floor -60 dB"))
+
+    // Per-frame SI-SDR (1 s / 0.5 s)
+    let tsfr: Vec<f64> = []
+    let _ = frame_si_sdr(clip, ref_clip, 1.0, 0.5)
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let _ = frame_si_sdr(clip, ref_clip, 1.0, 0.5)
+        let t1 = std.sys.Clock.now()
+        tsfr.push((t1 - t0).to_f64() / 1_000_000.0)
+    }
+    ops.push(make_op("frame_si_sdr", mut tsfr, audio_s, clip.samples.len() * 8u64, 0u64, "1 s frames / 0.5 s hop, cand vs ref"))
+
+    BenchResult {
+        wav: wav_path.clone()
+        flac: flac_path.clone()
+        ref: ref_path.clone()
+        audio_s
+        sample_rate: clip.sample_rate
+        channels: clip.channels
+        frames: clip.frames
+        ops
+    }
+}

@@ -1,0 +1,351 @@
+namespace blood_audio_eval
+
+/// Scale-invariant SDR in dB between candidate and reference (interleaved samples,
+/// all channels flattened, matching `experiments/eval/evaluate.py:si_sdr`).
+pub fn si_sdr_db(cand: [f32], ref: [f32]) -> f64 {
+    let n = std.num.min<u64>(cand.len(), ref.len())
+    if n == 0 { return -120.0 }
+    let dot: f64 = 0.0
+    let ref_sq: f64 = 0.0
+    for i in 0..n {
+        let c = cand[i].to_f64()
+        let r = ref[i].to_f64()
+        dot = dot + c * r
+        ref_sq = ref_sq + r * r
+    }
+    let alpha = dot / std.f64.max(ref_sq, 1e-12)
+    let target_sq: f64 = 0.0
+    let err_sq: f64 = 0.0
+    for i in 0..n {
+        let c = cand[i].to_f64()
+        let r = ref[i].to_f64()
+        let t = alpha * r
+        let e = c - t
+        target_sq = target_sq + t * t
+        err_sq = err_sq + e * e
+    }
+    10.0 * std.f64.log10(std.f64.max(target_sq, 1e-12) / std.f64.max(err_sq, 1e-12))
+}
+
+pub fn si_sdr_clip(cand: Clip, ref: Clip) -> f64 {
+    si_sdr_db(cand.samples.view_of(), ref.samples.view_of())
+}
+
+/// Log-spectral distance in dB (lower is better): mean over frames of the RMS difference
+/// between 20*log10 magnitude spectra of candidate and reference mono mixes, each frame
+/// floored `floor_db` below its own peak. Matches `scripts/eval_quality.py:lsd` (Hann
+/// 2048 / hop 512, symmetric Hann, rfft bins 0..N/2).
+pub fn lsd_db(cand_mono: [f32], ref_mono: [f32]) -> f64 {
+    lsd_db_params(cand_mono, ref_mono, 2048u64, 512u64, -60.0)
+}
+
+pub fn lsd_db_params(cand_mono: [f32], ref_mono: [f32], n_fft_in: u64, hop_in: u64, floor_db: f64) -> f64 {
+    let n = std.num.min<u64>(cand_mono.len(), ref_mono.len())
+    if n < 64 { return 120.0 }
+    let n_fft = if n < n_fft_in {
+        let p: u64 = 1
+        while p * 2 <= n { p = p * 2 }
+        std.num.max<u64>(64, p)
+    } else {
+        n_fft_in
+    }
+    let hop = if n < n_fft_in { std.num.max<u64>(1, n_fft / 4) } else { hop_in }
+    let plan = FftPlan.new(n_fft)
+    let win: Vec<f64> = Vec.with_capacity(n_fft)
+    let two_pi = 6.283185307179586476925286766559
+    for i in 0..n_fft {
+        win.push(0.5 - 0.5 * std.f64.cos(two_pi * i.to_f64() / (n_fft - 1).to_f64()))
+    }
+    let bins = n_fft / 2 + 1
+    let re: Vec<f64> = Vec.filled(n_fft, 0.0)
+    let im: Vec<f64> = Vec.filled(n_fft, 0.0)
+    let mc: Vec<f64> = Vec.filled(bins, 0.0)
+    let mr: Vec<f64> = Vec.filled(bins, 0.0)
+    let frames = (n - n_fft) / hop + 1
+    let scale = std.f64.pow(10.0, floor_db / 20.0)
+    let scale_sq = scale * scale
+    let sum_rms: f64 = 0.0
+    for f in 0..frames {
+        let off = f * hop
+        plan.forward_windowed(cand_mono, off, win.view_of(), mut re, mut im)
+        let max_c: f64 = 0.0
+        for b in 0..bins {
+            let p = re[b] * re[b] + im[b] * im[b]
+            mc[b] = p
+            if p > max_c { max_c = p }
+        }
+        plan.forward_windowed(ref_mono, off, win.view_of(), mut re, mut im)
+        let max_r: f64 = 0.0
+        for b in 0..bins {
+            let p = re[b] * re[b] + im[b] * im[b]
+            mr[b] = p
+            if p > max_r { max_r = p }
+        }
+        let floor_c = std.f64.max(max_c * scale_sq, 1e-24)
+        let floor_r = std.f64.max(max_r * scale_sq, 1e-24)
+        let sq: f64 = 0.0
+        for b in 0..bins {
+            let ratio = std.f64.max(mc[b], floor_c) / std.f64.max(mr[b], floor_r)
+            let d = 10.0 * std.f64.log10(ratio)
+            sq = sq + d * d
+        }
+        sum_rms = sum_rms + std.f64.sqrt(sq / bins.to_f64())
+    }
+    sum_rms / frames.to_f64()
+}
+
+pub fn lsd_clip(cand: Clip, ref: Clip) -> f64 {
+    let cm = cand.mono()
+    let rm = ref.mono()
+    lsd_db(cm.view_of(), rm.view_of())
+}
+
+/// High-band energy difference (candidate minus reference, dB) above `lo_hz`, measured on
+/// the first `min(n, 2^20)` mono samples with a symmetric Hann window and zero-padded
+/// power-of-two FFT. Positive means the candidate carries more high-band energy.
+pub fn hf_db_diff(cand_mono: [f32], ref_mono: [f32], sr: u32, lo_hz: f64) -> f64 {
+    let n = std.num.min<u64>(cand_mono.len(), ref_mono.len())
+    if n < 4096 || sr == 0 { return -120.0 }
+    let m = std.num.min<u64>(n, 1u64 << 20)
+    let nfft: u64 = 1
+    while nfft < m { nfft = nfft * 2 }
+    let plan = FftPlan.new(nfft)
+    let win: Vec<f64> = Vec.filled(nfft, 0.0)
+    let two_pi = 6.283185307179586476925286766559
+    for i in 0..m {
+        win[i] = 0.5 - 0.5 * std.f64.cos(two_pi * i.to_f64() / (m - 1).to_f64())
+    }
+    let padded: Vec<f32> = Vec.filled(nfft, 0.0)
+    for i in 0..m { padded[i] = cand_mono[i] }
+    let re: Vec<f64> = Vec.filled(nfft, 0.0)
+    let im: Vec<f64> = Vec.filled(nfft, 0.0)
+    let bin_hz = sr.to_f64() / nfft.to_f64()
+    let lo_bin = (lo_hz / bin_hz).to_u64()
+    let hi_bin = nfft / 2 + 1
+    plan.forward_windowed(padded.view_of(), 0, win.view_of(), mut re, mut im)
+    let e_c: f64 = 0.0
+    for b in lo_bin..hi_bin {
+        e_c = e_c + re[b] * re[b] + im[b] * im[b]
+    }
+    for i in 0..m { padded[i] = ref_mono[i] }
+    plan.forward_windowed(padded.view_of(), 0, win.view_of(), mut re, mut im)
+    let e_r: f64 = 0.0
+    for b in lo_bin..hi_bin {
+        e_r = e_r + re[b] * re[b] + im[b] * im[b]
+    }
+    10.0 * std.f64.log10(std.f64.max(e_c, 1e-12)) - 10.0 * std.f64.log10(std.f64.max(e_r, 1e-12))
+}
+
+@derive(std.Json)
+pub struct QaMetrics {
+    pub integrated_lufs: f64
+    pub max_momentary_lufs: f64
+    pub true_peak_dbtp: f64
+    pub lra_lu: f64
+    pub rms_dbfs: f64
+    pub peak_dbfs: f64
+    pub crest_factor_db: f64
+    pub sub_db: f64
+    pub low_db: f64
+    pub mid_db: f64
+    pub high_db: f64
+    pub stereo_correlation: f64
+    pub dc_offset: f64
+    pub click_count: u64
+    pub clipped_samples: u64
+    pub mono_adjusted: bool
+}
+
+priv struct QaRaw {
+    integrated_lufs: f64
+    max_momentary_lufs: f64
+    true_peak_dbtp: f64
+    lra_lu: f64
+    rms_dbfs: f64
+    peak_dbfs: f64
+    crest_factor_db: f64
+    sub_db: f64
+    low_db: f64
+    mid_db: f64
+    high_db: f64
+    stereo_correlation: f64
+    dc_offset: f64
+    click_count: u64
+    clipped_samples: u64
+}
+
+priv fn f64_or(cur: std.json.Cursor, key: str, fallback: f64) -> f64 fails { std.json.Bad } {
+    match cur.opt_f64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn u64_or(cur: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    match cur.opt_u64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn parse_qa_json(json: [u8]) -> QaRaw fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json)
+    let bands = cur.field("spectral_bands_db")?
+    QaRaw {
+        integrated_lufs: f64_or(cur, "integrated_lufs", -120.0)?
+        max_momentary_lufs: f64_or(cur, "max_momentary_lufs", -120.0)?
+        true_peak_dbtp: f64_or(cur, "true_peak_dbtp", -120.0)?
+        lra_lu: f64_or(cur, "lra_lu", 0.0)?
+        rms_dbfs: f64_or(cur, "rms_dbfs", -120.0)?
+        peak_dbfs: f64_or(cur, "peak_dbfs", -120.0)?
+        crest_factor_db: f64_or(cur, "crest_factor_db", 0.0)?
+        sub_db: f64_or(bands, "sub_20_80hz", -120.0)?
+        low_db: f64_or(bands, "low_80_250hz", -120.0)?
+        mid_db: f64_or(bands, "mid_250_4000hz", -120.0)?
+        high_db: f64_or(bands, "high_4000_20000hz", -120.0)?
+        stereo_correlation: f64_or(cur, "stereo_correlation", 0.0)?
+        dc_offset: f64_or(cur, "dc_offset", 0.0)?
+        click_count: u64_or(cur, "click_count", 0)?
+        clipped_samples: u64_or(cur, "clipped_samples", 0)?
+    }
+}
+
+/// BS.1770-4 loudness, true peak, LRA, spectral balance, clicks and clipping via
+/// `pkg/audio`'s `analyze_qa`. Mono clips are measured as dual-mono and corrected by
+/// -3.0103 LU for integrated/max-momentary loudness and halved for clipped-sample counts.
+pub fn analyze_qa_clip(c: Clip) -> QaMetrics fails { Error } {
+    if c.frames == 0 { fail err("cannot analyze an empty clip") }
+    let st = if c.channels == 1 || c.channels == 2 {
+        c
+    } else {
+        let stereo_samples = c.stereo()
+        Clip { sample_rate: c.sample_rate, channels: 2, frames: c.frames, samples: stereo_samples }
+    }
+    let wav = encode_wav_f32(st)?
+    let buf = match try { audio.decode_wav(wav.view_of())? } {
+        .Ok(b) => b,
+        .Err(e) => fail err("QA WAV decode failed: $e"),
+    }
+    let rep = audio.analyze_qa(buf, 0.0, 0.0, 0.0)
+    let json = rep.to_json()
+    let jb = std.bytes.of_str(json)
+    let raw = match try { parse_qa_json(jb.view_of())? } {
+        .Ok(r) => r,
+        .Err(e) => fail err("QA JSON parse failed: ${e.format()}"),
+    }
+    let mono = c.channels == 1
+    let offset = if mono { 3.010299956639812 } else { 0.0 }
+    QaMetrics {
+        integrated_lufs: raw.integrated_lufs - offset
+        max_momentary_lufs: raw.max_momentary_lufs - offset
+        true_peak_dbtp: raw.true_peak_dbtp
+        lra_lu: raw.lra_lu
+        rms_dbfs: raw.rms_dbfs
+        peak_dbfs: raw.peak_dbfs
+        crest_factor_db: raw.crest_factor_db
+        sub_db: raw.sub_db
+        low_db: raw.low_db
+        mid_db: raw.mid_db
+        high_db: raw.high_db
+        stereo_correlation: raw.stereo_correlation
+        dc_offset: raw.dc_offset
+        click_count: raw.click_count
+        clipped_samples: if mono { raw.clipped_samples / 2 } else { raw.clipped_samples }
+        mono_adjusted: mono
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct FrameScore {
+    pub start_s: f64
+    pub si_sdr_db: f64
+    pub rms_db: f64
+}
+
+/// Per-frame SI-SDR (candidate vs reference) over `frame_s` windows every `hop_s`.
+pub fn frame_si_sdr(cand: Clip, ref: Clip, frame_s: f64, hop_s: f64) -> Vec<FrameScore> {
+    let out: Vec<FrameScore> = []
+    let sr = ref.sample_rate
+    if sr == 0 { return out }
+    let ch = std.num.min<u64>(cand.channels, ref.channels)
+    if ch == 0 { return out }
+    let n = std.num.min<u64>(cand.frames, ref.frames)
+    let flen = std.num.max<u64>(1, (frame_s * sr.to_f64() + 0.5).to_u64())
+    let hop = std.num.max<u64>(1, (hop_s * sr.to_f64() + 0.5).to_u64())
+    if n < flen { return out }
+    let cs = cand.samples.view_of()
+    let rs = ref.samples.view_of()
+    let start: u64 = 0
+    while start + flen <= n {
+        let a = start * ch
+        let b = (start + flen) * ch
+        let s = si_sdr_db(cs[a..b], rs[a..b])
+        let sum: f64 = 0.0
+        for i in a..b {
+            let v = rs[i].to_f64()
+            sum = sum + v * v
+        }
+        let rms = std.f64.sqrt(sum / (b - a).to_f64())
+        let rms_db = if rms > 1e-9 { 20.0 * std.f64.log10(rms) } else { -180.0 }
+        out.push(FrameScore { start_s: start.to_f64() / sr.to_f64(), si_sdr_db: s, rms_db })
+        start += hop
+    }
+    out
+}
+
+/// Worst frame: lowest SI-SDR; when every frame is identical (> 100 dB), the loudest frame.
+pub fn worst_frame(scores: Vec<FrameScore>) -> Option<FrameScore> {
+    if scores.len() == 0 { return .None }
+    let min_si = scores[0].si_sdr_db
+    let max_rms = scores[0].rms_db
+    for i in 1..scores.len() {
+        if scores[i].si_sdr_db < min_si { min_si = scores[i].si_sdr_db }
+        if scores[i].rms_db > max_rms { max_rms = scores[i].rms_db }
+    }
+    if min_si > 100.0 {
+        for i in 0..scores.len() {
+            if scores[i].rms_db >= max_rms - 1e-9 { return .Some(scores[i]) }
+        }
+    }
+    for i in 0..scores.len() {
+        if scores[i].si_sdr_db <= min_si + 1e-9 { return .Some(scores[i]) }
+    }
+    .Some(scores[0])
+}
+
+@derive(std.Json)
+pub struct PairMetrics {
+    pub label: str
+    pub cand_name: str
+    pub ref_name: str
+    pub si_sdr_db: f64
+    pub lsd_db: f64
+    pub hf_band_diff_db: f64
+    pub worst_frame_si_sdr_db: f64
+    pub worst_frame_at_s: f64
+    pub frames: u64
+}
+
+/// Candidate-vs-reference metrics with explicit reference labels and worst-frame result.
+pub fn pair_metrics(cand: Clip, ref: Clip, label: str, cand_name: str, ref_name: str) -> PairMetrics {
+    let si = si_sdr_clip(cand, ref)
+    let cm = cand.mono()
+    let rm = ref.mono()
+    let lsd = lsd_db(cm.view_of(), rm.view_of())
+    let hf = hf_db_diff(cm.view_of(), rm.view_of(), ref.sample_rate, 12000.0)
+    let frames = frame_si_sdr(cand, ref, 1.0, 0.5)
+    let worst = worst_frame(frames)
+    let w_si = match worst { .Some(w) => w.si_sdr_db, .None => si }
+    let w_at = match worst { .Some(w) => w.start_s, .None => 0.0 }
+    PairMetrics {
+        label: label.clone()
+        cand_name: cand_name.clone()
+        ref_name: ref_name.clone()
+        si_sdr_db: si
+        lsd_db: lsd
+        hf_band_diff_db: hf
+        worst_frame_si_sdr_db: w_si
+        worst_frame_at_s: w_at
+        frames: frames.len()
+    }
+}

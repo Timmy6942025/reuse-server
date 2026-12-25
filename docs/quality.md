@@ -121,7 +121,11 @@ builds missing clips before running (or, without `--run`, only fetches).
 built-in synthetic set remains the default when `--suite` is omitted. All
 existing flags, JSON fields and exit codes are unchanged; the real suite adds
 `suite`, `manifest`, `worst_clip`, `worst_lsd_clip`, `worst_by_category`,
-`comparison`, `production` and `samples_dir` to the JSON.
+`comparison`, `production` and `samples_dir` to the JSON. Each manifest entry
+also carries its built clip `path` (`eval_clips/<name>.wav`), so the
+comprehensive comparison harness can load the same suite with
+`python scripts/eval_compare.py --manifest scripts/eval_suite.json` once the
+clips are fetched.
 
 ## Measured results
 

@@ -975,6 +975,25 @@ plus `listening.md` for listening. `--clips` still scores arbitrary files. See
 measured table, and
 [docs/performance.md](docs/performance.md#quality-eval-harness-scriptseval_qualitypy).
 
+For a candidate-vs-production comparison across conditions (SI-SDR, LSD, STOI,
+PESQ, high-band delta, worst-case clips, listening samples and end-to-end
+cost), use the comprehensive harness:
+
+```bash
+python scripts/eval_metrics.py --list       # metrics, references, PESQ engine (free)
+python scripts/eval_compare.py --list       # comparison modes and defaults (free)
+python scripts/eval_compare.py --selftest   # free end-to-end check on synthetic clips
+python scripts/eval_compare.py --run --manifest manifest.json \
+    --prod-flags "--sr 48000" --cand-flags "--sr 48000 --window 30 --hop 30" \
+    --report report.md --out result.json    # real Modal GPU run
+```
+
+Every metric names the reference it compares against (clean ground truth, fp32
+reference output or production output); the 40 dB SI-SDR guardrail against
+fp32 is a floor, not proof of parity, and the overall verdict requires a
+signed-off listening comparison. See
+[docs/quality-evaluation.md](docs/quality-evaluation.md).
+
 ## Repo layout
 
 ```
@@ -986,10 +1005,11 @@ pipeline.py       decode -> windowed Hann OLA -> encode (shared by CLI and web)
 youtube.py        shared YouTube adapter (yt-dlp; CLI and web console)
 web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader prototype (Blood; opt-in backend)
+blood/audio-eval/ native audio eval/front-end prototype (Blood; metrics, listening, bench)
 skills/           agent skills: reuse (how to use it), reuse-batch (folders, many files)
 scripts/          docs/attribution guardrails, quality eval gate and real-suite fetch
-experiments/      kernel/serving research and measurements
-docs/             performance log, engineering log and quality suite
+experiments/      kernel/serving research and measurements (experiments/blood/: Blood prototype driver)
+docs/             performance log, engineering log, quality suite and quality evaluation
 ```
 
 ## License

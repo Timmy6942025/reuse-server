@@ -17,6 +17,7 @@
   "clips": [
     {
       "name": "clean-librispeech-1272",
+      "path": "eval_clips/clean-librispeech-1272.wav",
       "category": "clean",
       "description": "LibriSpeech dev-clean 1272-128104-0000 (male, 16 kHz)",
       "duration_s": 5.86,
@@ -42,6 +43,7 @@
     },
     {
       "name": "clean-dns-reader-06709",
+      "path": "eval_clips/clean-dns-reader-06709.wav",
       "category": "clean",
       "description": "DNS-Challenge clean speech, reader 06709 (16 kHz)",
       "duration_s": 8.0,
@@ -64,6 +66,7 @@
     },
     {
       "name": "clean-librivox-en",
+      "path": "eval_clips/clean-librivox-en.wav",
       "category": "clean",
       "description": "LibriVox English poem reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -86,6 +89,7 @@
     },
     {
       "name": "noisy-librispeech-5db",
+      "path": "eval_clips/noisy-librispeech-5db.wav",
       "category": "noisy",
       "description": "LibriSpeech + OpenSLR point-source noise at 5 dB SNR (16 kHz)",
       "duration_s": 8.0,
@@ -123,6 +127,7 @@
     },
     {
       "name": "noisy-dns-10db",
+      "path": "eval_clips/noisy-dns-10db.wav",
       "category": "noisy",
       "description": "DNS-Challenge clean speech + OpenSLR noise at 10 dB SNR (16 kHz)",
       "duration_s": 8.0,
@@ -157,6 +162,7 @@
     },
     {
       "name": "noisy-librivox-en-5db",
+      "path": "eval_clips/noisy-librivox-en-5db.wav",
       "category": "noisy",
       "description": "LibriVox English + OpenSLR noise at 5 dB SNR (44.1 kHz)",
       "duration_s": 8.0,
@@ -191,6 +197,7 @@
     },
     {
       "name": "noisy-real-car",
+      "path": "eval_clips/noisy-real-car.wav",
       "category": "noisy",
       "description": "Real noisy recording: speech in a car (DNS-Challenge AudioSet, 16 kHz)",
       "duration_s": 8.0,
@@ -213,6 +220,7 @@
     },
     {
       "name": "reverb-librispeech-large",
+      "path": "eval_clips/reverb-librispeech-large.wav",
       "category": "reverberant",
       "description": "LibriSpeech + OpenSLR real RIR (RVB2014 large room, far, 16 kHz)",
       "duration_s": 8.0,
@@ -249,6 +257,7 @@
     },
     {
       "name": "reverb-dns-medium",
+      "path": "eval_clips/reverb-dns-medium.wav",
       "category": "reverberant",
       "description": "DNS-Challenge clean speech + OpenSLR real RIR (RVB2014 medium room, far, 16 kHz)",
       "duration_s": 8.0,
@@ -282,6 +291,7 @@
     },
     {
       "name": "reverb-librivox-en-aula",
+      "path": "eval_clips/reverb-librivox-en-aula.wav",
       "category": "reverberant",
       "description": "LibriVox English + OpenSLR real RIR (AIR aula carolina, 44.1 kHz)",
       "duration_s": 8.0,
@@ -315,6 +325,7 @@
     },
     {
       "name": "clipped-librispeech-heavy",
+      "path": "eval_clips/clipped-librispeech-heavy.wav",
       "category": "clipped",
       "description": "LibriSpeech hard-clipped at 15% of peak (16 kHz)",
       "duration_s": 8.0,
@@ -341,6 +352,7 @@
     },
     {
       "name": "clipped-librivox-en-moderate",
+      "path": "eval_clips/clipped-librivox-en-moderate.wav",
       "category": "clipped",
       "description": "LibriVox English clipped at 35% of peak (44.1 kHz)",
       "duration_s": 8.0,
@@ -364,6 +376,7 @@
     },
     {
       "name": "multilingual-fr",
+      "path": "eval_clips/multilingual-fr.wav",
       "category": "multilingual",
       "description": "LibriVox French reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -386,6 +399,7 @@
     },
     {
       "name": "multilingual-de",
+      "path": "eval_clips/multilingual-de.wav",
       "category": "multilingual",
       "description": "LibriVox German reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -408,6 +422,7 @@
     },
     {
       "name": "multilingual-es",
+      "path": "eval_clips/multilingual-es.wav",
       "category": "multilingual",
       "description": "LibriVox Spanish reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -430,6 +445,7 @@
     },
     {
       "name": "multilingual-it",
+      "path": "eval_clips/multilingual-it.wav",
       "category": "multilingual",
       "description": "LibriVox Italian reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -452,6 +468,7 @@
     },
     {
       "name": "multilingual-hi",
+      "path": "eval_clips/multilingual-hi.wav",
       "category": "multilingual",
       "description": "LibriVox Hindi reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -474,6 +491,7 @@
     },
     {
       "name": "multilingual-ja",
+      "path": "eval_clips/multilingual-ja.wav",
       "category": "multilingual",
       "description": "LibriVox Japanese reading (44.1 kHz)",
       "duration_s": 8.0,
@@ -496,6 +514,7 @@
     },
     {
       "name": "wideband-commons-48k",
+      "path": "eval_clips/wideband-commons-48k.wav",
       "category": "wideband",
       "description": "Wikimedia Commons spoken Wikipedia, 48 kHz mono",
       "duration_s": 8.0,
@@ -518,6 +537,7 @@
     },
     {
       "name": "wideband-librivox-44k",
+      "path": "eval_clips/wideband-librivox-44k.wav",
       "category": "wideband",
       "description": "LibriVox English reading, 44.1 kHz mono",
       "duration_s": 8.0,

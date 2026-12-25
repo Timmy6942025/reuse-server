@@ -105,6 +105,8 @@ def validate_manifest(data, path: str = "<manifest>") -> dict:
             _fail(where, f"duplicate clip name {name!r}")
         names.add(name)
         where = f"{path}: clip {name}"
+        if "path" in clip and (not isinstance(clip["path"], str) or not clip["path"].strip()):
+            _fail(where, "path must be a non-empty string when present")
         cat = clip.get("category")
         if cat not in cats:
             _fail(where, f"unknown category {cat!r}")
