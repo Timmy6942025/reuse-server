@@ -4609,18 +4609,19 @@
       q.dur = st.duration || q.yt.duration || 0;
       q.size = st.size || 0;
       q.yt.size = q.size;
+      if (queue.length === 1 && !file && !busy) {  // a lone video still previews its waveform
+        try {
+          const f = await materializeQueueFile(q);
+          if (f && queue.includes(q) && queue.length === 1 && f.size <= 512 * 1048576) await pick(f);
+        } catch { /* preview is optional */ }
+        if (!queue.includes(q)) return;
+      }
       q.status = 'queued'; q.progress = 0; q.error = ''; q._errLogged = false;
       renderQueue();
       saveQueue();
       if (video && outfmtSel.value !== 'mp4') {  // keep the picture: MP4 output
         outfmtSel.value = 'mp4';
         updateEstimate();
-      }
-      if (queue.length === 1 && !file && !busy) {  // a lone video still previews its waveform
-        try {
-          const f = await materializeQueueFile(q);
-          if (f && queue.includes(q) && queue.length === 1 && f.size <= 512 * 1048576) await pick(f);
-        } catch { /* preview is optional */ }
       }
     } catch (err) {
       if (!queue.includes(q)) return;
