@@ -11,8 +11,8 @@ reuse-server is local-only and never meant to be deployed: ephemeral
 `modal deploy` is blocked unless REUSE_ALLOW_DEPLOY=1 is set explicitly.
 
 Defaults: per-channel (stereo stays stereo), bf16 compute (--amp none for
-exact fp32, ~10 % slower), context-padded chunks (30 s window, 2 s context
-each side, 4 s crossfade, full-length edge windows; an explicit --hop selects
+exact fp32, ~10 % slower), context-padded chunks (30 s window, 4 s context
+each side, 8 s crossfade, full-length edge windows; an explicit --hop selects
 50 %-overlapping Hann windows instead), and the output keeps the source rate.
 
 Transport: the *compressed* source audio is shipped to the container (ffmpeg

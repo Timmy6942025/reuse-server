@@ -13,8 +13,8 @@ whose duration fits in one window (including the automatic window for files up
 to 30 s) runs one exact pass, so `overlap_factor` is 0.5 for it.
 
 With no explicit hop the server uses context-padded chunks: window W, context
-C = min(2 s, W/4) each side, hop W - 2C (30 s window -> 26 s hop -> 1.154
-passes, 0.577 of the 50 % table). An explicit hop selects Hann overlap-add
+C = min(4 s, W/4) each side, hop W - 2C (30 s window -> 22 s hop -> 1.364
+passes, 0.682 of the 50 % table). An explicit hop selects Hann overlap-add
 with (W / hop) / 2.
 """
 from __future__ import annotations
@@ -67,9 +67,9 @@ def file_gpu_seconds(audio_s: float, rate: int, channels: int = 2, amp: str = "b
 
 
 def context_seconds(window: float) -> float:
-    """Context per side for the default context-padded windowing (2 s, scaled
+    """Context per side for the default context-padded windowing (4 s, scaled
     down for short windows so the hop stays at least half the window)."""
-    return min(2.0, float(window) / 4.0)
+    return min(4.0, float(window) / 4.0)
 
 
 def window_hop(window: float, hop: float, duration_s: float) -> tuple[float, float]:

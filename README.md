@@ -106,7 +106,7 @@ reuse enhance "https://youtu.be/dQw4w9WgXcQ" --out-ext mp4  # keep the picture
 |---|---|---|
 | `--preset quality\|fast` | - | shortcut for rate (quality also pins 24 s context-padded windows) |
 | `--sr` | 0 | processing rate; `0` (default) picks it from the content: the file's rate, or 32 kHz for band-limited input |
-| `--window` / `--hop` | auto / auto | window per pass; by default context-padded chunks (30 s window, 2 s context each side, 4 s crossfade, 26 s hop = 1.154 passes). An explicit `--hop` selects Hann overlap-add with that hop (default window/2 = 50 % overlap) |
+| `--window` / `--hop` | auto / auto | window per pass; by default context-padded chunks (30 s window, 4 s context each side, 8 s crossfade, 22 s hop = 1.364 passes, balanced edge keeps). An explicit `--hop` selects Hann overlap-add with that hop (default window/2 = 50 % overlap) |
 | `--amp` | bf16 | `bf16` (fast) or `none` (exact fp32) |
 | `--gpu` | L40S | `L40S` (best value) or `H100` |
 | `--mono` | off | mix to mono instead of per-channel |
@@ -521,8 +521,8 @@ from one module, `batch_cost.py`:
   channels cost `MONO_FACTOR = 0.5` and extra channels cost `channels / 2`
   stereo passes (the table is stereo). `--amp none` costs
   `AMP_FACTOR_NONE = 1.12`. With no explicit hop the default is context-padded
-  chunks (window W, context C = min(2 s, W/4) each side, hop W - 2C): a 30 s
-  window has a 26 s hop, 1.154 passes = 0.577 of the 50 % table. An explicit
+  chunks (window W, context C = min(4 s, W/4) each side, hop W - 2C): a 30 s
+  window has a 22 s hop, 1.364 passes = 0.682 of the 50 % table. An explicit
   hop selects Hann overlap-add and scales linearly with `(window / hop) / 2`
   (floor 0.1). A file whose duration fits in one window (including the
   automatic window for files up to 30 s) runs one exact pass, so its overlap
@@ -870,12 +870,13 @@ compressed audio ──ffmpeg──▶ float32 raw ──▶ window planner (con
   processed one at a time, and blended by a normalized overlap-save /
   overlap-add engine; silent windows skip the model entirely. By default the
   file is split into context-padded chunks: a 30 s window is fed to the model
-  but only its central 26 s is kept (2 s of context at each end is discarded),
-  adjacent kept regions are blended over a 4 s raised-cosine crossfade, and
-  the first/last chunks are full-length 30 s windows. Every output sample is
-  dominated by a window in which it sits at least 2 s from the edge, for
-  1.154 passes instead of 2 (the old 50 % Hann overlap, still selected by an
-  explicit `--hop`). Results stream back in 8 MB chunks, so the client writes
+  but only its central 22 s is kept (4 s of context at each end is discarded),
+  adjacent kept regions are blended over an 8 s raised-cosine crossfade, and
+  the first/last chunks are full-length 30 s windows whose kept regions are
+  shortened evenly so the window grid is centered on the file. Every output
+  sample is dominated by a window in which it sits at least 4 s from the edge,
+  for 1.364 passes instead of 2 (the old 50 % Hann overlap, still selected by
+  an explicit `--hop`). Results stream back in 8 MB chunks, so the client writes
   the file as it arrives instead of holding it in memory.
 - **Channels** - per channel by default (stereo stays stereo), except that
   identical channels are detected and processed once - lossless, and it halves
@@ -939,6 +940,15 @@ RTF 0.094, $0.0312** per 10-min file, $0.188/audio-hour; REUS-73 measured
 GPU-only RTF 0.039) vs 37.0 s mean for Hann 30/15 (`gpu_pass_s` 37.9 / 36.2 s;
 GPU-only RTF 0.062). The rest is startup + the 20.45 MB FLAC upload + decode +
 the overlapped FLAC encode/transfer.
+
+**Balanced context edges (REUS-78, real CLI on the branch):** the same 600 s
+mono 48 kHz WAV with the default flags (`--sr 48000`, no `--hop`: 30 s
+window, 4 s context each side, 8 s crossfade, 22 s hop, 27 windows) measures
+**43.3 s mean (43.7 / 42.8 s), RTF 0.072, $0.0242** per 10-min file
+($0.145/audio-hour end-to-end), GPU pass 25.1 s mean (`gpu_only_seconds`
+25.2 / 25.0 s; GPU-only RTF 0.042) - within noise of the REUS-74 2 s-context
+default (44.6 s / $0.0232, GPU pass 23.4 s; +1.7 s / +7 % GPU pass for 27 vs
+24 windows) and still 34 % below Hann 30/15's 41 windows.
 
 **Default stereo 10-minute file** (600 s stereo 48 kHz WAV, 115.2 MB, bf16,
 FLAC, L40S SM89, ephemeral): with an explicit `--hop 15` (Hann 30/15),
@@ -1004,6 +1014,22 @@ kept region [78, 104] s, not a crossfade), where the candidate reaches 1.574
 vs production's 1.356, so `_limit_peak` scales the candidate more (gain 0.635
 vs 0.737) and the final file is ~0.76 dB quieter (RMS 0.0813 vs 0.0886).
 
+**Quality of the balanced context edges (REUS-78):** on the 9-condition 60 s
+clean-ground-truth suite vs production (`48 kHz bf16 hann`, same container,
+`cudnn.benchmark=False`): SI-SDR mean delta **+0.075 dB**, worst delta
+**-0.034 dB** (`clean`), `clipped` **+0.056 dB** (9.823 → 9.879 dB), `reverb`
++0.722 dB; PESQ worst -0.0077 (`reverb`), STOI worst -0.0018 (`clipped`), LSD
+worst +0.068 (`codec`), hf_db worst -0.385 (`clipped`), SNR worst +0.022
+(`reverb`). Every eval_compare metric tolerance passes on all 9 conditions
+(SI-SDR 0.5, LSD 0.1, STOI 0.005, PESQ 0.05, HF 0.5, SNR 0.5); the old 2 s
+context default's -0.575 dB clipped delta is gone. On the 20-clip
+real-recording suite (`scripts/eval_quality.py --suite real --run
+--compare-production --production-config "48 kHz bf16 hann"`): gate PASS,
+worst-clip SI-SDR **42.69 dB** vs the fp32 reference
+(`reverb-librispeech-large`), worst LSD 0.26 (`noisy-real-car`); candidate vs
+production worst-clip SI-SDR **137.96 dB**, worst LSD 0.00 (identical outputs
+up to GPU nondeterminism; all clips ≤ 8 s take the single-window flat pass).
+
 **What changed:** (1) **lossless local upload compression** - PCM WAV/AIFF
 (16/24-bit) and video audio tracks are transcoded locally to FLAC before
 upload (`_upload_payload`); already-compressed audio, float/32-bit PCM,
@@ -1036,6 +1062,23 @@ output (processing rate != source rate) now streams too: `_StreamEncoder`
 applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
 auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
 instead of transferring after it.
+
+**What changed (balanced context edges, REUS-78):** the default context is now
+4 s each side (`DEFAULT_CONTEXT_S = 4.0`, `context_seconds(window) = min(4 s,
+window / 4)`), with an 8 s raised-cosine crossfade (`DEFAULT_CROSSFADE_S = 2 *
+context`) and a 22 s hop (1.364 passes, 0.682 of the 50 % table).
+`plan_context_windows` now balances the edge keeps: the file is covered by the
+minimum number of full-length 30 s windows and the extra coverage beyond the
+middle 22 s keeps is split evenly between the first and last windows, so the
+window grid is centered on the file (the first and last kept regions are
+equal) instead of the first window keeping a full 26 s and the last only the
+remainder. The old 2 s context / 4 s crossfade default had a -0.575 dB
+SI-SDR delta on the clipped condition (the middle window [24, 54] was
+intrinsically worse on clipped speech than the production blend of [15, 45]
+and [30, 60]); 4 s context with balanced edges removes the regression
+(clipped +0.056 dB, worst condition -0.034 dB) while still running 27 windows
+per 600 s vs 41 for Hann 30/15 (-34 % GPU pass). `--preset quality` still pins
+24 s context-padded windows (4 s context, 16 s hop).
 
 | GPU | kernels | config | RTF (GPU-only) | 10-min file (GPU) | cost (GPU-only) |
 |---|---|---|---|---|---|

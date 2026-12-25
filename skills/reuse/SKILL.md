@@ -71,7 +71,8 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
 2. **Pick settings.** Defaults are good for most speech:
    - `reuse enhance in.wav out.wav` - adaptive rate (the file's own rate; 32 kHz
      for band-limited input), auto window (up to 30 s), context-padded chunks
-     (2 s context each side, 4 s crossfade), stereo per channel, bf16.
+     (4 s context each side, 8 s crossfade, balanced edge keeps), stereo per
+     channel, bf16.
    - `--preset quality` - adaptive rate + 24 s context-padded windows (best
      fidelity).
    - `--preset fast` - 32 kHz with auto windows, ~1.4x cheaper than 48 kHz
@@ -263,8 +264,8 @@ These come from the shared `batch_cost.py` model, measured on L40S (SM89)
 before the Dec 24-25 sm_89-only kernels (stock path): RTF 0.31 at 48 kHz, 0.22
 at 32 kHz, 0.16 at 24 kHz, 0.105 at 16 kHz (stereo, bf16, 50 % overlap,
 measured 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
-context-padded chunks (30 s window, 2 s context each side, 26 s hop) price at
-0.577 of that table (0.179 for stereo 48 kHz); per-file CPU
+context-padded chunks (30 s window, 4 s context each side, 22 s hop) price at
+0.682 of that table (0.211 for stereo 48 kHz); per-file CPU
 1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
 upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
 21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
@@ -272,12 +273,14 @@ snapshot-restored deployed app) dominates very short clips. With the sm_89-only
 kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
 (L40S, Dec 25: 37.4 s GPU pass, 57.4 s end-to-end wall, ~$0.033 for a 600 s
 file with the pipeline-efficiency integration; production 77.0 s / $0.045 on
-current main; see `docs/performance.md`). The context-padded default on
-current main `510931a1` measures 44.6 s / $0.0232 for the 600 s mono file
-(GPU pass 23.4 s, GPU-only RTF 0.039) and 71.8 s / $0.0388 for the 600 s
-stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15` on the
-same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
-(REUS-73). With `--deployed` /
+current main; see `docs/performance.md`). The balanced context default
+(REUS-78: 4 s context, 8 s crossfade, 22 s hop, 27 windows) measures 43.3 s /
+$0.0242 for the 600 s mono file (GPU pass 25.1 s, GPU-only RTF 0.042); the
+REUS-74 2 s-context default on current main `510931a1` measures 44.6 s /
+$0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and
+71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s, GPU-only RTF
+0.076); explicit `--hop 15` on the same branch measures 56.1 s / $0.0312 mono
+and 99.3 s / $0.0577 stereo (REUS-73). With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run
 would be large or repeated, say what it will roughly cost before starting it.
@@ -484,8 +487,9 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
   (`503`). CLI runs are ephemeral and private unless `--deployed` /
   `REUSE_DEPLOYED=1` is used.
 - Window is capped at 30 s - bigger windows can OOM the GPU. By default the
-  file is split into context-padded chunks (window W, 2 s context each side,
-  hop W - 4 s, 4 s crossfade, full-length edge windows); an explicit `--hop`
+  file is split into context-padded chunks (window W, 4 s context each side,
+  hop W - 8 s, 8 s crossfade, full-length edge windows with balanced keeps);
+  an explicit `--hop`
   selects Hann overlap-add. With an explicit `--window`, a larger `--hop` is
   clamped to window/2; with an automatic window, `--hop` over 30 s or over a
   file's automatic window is rejected (exit 2).

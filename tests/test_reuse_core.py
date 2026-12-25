@@ -1293,7 +1293,7 @@ def test_context_chunking_importable():
     assert callable(chunking.plan_context_windows)
     assert callable(chunking.run_context_ola)
     assert callable(chunking.context_seconds)
-    assert chunking.context_seconds(30.0) == 2.0
+    assert chunking.context_seconds(30.0) == 4.0
     assert chunking.context_seconds(6.0) == 1.5
 
 
@@ -1301,10 +1301,10 @@ def test_context_plan_keeps_contiguous_regions_and_full_edge_windows():
     sr, n = 1000, 60 * 1000
     wins = _ctx_plan(n, sr, window_s=30.0, context_s=2.0)
     assert [(w.keep_start, w.keep_end) for w in wins] == [
-        (0, 26000), (26000, 52000), (52000, 60000)]
+        (0, 17000), (17000, 43000), (43000, 60000)]
     # full-length edge windows: [0, W] and [n - W, n]
     assert (wins[0].start, wins[0].end) == (0, 30000)
-    assert (wins[1].start, wins[1].end) == (24000, 54000)
+    assert (wins[1].start, wins[1].end) == (15000, 45000)
     assert (wins[-1].start, wins[-1].end) == (30000, 60000)
     # every kept region is inside its chunk input; the middle chunk has
     # exactly C seconds of context on each side
@@ -1354,7 +1354,7 @@ def test_context_plan_silence_skip_marks_only_silent_chunks():
     env[300:] = 10 ** (-10 / 20)  # speech starts at 30 s
     wins = _ctx_plan(60 * sr, sr, window_s=30.0, context_s=2.0, env=env)
     assert wins[0].skip is True  # input [0, 30] is quiet
-    assert wins[1].skip is False  # input [24, 54] includes speech
+    assert wins[1].skip is False  # input [15, 45] includes speech
     assert wins[2].skip is False  # input [30, 60] is speech
 
 

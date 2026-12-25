@@ -67,7 +67,8 @@ may silence music or noise, so check flagged files before spending GPU time.
 The per-file settings are automatic now: `--sr 0` is the default and picks
 32 kHz for band-limited content and the file's own rate otherwise, identical
 channels are processed once, windows default to the largest safe size with
-context-padded chunks (2 s context each side, 4 s crossfade), and bf16 is the
+context-padded chunks (4 s context each side, 8 s crossfade, balanced edge
+keeps), and bf16 is the
 precision. So the audit is not for picking flags - it
 is for sizing and de-risking the job:
 
@@ -131,9 +132,9 @@ audit script:
 - Channels run sequentially: mono output, mono files and identical channels
   cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
   passes (the table is stereo). `--amp none` costs **1.12x**. With no explicit
-  hop the default is context-padded chunks (window W, context C = min(2 s,
-  W/4) each side, hop W - 2C): a 30 s window has a 26 s hop, 1.154 passes =
-  0.577 of the 50 % table. An explicit hop selects Hann overlap-add and scales
+  hop the default is context-padded chunks (window W, context C = min(4 s,
+  W/4) each side, hop W - 2C): a 30 s window has a 22 s hop, 1.364 passes =
+  0.682 of the 50 % table. An explicit hop selects Hann overlap-add and scales
   linearly with `(window / hop) / 2` (floor 0.1). A file whose duration fits in
   one window (including the automatic window for files up to 30 s) runs one
   exact pass, so its overlap factor is 0.5.
@@ -166,28 +167,31 @@ then to dollars at $1.99/h for L40S (×1.05 for CPU/RAM):
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| wideband, stereo, 48 kHz, context-padded default | 0.179 | ~1.8 GPU-h, ~$3.7 | ~9.0 GPU-h, ~$19 |
-| `--mono` (48 kHz), context-padded default | 0.089 | ~0.9 GPU-h, ~$1.9 | ~4.5 GPU-h, ~$9.3 |
-| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.127 | ~1.3 GPU-h, ~$2.7 | ~6.4 GPU-h, ~$13 |
-| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.064 | ~0.6 GPU-h, ~$1.3 | ~3.2 GPU-h, ~$6.6 |
-| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.202 | ~2.0 GPU-h, ~$4.2 | ~10.1 GPU-h, ~$21 |
+| wideband, stereo, 48 kHz, context-padded default | 0.211 | ~2.1 GPU-h, ~$4.4 | ~10.6 GPU-h, ~$22 |
+| `--mono` (48 kHz), context-padded default | 0.106 | ~1.1 GPU-h, ~$2.2 | ~5.3 GPU-h, ~$11 |
+| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.150 | ~1.5 GPU-h, ~$3.1 | ~7.5 GPU-h, ~$16 |
+| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.076 | ~0.8 GPU-h, ~$1.6 | ~3.8 GPU-h, ~$7.9 |
+| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.239 | ~2.4 GPU-h, ~$5.0 | ~12.0 GPU-h, ~$25 |
 | explicit `--hop` (Hann 50 % overlap), stereo, 48 kHz | 0.31 | ~3.1 GPU-h, ~$6.5 | ~15.5 GPU-h, ~$32 |
 
 These come from the measured RTF table in `docs/performance.md` and
 `batch_cost.py`: 32 kHz is 0.71x of 48 kHz, fp32 is 1.12x, and mono is 0.5x
-(channels run sequentially); the context-padded default prices at 0.577 of the
-50 % table (30 s window, 2 s context each side, 26 s hop). `--sr 0` is the
+(channels run sequentially); the context-padded default prices at 0.682 of the
+50 % table (30 s window, 4 s context each side, 22 s hop). `--sr 0` is the
 default - the rate comes from the content, so wideband files run at their own
 rate (the estimate assumes 48 kHz) and band-limited ones at 32 kHz. These are
 pre-kernel L40S (SM89) model numbers; the Dec 24-25 sm_89-only kernels are
 faster (measured mono 48 kHz bf16 25 % overlap: 0.062 GPU-only, 57.4 s
 end-to-end wall for a 600 s file, ~$0.033 with the pipeline-efficiency
 integration; production 77.0 s / $0.045 on current main; see
-`docs/performance.md`). The context-padded default on current main `510931a1`
-measures 44.6 s / $0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only
-RTF 0.039) and 71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s,
-GPU-only RTF 0.076); explicit `--hop 15` on the same branch measures 56.1 s /
-$0.0312 mono and 99.3 s / $0.0577 stereo (REUS-73). H100 (SM90) falls back to
+`docs/performance.md`). The balanced context default (REUS-78: 4 s context,
+8 s crossfade, 22 s hop, 27 windows) measures 43.3 s / $0.0242 for the 600 s
+mono file (GPU pass 25.1 s, GPU-only RTF 0.042); the REUS-74 2 s-context
+default on current main `510931a1` measures 44.6 s / $0.0232 for the 600 s
+mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and 71.8 s / $0.0388 for the
+600 s stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15`
+on the same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
+(REUS-73). H100 (SM90) falls back to
 the stock path (the sm_89-only kernels do not load there) and costs about
 twice as much, so stay on the L40S default.
 
