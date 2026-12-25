@@ -245,8 +245,10 @@ at 25 % overlap (was 0.115). Per-file overhead: 1.5 s for a 30 s file, 2.5 s
 for 240 s -> ~1.2 s fixed + ~2.5 ms/audio-s. Startup: **21.3 s** from call to
 first container event including the 54.9 MB upload; total wall 108.89 s, cost
 $0.0602 at $1.99/h. `STARTUP_S` stays **16 s** as the container constant (the
-upload is priced through the container count). The RTF table is now
-`{48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}`, mono/identical
+upload is priced through the container count). The RTF table was then
+0.31 / 0.22 / 0.16 / 0.105 (48 / 32 / 24 / 16 kHz), recalibrated to
+`{48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}` after the Dec 24-25
+sm_89 kernels; see the cost-estimate recalibration entry below. Mono/identical
 channels 0.5x, `--amp none` 1.12x.
 
 **Tests:** the suite grew from 81 passed before the batch work to **278 passed**
@@ -948,3 +950,49 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   fallback, meta/assign, pure-torch assign False) and
   `tests/test_deployed.py` (single-file upload error reported without a
   job). Full suite: 983 passed, 34 skipped.
+
+## Cost estimate recalibration, no-store console HTML and large-file preview
+
+- **Problem.** The console quoted "2.2 min · $0.07" for a 600 s mono 48 kHz WAV
+  while production measured 43.3 s / $0.0242, and the CLI dry run used
+  pre-kernel stereo 50 %-overlap rates (`RTF_48K` 0.31 / 0.22 / 0.16 / 0.105).
+  A 14-minute compressed file also showed "preview skipped (large file)" and
+  an estimate from the compressed-size guess (2586 s instead of 847.5 s).
+- **Console estimate (`web/index.html`).** `GPU_RTF` L40S 0.115 -> 0.0375
+  (H100 0.036), `AUTO_COVERAGE` 2.0 -> 30/22 and `BASE_COVERAGE` 30/22.5 ->
+  30/22, so the default context-padded windowing is the baseline. The formula
+  now reproduces the measured production numbers: 600 s mono 43.25 s / $0.0239
+  (measured 43.3 s / $0.0242), 600 s stereo 63.5 s / $0.0351 (measured
+  64.05 s / $0.0344), 20 s mono 19.3 s / $0.0107, explicit `--hop 15` mono
+  54.8 s / $0.0303 (measured 56.1 s / $0.0312). `sr=0` still prices at 48 kHz
+  (never understate).
+- **CLI cost model (`batch_cost.py`, `skills/reuse-batch/scripts/audit.py`).**
+  `RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}` (L40S
+  SM89, bf16, 50 % overlap, stereo), calibrated from the measured production
+  runs: 600 s stereo GPU pass 45.5 s at the default 30/22 windowing = 0.076
+  GPU-only RTF (0.682 of the 50 % table -> 0.11); 600 s mono GPU pass 25.1 s =
+  0.042 GPU-only, matching `MONO_FACTOR = 0.5`. Dry-run estimates: 600 s mono
+  41.2 s / $0.0239 (measured 43.3 s / $0.0242), 600 s stereo 63.7 s / $0.0370
+  (measured 64.05 s / $0.0344), explicit `--hop 15` mono 51.7 s / $0.0300
+  (measured 56.1 s / $0.0312) - all within 10 %.
+- **Stale HTML (`web/dev_server.py`).** `/` and `/index.html` (and `/media/`
+  static files) now send `Cache-Control: no-store`, so a reload always gets
+  the latest console after a restart.
+- **Large compressed preview (`web/index.html`).** `decodeAudio` probes the
+  duration via the audio element's metadata and decodes compressed files in an
+  `AudioContext` created at the highest standard rate <= 48 kHz that keeps
+  `duration * channels * 4 * rate <= DECODE_CAP` (min 8 kHz; retries lower if
+  the actual channel count needs it). A 14-minute stereo file decodes at
+  12 kHz (81 MB) instead of failing the 96 MB cap, so the waveform and
+  spectrogram render; `specImage` returns the decoded rate and the spectrogram
+  frequency axis uses that Nyquist. The estimate also recomputes when metadata
+  loads (`probeDuration` in `pick`, `loadedmetadata` in `renderMonitor`), so
+  `jobSecs()` uses the real duration instead of `file.size / BYTES_PER_SEC`.
+- **Tests.** Updated pinned constants in `tests/test_estimate.py`,
+  `tests/test_cli_helpers.py` (calibrate) and `tests/test_docs_guard.py`;
+  added measured 600 s mono/stereo/hop-15 dry-run checks, a node test that
+  evaluates the console's real `estimateFor` constants, a `Cache-Control:
+  no-store` test in `tests/test_dev_server.py`, and an e2e large-compressed-
+  file preview/estimate test in `tests/test_console_e2e.py`. Docs updated
+  (README, both skills, `docs/performance.md`, this log); `check_docs.py` 17
+  checks pass. No Modal GPU spend.

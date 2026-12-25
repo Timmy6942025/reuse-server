@@ -620,16 +620,16 @@ def test_calibrate_aggregates_buckets_and_suggests_rtf(tmp_path, capsys):
     assert stereo["files"] == 2
     assert stereo["audio_seconds"] == 7200.0 and stereo["audio_hours"] == 2.0
     assert stereo["actual_rtf"] == pytest.approx(0.33, abs=1e-4)
-    assert stereo["model_rtf"] == pytest.approx(0.31, abs=1e-4)
-    assert stereo["ratio"] == pytest.approx(0.33 / 0.31, abs=1e-3)
+    assert stereo["model_rtf"] == pytest.approx(0.11, abs=1e-4)
+    assert stereo["ratio"] == pytest.approx(0.33 / 0.11, abs=1e-3)
     assert stereo["suggested_rtf"] == pytest.approx(0.33, abs=1e-4)
     mono = by[(48000, 1, "bf16")]
     assert mono["files"] == 1
     assert mono["actual_rtf"] == pytest.approx(0.16, abs=1e-4)
-    assert mono["model_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert mono["model_rtf"] == pytest.approx(0.055, abs=1e-4)
     assert mono["suggested_rtf"] == pytest.approx(0.32, abs=1e-4)
     assert data["suggested_rtf_48k"] == {"48000": 0.328}
-    assert data["current_rtf_48k"] == {"48000": 0.31}
+    assert data["current_rtf_48k"] == {"48000": 0.11}
 
     rc = cli.main(["calibrate", str(root)])
     out = capsys.readouterr().out
@@ -673,18 +673,18 @@ def test_calibrate_json_shape_and_amp_bucket(tmp_path, capsys):
                          "audio_hours", "gpu_seconds", "actual_rtf", "model_rtf",
                          "ratio", "suggested_rtf", "rtf_key"}
     assert none["actual_rtf"] == pytest.approx(0.36, abs=1e-4)
-    assert none["model_rtf"] == pytest.approx(0.31 * 1.12, abs=1e-4)
-    assert none["ratio"] == pytest.approx(0.36 / (0.31 * 1.12), abs=1e-3)
+    assert none["model_rtf"] == pytest.approx(0.11 * 1.12, abs=1e-4)
+    assert none["ratio"] == pytest.approx(0.36 / (0.11 * 1.12), abs=1e-3)
     assert none["suggested_rtf"] == pytest.approx(0.36 / 1.12, abs=1e-4)
     assert none["rtf_key"] == 48000
     fast = by[(32000, 2, "bf16")]
     assert fast["actual_rtf"] == pytest.approx(0.22, abs=1e-4)
-    assert fast["model_rtf"] == pytest.approx(0.22, abs=1e-4)
-    assert fast["ratio"] == pytest.approx(1.0, abs=1e-3)
+    assert fast["model_rtf"] == pytest.approx(0.08, abs=1e-4)
+    assert fast["ratio"] == pytest.approx(0.22 / 0.08, abs=1e-3)
     assert fast["suggested_rtf"] == pytest.approx(0.22, abs=1e-4)
     assert fast["rtf_key"] == 32000
     assert data["suggested_rtf_48k"] == {"48000": 0.321, "32000": 0.22}
-    assert data["current_rtf_48k"] == {"48000": 0.31, "32000": 0.22}
+    assert data["current_rtf_48k"] == {"48000": 0.11, "32000": 0.08}
 
 
 def test_calibrate_skips_old_manifests_without_actuals(tmp_path, capsys):
@@ -764,19 +764,19 @@ def test_calibrate_defaults_to_enhanced_then_cwd(tmp_path, monkeypatch, capsys):
 
 def test_calibrate_normalizes_short_file_overlap_and_cpu(tmp_path, capsys):
     root = tmp_path / "out"
-    # 15 s stereo 48k: one exact pass (overlap 0.5), model GPU 15*0.31*0.5=2.325,
-    # model CPU 1.2 + 15*0.0025=1.2375, server gpu_s=3.5625 -> GPU-only 2.325
-    entry = {**_actual("a.wav", 3.5625, 15.0), "overlap": 0.5, "cpu_s": 1.2375}
+    # 15 s stereo 48k: one exact pass (overlap 0.5), model GPU 15*0.11*0.5=0.825,
+    # model CPU 1.2 + 15*0.0025=1.2375, server gpu_s=2.0625 -> GPU-only 0.825
+    entry = {**_actual("a.wav", 2.0625, 15.0), "overlap": 0.5, "cpu_s": 1.2375}
     _manifest(root, {"a": entry})
     rc = cli.main(["calibrate", str(root), "--json"])
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     b = data["buckets"][0]
-    assert b["actual_rtf"] == pytest.approx(0.155, abs=1e-4)
-    assert b["model_rtf"] == pytest.approx(0.155, abs=1e-4)
+    assert b["actual_rtf"] == pytest.approx(0.055, abs=1e-4)
+    assert b["model_rtf"] == pytest.approx(0.055, abs=1e-4)
     assert b["ratio"] == pytest.approx(1.0, abs=1e-3)
-    assert b["suggested_rtf"] == pytest.approx(0.31, abs=1e-4)
-    assert data["suggested_rtf_48k"] == {"48000": 0.31}
+    assert b["suggested_rtf"] == pytest.approx(0.11, abs=1e-4)
+    assert data["suggested_rtf_48k"] == {"48000": 0.11}
 
 
 # ---------------------------------------------------------------- YouTube in the CLI

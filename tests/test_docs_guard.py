@@ -124,7 +124,7 @@ def test_missing_out_ext_choice_fails(repo_copy: Path, doc: str) -> None:
 
 
 @pytest.mark.parametrize("doc,old,new,needle", [
-    ("README.md", "48000: 0.31", "48000: 0.41", "RTF_48K"),
+    ("README.md", "48000: 0.11", "48000: 0.41", "RTF_48K"),
     ("skills/reuse-batch/SKILL.md", "STARTUP_S = 16", "STARTUP_S = 20", "STARTUP_S"),
     ("skills/reuse/SKILL.md", "0.5x", "0.7x", "MONO_FACTOR"),
     ("skills/reuse-batch/SKILL.md", "1.12x", "1.20x", "AMP_FACTOR_NONE"),

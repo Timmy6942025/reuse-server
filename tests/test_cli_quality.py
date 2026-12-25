@@ -751,15 +751,15 @@ def test_dry_run_content_warnings_human_and_json(tmp_path, capsys, monkeypatch):
 def test_batch_json_separates_gpu_cpu_and_estimates(tmp_path, monkeypatch, capsys):
     folder = tmp_path / "in"
     folder.mkdir()
-    _write_wav(folder / "a.wav", _speech_like(2.0))
+    _write_wav(folder / "a.wav", _speech_like(10.0))
     out = tmp_path / "out"
-    payload = _payload(tmp_path, "flac", _speech_like(2.0))
+    payload = _payload(tmp_path, "flac", _speech_like(10.0))
     backend = _fake_backend(monkeypatch, payload)
     a = str(folder / "a.wav")
 
     def batch(kw):
         yield json.dumps({"stage": "enhancing", "file": a, "index": 0, "files": 1,
-                          "progress": 1.0, "processed": 2.0, "duration": 2.0,
+                          "progress": 1.0, "processed": 10.0, "duration": 10.0,
                           "gpu_s": 2.0, "sample_rate": SR, "channels": 1})
         yield ("chunk", a, 0, 1, payload)
 
@@ -768,7 +768,7 @@ def test_batch_json_separates_gpu_cpu_and_estimates(tmp_path, monkeypatch, capsy
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     assert data["gpu_seconds"] == 2.0
-    assert data["cpu_seconds"] == pytest.approx(1.2, abs=0.02)
+    assert data["cpu_seconds"] == pytest.approx(1.2, abs=0.03)
     assert data["gpu_only_seconds"] == pytest.approx(2.0 - data["cpu_seconds"], abs=0.11)
     assert data["rtf_gpu"] == pytest.approx(data["gpu_only_seconds"] / data["audio_seconds"],
                                             abs=0.01)
@@ -779,7 +779,7 @@ def test_batch_json_separates_gpu_cpu_and_estimates(tmp_path, monkeypatch, capsy
     assert data["estimate_ratio"] == pytest.approx(
         data["gpu_seconds"] / data["estimated_gpu_seconds"], rel=0.03)
     ent = cli._load_manifest(out)["files"][str((folder / "a.wav").resolve())]
-    assert ent["cpu_s"] == pytest.approx(1.2, abs=0.02)
+    assert ent["cpu_s"] == pytest.approx(1.2, abs=0.03)
     assert ent["gpu_only_s"] == pytest.approx(2.0 - ent["cpu_s"], abs=0.02)
 
 

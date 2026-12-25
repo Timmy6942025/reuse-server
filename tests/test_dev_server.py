@@ -263,6 +263,15 @@ def test_media_serves_files_inside_web_root_with_ranges(http_server):
     assert headers["Content-Range"] == f"bytes 0-9/{len(data)}"
 
 
+def test_console_html_and_static_media_are_not_cached(http_server):
+    for path in ("/", "/index.html", "/media/index.html"):
+        status, body, headers = _request(http_server + path)
+        assert status == 200, path
+        assert headers.get("Cache-Control") == "no-store", (path, headers)
+    status, _, headers = _request(http_server + "/", method="HEAD")
+    assert status == 200 and headers.get("Cache-Control") == "no-store"
+
+
 def test_modal_cmd_prefers_the_cli_binary(monkeypatch):
     import sys
     sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "web"))
@@ -2169,7 +2178,7 @@ const ampSel = { value: 'bf16' }, chanSel = { value: 'stereo' };
 const endpointIn = { value: '' };
 const cropStartIn = { value: '' }, cropEndIn = { value: '' };
 const STARTUP_S = 16, FIXED_FILE_S = 2.5, BYTES_PER_SEC = 12000;
-const GPU_RTF = { L40S: 0.115, H100: 0.11 };
+const GPU_RTF = { L40S: 0.0375, H100: 0.036 };
 let costOf = (gpu, s) => (s / 3600) * 1.99;
 let estimateFor = (gpu, s) => 20 + s;
 let jobSecs = () => 1;
@@ -4531,6 +4540,86 @@ process.stdout.write(JSON.stringify({ html: $('#estimate').innerHTML }));
     assert "total" in out["html"]
     assert "2 files" in out["html"]
     assert "one container" in out["html"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_estimate_constants_match_the_measured_production_numbers():
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    c0 = src.index("  const GPU_RTF =")
+    c1 = src.index("  const WAVE_IN =")
+    f0 = src.index("  function estimateFor(gpu, secs) {")
+    f1 = src.index("  function updateEstimate() {")
+    prelude = """
+const srSel = { value: '48000' };
+const chanSel = { value: 'stereo' };
+const ampSel = { value: 'bf16' };
+const winIn = { value: '' }, hopIn = { value: '' };
+let inInfo = { ch: 1 };
+"""
+    driver = """
+function est(gpu, secs, opts) {
+  srSel.value = opts.sr || '48000';
+  chanSel.value = opts.chan || 'stereo';
+  ampSel.value = opts.amp || 'bf16';
+  winIn.value = opts.win || ''; hopIn.value = opts.hop || '';
+  inInfo = { ch: opts.ch || 1 };
+  const seconds = estimateFor(gpu, secs);
+  return { seconds, cost: costOf(gpu, seconds) };
+}
+process.stdout.write(JSON.stringify({
+  mono: est('L40S', 600, { ch: 1 }),
+  stereo: est('L40S', 600, { ch: 2 }),
+  short: est('L40S', 20, { ch: 1 }),
+  hop: est('L40S', 600, { ch: 1, win: '30', hop: '15' }),
+  auto: est('L40S', 600, { ch: 1, sr: '0' }),
+  h100: est('H100', 600, { ch: 2 }),
+}));
+"""
+    script = prelude + src[c0:c1] + "\n" + src[f0:f1] + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "estimate.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    data = json.loads(out.stdout)
+    assert data["mono"]["seconds"] == pytest.approx(43.3, rel=0.05)
+    assert data["mono"]["cost"] == pytest.approx(0.0242, rel=0.05)
+    assert data["stereo"]["seconds"] == pytest.approx(64.05, rel=0.05)
+    assert data["stereo"]["cost"] == pytest.approx(0.0344, rel=0.05)
+    assert data["short"]["seconds"] == pytest.approx(19.0, rel=0.05)
+    assert data["short"]["cost"] == pytest.approx(0.011, rel=0.05)
+    assert data["hop"]["seconds"] == pytest.approx(56.1, rel=0.05)
+    assert data["auto"]["seconds"] == pytest.approx(data["mono"]["seconds"], rel=1e-9)
+    assert data["h100"]["seconds"] < data["stereo"]["seconds"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_preview_rate_for_large_compressed_files():
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    start = src.index("  const DECODE_CAP = 96 * 1048576;")
+    end = src.index("  function parseWavHeader(buf) {")
+    driver = """
+process.stdout.write(JSON.stringify({
+  short: previewRateFor(60, 2),
+  long: previewRateFor(847.5, 2),
+  mono: previewRateFor(847.5, 1),
+  huge: previewRateFor(7200, 2),
+  multich: previewRateFor(600, 6),
+}));
+"""
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "preview.js"
+        path.write_text(src[start:end] + "\n" + driver, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    data = json.loads(out.stdout)
+    assert data["short"] == 48000
+    assert data["long"] == 12000
+    assert data["mono"] == 24000
+    assert data["huge"] == 0
+    assert data["multich"] == 0
 
 
 def test_history_toggle_uses_hamburger_icon():

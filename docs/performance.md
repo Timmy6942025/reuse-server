@@ -665,10 +665,10 @@ configs: L40S (SM89, sm_89 custom kernels) $0.124 (mono, 25 % overlap, Dec 25
 kernels; ≈ £0.097), H100 $0.56, L4 $1.24, A100-40GB $1.24 (the H100/L4/A100
 rows predate the kernel work and are not re-measured; H100 SM90 and A100 SM80
 fall back to the stock path, L4 is SM89 and loads the custom kernels); the
-default stereo 48 kHz context-padded config is 0.31 × 0.682 × $1.99 ≈
-$0.42/audio-hour GPU-only (≈$0.44 with the 1.05 CPU/RAM factor, pre-kernel
-`RTF_48K` constant; the old 50 % overlap config is 0.31 × $1.99 ≈
-$0.62/audio-hour). L40S stays the value pick; H100 costs ~2x as much and falls
+default stereo 48 kHz context-padded config is 0.11 × 0.682 × $1.99 ≈
+$0.15/audio-hour GPU-only (≈$0.16 with the 1.05 CPU/RAM factor, calibrated
+`RTF_48K` constant; the 50 % overlap config is 0.11 × $1.99 ≈
+$0.22/audio-hour). L40S stays the value pick; H100 costs ~2x as much and falls
 back to the stock path (the sm_89-only kernels do not load on sm_90).
 
 ## Startup / cold start
@@ -821,15 +821,17 @@ the headline table). The dry run, the batch summary and the audit script share
     cost   = price_seconds(gpu_s + cpu_s + STARTUP_S * containers, gpu)
     wall   = sum over groups of STARTUP_S + max(longest file, group work / min(parallel, group size))
 
-- `RTF_48K = {48000: 0.31, 32000: 0.22, 24000: 0.16, 16000: 0.105}` GPU
+- `RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}` GPU
   seconds per stereo audio-second at L40S (SM89), bf16, 50 % overlap,
-  pre-kernel stock path. Measured on a warm container (48 kHz stereo, auto
-  30/15 s windows, two FLAC items): **0.317** steady state (0.314 from
-  progress events), **0.327** including per-file decode + FLAC encode. Per
-  30 s window pass: 2.24 s mean / 2.30 s median -> k ≈ 0.100 s per mono
-  audio-second at 25 % overlap (was 0.115). The other rates keep the
-  ~0.71 / 0.52 / 0.34 ratios of 48 kHz (32 kHz measured at 0.71x on the same
-  file).
+  calibrated to the Dec 24-25 sm_89 kernels. Measured production on current
+  main: 600 s stereo at the default context-padded 30/22 windowing takes a
+  45.5 s GPU pass (0.076 GPU-only RTF = 0.682 of the 50 % table -> 0.11
+  stereo at 50 % overlap); 600 s mono takes a 25.1 s GPU pass (0.042
+  GPU-only, matching `MONO_FACTOR = 0.5`). The old pre-kernel measurement on
+  a warm container (48 kHz stereo, auto 30/15 s windows, two FLAC items) was
+  **0.317** steady state (0.314 from progress events), **0.327** including
+  per-file decode + FLAC encode. The other rates keep the ~0.73 / 0.53 /
+  0.35 ratios of 48 kHz.
 - Channels run sequentially (`pipeline.py` loops per channel), so per-channel
   cost is linear: `passes = 0.5` for a mono output, a mono file or identical
   channels (`MONO_FACTOR`), else `channels / 2` stereo passes (the table is
@@ -921,46 +923,38 @@ automatically - update `RTF_48K` by hand after reviewing the suggestion.
 
 ### Cost of the default settings (from the measured RTF table)
 
-All rows are L40S (SM89); the Dec 25 rows use the sm_89-only custom kernels,
-the `RTF_48K` baseline rows are the pre-kernel stock-path model. The 48 kHz
-stereo bf16 50 % overlap rate is measured (0.317 steady state / 0.327 incl.
-decode + FLAC encode); the other baseline rows apply the measured factors
-from `batch_cost.py`: mono/identical channels 0.5x (channels run
-sequentially), 32 kHz 0.71x (0.22 / 0.31), `--amp none` 1.12x. The
-context-padded default (30 s window, 4 s context each side, 22 s hop) prices
-at 0.682 of the 50 % table (0.211 stereo 48 kHz, 0.106 mono) and is measured
-on current main `510931a1`: 44.6 s / $0.0232 mono, 71.8 s / $0.0388 stereo
-(REUS-74, 2 s context; REUS-78 4 s context measured below).
-Wall and cost include 16 s startup and
-per-file CPU (1.2 s + 2.5 ms/audio-s for FLAC) for a single 10-min file. The
-16 s startup is conservative: measured ephemeral startup is 8.8-11 s and a
-snapshot-restored deployed app is 1.8-3.9 s call -> first event (plus up to
-10 s scaledown idle billing after the last call); with `--deployed` /
-`REUSE_DEPLOYED=1` the estimate uses the 4 s deployed snapshot constant
-instead. **The `RTF_48K` constants predate the Dec 24-25 kernel work** (one
-30 s window is now 0.907 s on current main `e186a4c1`, 0.915 s when the 600 s
-run was measured, vs 2.31 s): the measured mono 48 kHz bf16 hop = window/2
-rate is 0.062 GPU-only (37.4 s per 10 min, $0.021 GPU-only; 57.4 s
-end-to-end wall, $0.033 with the pipeline-efficiency integration on current
-main `bc0351d1`; production on `bc0351d1` 77.0 s / $0.0447; pre-integration
-69.0 s / $0.04), 2.4x better than the old 0.151 mono 25 %-overlap rate; the
-stereo, 32 kHz, 24 kHz, 16 kHz and fp32 rows below are mixed configs that have
-not been re-measured and stay conservative until `batch_cost.py` is
-recalibrated.
+All rows are L40S (SM89) with the Dec 24-25 sm_89-only custom kernels; the
+`RTF_48K` baseline is calibrated to the measured production runs (600 s
+stereo GPU pass 45.5 s at the default context-padded 30/22 windowing = 0.076
+GPU-only RTF, 0.682 of the 50 % table -> 0.11 stereo at 50 % overlap; 600 s
+mono GPU pass 25.1 s = 0.042 GPU-only, matching `MONO_FACTOR = 0.5`). The
+other baseline rows apply the measured factors from `batch_cost.py`:
+mono/identical channels 0.5x (channels run sequentially), 32 kHz 0.73x
+(0.08 / 0.11), `--amp none` 1.12x. The context-padded default (30 s window,
+4 s context each side, 22 s hop) prices at 0.682 of the 50 % table (0.075
+stereo 48 kHz, 0.0375 mono) and is measured on current main: 43.3 s / $0.0242
+mono (REUS-78, 4 s context), 64.05 s / $0.0344 stereo (mamba_post + REUS-78).
+Wall and cost include 16 s startup and per-file CPU (1.2 s + 2.5 ms/audio-s
+for FLAC) for a single 10-min file. The 16 s startup is conservative: measured
+ephemeral startup is 8.8-11 s and a snapshot-restored deployed app is 1.8-3.9 s
+call -> first event (plus up to 10 s scaledown idle billing after the last
+call); with `--deployed` / `REUSE_DEPLOYED=1` the estimate uses the 4 s
+deployed snapshot constant instead.
 
 | config | RTF | 10-min file | cost |
 |---|---|---|---|
 | old default: mono, 48 k, bf16, 25 % overlap | 0.062 GPU-only / 0.096 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `bc0351d1`; production 0.128 wall) | 37 s GPU / 57.4 s wall (production 77.0 s) | $0.021 GPU-only / $0.033 end-to-end (production $0.045) |
 | context-padded default (balanced edges, 4 s context), mono, 48 k, bf16 | 0.042 GPU-only / 0.072 wall (measured Dec 25, L40S SM89 custom kernels, real CLI on the REUS-78 branch) | 25.1 s GPU / 43.3 s wall | $0.015 GPU-only / $0.024 end-to-end |
+| context-padded default (balanced edges, 4 s context), stereo, 48 k, bf16 | 0.076 GPU-only / 0.107 wall (measured Dec 25, L40S SM89 custom kernels, mamba_post + REUS-78) | 45.5 s GPU / 64.05 s wall | $0.027 GPU-only / $0.034 end-to-end |
 | context-padded default (REUS-74, 2 s context), mono, 48 k, bf16 | 0.039 GPU-only / 0.074 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 23.4 s GPU / 44.6 s wall | $0.014 GPU-only / $0.023 end-to-end |
 | context-padded default (REUS-74, 2 s context), stereo, 48 k, bf16 | 0.076 GPU-only / 0.120 wall (measured Dec 25, L40S SM89 custom kernels, integrated pipeline on `510931a1`) | 45.5 s GPU / 71.8 s wall | $0.027 GPU-only / $0.039 end-to-end |
-| `RTF_48K` baseline: stereo, 48 k, bf16, 50 % overlap | 0.31 (measured 0.317, pre-kernel) | ~186 s GPU / ~205 s wall | ~$0.12 |
-| `RTF_48K` baseline, mono source | 0.155 (pre-kernel model) | ~93 s GPU / ~112 s wall | ~$0.06 |
-| `RTF_48K` baseline + `--sr 0` (32 k for band-limited input) | 0.22 | ~132 s GPU / ~151 s wall | ~$0.09 |
-| same, mono source | 0.11 | ~66 s GPU / ~85 s wall | ~$0.05 |
-| 24 kHz stereo | 0.16 | ~96 s GPU / ~115 s wall | ~$0.07 |
-| 16 kHz stereo | 0.105 | ~63 s GPU / ~82 s wall | ~$0.05 |
-| exact fp32 (`--amp none`), stereo, 48 k, 50 % | 0.35 | ~208 s GPU / ~227 s wall | ~$0.13 |
+| `RTF_48K` baseline: stereo, 48 k, bf16, 50 % overlap | 0.11 (calibrated to the Dec 25 kernels) | ~66 s GPU / ~85 s wall | ~$0.05 |
+| `RTF_48K` baseline, mono source | 0.055 (model) | ~33 s GPU / ~52 s wall | ~$0.03 |
+| `RTF_48K` baseline + `--sr 0` (32 k for band-limited input) | 0.08 | ~48 s GPU / ~67 s wall | ~$0.04 |
+| same, mono source | 0.04 | ~24 s GPU / ~43 s wall | ~$0.025 |
+| 24 kHz stereo | 0.058 | ~35 s GPU / ~54 s wall | ~$0.03 |
+| 16 kHz stereo | 0.038 | ~23 s GPU / ~42 s wall | ~$0.024 |
+| exact fp32 (`--amp none`), stereo, 48 k, 50 % | 0.123 | ~74 s GPU / ~93 s wall | ~$0.05 |
 
 `--sr 0` sends band-limited input to 32 kHz (`recommend_sr`), which the BWE
 analysis showed is not audibly different from 48 kHz - so it is the cheapest
