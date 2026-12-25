@@ -2086,3 +2086,156 @@ def test_retry_pass_streams_and_uses_gpu_pass(tmp_path, monkeypatch, capsys):
     data = _json(capsys)
     assert data["retried"] == 1
     assert data["gpu_only_seconds"] == pytest.approx(1.5, abs=0.1)
+
+
+# ---------------------------------------------------------------- audit regressions
+def test_a_serial_chunk_write_error_only_fails_that_file(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav", "b.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / f"a.enhanced.flac.part.{os.getpid()}").mkdir()  # squats on a's part path
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    backend.batch = lambda kw: [("chunk", name, 0, 1, payload)
+                                for name, _s, _d in kw["items"]]
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    data = _json(capsys)
+    assert rc == 1
+    assert data["done"] == 1 and data["failed"] == 1
+    assert (out / "b.enhanced.flac").read_bytes() == payload
+    assert any(Path(p).name == "a.wav" and "cannot write output" in msg
+               for p, msg in data["failed_files"].items())
+
+
+def test_a_too_long_part_name_fails_preflight(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _wav(folder / ("n" * 239 + ".wav"))  # output name fits, its .part.<pid> does not
+    out = tmp_path / "out"
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--json"])
+    data = _json(capsys)
+    assert rc == 2
+    assert backend.batch_calls == []
+    assert any("too long" in msg for msg in data["failed_files"].values())
+
+
+def test_case_only_output_collision_is_not_trusted_by_skip_existing(tmp_path, monkeypatch,
+                                                                    capsys):
+    a = tmp_path / "SetA"
+    b = tmp_path / "SetB"
+    a.mkdir()
+    b.mkdir()
+    _wav(a / "Episode.wav")
+    _wav(b / "episode.wav")
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    backend.batch = lambda kw: [("chunk", name, 0, 1, payload)
+                                for name, _s, _d in kw["items"]]
+    assert cli.main(["enhance", str(a), "--out-dir", str(out), "--out-ext", "wav"]) == 0
+    capsys.readouterr()
+    assert cli.main(["enhance", str(b), "--out-dir", str(out), "--out-ext", "wav"]) == 0
+    capsys.readouterr()
+    calls = []
+    monkeypatch.setattr(cli, "_run_batch", lambda *args, **kw: calls.append(args) or 0)
+    rc = cli.main(["enhance", str(a), "--out-dir", str(out), "--out-ext", "wav",
+                   "--skip-existing", "--json"])
+    capsys.readouterr()
+    assert rc == 0
+    assert len(calls) == 1  # SetB's output does not vouch for SetA's input
+
+
+def test_dry_run_trust_existing_does_not_write_a_manifest(tmp_path, monkeypatch, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.enhanced.flac").write_bytes(b"done")
+    calls = []
+    monkeypatch.setattr(cli, "_run_batch", lambda *args, **kw: calls.append(args) or 0)
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing",
+                   "--trust-existing", "--dry-run", "--json"])
+    capsys.readouterr()
+    assert rc == 0
+    assert calls == []
+    assert not (out / cli.MANIFEST).exists()
+
+
+def test_dry_run_does_not_write_a_bad_manifest_copy(tmp_path, capsys):
+    folder = _folder(tmp_path, "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / cli.MANIFEST).write_text("not json")
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--skip-existing",
+                   "--dry-run", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "unreadable" in captured.err
+    assert not (out / (cli.MANIFEST + ".bad")).exists()
+    assert (out / cli.MANIFEST).read_text() == "not json"
+
+
+def test_preserve_tree_parent_is_a_file_fails_preflight(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    (folder / "sub").mkdir(parents=True)
+    _wav(folder / "sub" / "a.wav")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "sub").write_bytes(b"not a folder")
+    backend = _backend(monkeypatch, _payload(tmp_path))
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--preserve-tree", "--json"])
+    data = _json(capsys)
+    assert rc == 2
+    assert backend.batch_calls == []
+    assert any("not a folder" in msg for msg in data["failed_files"].values())
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs POSIX directory permissions")
+def test_preserve_tree_read_only_parent_fails_preflight(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    (folder / "sub").mkdir(parents=True)
+    _wav(folder / "sub" / "a.wav")
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    (out / "sub").chmod(0o555)
+    backend = _backend(monkeypatch, _payload(tmp_path))
+    try:
+        rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--preserve-tree",
+                       "--json"])
+    finally:
+        (out / "sub").chmod(0o755)
+    data = _json(capsys)
+    assert rc == 2
+    assert backend.batch_calls == []
+    assert any("not writable" in msg for msg in data["failed_files"].values())
+
+
+def test_folder_collection_includes_every_video_container_but_not_typescript(tmp_path):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name in ("clip.m4v", "clip.avi", "clip.mp4", "notes.txt", "code.ts"):
+        (folder / name).write_bytes(b"x")
+    found = [p.name for p in cli._collect([str(folder)])]
+    assert found == ["clip.avi", "clip.m4v", "clip.mp4"]
+
+
+def test_mp4_output_accepts_an_m4v_input(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _video(folder / "clip.m4v", video_s=1.0, audio_s=1.0)
+    out = tmp_path / "out"
+    payload = _payload(tmp_path)
+    backend = _backend(monkeypatch, payload)
+    backend.batch = lambda kw: [("chunk", name, 0, 1, payload)
+                                for name, _s, _d in kw["items"]]
+
+    rc = cli.main(["enhance", str(folder), "--out-dir", str(out), "--out-ext", "mp4",
+                   "--json"])
+    data = _json(capsys)
+    assert rc == 0
+    assert data["done"] == 1 and data["failed"] == 0
+    assert (out / "clip.enhanced.mp4").read_bytes() == payload

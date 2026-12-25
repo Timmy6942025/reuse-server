@@ -1476,3 +1476,67 @@ def test_enhance_youtube_skip_existing_without_manifest_downloads(tmp_path, fake
     assert data["youtube"][0]["downloaded"] == 1
     assert (out / "A single sermon.enhanced.flac").read_bytes() == b"new"
     assert len(backend.batch_calls) == 1
+
+
+def test_too_long_accounts_for_the_part_suffix_and_relative_paths(tmp_path):
+    assert cli._too_long(tmp_path / ("n" * 240 + ".enhanced.flac"))
+    assert cli._too_long(Path("n" * 250 + ".enhanced.flac"))
+
+
+def test_youtube_finished_rejects_a_directory_output(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    item = {"stable": "https://www.youtube.com/watch?v=abc", "output": "T.enhanced.flac"}
+    (out / item["output"]).mkdir()
+    man = {"files": {item["stable"]: {
+        "status": "done", "settings": "sh", "source": "youtube",
+        "source_url": item["stable"], "output": item["output"]}}}
+    assert not cli._youtube_finished(man, out, item, "sh")
+
+
+def test_youtube_outputs_keep_own_names_and_avoid_other_claims():
+    used = {cli._name_key("Same.enhanced.flac")}
+    own = ["Same.enhanced-1.flac", None]
+    assert cli._youtube_outputs(["Same", "Same"], used=used, ext="flac", own=own) == [
+        "Same.enhanced-1.flac", "Same.enhanced-2.flac"]
+    assert cli._youtube_outputs(["Same", "Same"], used=used, ext="flac",
+                                own=["Same.enhanced.flac", None]) == [
+        "Same.enhanced-1.flac", "Same.enhanced-2.flac"]
+
+
+def test_enhance_youtube_post_download_failure_is_keyed_by_url(tmp_path, fake_ytdlp,
+                                                              fake_audio, monkeypatch,
+                                                              capsys):
+    out = tmp_path / "out"
+    _fake_modal(monkeypatch, payload=b"enhanced-bytes")
+    rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out),
+                   "--start", "5", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert list(data["failed_files"]) == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+    assert "empty crop" in data["failed_files"]["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+
+
+def test_enhance_youtube_cross_run_duplicate_title_does_not_overwrite(tmp_path, fake_ytdlp,
+                                                                      fake_audio, monkeypatch,
+                                                                      capsys):
+    out = tmp_path / "out"
+    _fake_modal(monkeypatch, payload=b"enhanced-bytes")
+    info_a = {"_type": "video", "id": "aaaaaaaaaaa", "title": "Same", "duration": 10.0,
+              "webpage_url": "https://www.youtube.com/watch?v=aaaaaaaaaaa"}
+    fake_ytdlp.configure(info=info_a)
+    assert cli.main(["enhance", "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                     "--out-dir", str(out), "--json"]) == 0
+    capsys.readouterr()
+    assert (out / "Same.enhanced.flac").read_bytes() == b"enhanced-bytes"
+    info_b = {"_type": "video", "id": "bbbbbbbbbbb", "title": "Same", "duration": 10.0,
+              "webpage_url": "https://www.youtube.com/watch?v=bbbbbbbbbbb"}
+    fake_ytdlp.configure(info=info_b)
+    rc = cli.main(["enhance", "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                   "--out-dir", str(out), "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["done"] == 1
+    assert (out / "Same.enhanced-1.flac").read_bytes() == b"enhanced-bytes"
+    man = cli._load_manifest(out)["files"]
+    assert man["https://www.youtube.com/watch?v=aaaaaaaaaaa"]["output"] == "Same.enhanced.flac"
+    assert man["https://www.youtube.com/watch?v=bbbbbbbbbbb"]["output"] == "Same.enhanced-1.flac"

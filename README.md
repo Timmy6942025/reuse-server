@@ -95,7 +95,7 @@ reuse doctor                                      # check ffmpeg, Modal sign-in,
 reuse web                                         # local web console (from a checkout)
 reuse watch ~/Dropbox/recordings                   # watch a folder; new files -> recordings/enhanced/
 reuse quick-action install                         # macOS Finder Quick Action: Enhance Audio with reuse
-reuse youtube-setup                                # build the native YouTube downloader (no password prompts)
+reuse youtube-setup                                # build the native YouTube downloader (from a checkout; no password prompts)
 reuse completion bash                              # shell completions: bash | zsh | fish
 reuse enhance recordings/ --dry-run                # plan + cost estimate, launch nothing
 reuse enhance in.wav out.wav --deployed            # run on the deployed app (snapshot startup)
@@ -208,16 +208,16 @@ defaults to `./enhanced`. Batch-only flags are rejected in single-file mode:
 usage error (exit 2), while `--parallel` prints a note that it is batch-only
 and runs one container. `--force` is the single-file overwrite guard (an
 existing OUTPUT is refused without it, and `dst == src` or a folder destination
-is always refused); `--trust-existing` only pairs with `--skip-existing`.
+is always refused); `--trust-existing` has no effect without `--skip-existing`.
 
 Every file in a batch shares **one container per group**: model load, CUDA
 init and kernel JIT are paid once for the files the container holds, not once
 per file - that is where the savings come from, and they matter most for short
 files (startup is 16 s in the cost model; measured 8.8 s call -> first event
 ephemeral with a small upload, 1.8-3.9 s snapshot-restored deployed (optional, disabled by default); a
-10-minute stereo 48 kHz file is ~190 s of GPU time in the pre-kernel L40S
-model). `REUSE_BATCH_MB` (default
-256, a float; `0` = one file
+10-minute stereo 48 kHz file is ~45 s of GPU time at the default context-padded
+windowing (0.11 × 0.682 × 600 s)). `REUSE_BATCH_MB` (default 256, a float;
+`0` = one file
 per call) is the **per-container input budget**: files are packed in order
 into groups whose total input bytes stay within it, and each group goes to one
 container call. A single file larger than the budget is sent whole (with a
@@ -363,8 +363,9 @@ single file. `--json` adds `buckets`, `groups`, `parallel_effective`,
 `containers`, `output_gb`, `startup_seconds`, `cpu_seconds`,
 `dual_mono_files`, `deployed`, `content_checked`, `content_sampled`,
 `content_warnings` and `settings.out_ext` (plus `settings.loudness` /
-`settings.true_peak` when `--loudness` is on; loudness runs locally after the
-GPU pass and is not in the estimate) to the older keys. With `--deployed`
+`settings.true_peak`, `null` unless `--loudness` / `--true-peak` is set;
+loudness runs locally after the GPU pass and is not in the estimate) to the
+older keys. With `--deployed`
 / `REUSE_DEPLOYED=1` the estimate uses the 4 s deployed snapshot startup
 instead of 16 s and notes the 10 s scaledown idle. Dry-run buckets come from
 probing each file, sampling content analysis above 50 files, pricing identical
@@ -475,9 +476,11 @@ through `web/youtube.py`), so the same bounded retry (bot-check, HTTP 429,
 5xx, network; one retry after 1.5 s), readable errors and automatic fallback
 apply in the CLI. yt-dlp is tried first; when it is missing or YouTube answers
 with its "confirm you're not a bot" check, the native `blood-yt` downloader
-takes over with no cookies and no password prompts. Build it once with
-`reuse youtube-setup` (installs the Blood toolchain into `~/.blood` if absent
-and writes `~/.cache/reuse/blood-yt`; no sudo, keychain or prompts).
+takes over with no cookies and no password prompts. Build it once from a repo
+checkout with `reuse youtube-setup` (installs the Blood toolchain into
+`~/.blood` if absent and writes `~/.cache/reuse/blood-yt`; no sudo, keychain
+or prompts; `blood/yt` is not shipped in the wheel, so uvx/uv tool installs
+need a clone for this step).
 `REUSE_YT_BACKEND=blood` tries blood-yt first and falls back to yt-dlp;
 `REUSE_BLOOD_YT` points at a specific binary. yt-dlp is an optional extra:
 
@@ -621,8 +624,12 @@ console the same drawer switches to the server-side results library
 their download links and deleted through `DELETE /results/{id}`; the local
 dev server keeps the browser-local history. The topbar **Errors** button opens
 a persisted error-history panel (last 200 failures with timestamps, **Copy
-all** and **Clear**); long WAV previews decode a bounded prefix (up to 120 s)
-and unpreviewable files show a non-error `preview skipped` state.
+all** and **Clear**); long WAV previews decode a bounded prefix (up to 120 s),
+large compressed files decode at a reduced sample rate to keep the decoded PCM
+under a 96 MB cap (down to 8 kHz; a 14-minute stereo file decodes at 12 kHz),
+and unpreviewable files show a non-error `preview skipped` state. The cost
+estimate recomputes when the audio metadata loads, so it uses the real
+duration instead of the compressed-size guess.
 
 Queued rows can be reordered before starting with the `↑`/`↓` buttons on each
 row (keyboard accessible; the order is saved across reloads). **pause** in the
@@ -768,12 +775,17 @@ pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 When yt-dlp is missing or YouTube answers with its "confirm you're not a bot"
 check, the console falls back automatically to the native `blood-yt`
 downloader for both listing and downloading - no cookies, no password prompts.
-One click on **Set up native YouTube downloader** in the YouTube panel (or
-`reuse youtube-setup` in a terminal) installs the Blood toolchain into
-`~/.blood` if absent and builds `~/.cache/reuse/blood-yt`; it needs no sudo,
-keychain access or passwords. `GET /youtube/status` reports
-`blood_available`, `setup_available`, `setup_stage` and `setup_error`, and
-`POST /youtube/setup` starts the build in the background.
+One click on **Set up native YouTube downloader** in the local console's
+YouTube panel (or `reuse youtube-setup` from a repo checkout in a terminal)
+installs the Blood toolchain into `~/.blood` if absent and builds
+`~/.cache/reuse/blood-yt`; it needs no sudo, keychain access or passwords.
+`GET /youtube/status` on the local console reports `ready`, `blood_available`,
+`blood_path`, `setup_available`, `setup_stage`, `setup_error` and
+`setup_command`, and `POST /youtube/setup` starts the build in the background.
+The deployed image has no Blood downloader and no `/youtube/setup` route: its
+`GET /youtube/status` returns only `available`, `backend`, `version`, `hint`,
+`mp4` and `download_available`, and its resolve/download routes use yt-dlp
+only.
 
 For age-restricted videos, or as an advanced alternative to the native
 downloader, give yt-dlp a signed-in session with either a Netscape
@@ -824,7 +836,7 @@ on one undocumented YouTube client; see [`blood/yt/README.md`](blood/yt/README.m
 
 ## HTTP API
 
-The deployed web function (`modal_app.py::web`) exposes the full console API
+The deployed web function (`modal_app.py::web`) exposes the console API
 with token auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the
 `reuse_token` cookie; `GET /health` is public):
 
@@ -841,10 +853,16 @@ with token auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the
 | `DELETE /results/{id}` | drop a job or batch and its files |
 | `GET /modal/status` | `mode: "deployed"` (hides the local Modal sign-in flow) |
 
-The deployed console also serves the batch, YouTube and store API below
-(results on `/results`, batch state in Modal Dicts). The local console
-(`reuse web` / `web/dev_server.py`) serves the same batch and YouTube API on
-`127.0.0.1` without a token:
+The deployed console also serves the batch, store and results API below
+(results on `/results`, batch state in Modal Dicts) plus the yt-dlp YouTube
+routes (`GET /youtube/status` with only `available`, `backend`, `version`,
+`hint`, `mp4` and `download_available`; `POST /youtube/resolve`;
+`POST /youtube/download`; `GET/DELETE /youtube/download/{id}`). The local
+console (`reuse web` / `web/dev_server.py`) serves the same batch and YouTube
+API on `127.0.0.1` without a token, plus the native-downloader setup route
+(`POST /youtube/setup`) and the full `GET /youtube/status` (adds `ready`,
+`blood_available`, `blood_path`, `setup_available`, `setup_stage`,
+`setup_error`, `setup_command`):
 
 | | |
 |---|---|
@@ -856,9 +874,9 @@ The deployed console also serves the batch, YouTube and store API below
 | `GET /batch/{id}/file/{i}/result` (and `/source`) | result (range supported) / the input file |
 | `POST /batch/{id}/cancel` | SIGINT a live run (unfinished files settle as `cancelled`) |
 | `DELETE /batch/{id}` | drop a batch (cancels a live run) |
-| `GET /youtube/status` | yt-dlp availability/version, effective backend, native downloader availability and setup state, whether MP4 batches are supported |
-| `POST /youtube/setup` | build the native `blood-yt` downloader into `~/.cache/reuse/blood-yt` in the background (no sudo, no prompts) |
-| `POST /youtube/resolve` | body `{"url"}` -> video or playlist/channel listing (yt-dlp, falling back to blood-yt on a bot check) |
+| `GET /youtube/status` | yt-dlp availability/version, effective backend, native downloader availability and setup state, whether MP4 batches are supported (local console; the deployed route returns only `available`, `backend`, `version`, `hint`, `mp4`, `download_available`) |
+| `POST /youtube/setup` | local console only: build the native `blood-yt` downloader into `~/.cache/reuse/blood-yt` in the background (no sudo, no prompts) |
+| `POST /youtube/resolve` | body `{"url"}` -> video or playlist/channel listing (yt-dlp; the local console falls back to blood-yt on a bot check) |
 | `POST /youtube/download` | body `{"url", "quality": "audio"\|"video", "title"}` -> `{"ingest": id}` |
 | `GET /youtube/download/{id}` (and `/source`), `DELETE /youtube/download/{id}` | poll, fetch, cancel a download |
 | `POST /enhance`, `GET /jobs/{id}`, `GET /jobs/{id}/result`, `POST /jobs/{id}/cancel`, `DELETE /jobs/{id}` | single-file jobs |
@@ -1084,21 +1102,23 @@ working. With no overlap (hop = window): 49.8 s wall (RTF 0.083), 19.4 s GPU
 pass (GPU-only RTF 0.032), ~$0.029 end-to-end (~$0.011 GPU-only)
 (pre-integration measurement).
 
-**What changed (context-padded default, REUS-74):** the default windowing is
-now context-padded overlap-save (`reuse_core.chunking.plan_context_windows` /
-`run_context_ola`): a 30 s window is fed to the model but only its central
-26 s is kept (2 s of context each side is discarded), adjacent kept regions
-are blended over a 4 s raised-cosine crossfade, and the first/last chunks are
-full-length 30 s windows (`full_edges`). A file that fits in one window is a
-single flat pass, identical to before. An explicit `--hop` selects the legacy
-Hann overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset
-quality` pins 24 s context-padded windows. `batch_cost.overlap_factor` prices
-the context default at 0.577 of the 50 % table (30/26/2), and the streaming
-path (`process_audio_stream`) uses the same planner and weights. Resampled
-output (processing rate != source rate) now streams too: `_StreamEncoder`
-applies the same `aresample`/`atrim`/`apad` chain as `process_audio`, so
-auto-rate runs (32 kHz processing → 48 kHz output) stream during the pass
-instead of transferring after it.
+**What changed (context-padded default, REUS-74; superseded by REUS-78
+below):** the default windowing became context-padded overlap-save
+(`reuse_core.chunking.plan_context_windows` / `run_context_ola`): a 30 s
+window is fed to the model but only its central 26 s is kept (2 s of context
+each side was discarded at the time; REUS-78 raised the default context to
+4 s each side and the crossfade to 8 s), adjacent kept regions are blended
+over a raised-cosine crossfade, and the first/last chunks are full-length
+30 s windows (`full_edges`). A file that fits in one window is a single flat
+pass, identical to before. An explicit `--hop` selects the legacy Hann
+overlap-add (e.g. `--window 30 --hop 15` = 25 % overlap); `--preset quality`
+pins 24 s context-padded windows. `batch_cost.overlap_factor` priced that
+30/26/2 default at 0.577 of the 50 % table (the current 30/22 default is
+0.682; see REUS-78), and the streaming path (`process_audio_stream`) uses the
+same planner and weights. Resampled output (processing rate != source rate)
+now streams too: `_StreamEncoder` applies the same `aresample`/`atrim`/`apad`
+chain as `process_audio`, so auto-rate runs (32 kHz processing → 48 kHz
+output) stream during the pass instead of transferring after it.
 
 **What changed (balanced context edges, REUS-78):** the default context is now
 4 s each side (`DEFAULT_CONTEXT_S = 4.0`, `context_seconds(window) = min(4 s,
@@ -1278,9 +1298,9 @@ cost), use the comprehensive harness:
 python scripts/eval_metrics.py --list       # metrics, references, PESQ engine (free)
 python scripts/eval_compare.py --list       # comparison modes and defaults (free)
 python scripts/eval_compare.py --selftest   # free end-to-end check on synthetic clips
-python scripts/eval_compare.py --run --manifest manifest.json \
+python scripts/eval_compare.py --run --manifest scripts/eval_suite.json \
     --prod-flags "--sr 48000" --cand-flags "--sr 48000 --window 30 --hop 30" \
-    --report report.md --out result.json    # real Modal GPU run
+    --report report.md --out result.json    # real Modal GPU run (fetch clips first)
 ```
 
 Every metric names the reference it compares against (clean ground truth, fp32
@@ -1297,6 +1317,7 @@ batch_cost.py     shared batch cost model (estimate, batch summary, audit script
 modal_app.py      Modal app: CLI entrypoint, web console API, GPU class
 server_cuda.py    CUDA backend: pure-torch SEMamba + fused mamba_ssm swap
 pipeline.py       decode -> context-padded / Hann OLA -> encode (shared by CLI and web)
+reuse_core/       bundled engine: model, chunking (context-padded / Hann), audio I/O, kernels
 youtube.py        shared YouTube adapter (yt-dlp + automatic blood-yt fallback; CLI and web console)
 web/              console frontend + local dev server (web/youtube.py shim)
 blood/yt/         native YouTube downloader (Blood; bot-check fallback, --list mode)
