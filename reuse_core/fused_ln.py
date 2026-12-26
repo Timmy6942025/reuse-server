@@ -99,15 +99,24 @@ class TorchFusedLN:
         return y_fp32, y_bf16, y_flip
 
     def mamba_pre(self, x: torch.Tensor, in_w: torch.Tensor, conv_w: torch.Tensor,
-                  conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int):
+                  conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int,
+                  flip_x: bool = False, src_len: int = 0):
         """Reference for the fused pre-scan kernel (in_proj + conv + x_proj).
 
         x: [B, L, 64] bf16; in_w: [512, 64] (cast to bf16 like autocast);
         conv_w: [256, 4] fp32; conv_b: [256] fp32; xp_w: [36, 256] (cast to
-        bf16 like autocast). Returns (conv_out [B, 256, L], z [B, 256, L],
+        bf16 like autocast). flip_x reads the first src_len (default L) rows
+        in reverse and zero-fills the rest: the backward branch's input
+        without a flipped copy. Returns (conv_out [B, 256, L], z [B, 256, L],
         x_dbl [B, 36, L] contiguous = dt_rank 4 + B 16 + C 16).
         """
         dt = x.dtype
+        if flip_x:
+            n = src_len if src_len else L
+            xr = torch.flip(x[:, :n], dims=[1])
+            if n < L:
+                xr = F.pad(xr, (0, 0, 0, L - n))
+            x = xr.contiguous()
         in_w = in_w.to(dt)
         xp_w = xp_w.to(dt)
         xz = (x.float() @ in_w.float().t()).to(dt)                 # [B, L, 512]
@@ -189,6 +198,7 @@ class CudaFusedLN:
     def __init__(self, mod):
         self.mod = mod
         self.has_mamba_pre = hasattr(mod, "mamba_pre")
+        self.has_mamba_pre_flip = hasattr(mod, "mamba_pre_ex")
         self.use_mamba_pre = os.environ.get("REUSE_MAMBA_PRE", "1") != "0"
         self.has_mamba_post = hasattr(mod, "mamba_post")
         self.use_mamba_post = os.environ.get("REUSE_MAMBA_POST", "1") != "0"
@@ -237,8 +247,27 @@ class CudaFusedLN:
                 y_bf16 if y_bf16.numel() else None,
                 y_flip if y_flip.numel() else None)
 
+    def _bf16_xproj(self, t: torch.Tensor) -> torch.Tensor:
+        key = ("xp", t.data_ptr(), t._version, tuple(t.shape))
+        v = self._cache.get(key)
+        if v is None:
+            bf = t.detach().to(torch.bfloat16).contiguous()
+            if bf.shape[0] < 64:
+                pad = torch.zeros(64, bf.shape[1], dtype=bf.dtype, device=bf.device)
+                pad[: bf.shape[0]].copy_(bf)
+                bf = pad
+            v = (t, bf)
+            self._cache[key] = v
+        return v[1]
+
     def mamba_pre(self, x: torch.Tensor, in_w: torch.Tensor, conv_w: torch.Tensor,
-                  conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int):
+                  conv_b: torch.Tensor, xp_w: torch.Tensor, B: int, L: int,
+                  flip_x: bool = False, src_len: int = 0):
+        if self.has_mamba_pre_flip:
+            return tuple(self.mod.mamba_pre_ex(
+                x, self._bf16(in_w), conv_w.float().contiguous(), conv_b.float().contiguous(),
+                self._bf16_xproj(xp_w), B, L, bool(flip_x),
+                int(src_len or L) if flip_x else L))
         return tuple(self.mod.mamba_pre(
             x, self._bf16(in_w), conv_w.float().contiguous(), conv_b.float().contiguous(),
             self._bf16(xp_w), B, L))

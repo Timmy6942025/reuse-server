@@ -75,6 +75,7 @@ GPU_IMAGE = (
     .add_local_file(HERE / "bench_kernel.py", remote_path="/root/bench_kernel.py")
     .add_local_file(HERE / "bench_conv_fusion.py", remote_path="/root/bench_conv_fusion.py")
     .add_local_file(HERE / "bench_post.py", remote_path="/root/bench_post.py")
+    .add_local_file(HERE / "bench_block.py", remote_path="/root/bench_block.py")
     .add_local_dir(ROOT / "tests", remote_path="/root/tests")
 )
 
@@ -528,12 +529,13 @@ def post_so_compat_main(wav: str = ""):
 
 
 @app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
-def torch_tests(expr: str = "fused or mamba") -> str:
+def torch_tests(expr: str = "fused or mamba",
+                so_path: str = "/kernel/ship/reuse_fused_ln.so") -> str:
     import subprocess
 
     env = dict(os.environ)
     env["PYTHONPATH"] = "/root"
-    env["REUSE_FUSED_LN_SO"] = "/kernel/ship/reuse_fused_ln.so"
+    env["REUSE_FUSED_LN_SO"] = so_path
     r = subprocess.run([sys.executable, "-m", "pytest", "tests/test_reuse_core.py", "-q",
                         "-k", expr, "-p", "no:cacheprovider"],
                        cwd="/root", capture_output=True, text=True, env=env)
@@ -541,8 +543,9 @@ def torch_tests(expr: str = "fused or mamba") -> str:
 
 
 @app.local_entrypoint()
-def torch_tests_main(expr: str = "fused or mamba"):
-    print(torch_tests.remote(expr))
+def torch_tests_main(expr: str = "fused or mamba",
+                     so_path: str = "/kernel/ship/reuse_fused_ln.so"):
+    print(torch_tests.remote(expr, so_path=so_path))
 
 
 @app.local_entrypoint()
@@ -757,6 +760,71 @@ def fused_main(wav: str = "", repeats: int = 4):
 def ship_main(wav: str = ""):
     raw = Path(wav).read_bytes()
     print(verify_ship.remote(raw))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def block_profile(wav_raw: bytes) -> str:
+    sys.path.insert(0, "/root")
+    import bench_block
+
+    return json.dumps(bench_block.profile(wav_raw))
+
+
+@app.local_entrypoint()
+def block_profile_main(wav: str = ""):
+    print(block_profile.remote(Path(wav).read_bytes()))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def block_checks(so_path: str = "/kernel/test/reuse_fused_ln.so") -> str:
+    sys.path.insert(0, "/root")
+    import bench_block
+
+    return json.dumps(bench_block.kernel_checks(so_path))
+
+
+@app.local_entrypoint()
+def block_checks_main(so_path: str = "/kernel/test/reuse_fused_ln.so"):
+    print(block_checks.remote(so_path))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def block_ab_fresh(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
+                   cand_so: str = "/kernel/test/reuse_fused_ln.so", runs: int = 2) -> str:
+    sys.path.insert(0, "/root")
+    import bench_block
+
+    return json.dumps(bench_block.ab_fresh(wav_raw, base_so=base_so, cand_so=cand_so, runs=runs))
+
+
+@app.local_entrypoint()
+def block_ab_fresh_main(wav: str = "", base_so: str = "/kernel/ship/reuse_fused_ln.so",
+                        cand_so: str = "/kernel/test/reuse_fused_ln.so", runs: int = 2):
+    print(block_ab_fresh.remote(Path(wav).read_bytes(), base_so=base_so, cand_so=cand_so,
+                                runs=runs))
+
+
+@app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
+def ship_ln(so_path: str = "/kernel/test/reuse_fused_ln.so",
+            backup: bool = True) -> str:
+    import shutil
+    from pathlib import Path
+
+    ship = Path("/kernel/ship/reuse_fused_ln.so")
+    bak = Path("/kernel/test/reuse_fused_ln_prev.so")
+    out = []
+    if backup and ship.exists() and not bak.exists():
+        shutil.copy2(ship, bak)
+        out.append(f"backed up previous ship .so -> {bak} ({bak.stat().st_size} B)")
+    shutil.copy2(so_path, ship)
+    builds.commit()
+    out.append(f"shipped {so_path} -> {ship} ({ship.stat().st_size} B)")
+    return "; ".join(out)
+
+
+@app.local_entrypoint()
+def ship_ln_main(so_path: str = "/kernel/test/reuse_fused_ln.so", backup: bool = True):
+    print(ship_ln.remote(so_path, backup=backup))
 
 
 @app.local_entrypoint()

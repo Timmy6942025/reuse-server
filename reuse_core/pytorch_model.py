@@ -271,16 +271,17 @@ class MambaBlock(nn.Module):
         out = self.output_proj(torch.cat([out_fw, out_bw], dim=-1))
         return self.norm(out)
 
-    def _mamba_scan(self, fw, x: torch.Tensor, fused):
+    def _mamba_scan(self, fw, x: torch.Tensor, fused, flip_x: bool = False, src_len: int = 0):
         """One mamba_ssm.Mamba branch through the fused pre-scan + scan kernels.
 
         Same math as mamba_ssm.Mamba.forward's fast path up to the scan: in_proj
         matmul, causal_conv1d+silu, x_proj, dt_proj, B/C copies and
         selective_scan, with in_proj/conv/x_proj fused into one kernel and
-        dt_proj + B/C fused into the patched scan's fwd_dt entry. Returns the
-        raw scan output out_z [B, 256, L] bf16, or None when the kernel, the
-        fwd_dt entry or the shape is unsupported (or REUSE_FUSED_SCAN=0
-        disables the fused dt path).
+        dt_proj + B/C fused into the patched scan's fwd_dt entry. flip_x reads
+        x's real rows in reverse inside the pre kernel (the backward branch
+        without a materialized flipped copy). Returns the raw scan output out_z
+        [B, 256, L] bf16, or None when the kernel, the fwd_dt entry or the
+        shape is unsupported (or REUSE_FUSED_SCAN=0 disables the fused dt path).
         """
         B, L, _ = x.shape
         in_proj = getattr(fw, "in_proj", None)
@@ -295,14 +296,21 @@ class MambaBlock(nn.Module):
         if not (getattr(fused, "has_mamba_pre", False) and getattr(fused, "use_mamba_pre", True)
                 and x.is_contiguous() and x.dtype == torch.bfloat16):
             return None
+        if flip_x and not getattr(fused, "has_mamba_pre_flip", False):
+            return None
         from mamba_ssm.ops import selective_scan_interface as ssi
 
         scan = ssi.selective_scan_cuda
         if not hasattr(scan, "fwd_dt"):
             return None
-        conv_out, z, x_dbl = fused.mamba_pre(
-            x, fw.in_proj.weight, fw.conv1d.weight.view(fw.d_inner, fw.d_conv),
-            fw.conv1d.bias, fw.x_proj.weight, B, L)
+        w_in = fw.in_proj.weight
+        cw = fw.conv1d.weight.view(fw.d_inner, fw.d_conv)
+        cb = fw.conv1d.bias
+        xw = fw.x_proj.weight
+        if flip_x:
+            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L, True, src_len)
+        else:
+            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L)
         A, Dv, dt_bias, dt_w = fused.scan_params(fw)
         return scan.fwd_dt(
             conv_out, x_dbl[:, :4], dt_w, A,
@@ -322,12 +330,19 @@ class MambaBlock(nn.Module):
         from einops import rearrange
         return F.linear(rearrange(out_z, "b d l -> b l d"), fw.out_proj.weight, fw.out_proj.bias)
 
-    def _mamba_scan_pair(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor, fused):
-        """Both branches' raw scan outputs (out_z_fw, out_z_bw), or (None, None)."""
+    def _mamba_scan_pair(self, x_bf16: torch.Tensor, xb_bf16: torch.Tensor, fused,
+                         flip_bw: bool = False, real_len: int = 0):
+        """Both branches' raw scan outputs (out_z_fw, out_z_bw), or (None, None).
+
+        flip_bw reads the backward branch's input as the reverse of the first
+        real_len rows of x_bf16 inside the pre kernel (zero filling the padded
+        tail), so xb_bf16 is not materialized.
+        """
         out_fw = self._mamba_scan(self.forward_blocks, x_bf16, fused)
         if out_fw is None:
             return None, None
-        out_bw = self._mamba_scan(self.backward_blocks, xb_bf16, fused)
+        out_bw = self._mamba_scan(self.backward_blocks, x_bf16 if flip_bw else xb_bf16,
+                                  fused, flip_bw, real_len)
         if out_bw is None:
             return None, None
         return out_fw, out_bw
@@ -419,12 +434,23 @@ class TFMambaBlock(nn.Module):
         pad_t = self._pad_to(t) if self.pad_mode >= 2 else t
         if (getattr(fused, "has_mamba_post", False) and getattr(fused, "use_mamba_post", True)
                 and c == 64 and s_fp32.dtype == torch.float32):
-            z_fw, z_bw = self.time_mamba._mamba_scan_pair(s_bf16, s_flip, fused)
+            # with the flipped-input read in the pre kernel, the backward
+            # branches read y_bf16 reversed, so mamba_post never writes y_flip
+            use_flip = getattr(fused, "has_mamba_pre_flip", False)
+            if use_flip:
+                z_fw, z_bw = self.time_mamba._mamba_scan_pair(s_bf16, s_bf16, fused, flip_bw=True,
+                                                               real_len=t)
+            else:
+                z_fw, z_bw = self.time_mamba._mamba_scan_pair(s_bf16, s_flip, fused)
             if z_fw is not None:
                 y_fp32, y_bf16, y_flip = fused.mamba_post(
                     z_fw, z_bw, s_fp32, self.time_mamba, b, t, f, pad_t, pad_f,
-                    True, True, True, True)
-                z_fw, z_bw = self.freq_mamba._mamba_scan_pair(y_bf16, y_flip, fused)
+                    True, True, True, not use_flip)
+                if use_flip:
+                    z_fw, z_bw = self.freq_mamba._mamba_scan_pair(y_bf16, y_bf16, fused, flip_bw=True,
+                                                                   real_len=f)
+                else:
+                    z_fw, z_bw = self.freq_mamba._mamba_scan_pair(y_bf16, y_flip, fused)
                 if z_fw is not None:
                     if is_last:
                         _, y_last, _ = fused.mamba_post(
@@ -433,7 +459,9 @@ class TFMambaBlock(nn.Module):
                         return y_last.view(b, t, f, c).permute(0, 3, 1, 2)
                     return fused.mamba_post(
                         z_fw, z_bw, y_fp32.view(b * t, f, c), self.freq_mamba, b, f, t, pad_f, pad_t,
-                        True, True, True, True)
+                        True, True, True, not use_flip)
+                if use_flip:
+                    y_flip = self._flip_pad(y_bf16, f, pad_f)
                 return self._freq_tail(y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last)
         out_t = self.time_mamba.forward_fused(s_bf16, s_flip, s_fp32, fused)
         y_fp32, y_bf16, y_flip = fused.norm_residual(
@@ -442,6 +470,14 @@ class TFMambaBlock(nn.Module):
             self.time_mamba.norm.eps, b, t, f, pad_f,
             True, True, True, True)
         return self._freq_tail(y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last)
+
+    @staticmethod
+    def _flip_pad(y: torch.Tensor, J: int, Lp: int) -> torch.Tensor:
+        """Flip the first J rows per batch row and re-pad to Lp (y_flip layout)."""
+        yf = torch.flip(y[:, :J], dims=[1])
+        if Lp > J:
+            yf = torch.nn.functional.pad(yf, (0, 0, 0, Lp - J))
+        return yf.contiguous()
 
     def _freq_tail(self, y_fp32, y_bf16, y_flip, fused, b, t, f, pad_t, is_last):
         c = y_fp32.shape[-1]

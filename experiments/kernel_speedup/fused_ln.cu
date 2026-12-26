@@ -364,16 +364,22 @@ __global__ void norm_residual_plain_generic_kernel(
 
 // --------------------------------------------------------------- mamba_pre
 // Mega-fused pre-scan kernel: in_proj GEMM (WMMA bf16, fp32 accumulate) +
-// causal_conv1d + silu + z copy + x_proj in one kernel. Reads x [B, L, 64]
-// bf16; writes conv_out, z ([256, B, L] storage, viewed [B, 256, L] strides
-// (L, B*L, 1)) and x_dbl [B, 36, L] contiguous (dt_rank 4 + B 16 + C 16),
-// the compact layout the patched scan's fwd_dt entry consumes directly
-// (delta = x_dbl[:, :4] @ dt_proj_w^T and B/C are read inside the scan
-// kernel, so neither delta [B, 256, L] nor B/C copies are materialized).
+// causal_conv1d + silu + z copy + x_proj (WMMA bf16) in one kernel. Reads
+// x [B, L, 64] bf16, or its per-row reverse over the first src_len rows when
+// flip_x is set (the backward branch's input without materializing the
+// flipped copy: xb[t] = x[src_len-1-t] for t < src_len, zeros after); writes
+// conv_out, z ([256, B, L]
+// storage, viewed [B, 256, L] strides (L, B*L, 1)) and x_dbl [B, 36, L]
+// contiguous (dt_rank 4 + B 16 + C 16), the compact layout the patched scan's
+// fwd_dt entry consumes directly (delta = x_dbl[:, :4] @ dt_proj_w^T and B/C
+// are read inside the scan kernel, so neither delta [B, 256, L] nor B/C
+// copies are materialized).
 // Same fp32 accumulation + bf16 rounding points as the stock ops: in_proj and
 // x_proj use bf16 weights with fp32 accumulate and one bf16 output rounding;
 // the causal conv + silu uses fp32 conv weights/bias with fp32 accumulate and
-// one bf16 output rounding, matching stock causal_conv1d.
+// one bf16 output rounding, matching stock causal_conv1d. xp_w is expected
+// padded to kPreO..64 rows (rows >= 36 zero) so the x_proj WMMA tiles cover
+// 4 n-tiles; the host wrapper pads a 36-row tensor when given one.
 constexpr int kPreD = 256;
 constexpr int kPreN = 16;
 constexpr int kPreR = 4;
@@ -382,54 +388,16 @@ constexpr int kPreL = 64;                 // time steps per block
 constexpr int kPreLd = 64;    // cbuf row stride (floats): 256B, 32B-aligned
 constexpr int kPreS = 80;     // ws/xs row stride (bf16): 160B, 32B-aligned, 2-way bank spread
 
-template <int NO>
-__device__ __forceinline__ void pre_xproj_rows(
-    const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ xp_w,
-    int o0, int d_begin, int lp, float acc[3][4])
-{
-    const __nv_bfloat16* w0 = xp_w + (o0 + 0) * kPreD + d_begin;
-    const __nv_bfloat16* w1 = xp_w + (o0 + 1) * kPreD + d_begin;
-    const __nv_bfloat16* w2 = xp_w + (o0 + 2) * kPreD + d_begin;
-#pragma unroll 4
-    for (int dd = 0; dd < 64; dd += 2) {
-        const uint2 r0 = *reinterpret_cast<const uint2*>(cs + dd * 64 + lp);
-        const uint2 r1 = *reinterpret_cast<const uint2*>(cs + (dd + 1) * 64 + lp);
-        const float2 c0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.x));
-        const float2 c1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0.y));
-        const float2 c2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.x));
-        const float2 c3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1.y));
-        const float2 wa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(w0 + dd));
-        acc[0][0] += wa.x * c0.x + wa.y * c2.x;
-        acc[0][1] += wa.x * c0.y + wa.y * c2.y;
-        acc[0][2] += wa.x * c1.x + wa.y * c3.x;
-        acc[0][3] += wa.x * c1.y + wa.y * c3.y;
-        if constexpr (NO >= 2) {
-            const float2 wb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(w1 + dd));
-            acc[1][0] += wb.x * c0.x + wb.y * c2.x;
-            acc[1][1] += wb.x * c0.y + wb.y * c2.y;
-            acc[1][2] += wb.x * c1.x + wb.y * c3.x;
-            acc[1][3] += wb.x * c1.y + wb.y * c3.y;
-        }
-        if constexpr (NO >= 3) {
-            const float2 wc = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(w2 + dd));
-            acc[2][0] += wc.x * c0.x + wc.y * c2.x;
-            acc[2][1] += wc.x * c0.y + wc.y * c2.y;
-            acc[2][2] += wc.x * c1.x + wc.y * c3.x;
-            acc[2][3] += wc.x * c1.y + wc.y * c3.y;
-        }
-    }
-}
-
 __global__ void mamba_pre_kernel(
     const __nv_bfloat16* __restrict__ x,       // [B, L, 64] contiguous
     const __nv_bfloat16* __restrict__ in_w,    // [512, 64] bf16
     const float* __restrict__ conv_w,          // [256, 4] fp32
     const float* __restrict__ conv_b,          // [256] fp32
-    const __nv_bfloat16* __restrict__ xp_w,    // [36, 256]
+    const __nv_bfloat16* __restrict__ xp_w,    // [64, 256] bf16 (rows >= 36 zero)
     __nv_bfloat16* __restrict__ conv_out,      // [256, B, L] storage
     __nv_bfloat16* __restrict__ z_out,         // [256, B, L] storage
     __nv_bfloat16* __restrict__ x_dbl,         // [B, 36, L] contiguous
-    int B, int L)
+    int B, int L, int flip_x, int src_len)
 {
     extern __shared__ __align__(32) unsigned char smem_raw[];
     __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem_raw);              // [67][kPreS]
@@ -446,16 +414,15 @@ __global__ void mamba_pre_kernel(
         const int l = idx >> 6;
         const int k = idx & 63;
         const int gl = l0 - 3 + l;
-        xs[l * kPreS + k] = (gl >= 0 && gl < L) ? x[((size_t)b * L + gl) * 64 + k] : __float2bfloat16(0.f);
+        __nv_bfloat16 v = __float2bfloat16(0.f);
+        const int real = flip_x ? src_len : L;
+        if (gl >= 0 && gl < real) {
+            const int src_l = flip_x ? (src_len - 1 - gl) : gl;
+            v = x[((size_t)b * L + src_l) * 64 + k];
+        }
+        xs[l * kPreS + k] = v;
     }
     __syncthreads();
-
-    const int lg = tid & 15;
-    const int og = tid >> 4;
-    const int lp = lg * 4;
-    const int o0 = og < 4 ? og * 3 : 12 + (og - 4) * 2;
-    const int no = og < 4 ? 3 : 2;
-    float acc[3][4] = {};
 
     const int warp = tid >> 5;
     const int m_tile = warp & 3;
@@ -464,6 +431,10 @@ __global__ void mamba_pre_kernel(
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc[2];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::col_major> fxa;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fx[2];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) wmma::fill_fragment(fx[t], 0.f);
 
     for (int chunk = 0; chunk < 8; ++chunk) {
         const int d_begin = chunk * 64;
@@ -544,10 +515,18 @@ __global__ void mamba_pre_kernel(
                 if (gl < L) conv_out[(size_t)dg_ * BL + (size_t)b * L + gl] = yb;
             }
             __syncthreads();
-            if (no == 3) {
-                pre_xproj_rows<3>(cs, xp_w, o0, d_begin, lp, acc);
-            } else {
-                pre_xproj_rows<2>(cs, xp_w, o0, d_begin, lp, acc);
+            // x_proj WMMA: A = cs^T [64 l, 64 d] (col-major view of cs [d][l],
+            // ld 64), B = xp_w^T [64 d, 64 o] (col-major view of xp_w [o][d],
+            // ld 256). Accumulate over the four x chunks.
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+#pragma unroll
+                for (int k0 = 0; k0 < 64; k0 += 16) {
+                    wmma::load_matrix_sync(fxa, cs + k0 * 64 + m_tile * 16, 64);
+                    wmma::load_matrix_sync(
+                        fb, xp_w + (size_t)(n_tile0 + t) * 16 * kPreD + d_begin + k0, kPreD);
+                    wmma::mma_sync(fx[t], fxa, fb, fx[t]);
+                }
             }
             __syncthreads();
         } else {
@@ -562,24 +541,24 @@ __global__ void mamba_pre_kernel(
             __syncthreads();
         }
     }
-    __nv_bfloat16* xd_s = cs;
-    for (int q = 0; q < no; ++q) {
-        __nv_bfloat16* dst = xd_s + (o0 + q) * kPreL + lp;
-        dst[0] = __float2bfloat16(acc[q][0]);
-        dst[1] = __float2bfloat16(acc[q][1]);
-        dst[2] = __float2bfloat16(acc[q][2]);
-        dst[3] = __float2bfloat16(acc[q][3]);
+    // the x_proj accumulators stayed in registers across the z chunks; cbuf
+    // is free now: park the tile there ([64 l][64 o] fp32) for the x_dbl export
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        wmma::store_matrix_sync(
+            cbuf + (size_t)(m_tile * 16) * kPreLd + (n_tile0 + t) * 16,
+            fx[t], kPreLd, wmma::mem_row_major);
     }
     __syncthreads();
-    const int l = tid & 63;
-    const int gl = l0 + l;
-    if (gl < L) {
+    const int lf = tid & 63;
+    const int glf = l0 + lf;
+    if (glf < L) {
         const int grp = tid >> 6;
-        __nv_bfloat16* row = x_dbl + (size_t)b * kPreO * L + gl;
+        __nv_bfloat16* row = x_dbl + (size_t)b * kPreO * L + glf;
 #pragma unroll
         for (int q = 0; q < kPreO / 4; ++q) {
             const int o = grp * (kPreO / 4) + q;
-            row[(size_t)o * L] = xd_s[o * kPreL + l];
+            row[(size_t)o * L] = __float2bfloat16(cbuf[lf * kPreLd + o]);
         }
     }
 }
@@ -703,9 +682,9 @@ std::vector<torch::Tensor> norm_residual(
     return {y_fp32, y_bf16, y_flip};
 }
 
-std::vector<torch::Tensor> mamba_pre(
+std::vector<torch::Tensor> mamba_pre_impl(
     torch::Tensor x, torch::Tensor in_w, torch::Tensor conv_w, torch::Tensor conv_b,
-    torch::Tensor xp_w, int64_t B, int64_t L) {
+    torch::Tensor xp_w, int64_t B, int64_t L, bool flip_x, int64_t src_len) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(),
                 "mamba_pre: contiguous bf16 x expected");
     TORCH_CHECK(x.dim() == 3 && x.size(0) == B && x.size(1) == L && x.size(2) == 64,
@@ -717,7 +696,14 @@ std::vector<torch::Tensor> mamba_pre(
     TORCH_CHECK(conv_b.is_cuda() && conv_b.scalar_type() == torch::kFloat32 && conv_b.is_contiguous()
                 && conv_b.numel() == kPreD, "mamba_pre: conv_b shape");
     TORCH_CHECK(xp_w.is_cuda() && xp_w.scalar_type() == torch::kBFloat16 && xp_w.is_contiguous()
-                && xp_w.numel() == kPreO * kPreD, "mamba_pre: xp_w shape");
+                && xp_w.dim() == 2 && xp_w.size(1) == kPreD
+                && (xp_w.size(0) == kPreO || xp_w.size(0) == 64), "mamba_pre: xp_w shape");
+    torch::Tensor xpw = xp_w;
+    if (xp_w.size(0) != 64) {
+        // x_proj WMMA tiles cover 64 output rows; zero-pad the 36 real rows
+        xpw = torch::zeros({64, kPreD}, x.options());
+        xpw.narrow(0, 0, kPreO).copy_(xp_w);
+    }
     auto opts = x.options();
     auto conv_out = torch::empty({kPreD, B, L}, opts).permute({1, 0, 2});
     auto z_out = torch::empty({kPreD, B, L}, opts).permute({1, 0, 2});
@@ -729,12 +715,26 @@ std::vector<torch::Tensor> mamba_pre(
         reinterpret_cast<const __nv_bfloat16*>(in_w.data_ptr<at::BFloat16>()),
         conv_w.data_ptr<float>(),
         conv_b.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(xp_w.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(xpw.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(conv_out.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(z_out.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(x_dbl.data_ptr<at::BFloat16>()),
-        (int)B, (int)L);
+        (int)B, (int)L, flip_x ? 1 : 0,
+        (int)(flip_x ? (src_len > 0 ? src_len : L) : L));
     return {conv_out, z_out, x_dbl};
+}
+
+std::vector<torch::Tensor> mamba_pre(
+    torch::Tensor x, torch::Tensor in_w, torch::Tensor conv_w, torch::Tensor conv_b,
+    torch::Tensor xp_w, int64_t B, int64_t L) {
+    return mamba_pre_impl(x, in_w, conv_w, conv_b, xp_w, B, L, false, L);
+}
+
+std::vector<torch::Tensor> mamba_pre_ex(
+    torch::Tensor x, torch::Tensor in_w, torch::Tensor conv_w, torch::Tensor conv_b,
+    torch::Tensor xp_w, int64_t B, int64_t L, bool flip_x, int64_t src_len) {
+    TORCH_CHECK(!flip_x || (src_len > 0 && src_len <= L), "mamba_pre_ex: src_len out of range");
+    return mamba_pre_impl(x, in_w, conv_w, conv_b, xp_w, B, L, flip_x, src_len);
 }
 
 // --------------------------------------------------------------- mamba_post
@@ -1004,5 +1004,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("branch_add_cat", &branch_add_cat, "fused branch residual adds + concat (CUDA)");
     m.def("norm_residual", &norm_residual, "fused LayerNorm + residual (CUDA)");
     m.def("mamba_pre", &mamba_pre, "fused in_proj+conv+silu+z+x_proj (CUDA)");
+    m.def("mamba_pre_ex", &mamba_pre_ex, "mamba_pre with flipped-input read flag (CUDA)");
     m.def("mamba_post", &mamba_post, "fused out_proj+branch_add+output_proj+LayerNorm (CUDA)");
 }
