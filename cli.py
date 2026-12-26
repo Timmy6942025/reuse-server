@@ -4052,7 +4052,8 @@ def cmd_enhance(args) -> int:
                 ph = Path(f"_youtube_{item['id'] or i}.m4a")
                 while ph in placeholders or ph in files:
                     ph = Path(f"_youtube_{item['id'] or i}_{len(placeholders)}.m4a")
-                placeholders[ph] = {"duration_s": item["duration"], "channels": 2,
+                placeholders[ph] = {"duration_s": item["duration"],
+                                    "channels": int(item.get("channels") or 2),
                                     "rate": 48000, "has_video": ext == "mp4",
                                     "identical": False}
                 files.append(ph)

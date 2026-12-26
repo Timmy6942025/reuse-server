@@ -1261,3 +1261,36 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
 - **Tests.** Regression tests in `tests/test_watch.py` cover each case (37 pass
   in that module); full suite green, `check_docs.py` 17 checks pass. No Modal
   GPU spend.
+
+## Stereo batch estimate for lazy YouTube playlists
+
+- **The console's batch estimate quoted mono prices for a stereo playlist.**
+  `estimateFor(gpu, secs)` read `inInfo.ch` from the picked file, but a lazy
+  YouTube playlist never picks a file, so `inInfo.ch` stayed undefined and the
+  estimate applied the console's mono channel factor (1.1) rather than its
+  stereo factor (2). On a real 13-video 48 kHz
+  stereo playlist (45.8 audio-min) the console showed `2.7 min total · $0.09`
+  while the run took 304.3 s wall / 226.4 s GPU at $0.169 - about 1.9x low.
+- **Server ingest views now carry channels.** `_youtube_download` already
+  probed the file for duration; it now keeps the channel count from the same
+  ffprobe call and exposes it as additive `channels` in `_ingest_view`. Batch
+  ingest stores it on the item and `_batch_view` reports it per file. The stub
+  YouTube playlist supports 48 kHz stereo downloads and duration-carrying entries
+  for the estimate test.
+- **Console pricing uses per-item channels.** `estimateFor(gpu, secs, channels)`
+  accepts an explicit channel count (falling back to `inInfo.ch` for the
+  unchanged single-file path). `batchEstimatePlan` passes each item's count via
+  `batchChannels`: `q.yt.ch` when known, defaulting to 2 for YouTube audio so
+  the quote never understates, and uploaded files keep `inInfo.ch`. The ingest
+  channel count is stored on `q.yt.ch` and persisted in the saved queue.
+- **CLI check.** `_estimate_plan` already defaults YouTube dry-run placeholders
+  to 2 channels at 48 kHz (`batch_cost.model_rtf` prices that as one full
+  stereo pass), so it did not understate; the placeholder now also honours an
+  explicit `channels` field when present. Added a test pinning the stereo
+  2-pass quote.
+- **Tests.** New console e2e test drives a 13-item stub stereo playlist and
+  asserts the estimate matches the stereo formula (~1.8x the mono formula), a
+  node test covers `batchEstimatePlan` channel handling for stereo, mono and
+  uploaded items, and dev-server tests cover channels in the ingest view,
+  stub download and batch view. No Modal GPU spend.
+

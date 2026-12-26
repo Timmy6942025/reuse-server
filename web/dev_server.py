@@ -913,8 +913,8 @@ def _batch_view(b: dict) -> dict:
     """JSON-safe snapshot: results stay on disk, only their metadata crosses."""
     files = [{"name": f["name"], "size": f["size"], "status": f["status"],
               "progress": round(f.get("progress", 0.0), 4), "error": f.get("error", ""),
-              "duration": f.get("duration", 0.0), "out_size": f.get("out_size", 0),
-              "fmt": f.get("fmt", "")} for f in b["files"]]
+              "duration": f.get("duration", 0.0), "channels": int(f.get("channels") or 0),
+              "out_size": f.get("out_size", 0), "fmt": f.get("fmt", "")} for f in b["files"]]
     return {
         "stage": b["stage"], "index": b.get("index", 0), "total": len(files), "files": files,
         "done": sum(1 for f in files if f["status"] == "done"),
@@ -1069,7 +1069,10 @@ def _stub_resolve(link: str) -> dict:
         except (TypeError, ValueError):
             n = 3
         n = max(1, min(n, 200))
-        entries = [{"id": f"stub{i}", "url": f"https://www.youtube.com/watch?v=stub{i}",
+        stereo = "stereo" in link.lower()
+        entries = [{"id": f"stub{i}",
+                    "url": f"https://www.youtube.com/watch?v=stub{i}"
+                           + (f"&stereo=1&dur={60 * i}" if stereo else ""),
                     "title": f"Stub track {i}", "duration": float(60 * i),
                     "channel": "Stub Channel", "thumbnail": ""} for i in range(1, n + 1)]
         return {"kind": "playlist", "id": "stubPL", "url": link, "title": "Stub playlist",
@@ -1083,16 +1086,16 @@ def _stub_resolve(link: str) -> dict:
                          "channel": "Stub Channel", "thumbnail": ""}]}
 
 
-def _stub_wav(seconds: float = 0.5, sr: int = 8000) -> bytes:
+def _stub_wav(seconds: float = 0.5, sr: int = 8000, channels: int = 1) -> bytes:
     import io
     import wave
 
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
+        w.setnchannels(channels)
         w.setsampwidth(2)
         w.setframerate(sr)
-        w.writeframes(b"\x00\x00" * int(sr * seconds))
+        w.writeframes(b"\x00\x00" * int(sr * seconds) * channels)
     return buf.getvalue()
 
 
@@ -1134,10 +1137,14 @@ def _stub_youtube_download(ingest_id: str) -> None:
             path = d / "stub.mp4"
             path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
             duration = 0.0
+            channels = 2
         else:
             path = d / "stub.wav"
-            path.write_bytes(_stub_wav())
-            duration = 0.5
+            stereo = "stereo" in low
+            path.write_bytes(_stub_wav(sr=48000, channels=2) if stereo else _stub_wav())
+            m = re.search(r"[?&]dur=([0-9.]+)", url)
+            duration = float(m.group(1)) if m else 0.5
+            channels = 2 if stereo else 1
         size = path.stat().st_size
         with LOCK:
             rec = INGESTS.get(ingest_id)
@@ -1145,7 +1152,8 @@ def _stub_youtube_download(ingest_id: str) -> None:
                 shutil.rmtree(d, ignore_errors=True)
                 return
             rec.update(stage="done", progress=1.0, path=str(path), size=size,
-                       duration=duration, finished=time.time(), backend="stub")
+                       duration=duration, channels=channels, finished=time.time(),
+                       backend="stub")
     except Exception as e:
         _ingest_fail(ingest_id, f"{type(e).__name__}: {e}")
 
@@ -1153,7 +1161,8 @@ def _stub_youtube_download(ingest_id: str) -> None:
 def _ingest_view(rec: dict) -> dict:
     return {"stage": rec["stage"], "progress": round(rec.get("progress", 0.0), 4),
             "title": rec.get("title", ""), "duration": round(rec.get("duration", 0.0), 2),
-            "size": rec.get("size", 0), "error": rec.get("error", ""),
+            "size": rec.get("size", 0), "channels": int(rec.get("channels") or 0),
+            "error": rec.get("error", ""),
             "quality": rec.get("quality", "audio"), "backend": rec.get("backend", ""),
             "needs_setup": bool(rec.get("needs_setup")),
             "ext": Path(rec["path"]).suffix.lower().lstrip(".") if rec.get("path") else ""}
@@ -1251,9 +1260,9 @@ def _youtube_download(ingest_id: str) -> None:
         if size <= 0:
             raise yt.YouTubeError("the download produced no media file", "error")
         try:
-            duration = _probe(path)[0]
+            duration, _rate, channels = _probe(path)
         except Exception:
-            duration = 0.0  # metadata is best effort; the file is what matters
+            duration, channels = 0.0, 0  # metadata is best effort; the file is what matters
         cap_error = ""
         with LOCK:
             rec = INGESTS.get(ingest_id)
@@ -1268,7 +1277,7 @@ def _youtube_download(ingest_id: str) -> None:
                 cap_error = "server storage is full - clear results and retry"
             else:
                 rec.update(stage="done", progress=1.0, path=str(path), size=size,
-                           duration=duration, finished=time.time(),
+                           duration=duration, channels=channels, finished=time.time(),
                            backend=info.get("backend", ""))
         if cap_error:
             shutil.rmtree(d, ignore_errors=True)
@@ -1382,10 +1391,12 @@ def _batch_ingest(batch_id: str, index: int, ingest_id: str) -> tuple[dict, int]
             entry = b["files"][index]
             entry.pop("staging", None)
             entry.update(staged=str(dest), suffix=suffix, size=moved_size,
-                         duration=round(rec.get("duration") or 0.0, 2))
+                         duration=round(rec.get("duration") or 0.0, 2),
+                         channels=int(rec.get("channels") or 0))
             _drop_ingest(ingest_id)
             payload, code = {"ok": True, "index": index, "size": moved_size,
-                             "duration": entry["duration"]}, 200
+                             "duration": entry["duration"],
+                             "channels": entry["channels"]}, 200
     if gone:
         if dest.exists() and not src.exists():
             try:

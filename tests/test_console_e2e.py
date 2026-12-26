@@ -2752,6 +2752,29 @@ def test_youtube_queue_rows_show_size_and_format_once_downloaded(console):
     assert re.search(r"\d+(\.\d+)? (KB|MB|GB)", summary), summary
 
 
+def test_stereo_youtube_playlist_batch_estimate_prices_each_item_as_stereo(fast_console):
+    """A lazy 13-video stereo playlist has no local file: the estimate must price
+    each item's channel count (48 kHz stereo), never the mono single-file price."""
+    n = 13
+    console = fast_console
+    _yt_queue_playlist(console, n, "PLstereo")
+    console.wait(f"[...document.querySelectorAll('#queueList .q-state')].length === {n} && "
+                 f"[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=60)
+    console.wait("document.querySelector('#queueSummary') !== null", timeout=10)
+    saved = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).items")
+    assert len(saved) == n
+    assert [it["yt"]["ch"] for it in saved] == [2] * n, saved
+    durs = [it["yt"]["duration"] for it in saved]
+    assert durs == [60.0 * i for i in range(1, n + 1)], durs
+    est = console.eval("document.querySelector('#estimate').textContent")
+    stereo = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 2 for d in durs) - (n - 1) * 16)
+    mono = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in durs) - (n - 1) * 16)
+    assert f"{stereo / 60:.1f} min total" in est, (est, stereo, mono, durs)
+    assert f"{mono / 60:.1f} min total" not in est, (est, stereo, mono)
+    assert stereo > 1.5 * mono
+
+
 def test_queue_summary_line_shows_total_size_containers_and_gpu(fast_console):
     console = fast_console
     files = [console.wav(f"sum-{i}.wav") for i in range(1, 4)]
