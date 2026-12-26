@@ -1294,3 +1294,46 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   uploaded items, and dev-server tests cover channels in the ingest view,
   stub download and batch view. No Modal GPU spend.
 
+## Pipeline startup and non-GPU profile (REUS-102)
+
+- **Profile (ephemeral `modal run`, L40S SM89, 600 s mono 48 kHz FLAC,
+  `--sr 48000`, 30 s window / 22 s hop / 4 s context = 27 windows).** A
+  trivial `ping` function returns 3.04 s after the call (container boot +
+  dispatch). In the job container the enhancer init takes 2.15 s and the
+  1 s warmup call 1.09 s; the pipeline job itself is 23.73 s: 0.61 s
+  before the first window (input write, ffprobe, decode + envelope),
+  `gpu_pass_s` 23.06 s with the 27 enhancer calls summing to 22.68 s (first
+  window 0.822 s, rest mean 0.841 s; 0.38 s of Python/OLA/finalize
+  overhead), and a 0.06 s encode tail. Output is fully streamed during the
+  pass (first chunk at 2.3 s, last at 23.73 s, 49.9 MB); there is no
+  post-pass encode or transfer step left to trim.
+- **The default auto-rate path paid for unused speech metrics.** With
+  `--sr 0` (the CLI default) `process_audio` / `process_audio_stream` call
+  `analyze(src)` only to hand `sample_rate` and `bandwidth_hz` to
+  `recommend_sr`; `analyze()`'s default `speech=True` also computes the
+  speech/non-speech estimate, which dominates it on a long file. Local CPU
+  timing on the 600 s FLAC: `analyze(speech=True)` 6.55-7.75 s vs
+  `analyze(speech=False)` 2.75-3.10 s (the remaining time is the windowed
+  FFT of the 120 s excerpt). Both pipeline call sites now pass
+  `speech=False`, which returns the same `sample_rate` / `bandwidth_hz` and
+  so chooses the same processing rate: output bytes are unchanged.
+- **Pass count was not reduced.** At 30 s window / 4 s context / 22 s hop a
+  600 s file needs `2 + ceil((600 - 2*26)/22) = 27` windows and the first /
+  last keeps are already at the `W - C` ceiling, so fewer passes require
+  hop > 22 s, i.e. less than 4 s context on at least one side. REUS-78's
+  sweep already measured C = 2 / 2.5 / 3 / 3.5 (hop 26 / 25 / 24 / 23 s,
+  23-25 windows) failing the LSD tolerance on wideband/reverb (+0.358 /
+  +0.253 / +0.168 / +0.175 vs the Hann production reference; tolerance
+  0.1), and that sweep is the evidence C = 4 is the smallest passing
+  context. C = 3 at hop 24 would save only 2 windows (~1.7 s mono, ~3.3 s
+  stereo, 4-5 %) and could not be re-validated against the current
+  production config inside the Modal budget after a profiling mishap (see
+  the report), so the default stays at 30 / 22 / 4.
+- **Incident while profiling.** Constructing `CudaEnhancer` a second time
+  in the same process makes `server_cuda._import_mamba()` hit the stub
+  package left in `sys.modules` by the first init and fall back to the
+  pure-torch loop: the second 600 s stereo call ran ~100x slower until the
+  client timed out. Ephemeral `reuse enhance` runs one init per container
+  so it is not hit there, but any code path that builds two enhancers in
+  one process would silently lose the fused kernels. Follow-up for
+  `server_cuda.py` (not owned by this change).

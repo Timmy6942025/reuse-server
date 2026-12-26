@@ -721,6 +721,23 @@ time):
 | deployed GPU snapshot: first hit | 10.50 s | creates the snapshot; call -> end 11.66 s |
 | deployed GPU snapshot: restored hits | 1.77 s / 3.92 s | total calls 2.89 s / 5.11 s; deploy 2.96 s cached |
 
+Profile on ephemeral `modal run` (REUS-102, L40S SM89, 600 s mono 48 kHz
+FLAC, `--sr 48000`, 30 s / 22 s / 4 s context = 27 windows): the container's
+module import + enhancer init (`CudaEnhancer`, 38 MB checkpoint, fused kernel
+load) is 2.15 s and the 1 s warmup call 1.09 s on top of the Modal boot /
+dispatch (~3 s for a trivial call); the job is 23.7 s = 0.6 s input
+write + ffprobe + decode, `gpu_pass_s` 23.1 s (enhancer calls 22.7 s -> 0.38 s
+pipeline overhead) and a 0.06 s encode tail, with the output streamed during
+the pass (first chunk at 2.3 s). The auto-rate default (`--sr 0`) also ran
+`analyze(src)` with its default `speech=True`, which cost 6.55-7.75 s of CPU
+locally on the 600 s file versus 2.75-3.10 s with `speech=False`; the
+pipeline only uses `sample_rate` / `bandwidth_hz` from it, so both
+`process_audio` and `process_audio_stream` now pass `speech=False` (same
+chosen rate, identical output). Fewer passes than 27 windows would need a
+hop above 22 s, i.e. context below 4 s, which REUS-78 measured failing the
+LSD tolerance (wideband/reverb +0.168..+0.358), so the 30 / 22 / 4 default
+is unchanged.
+
 `STARTUP_S = 16` stays a conservative upper bound for `modal run` (REUS-14's
 21.3 s included a 55 MB upload); the deployed snapshot constant is 4 s.
 `scaledown_window=10` idle billing is not in the model: the deployed app's 3

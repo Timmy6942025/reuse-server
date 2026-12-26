@@ -634,3 +634,17 @@ def test_streaming_mp4_crop_past_the_video_end_fails_before_enhancing(tmp_path):
                              "mp4", out_path=str(tmp_path / "out.mp4"),
                              chunk_sink=lambda item: None)
     assert enh.calls == []
+
+
+def test_streaming_auto_rate_skips_the_unused_speech_metrics(tmp_path, monkeypatch):
+    src = make_wav(tmp_path / "in.wav", seconds=2.0, channels=1)
+    seen = []
+    real = pipeline.analyze
+
+    def spy(path, *args, **kwargs):
+        seen.append(kwargs)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "analyze", spy)
+    stream_result(FakeEnh(), src.read_bytes(), ".wav", tmp_path / "out.flac", sr=0)
+    assert seen and all(kw.get("speech") is False for kw in seen)
