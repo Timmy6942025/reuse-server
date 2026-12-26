@@ -679,6 +679,11 @@
     color: var(--amber); border: 1px solid var(--amber-border); border-radius: 3px; padding: 0 3px;
   }
   .q-state { flex: none; font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); font-variant-numeric: tabular-nums; transition: color var(--dur-1) var(--ease); }
+  .q-size { flex: none; font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .queue-hint, .batch-hint { font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); }
+  .queue-hint { margin: 5px 0 0; }
+  .batch-hint { align-self: center; }
+  .queue-hint[hidden], .batch-hint[hidden] { display: none; }
   .batch-strip { display: flex; flex-direction: column; gap: 7px; padding: 2px 0 9px; }
   .batch-strip[hidden] { display: none; }
   .batch-strip:not([hidden]) { animation: rise-in var(--dur-3) var(--ease-out) both; }
@@ -1784,9 +1789,11 @@
           <div class="batch-actions">
             <button class="btn ghost" id="batchDownload" type="button" aria-disabled="true">Download all (this batch)</button>
             <button class="btn ghost" id="batchRetry" type="button" hidden></button>
+            <span class="batch-hint" id="batchHint" hidden>results stay on the server · download when you need them</span>
           </div>
         </div>
         <ol class="queue-list" id="queueList"></ol>
+        <p class="queue-hint" id="queueHint" hidden>YouTube sources stay on the server · the browser fetches one only when you preview or run it alone</p>
       </section>
 
       <details class="adv" id="advSec" hidden>
@@ -2146,7 +2153,8 @@
       if (!busy) setText(apiState, stubBackend ? 'stub' : 'ready');
     }, 4000);
   }
-  const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+  const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB`
+    : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`;
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
 
   function notice(msg) {
@@ -3184,6 +3192,9 @@
       const err = q.status === 'error' && q.error ? `<span class="q-err" title="${esc(q.error)}">${esc(q.error)}</span>` : '';
       const ytTag = q.yt ? `<span class="q-yt" title="${esc(q.yt.url)}">YT</span>` : '';
       const state = q.yt && q.status !== 'error' ? `<span class="q-state">${esc(qState(q))}</span>` : '';
+      const ytSize = q.yt && q.yt.size > 0
+        ? `<span class="q-size" title="downloaded on the server · the browser fetches it only when needed">${esc(fmtBytes(q.yt.size))} · ${esc(q.yt.ext || (qIsVideo(q) ? 'mp4' : 'wav'))}</span>`
+        : '';
       const sr = q.yt && q.status !== 'error' ? '' : `<span class="sr-only">${esc(srStatus)}</span>`;
       const url = rowURL(q);
       const dl = url
@@ -3197,7 +3208,7 @@
       const move = !busy && !starting && q.status === 'queued'
         ? `<button class="q-x q-move" type="button" data-move="${i}" data-dir="-1" aria-label="Move ${esc(name)} up"${i === 0 ? ' disabled' : ''}>↑</button><button class="q-x q-move" type="button" data-move="${i}" data-dir="1" aria-label="Move ${esc(name)} down"${i === queue.length - 1 ? ' disabled' : ''}>↓</button>`
         : '';
-      const html = `<i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${sr}${state}${err}${bar2}${dl}${move}${x}`;
+      const html = `<i class="q-dot" aria-hidden="true"></i>${ytTag}<span class="q-name" title="${esc(name)}">${esc(name)}</span>${sr}${state}${ytSize}${err}${bar2}${dl}${move}${x}`;
       const key = html.replace(/<span class="q-state">[^<]*<\/span>/, '<span class="q-state"></span>')
         .replace(/aria-valuenow="\d+"/g, '').replace(/style="width:[^"]*"/g, '');
       return { q, i, cls, html, key };
@@ -3209,6 +3220,8 @@
     } else {
       reconcileQueueRows(list, rows, wasHidden);
     }
+    const hint = $('#queueHint');
+    if (hint) hint.hidden = !queue.some((q) => q.yt);
     if (focusLabel) {
       const match = [...$('#queueList').querySelectorAll('button, a')]
         .find((el) => el.getAttribute('aria-label') === focusLabel && !el.disabled && !el.closest('.q-leave')
@@ -3342,7 +3355,9 @@
     const cost = costOf(gpuSel.value, est);
     const short = (t) => t < 120 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`;
     const boxes = plan.containers === 1 ? 'one container' : `${plan.containers} containers`;
-    return `<div class="est-main"><b>${short(est)} total</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub">${queued.length} files · ${boxes} · ${gpuSel.value}</div>`;
+    const total = queued.reduce((s, q) => s + (q.file ? q.file.size : (q.size || 0)), 0);
+    const size = total > 0 ? `${fmtBytes(total)} · ` : '';
+    return `<div class="est-main"><b>${short(est)} total</b><i>·</i><b>$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}</b></div><div class="est-sub" id="queueSummary">${queued.length} files · ${size}${boxes} · ${gpuSel.value}</div>`;
   }
 
   function renderEstimateHtml(html, animate) {
@@ -3371,8 +3386,10 @@
   function renderBatchStrip() {
     renderBatchEstimate();  // a pending queue shows its one-container estimate
     const strip = $('#batchStrip');
-    if (!batch || !queue.length) { strip.hidden = true; return; }
+    const hint = $('#batchHint');
+    if (!batch || !queue.length) { strip.hidden = true; if (hint) hint.hidden = true; return; }
     strip.hidden = false;
+    if (hint) hint.hidden = ![...batch.results.values()].some((r) => !r.blob);
     $('#batchBar').classList.toggle('paused', !!batch.paused || batch.summary === 'paused');
     const done = queue.filter((q) => q.status === 'done').length;
     const failed = queue.filter((q) => q.status === 'error').length;
