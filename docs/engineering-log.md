@@ -1474,3 +1474,29 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   pins 32 kHz on a 1 kHz tone and native 48 kHz on full-band noise;
   `test_band_bin_boundaries_match_rfftfreq` pins the slice boundaries.
 - **No deploy, no GPU spend.**
+
+## Second-enhancer mamba import and CudaEnhancer init trim (REUS-103)
+
+- **Second enhancer fallback fixed (`server_cuda.py`).** `_import_mamba()` left
+  its stub `mamba_ssm` package (no top-level `Mamba`) in `sys.modules`, so a
+  second `CudaEnhancer` in the same process did `from mamba_ssm import Mamba`
+  against the stub, failed, and silently kept the pure-torch loop (~100x
+  slower). The stub is now marked (`__reuse_stub__`) and every later call
+  imports `mamba_ssm.modules.mamba_simple.Mamba` through its `__path__`
+  without running the package `__init__`. Probe on L40S: a second enhancer
+  built 0.24 s after the first with `use_fused`/`patched_scan` True, real
+  `Mamba` blocks, and the same output hash. Regression tests in
+  `tests/test_mamba_import.py` (no torch needed; stubbed torch + a fake
+  `mamba_ssm` tree whose top-level `__init__` raises): repeat `_import_mamba()`
+  and two `CudaEnhancer(...)` instances keep the fused path.
+- **Init trim.** Constructing the 120 fused `Mamba` modules on the meta device
+  cost ~1 s of Python/meta dispatch; building one prototype per shape and
+  `copy.deepcopy` (119 copies 0.039 s) cut the isolated loader step and
+  `CudaEnhancer` init on ephemeral L40S from **1.956 s to 1.494 / 1.496 s**
+  (two runs, `probe.py` init+warm flow, L40S SM89 with the patched scan,
+  fused LN and fused conv kernels all active). Weight load (0.034 s safetensors
+  CPU + 0.034 s copy) is faster than `load_file(device="cuda")` (0.158 s); the
+  `load()` 1 s warmup is kept (its ~0.8 s is process-global cuDNN/kernel setup
+  that would otherwise land on the job's first window, and the deployed
+  snapshot needs it). Output hash of a deterministic 4 s probe is unchanged
+  (`e4378840...`) across warm, cold and second-enhancer calls. No deploys.
