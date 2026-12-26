@@ -351,6 +351,20 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
     }
 
 
+def _first_bins_at(edges: np.ndarray, n: int, sr: int) -> np.ndarray:
+    """First rfft bin index whose frequency is >= each edge.
+
+    Matches `np.searchsorted(np.fft.rfftfreq(n, 1 / sr), edge, side="left")`
+    without materializing the full length frequency array.
+    """
+    val = 1.0 / (n * (1 / sr))
+    k = np.ceil(edges / val).astype(np.int64)
+    for _ in range(3):
+        k = np.where((k > 0) & ((k - 1) * val >= edges), k - 1, k)
+        k = np.where(k * val < edges, k + 1, k)
+    return np.clip(k, 0, n // 2 + 1)
+
+
 def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
             speech: bool = True) -> dict:
     """Cheap content analysis used to pick a processing configuration.
@@ -381,16 +395,23 @@ def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
         return out
     clipped = float((np.abs(x) > 0.99).mean())
     x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-    X = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
-    f = np.fft.rfftfreq(len(x), 1 / sr)
+    n = len(x)
+    X = np.abs(np.fft.rfft(x * np.hanning(n))) ** 2
     # content edge: highest 1/12-octave band above (peak - 55 dB) of smoothed
     # spectral density. Robust to speech's low-frequency energy tilt.
     # keep the edge grid ascending even when Nyquist is below 50 Hz (very low
     # sample rates), where geomspace(50, sr/2) would be descending or constant
     nyq = sr / 2.0
     edges = np.geomspace(min(50.0, nyq / 2.0), nyq, 60)
-    band = np.clip(np.digitize(f, edges) - 1, 0, len(edges) - 2)
-    dens = np.array([X[band == i].mean() if np.any(band == i) else 0.0 for i in range(len(edges) - 1)])
+    # each band is a contiguous run of rfft bins, so sum the runs once instead
+    # of one boolean-mask pass per band over the whole spectrum
+    starts = np.empty(len(edges) - 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = _first_bins_at(edges[1:-1], n, sr)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = len(X)
+    dens = np.array([X[a:b].mean() if b > a else 0.0 for a, b in zip(starts, ends)])
     peak = max(float(dens.max()), 1e-30)
     above = np.where(dens > peak * 10 ** (-55 / 10))[0]
     bandwidth = float(edges[above[-1] + 1]) if len(above) else 0.0

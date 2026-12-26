@@ -1243,3 +1243,44 @@ def test_auto_rate_skips_the_unused_speech_metrics(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "analyze", spy)
     _process(src, tmp_path / "out.wav", sr=0)
     assert seen and seen[0].get("speech") is False
+
+
+def test_auto_rate_distinguishes_narrowband_and_wideband(tmp_path):
+    """Pin the content-edge classification: 1 kHz tone -> 32 kHz, full-band
+    noise at 48 kHz -> keep native 48 kHz."""
+    from reuse_core.audio import analyze, recommend_sr
+
+    sr = 48000
+    t = np.arange(sr * 2) / sr
+
+    def write(name, x):
+        pcm = np.clip(np.round(x * 32767), -32768, 32767).astype("<i2")
+        p = tmp_path / name
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(pcm.tobytes())
+        return p
+
+    narrow = analyze(write("narrow.wav", 0.3 * np.sin(2 * np.pi * 1000 * t)), speech=False)
+    rng = np.random.default_rng(0)
+    wide = analyze(write("wide.wav", 0.2 * rng.standard_normal(len(t))), speech=False)
+    assert narrow["bandwidth_hz"] < 7000
+    assert wide["bandwidth_hz"] > 7000
+    assert recommend_sr(narrow)[0] == 32000
+    assert recommend_sr(wide)[0] == 48000
+
+
+def test_band_bin_boundaries_match_rfftfreq():
+    """The slice-based band density uses the same bin boundaries as the
+    digitized rfftfreq grid, including low rates where Nyquist < 50 Hz."""
+    from reuse_core.audio import _first_bins_at
+
+    for sr in (100, 8000, 16000, 44100, 48000):
+        for n in (997, 44100, 48007):
+            nyq = sr / 2.0
+            edges = np.geomspace(min(50.0, nyq / 2.0), nyq, 60)
+            f = np.fft.rfftfreq(n, 1 / sr)
+            expect = np.minimum(np.searchsorted(f, edges[1:-1], side="left"), len(f))
+            assert np.array_equal(_first_bins_at(edges[1:-1], n, sr), expect)

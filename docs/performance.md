@@ -736,7 +736,14 @@ pipeline only uses `sample_rate` / `bandwidth_hz` from it, so both
 chosen rate, identical output). Fewer passes than 27 windows would need a
 hop above 22 s, i.e. context below 4 s, which REUS-78 measured failing the
 LSD tolerance (wideband/reverb +0.168..+0.358), so the 30 / 22 / 4 default
-is unchanged.
+is unchanged. The remaining auto-rate cost in `analyze()` was the 60-band
+density loop (one boolean-mask pass over the whole 2.88M-bin spectrum per
+band, ~55 ms of the ~207 ms wall on that 600 s file); each band is a
+contiguous rfft-bin range, so it now sums one slice per band using the same
+bin boundaries as the digitized `rfftfreq` grid (bit-identical bandwidth on
+the 9-condition clips and the real 20-clip suite): median on the same 600 s
+file dropped from **206.7 ms wall / 156.0 ms CPU** to **143.0 ms / 91.7 ms**
+(idle M-series, `speech=False`).
 
 `STARTUP_S = 16` stays a conservative upper bound for `modal run` (REUS-14's
 21.3 s included a 55 MB upload); the deployed snapshot constant is 4 s.
