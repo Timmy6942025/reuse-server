@@ -51,9 +51,10 @@ def _gpu(d: dict, want: float) -> None:
     assert d["gpu_seconds"] == pytest.approx(want, abs=0.051)
 
 
-def _estimate(capsys, files, cfg=None, durations=None, single=None, **kw) -> dict:
+def _estimate(capsys, files, cfg=None, durations=None, single=None, probed=None, **kw) -> dict:
     cfg = cfg or {"sr": 0, "window": 0.0, "hop": 0.0}
-    rc = cli._estimate(list(files), cfg, _args(**kw), durations=durations, single=single)
+    rc = cli._estimate(list(files), cfg, _args(**kw), durations=durations, single=single,
+                       probed=probed)
     out = capsys.readouterr()
     assert rc == 0, out.err
     return json.loads(out.out)
@@ -509,3 +510,20 @@ def test_gpu_name_is_case_insensitive_in_pricing(tmp_path, capsys):
     lower = _estimate(capsys, [f], gpu="h100")["cost_usd"]
     upper = _estimate(capsys, [f], gpu="H100")["cost_usd"]
     assert lower == upper
+
+
+def test_youtube_dry_run_placeholders_are_priced_as_stereo(capsys):
+    """A lazy YouTube playlist has no local file: the placeholder prices stereo
+    (2 channels at 48 kHz), never the mono rate."""
+    files = [Path(f"_youtube_v{i}.m4a") for i in range(1, 14)]
+    probed = {f: {"duration_s": 60.0 * i, "channels": 2, "rate": 48000,
+                  "has_video": False, "identical": False}
+              for i, f in enumerate(files, 1)}
+    d = _estimate(capsys, files, probed=probed)
+    stereo = sum(batch_cost.file_gpu_seconds(60.0 * i, 48000, 2, "bf16")
+                 for i in range(1, 14))
+    mono = sum(batch_cost.file_gpu_seconds(60.0 * i, 48000, 1, "bf16")
+               for i in range(1, 14))
+    _gpu(d, stereo)
+    assert d["gpu_seconds"] == pytest.approx(2 * mono, rel=1e-9)
+    assert [b["one_pass"] for b in d["buckets"]] == [False]  # stereo, not a one-pass mono

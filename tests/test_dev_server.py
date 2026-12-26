@@ -1355,6 +1355,7 @@ def test_youtube_download_lifecycle(http_server, fake_ytdlp):
     assert st["stage"] == "done", st
     assert st["size"] > 0 and st["progress"] == 1.0 and st["ext"] == "m4a"
     assert st["duration"] == pytest.approx(0.4, abs=0.05)   # ffprobe of the downloaded audio
+    assert st["channels"] == 1   # the fake download writes a mono WAV
     code, src, headers = _request(f"{http_server}/youtube/download/{ingest}/source")
     assert code == 200 and src[:4] == b"RIFF" and headers["Content-Type"] == "audio/mp4"
     assert _request(f"{http_server}/youtube/download/{ingest}/nope")[0] == 404
@@ -4161,6 +4162,46 @@ def test_batch_ingest_enforces_caps_dev_server(http_server, tmp_path, monkeypatc
     assert "i1" in ds.INGESTS and src.exists()
 
 
+def test_youtube_download_reports_probed_channels_in_the_ingest_view(monkeypatch, tmp_path):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+        p = Path(dest) / "clip.m4a"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * 100)
+        return p
+
+    monkeypatch.setattr(ds.yt, "download", fake_download)
+    monkeypatch.setattr(ds, "_probe", lambda p: (12.5, 48000, 2))
+    d = tmp_path / "i1"
+    d.mkdir()
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "queued", "progress": 0.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "", "duration": 0.0, "size": 0,
+                            "path": "", "error": "", "created": time.time(),
+                            "finished": None, "dir": str(d)}
+    ds._youtube_download("i1")
+    rec = ds.INGESTS["i1"]
+    assert rec["stage"] == "done" and rec["channels"] == 2
+    view = ds._ingest_view(rec)
+    assert view["channels"] == 2 and view["duration"] == pytest.approx(12.5)
+
+
+def test_batch_ingest_carries_channels_into_the_batch_view(http_server, tmp_path):
+    src = tmp_path / "yt.wav"
+    src.write_bytes(b"RIFF")
+    code, raw, _ = _request(f"{http_server}/batch?filename=yt.wav", "POST", b"")
+    batch = json.loads(raw)["batch"]
+    with ds.LOCK:
+        ds.INGESTS["i1"] = {"stage": "done", "progress": 1.0, "url": "https://youtu.be/x",
+                            "quality": "audio", "title": "yt", "duration": 19.0, "channels": 2,
+                            "size": 4, "path": str(src), "error": "", "created": time.time(),
+                            "finished": time.time(), "dir": str(tmp_path / "i1")}
+    payload, code = ds._batch_ingest(batch, 0, "i1")
+    assert code == 200 and payload["channels"] == 2
+    with ds.LOCK:
+        view = ds._batch_view(ds.BATCHES[batch])
+    assert view["files"][0]["channels"] == 2
+
+
 def test_youtube_download_enforces_caps_dev_server(monkeypatch, tmp_path):
     def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
         p = Path(dest) / "clip.wav"
@@ -4548,11 +4589,62 @@ process.stdout.write(JSON.stringify({ html: $('#estimate').innerHTML }));
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_batch_estimate_prices_youtube_items_as_stereo():
+    src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
+    consts = src[src.index("  const GPU_RTF ="):src.index("  const WAVE_IN =")]
+    estfn = src[src.index("  function estimateFor("):src.index("  function updateEstimate() {")]
+    batchfn = src[src.index("  let batchGroupBytes ="):src.index("  function batchEstimate(items) {")]
+    prelude = """
+const srSel = { value: '0' };
+const chanSel = { value: 'stereo' };
+const ampSel = { value: 'bf16' };
+const winIn = { value: '' }, hopIn = { value: '' };
+const outfmtSel = { value: 'flac' };
+const gpuSel = { value: 'L40S' };
+let inInfo = {};
+"""
+    driver = """
+const items = Array.from({ length: 13 }, (_, i) => ({
+  id: 'q' + i, status: 'queued', dur: 60 * (i + 1), yt: { quality: 'audio' } }));
+const unknown = batchEstimatePlan(items);
+items.forEach((q) => { q.yt.ch = 2; });
+const stereo = batchEstimatePlan(items);
+items.forEach((q) => { q.yt.ch = 1; });
+const mono = batchEstimatePlan(items);
+const uploaded = [
+  { id: 'u1', file: { name: 'a.wav', size: 10 }, dur: 10 },
+  { id: 'u2', file: { name: 'b.wav', size: 10 }, dur: 10 }];
+inInfo = { ch: 1 };
+const uploadMono = batchEstimatePlan(uploaded);
+process.stdout.write(JSON.stringify({ unknown, stereo, mono, uploadMono }));
+"""
+    script = prelude + consts + "\n" + estfn + "\n" + batchfn + "\n" + driver
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "batch-estimate.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
+    data = json.loads(out.stdout)
+    durs = [60 * i for i in range(1, 14)]
+    stereo_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 2 for d in durs) - 12 * 16)
+    mono_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in durs) - 12 * 16)
+    assert data["stereo"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
+    assert data["unknown"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
+    assert data["mono"]["seconds"] == pytest.approx(mono_expected, rel=1e-9)
+    assert data["stereo"]["seconds"] > 1.5 * data["mono"]["seconds"]
+    for label in ("stereo", "unknown", "mono"):
+        assert data[label]["containers"] == 1
+    assert data["uploadMono"]["seconds"] == pytest.approx(
+        max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in (10, 10)) - 16), rel=1e-9)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_console_estimate_constants_match_the_measured_production_numbers():
     src = (ds.ROOT / "index.html").read_text(encoding="utf-8")
     c0 = src.index("  const GPU_RTF =")
     c1 = src.index("  const WAVE_IN =")
-    f0 = src.index("  function estimateFor(gpu, secs) {")
+    f0 = src.index("  function estimateFor(gpu, secs, channels) {")
     f1 = src.index("  function updateEstimate() {")
     prelude = """
 const srSel = { value: '48000' };
@@ -4568,13 +4660,14 @@ function est(gpu, secs, opts) {
   chanSel.value = opts.chan || 'stereo';
   ampSel.value = opts.amp || 'bf16';
   winIn.value = opts.win || ''; hopIn.value = opts.hop || '';
-  inInfo = { ch: opts.ch || 1 };
-  const seconds = estimateFor(gpu, secs);
+  inInfo = { ch: opts.inCh || opts.ch || 1 };
+  const seconds = estimateFor(gpu, secs, opts.argCh);
   return { seconds, cost: costOf(gpu, seconds) };
 }
 process.stdout.write(JSON.stringify({
   mono: est('L40S', 600, { ch: 1 }),
   stereo: est('L40S', 600, { ch: 2 }),
+  override: est('L40S', 600, { inCh: 1, argCh: 2 }),
   short: est('L40S', 20, { ch: 1 }),
   hop: est('L40S', 600, { ch: 1, win: '30', hop: '15' }),
   auto: est('L40S', 600, { ch: 1, sr: '0' }),
@@ -4593,6 +4686,7 @@ process.stdout.write(JSON.stringify({
     assert data["mono"]["cost"] == pytest.approx(0.0242, rel=0.05)
     assert data["stereo"]["seconds"] == pytest.approx(64.05, rel=0.05)
     assert data["stereo"]["cost"] == pytest.approx(0.0344, rel=0.05)
+    assert data["override"]["seconds"] == pytest.approx(data["stereo"]["seconds"], rel=1e-9)
     assert data["short"]["seconds"] == pytest.approx(19.0, rel=0.05)
     assert data["short"]["cost"] == pytest.approx(0.011, rel=0.05)
     assert data["hop"]["seconds"] == pytest.approx(56.1, rel=0.05)
@@ -4769,7 +4863,7 @@ def test_stub_youtube_download_fails_and_flaky_recovers(http_server, monkeypatch
     assert st["stage"] == "error" and "transient" in st["error"]
     again = post("https://youtu.be/flaky-one")
     st = _ingest_done(http_server, again)
-    assert st["stage"] == "done" and st["size"] > 0
+    assert st["stage"] == "done" and st["size"] > 0 and st["channels"] == 1
 
 
 def test_playlist_of_120_downloads_ingests_and_batches(http_server, monkeypatch):

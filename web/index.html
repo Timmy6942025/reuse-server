@@ -2861,7 +2861,8 @@
       id: q.id, name: qName(q), status: q.status, src: q._src || undefined,
       yt: q.yt ? { url: q.yt.url, title: q.yt.title, quality: q.yt.quality, duration: q.yt.duration,
                    thumbnail: q.yt.thumbnail, ingest: q.yt.ingest,
-                   ext: q.yt.ext || '', size: q.yt.size || q.size || 0 } : undefined,
+                   ext: q.yt.ext || '', size: q.yt.size || q.size || 0,
+                   ch: q.yt.ch || 0 } : undefined,
     })) };
     if (batch && batch.id) payload.batch = { id: batch.id, apiBase: batch.apiBase };
     if (queuePaused) payload.paused = true;
@@ -3676,6 +3677,12 @@
     return (q.file ? q.file.size : (q.size || 0)) / BYTES_PER_SEC;
   }
 
+  // YouTube audio is 48 kHz stereo: unknown channel counts quote stereo, never mono
+  function batchChannels(q) {
+    if (q.yt) return Number(q.yt.ch) || 2;
+    return Number(inInfo.ch) || 1;
+  }
+
   // the CLI's _groups: one container per REUSE_BATCH_MB of input (one file minimum)
   function batchGroups(items) {
     const groups = [];
@@ -3695,7 +3702,7 @@
     const groups = batchGroups(items);
     let seconds = 0;
     for (const g of groups) {
-      const one = g.reduce((s, q) => s + estimateFor(gpu, batchDuration(q)), 0);
+      const one = g.reduce((s, q) => s + estimateFor(gpu, batchDuration(q), batchChannels(q)), 0);
       // a container pays startup once per group, not once per file
       seconds += Math.max(STARTUP_S + FIXED_FILE_S, one - (g.length - 1) * STARTUP_S);
     }
@@ -4626,6 +4633,7 @@
       q.dur = st.duration || q.yt.duration || 0;
       q.size = st.size || 0;
       q.yt.size = q.size;
+      q.yt.ch = Number(st.channels) || q.yt.ch || 0;
       if (queue.length === 1 && !file && !busy) {  // a lone video still previews its waveform
         try {
           const f = await materializeQueueFile(q);
@@ -4872,10 +4880,10 @@
     });
   }
 
-  function estimateFor(gpu, secs) {
+  function estimateFor(gpu, secs, channels) {
     // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
     const rateScale = RATE_SCALE[Number(srSel.value)] || 1;
-    const ch = Number(inInfo.ch) || 1;
+    const ch = Number(channels) || Number(inInfo.ch) || 1;
     // per-channel is not exactly linear: measured 23.0 s stereo vs 13.6 s mono
     // for the same 60 s file, so mono is 0.55x of stereo, not 0.5x; beyond
     // stereo the channels run one after another, so cost stays linear in ch
