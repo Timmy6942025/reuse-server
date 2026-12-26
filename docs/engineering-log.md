@@ -1232,3 +1232,32 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `mamba_post` (or folding the scan into `mamba_pre`) is where the remaining
   ~70 ms+ of the scan's share can go; no micro-tiling of this kernel moves
   the 0.805 s window by more than noise.
+
+
+## Watch and Finder Quick Action reliability fixes
+
+- **`reuse watch --once` Ctrl-C.** An interrupt during the `--settle` wait or
+  the enhancement wave escaped as a raw `KeyboardInterrupt` traceback instead
+  of stopping cleanly; `--once` now prints `stopped watching <folder>` and
+  exits 130 like the watch loop.
+- **Watch startup validation.** `reuse watch` refuses an `--out-dir` that is an
+  existing file (exit 2, `is not a folder`) before polling instead of failing
+  every wave, refuses an unreadable watched folder (`cannot read folder`,
+  exit 2), and skips the `--settle` wait in `--once` when no candidate files
+  exist. `--preset quality --hop 35` is accepted like in `reuse enhance` (the
+  preset pins a 24 s window, so `--hop` is not capped by the automatic-window
+  limit).
+- **Watched folder vanishing.** A folder renamed or unmounted while watching
+  logs one `missing or unreadable; waiting for it to come back` line instead
+  of polling silently forever, and resumes when it returns.
+- **Quick Action script.** Already-enhanced names are skipped case-insensitively
+  (`DONE.ENHANCED.FLAC` was previously re-encoded), and the other video
+  containers Finder sends (`m4v`, `avi`, `3gp`, `flv`, `wmv`, `mpg`, `mpeg`,
+  alongside `mp4`/`mov`/`mkv`/`webm`) keep the picture as `.enhanced.mp4`
+  instead of falling back to audio-only FLAC.
+- **Quick Action error paths.** `reuse quick-action install` / `uninstall`
+  report filesystem errors (`error: ...`, exit 1) instead of a traceback, and
+  uninstall removes a stray file or symlink at the bundle path.
+- **Tests.** Regression tests in `tests/test_watch.py` cover each case (37 pass
+  in that module); full suite green, `check_docs.py` 17 checks pass. No Modal
+  GPU spend.
