@@ -1112,3 +1112,39 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   now waits for `/store`'s `batch_bytes` budget to reach the estimate
   (`3 containers`) instead of asserting right after the files render with the
   default one-container estimate.
+
+## Audio I/O and STFT edge-case fixes
+
+- **`encode_from_raw` silently ignored `n_frames`.** The trim used
+  `-frames:a`, which counts encoded packets rather than samples: for raw
+  float32 PCM a single packet holds 1024 samples, so requesting 1234 frames
+  wrote the whole input (verified: 100000 input frames with `-frames:a 1`
+  produced a 1024-sample file). Non-resampled encodes now trim with
+  `atrim=end_sample=N,asetpts=N/SR/TB` whenever the raw file is longer than
+  `n_frames` (exact-length input keeps the unfiltered command so AAC bytes
+  stay identical to the streaming encoder), and resampled encodes without an
+  explicit `expected_out_frames` derive it from `n_frames` and the rate ratio.
+  Sample-exact for mono/stereo WAV and every resample path.
+- **`analyze` crashed on very low sample rates.** The bandwidth edge grid was
+  `geomspace(50, sr/2, 60)`: at `sr=100` that is constant (60 copies of 50)
+  and `np.digitize` raised `ValueError: bins must be monotonically increasing
+  or decreasing`; below 100 Hz the grid was descending and reported the wrong
+  bandwidth. It now uses `geomspace(min(50, nyq/2), nyq, 60)` (identical for
+  every realistic rate) and clamps the 100 ms noise-floor block size to at
+  least one sample.
+- **`speech_metrics` warned and produced NaN flatness at low rates.** When
+  the 100-8000 Hz flatness band has no FFT bins, `np.mean` over an empty slice
+  emitted RuntimeWarnings and NaN; such inputs now get flatness 1.0 (not
+  speech) without warnings.
+- **`decode_to_raw` let non-finite samples poison the RMS envelope.** NaN/inf
+  in a float WAV or FLAC turned the envelope into NaN in both the direct-file
+  and pipe paths. Non-finite samples are now treated as zero for envelope
+  accumulation (the raw PCM still carries them through so the pipeline's
+  peak limiter zeroes them and the streaming restart path keeps working).
+- **Tests.** New `tests/test_audio_io.py` (18 tests) covers PCM 16/24-bit and
+  float WAV decoding, odd channel counts, dual-mono / antiphase stereo,
+  finite envelopes on non-finite input, empty and 1-sample inputs, resampling
+  level and alias suppression, envelope frame counts, low-rate `analyze` and
+  `speech_metrics`, silent/empty analysis, encode formats/lengths, and the
+  numpy STFT/ISTFT roundtrip, short-input padding and edge cases. No Modal GPU
+  spend.

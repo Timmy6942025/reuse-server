@@ -82,6 +82,11 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
         for s0 in range(0, n_frames, block_frames):
             s1 = min(n_frames, s0 + block_frames)
             arr = np.asarray(x[s0:s1])
+            if not np.isfinite(arr).all():
+                # NaN/inf from a float WAV/FLAC would turn the envelope into
+                # NaN; the raw samples stay as decoded (pipeline's peak limiter
+                # sanitizes them) but the envelope must stay finite.
+                arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
             if dec_ch > 1:
                 # envelope = cross-channel RMS, not the mixdown: out-of-phase
                 # or one-sided content must not look like silence
@@ -119,19 +124,26 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
             arr = np.frombuffer(raw, dtype=np.float32)
             if dec_ch > 1 and len(arr) % dec_ch:
                 arr = arr[:len(arr) - (len(arr) % dec_ch)]
+            env_arr = arr
+            if not np.isfinite(arr).all():
+                # keep the decoded samples as-is (pipeline's peak limiter
+                # sanitizes them) but never let NaN/inf poison the envelope
+                env_arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
             if dec_ch > 1:
                 arr = arr.reshape(-1, dec_ch)
+                env_arr = env_arr.reshape(-1, dec_ch)
                 if channels == 1:
                     mono = arr.mean(axis=1)
                     fout.write(mono.tobytes())
-                    arr = mono
+                    arr = env_arr.mean(axis=1)
                 else:
                     fout.write(arr.tobytes())
                     # envelope = cross-channel RMS, not the mixdown: out-of-phase
                     # or one-sided content must not look like silence
-                    arr = np.sqrt((arr.astype(np.float64) ** 2).mean(axis=1))
+                    arr = np.sqrt((env_arr.astype(np.float64) ** 2).mean(axis=1))
             else:
                 fout.write(arr.tobytes())
+                arr = env_arr
             # RMS envelope (mono mixdown), exact frame-wise accumulation
             idx = 0
             while idx < len(arr):
@@ -223,8 +235,13 @@ def speech_metrics(x: np.ndarray, sr: int) -> dict:
     band = (freqs >= 100.0) & (freqs <= 4000.0)
     band_ratio = spec[:, band].sum(axis=1) / total
     fb = (freqs >= 100.0) & (freqs <= 8000.0)
-    s = spec[:, fb] + 1e-20
-    flat = np.exp(np.mean(np.log(s), axis=1)) / (np.mean(s, axis=1) + 1e-20)
+    if np.any(fb):
+        s = spec[:, fb] + 1e-20
+        flat = np.exp(np.mean(np.log(s), axis=1)) / (np.mean(s, axis=1) + 1e-20)
+    else:
+        # very low sample rates have no bin in the flatness band; treat them
+        # as maximally flat so they cannot qualify as speech
+        flat = np.ones(n_frames, dtype=np.float64)
     centered = frames - frames.mean(axis=1, keepdims=True)
     ac = np.fft.irfft(np.abs(np.fft.rfft(centered, n=2 * frame, axis=1)) ** 2, axis=1)[:, :frame]
     ac0 = ac[:, 0] + 1e-12
@@ -368,13 +385,16 @@ def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
     f = np.fft.rfftfreq(len(x), 1 / sr)
     # content edge: highest 1/12-octave band above (peak - 55 dB) of smoothed
     # spectral density. Robust to speech's low-frequency energy tilt.
-    edges = np.geomspace(50, sr / 2, 60)
+    # keep the edge grid ascending even when Nyquist is below 50 Hz (very low
+    # sample rates), where geomspace(50, sr/2) would be descending or constant
+    nyq = sr / 2.0
+    edges = np.geomspace(min(50.0, nyq / 2.0), nyq, 60)
     band = np.clip(np.digitize(f, edges) - 1, 0, len(edges) - 2)
     dens = np.array([X[band == i].mean() if np.any(band == i) else 0.0 for i in range(len(edges) - 1)])
     peak = max(float(dens.max()), 1e-30)
     above = np.where(dens > peak * 10 ** (-55 / 10))[0]
     bandwidth = float(edges[above[-1] + 1]) if len(above) else 0.0
-    fr = int(0.1 * sr)
+    fr = max(1, int(0.1 * sr))
     k = len(x) // fr
     if k:
         rms = np.sqrt((x[: k * fr].reshape(k, fr) ** 2).mean(axis=1))
@@ -420,21 +440,28 @@ def encode_from_raw(raw_path: str | Path, dst: str, sample_rate: int, channels: 
     (default = sample_rate) resamples on encode.
     """
     resamp = ["-ar", str(out_sample_rate)] if out_sample_rate and out_sample_rate != sample_rate else []
-    # with a resampler, -frames:a counts output frames and can truncate the
-    # resampled tail; atrim/apad already pin the exact output length there
-    limit = ["-frames:a", str(n_frames)] if n_frames is not None and not resamp else []
+    if resamp and expected_out_frames is None and n_frames is not None:
+        expected_out_frames = int(round(n_frames * out_sample_rate / sample_rate))
     filt = []
-    if expected_out_frames is not None and resamp:
+    if resamp and expected_out_frames is not None:
         # resampler may emit ±1 sample vs the source; trim excess to match source length.
         # The aresample must be explicit and first: -ar alone is applied at the encoder,
         # so atrim would otherwise count samples at the *input* rate and cut the tail
         # by the rate ratio (e.g. 8 % of a 48k->44.1k run).
         filt = ["-af", f"aresample={out_sample_rate},atrim=end_sample={expected_out_frames},"
                        f"apad=whole_len={expected_out_frames},asetpts=N/SR/TB"]
+    elif n_frames is not None:
+        # -frames:a counts encoded packets, not samples (a raw PCM packet holds
+        # hundreds of samples), so trim with the filter instead. Skip the
+        # filter when the raw file is already exact: some encoders (AAC) are
+        # bit-sensitive to it and the streaming path feeds the same samples
+        # unfiltered.
+        have = os.path.getsize(raw_path) // (channels * 4)
+        if have > n_frames:
+            filt = ["-af", f"atrim=end_sample={n_frames},asetpts=N/SR/TB"]
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-f", "f32le", "-ac", str(channels), "-ar", str(sample_rate),
-           "-i", str(raw_path), *limit,
-           *resamp, *filt, "-c:a", _codec_for(dst), str(dst)]
+           "-i", str(raw_path), *resamp, *filt, "-c:a", _codec_for(dst), str(dst)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg encode failed: {r.stderr[-500:]}")
