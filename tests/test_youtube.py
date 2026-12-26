@@ -340,6 +340,28 @@ def test_download_does_not_retry_after_progress_started(fake_ytdlp, tmp_path):
     assert "503" in str(e.value)
 
 
+def test_download_retries_once_on_media_403(fake_ytdlp, tmp_path):
+    """YouTube throttles the signed media URL with a 403 that a fresh attempt clears."""
+    fake_ytdlp.configure(download=[
+        {"error": "unable to download video data: HTTP Error 403: Forbidden"},
+        {"progress": [50.0, 100.0]},
+    ])
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "out", "audio")
+    assert path.is_file()
+    assert len(fake_ytdlp.calls()) == 2
+
+
+def test_download_does_not_retry_webpage_403(fake_ytdlp, tmp_path):
+    """A 403 fetching the watch page itself is a refusal, not a throttled stream."""
+    fake_ytdlp.configure(download=[
+        {"error": "Unable to download webpage: HTTP Error 403: Forbidden"},
+        {"progress": [50.0, 100.0]},
+    ])
+    with pytest.raises(yt.YouTubeError):
+        yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "out", "audio")
+    assert len(fake_ytdlp.calls()) == 1
+
+
 def test_failure_messages_mention_cookie_env_vars():
     age = yt.failure_message("ERROR: [youtube] x: This video is age-restricted")
     assert "age-restricted" in age
