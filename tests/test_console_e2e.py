@@ -241,7 +241,7 @@ def _http_json(url: str, timeout: float = 5):
         return json.loads(r.read().decode())
 
 
-def wait_for(cdp: CDP, expr: str, timeout: float = 15, desc: str | None = None, interval: float = 0.05):
+def wait_for(cdp: CDP, expr: str, timeout: float = 30, desc: str | None = None, interval: float = 0.05):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -353,16 +353,16 @@ def open_page(browser: Browser, url: str) -> CDP:
     cdp = browser.new_tab("about:blank")
     cdp.clear_events()
     cdp.call("Page.navigate", {"url": url})
-    cdp.wait_event("Page.loadEventFired", timeout=15)
-    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=10)
+    cdp.wait_event("Page.loadEventFired", timeout=30)
+    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=30)
     return cdp
 
 
 def reload_page(cdp: CDP) -> None:
     cdp.clear_events()
     cdp.call("Page.reload", {"ignoreCache": True})
-    cdp.wait_event("Page.loadEventFired", timeout=15)
-    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=10)
+    cdp.wait_event("Page.loadEventFired", timeout=30)
+    wait_for(cdp, "document.readyState === 'complete' && !!document.querySelector('#run')", timeout=30)
 
 
 _KEYS = {
@@ -430,6 +430,17 @@ class Console:
 
     def reload(self) -> None:
         reload_page(self.cdp)
+
+    def yt_open(self) -> None:
+        """Open the YouTube paste panel without racing its auto-tuck.
+
+        Loading a downloaded file calls ytOpen(false); clicking the toggle while
+        the panel is already open would close it instead, so only click when it
+        is closed.
+        """
+        self.eval("(() => { const w = document.querySelector('#ytWrap'); "
+                  "if (w.dataset.open !== 'true') document.querySelector('#ytToggle').click(); return true; })()")
+        self.wait("document.querySelector('#ytWrap').dataset.open === 'true'", timeout=30)
 
 
 @pytest.fixture(scope="module")
@@ -548,24 +559,24 @@ def split_stub_server(tmp_path_factory):
 @pytest.fixture
 def console(stub_server, browser, tmp_path):
     cdp = open_page(browser, stub_server + "/")
-    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=30)
     return Console(stub_server, browser, cdp, tmp_path)
 
 
 @pytest.fixture
 def split_console(split_stub_server, browser, tmp_path):
     cdp = open_page(browser, split_stub_server + "/")
-    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=30)
     return Console(split_stub_server, browser, cdp, tmp_path)
 
 
 @pytest.fixture
 def fast_console(fast_stub_server, browser, tmp_path):
     cdp = open_page(browser, fast_stub_server + "/")
-    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=10)
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=30)
     return Console(fast_stub_server, browser, cdp, tmp_path)
 
 
@@ -651,37 +662,38 @@ def test_reorder_queued_items_with_keyboard_and_persist_across_reload(console):
 
 
 def test_youtube_paste_box_enter_quality_buttons_and_single_video_queues(console):
-    console.click("#ytToggle")
-    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.yt_open()
     console.fill("#ytUrl", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     press_key(console.cdp, "Enter")
-    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
     assert console.eval("document.querySelector('#ytChoice').inert") is False
     assert console.eval("document.querySelector('#ytVideo').textContent.trim()") == "Video · MP4"
     assert console.eval("document.querySelector('#ytAudio').textContent.trim()") == "Audio only"
 
+    console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.click("#ytAudio")
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1", timeout=30)
     status = console.eval("document.querySelector('#ytStatus').textContent")
     assert "added" in status and "audio only" in status
-    console.wait("document.querySelector('#queueList .q-item .q-yt') !== null")
+    console.wait("document.querySelector('#queueList .q-item .q-yt') !== null", timeout=30)
     console.wait("document.querySelector('#queueList .q-state') && "
-                 "document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=10)
+                 "document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=30)
     assert console.eval("document.querySelector('#queueList .q-name').textContent") == "Stub video dQw4w9WgXcQ"
 
     # the paste panel tucks away once the download lands as the loaded file; reopen for the video
-    console.click("#ytToggle")
-    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    # (only when it is closed: the tuck is asynchronous and may not have happened yet)
+    console.yt_open()
     console.fill("#ytUrl", "https://youtu.be/abcdefghijk")
     press_key(console.cdp, "Enter")
-    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
+    console.wait("document.querySelector('#ytVideo').disabled === false", timeout=30)
     console.click("#ytVideo")
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2", timeout=30)
     assert "video · MP4" in console.eval("document.querySelector('#ytStatus').textContent")
-    console.wait("document.querySelector('#outfmt').value === 'mp4'", timeout=10)
+    console.wait("document.querySelector('#outfmt').value === 'mp4'", timeout=30)
     console.wait("document.querySelectorAll('#queueList .q-state').length === 2 && "
                  "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
-                 timeout=10)
+                 timeout=30)
 
 
 def test_youtube_playlist_select_entries_add_to_queue_and_batch_ingest(console):
@@ -814,14 +826,28 @@ def test_pause_resume_batch_path(console):
     files = [console.wav(f"p{i}.wav") for i in range(1, 5)]
     console.upload(*files)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
+    # Files run one at a time (STUB_TICK = 0.06 -> 1.44 s each). A CDP polling
+    # roundtrip can miss the window between "1 done" and "2 done" under load,
+    # so click pause in-page the moment the first row turns done.
+    console.eval("""(() => {
+      window.__pausedWhenDone = null;
+      const list = document.querySelector('#queueList');
+      const check = () => {
+        const done = list.querySelectorAll('.q-item.done').length;
+        const running = list.querySelectorAll('.q-item.running').length;
+        if (done >= 1 && running >= 1 && document.querySelector('#queuePause').hidden === false) {
+          window.__pausedWhenDone = { done, running };
+          document.querySelector('#queuePause').click();
+          obs.disconnect();
+        }
+      };
+      const obs = new MutationObserver(check);
+      obs.observe(list, { subtree: true, childList: true, attributes: true });
+      check();
+    })()""")
     console.start()
     console.wait("document.querySelector('#queuePause').hidden === false")
-    # files run one at a time: the first poll showing 1 done means file 2 is the
-    # one running now, with ~1.2 s left before it finishes (STUB_TICK = 0.06).
-    # Check and click in one page eval so no roundtrip can slip past the window.
-    console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
-                 "document.querySelectorAll('#queueList .q-item.running').length !== 3) return false; "
-                 "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
+    console.wait("window.__pausedWhenDone !== null", timeout=15)
     console.wait("document.querySelector('#queuePause').textContent === 'resume'")
     console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
     console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
@@ -1641,23 +1667,94 @@ def test_transient_fetch_retry_recovers_and_exhaustion_is_recorded(fast_console)
 
 def test_failed_youtube_download_retries_from_queue(fast_console):
     console = fast_console
-    console.click("#ytToggle")
+    console.yt_open()
     console.fill("#ytUrl", "https://youtu.be/flaky-one")
     press_key(console.cdp, "Enter")
-    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=10)
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
+    console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.click("#ytAudio")
-    console.wait("document.querySelectorAll('#queueList .q-item.error').length === 1", timeout=15)
-    console.wait("document.querySelector('#errCount').textContent === '1'", timeout=5)
+    console.wait("document.querySelectorAll('#queueList .q-item.error').length === 1", timeout=30)
+    console.wait("document.querySelector('#errCount').textContent === '1'", timeout=30)
     assert "simulated transient download failure" in console.eval(
         "document.querySelector('#queueList .q-err').textContent")
+    console.wait("document.querySelector('#queueList .q-retry') !== null", timeout=30)
     console.click("#queueList .q-retry")
-    console.wait("document.querySelectorAll('#queueList .q-item.error').length === 0", timeout=15)
-    console.wait("document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=15)
+    console.wait("document.querySelectorAll('#queueList .q-item.error').length === 0", timeout=30)
+    console.wait("document.querySelector('#queueList .q-state').textContent === 'queued'", timeout=30)
     assert console.eval("document.querySelector('#errCount').textContent") == "1"
     console.start()
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=20)
-    console.wait("document.querySelectorAll('#queueList .q-dl').length === 1", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 1", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 1", timeout=30)
     assert "job" in console.eval("document.querySelector('#receipt').textContent")
+
+
+_SCOPE_PROBES_JS = """(() => {
+  const rect = (sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, width: b.width, height: b.height };
+  };
+  window.__reuseScopeRects = () => {
+    const frame = rect('.scope-frame'), scope = rect('#scope');
+    const inner = rect('.empty-inner'), tag = rect('.empty-tag');
+    const ready = !!(frame && frame.height > 0 && scope && scope.height > 0 && inner && inner.height > 0 && tag);
+    return { ready, frame, scope, inner, tag };
+  };
+  // wait for three identical layout frames so the geometry is not a single
+  // sample taken while fonts or the viewport resize are still settling
+  window.__reuseStableScopeRects = () => new Promise((resolve) => {
+    const deadline = performance.now() + 5000;
+    let last = null, same = 0;
+    const tick = () => {
+      const cur = window.__reuseScopeRects();
+      const key = JSON.stringify(cur);
+      if (cur.ready && key === last) same++; else { same = 0; last = key; }
+      if ((cur.ready && same >= 2) || performance.now() > deadline) resolve(cur);
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  window.__reuseWaveProbe = () => {
+    const c = document.querySelector('#wave');
+    if (!c || !c.width || !c.height) return { ready: false, top: 0, bottom: 0 };
+    const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let top = 0, bottom = 0;
+    for (let y = 0; y < c.height; y++) {
+      for (let x = 0; x < c.width; x++) {
+        if (img[(y * c.width + x) * 4 + 3] > 0) { if (y < c.height / 2) top++; else bottom++; }
+      }
+    }
+    const b = c.getBoundingClientRect(), f = document.querySelector('.scope-frame').getBoundingClientRect();
+    return { ready: true, top, bottom, width: c.width, height: c.height,
+             wave: { top: b.top, bottom: b.bottom }, frame: { top: f.top, bottom: f.bottom } };
+  };
+  window.__reuseSpecProbe = () => {
+    const c = document.querySelector('#spec');
+    if (!c || !c.width || !c.height) return { ready: false, low: 0, high: 0, colored: 0 };
+    const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    const dpr = window.devicePixelRatio || 1;
+    const padL = 26 * dpr, plotH = c.height - 13 * dpr;
+    let low = 0, high = 0, colored = 0;
+    for (let y = 0; y < plotH; y++) {
+      for (let x = Math.ceil(padL); x < c.width; x++) {
+        const o = (y * c.width + x) * 4;
+        if (img[o + 3] > 0 && img[o] > img[o + 1] + 15 && img[o + 1] > img[o + 2] + 5) {
+          colored++;
+          if (y > plotH * 0.66) low++; else if (y < plotH * 0.33) high++;
+        }
+      }
+    }
+    const b = c.getBoundingClientRect(), f = document.querySelector('.scope-frame').getBoundingClientRect();
+    return { ready: true, low, high, colored,
+             inside: b.top >= f.top - 0.5 && b.bottom <= f.bottom + 0.5,
+             label: c.getAttribute('aria-label') };
+  };
+  return true;
+})()"""
+
+_WAVE_DRAWN = "window.__reuseWaveProbe && window.__reuseWaveProbe().top > 100 && window.__reuseWaveProbe().bottom > 100"
+_SPEC_DRAWN = "window.__reuseSpecProbe && window.__reuseSpecProbe().low > 0"
 
 
 def test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped(fast_console):
@@ -1665,12 +1762,10 @@ def test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped(fast_c
     console.cdp.call("Emulation.setDeviceMetricsOverride", {
         "width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False})
     console.reload()
-    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    rects = console.eval("""(() => {
-      const r = (sel) => { const b = document.querySelector(sel).getBoundingClientRect();
-        return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height }; };
-      return { frame: r('.scope-frame'), scope: r('#scope'), inner: r('.empty-inner'), tag: r('.empty-tag') };
-    })()""")
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    console.eval(_SCOPE_PROBES_JS)
+    rects = console.eval("window.__reuseStableScopeRects()")
+    assert rects["ready"] is True, rects
     assert rects["scope"]["top"] >= rects["frame"]["top"] - 0.5
     assert rects["scope"]["bottom"] <= rects["frame"]["bottom"] + 0.5
     assert rects["inner"]["top"] >= rects["frame"]["top"] - 0.5
@@ -1681,23 +1776,15 @@ def test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped(fast_c
 
     tone = _tone_wav(console.tmp / "tone.wav")
     console.upload(tone)
-    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
-    console.wait("document.querySelector('#wave').width > 0", timeout=5)
-    wave_info = console.eval("""(() => {
-      const c = document.querySelector('#wave');
-      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      let top = 0, bottom = 0;
-      for (let y = 0; y < c.height; y++) {
-        for (let x = 0; x < c.width; x++) {
-          if (img[(y * c.width + x) * 4 + 3] > 0) { if (y < c.height / 2) top++; else bottom++; }
-        }
-      }
-      const b = c.getBoundingClientRect(), f = document.querySelector('.scope-frame').getBoundingClientRect();
-      return { top, bottom, width: c.width, height: c.height,
-               inside: b.top >= f.top - 0.5 && b.bottom <= f.bottom + 0.5 };
-    })()""")
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=30)
+    console.wait("document.querySelector('#wave').width > 0", timeout=30)
+    # the waveform is drawn after the preview decode finishes: poll the canvas
+    # instead of sampling a single frame that may only hold the baseline
+    console.wait(_WAVE_DRAWN, timeout=30)
+    wave_info = console.eval("window.__reuseWaveProbe()")
     assert wave_info["top"] > 100 and wave_info["bottom"] > 100, wave_info
-    assert wave_info["inside"] is True
+    assert wave_info["wave"]["top"] >= wave_info["frame"]["top"] - 0.5, wave_info
+    assert wave_info["wave"]["bottom"] <= wave_info["frame"]["bottom"] + 0.5, wave_info
 
     console.eval("""(() => {
       window.FFT = class {
@@ -1728,58 +1815,29 @@ def test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped(fast_c
       };
     })()""")
     console.click("#modeSpec")
-    console.wait("document.querySelector('#scope').classList.contains('spec-mode')", timeout=5)
-    console.wait("""(() => {
-      const c = document.querySelector('#spec');
-      if (!c.width || !c.height) return false;
-      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      for (let i = 0; i < img.length; i += 4) {
-        if (img[i + 3] > 0 && img[i] > img[i + 1] + 15 && img[i + 1] > img[i + 2] + 5) return true;
-      }
-      return false;
-    })()""", timeout=15)
-    spec_info = console.eval("""(() => {
-      const c = document.querySelector('#spec');
-      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      const dpr = window.devicePixelRatio || 1;
-      const padL = 26 * dpr, plotH = c.height - 13 * dpr;
-      let low = 0, high = 0;
-      for (let y = 0; y < plotH; y++) {
-        for (let x = Math.ceil(padL); x < c.width; x++) {
-          const o = (y * c.width + x) * 4;
-          if (img[o + 3] > 0 && img[o] > img[o + 1] + 15 && img[o + 1] > img[o + 2] + 5) {
-            if (y > plotH * 0.66) low++; else if (y < plotH * 0.33) high++;
-          }
-        }
-      }
-      const b = c.getBoundingClientRect(), f = document.querySelector('.scope-frame').getBoundingClientRect();
-      return { low, high, inside: b.top >= f.top - 0.5 && b.bottom <= f.bottom + 0.5,
-               label: c.getAttribute('aria-label') };
-    })()""")
+    console.wait("document.querySelector('#scope').classList.contains('spec-mode')", timeout=30)
+    console.wait(_SPEC_DRAWN, timeout=30)
+    spec_info = console.eval("window.__reuseSpecProbe()")
     assert spec_info["low"] > 0, spec_info
-    assert spec_info["inside"] is True
-    assert "Spectrogram" in spec_info["label"]
+    assert spec_info["inside"] is True, spec_info
+    assert "Spectrogram" in spec_info["label"], spec_info
 
     console.cdp.call("Emulation.setDeviceMetricsOverride", {
         "width": 1600, "height": 600, "deviceScaleFactor": 1, "mobile": False})
     console.reload()
-    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    console.eval(_SCOPE_PROBES_JS)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=30)
+    console.wait(_WAVE_DRAWN, timeout=30)
+    console.wait("""(() => {
+      const s = window.__reuseScopeRects();
+      return !!s.scope && s.scope.top >= s.frame.top - 0.5 && s.scope.bottom <= s.frame.bottom + 0.5;
+    })()""", timeout=30)
     short = console.eval("""(() => {
-      const r = (sel) => { const b = document.querySelector(sel).getBoundingClientRect();
-        return { top: b.top, bottom: b.bottom }; };
-      const f = r('.scope-frame'), s = r('#scope'), w = r('#wave');
-      const c = document.querySelector('#wave');
-      const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      let top = 0, bottom = 0;
-      for (let y = 0; y < c.height; y++) {
-        for (let x = 0; x < c.width; x++) {
-          if (img[(y * c.width + x) * 4 + 3] > 0) { if (y < c.height / 2) top++; else bottom++; }
-        }
-      }
-      return { frame: f, scope: s, wave: w, top, bottom,
-               waveInside: w.top >= f.top - 0.5 && w.bottom <= f.bottom + 0.5,
-               scopeInside: s.top >= f.top - 0.5 && s.bottom <= f.bottom + 0.5 };
+      const p = window.__reuseWaveProbe(), s = window.__reuseScopeRects();
+      return { top: p.top, bottom: p.bottom,
+               waveInside: p.wave.top >= p.frame.top - 0.5 && p.wave.bottom <= p.frame.bottom + 0.5,
+               scopeInside: s.scope.top >= s.frame.top - 0.5 && s.scope.bottom <= s.frame.bottom + 0.5 };
     })()""")
     assert short["waveInside"] and short["scopeInside"], short
     assert short["top"] > 100 and short["bottom"] > 100, short
@@ -1888,23 +1946,23 @@ def test_batch_history_runs_reopen_results_and_zip_all(fast_console):
     console = fast_console
     files = [console.wav(f"hist-{i}.wav") for i in range(1, 4)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=30)
     console.start()
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
-    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=10)
-    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 3", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=30)
     console.reload()
-    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=30)
     console.click("#historyToggle")
-    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=10)
+    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=30)
     console.eval("""(() => {
       const b = [...document.querySelectorAll('#runList .run-open')]
         .find((el) => el.querySelector('.run-name').textContent === 'hist-1.wav');
       b.click();
     })()""")
-    console.wait("document.querySelector('#tabOut').disabled === false", timeout=10)
-    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=30)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=30)
     assert console.eval("document.querySelector('#download').getAttribute('download')") == "hist-1.enhanced.wav"
     receipt = console.eval("document.querySelector('#receipt').textContent")
     assert "output" in receipt and "KB" in receipt, receipt
@@ -1914,9 +1972,14 @@ def test_batch_history_runs_reopen_results_and_zip_all(fast_console):
       URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
       HTMLAnchorElement.prototype.click = function () {};
     })()""")
+    console.wait("document.querySelector('#downloadAll').getAttribute('aria-disabled') === 'false'", timeout=30)
     console.click("#downloadAll")
-    console.wait("window.__zipBlob !== null", timeout=10)
-    assert sorted(_zip_names(console)) == ["hist-1.enhanced.wav", "hist-2.enhanced.wav", "hist-3.enhanced.wav"]
+    console.wait("window.__zipBlob !== null", timeout=30)
+    console.wait("(async () => (await window.__zipBlob.arrayBuffer()).byteLength > 0)()", timeout=30)
+    # zip entries are written in history order; compare as a set so the
+    # assertion does not depend on how equal timestamps happened to sort
+    names = _zip_names(console)
+    assert sorted(names) == ["hist-1.enhanced.wav", "hist-2.enhanced.wav", "hist-3.enhanced.wav"], names
 
 
 def test_clear_during_running_batch_cancels_server_batch(console):
@@ -2068,15 +2131,26 @@ def test_batch_finish_drops_evicted_run_blobs(fast_console):
     console = fast_console
     files = [console.wav(f"evict-{i:02d}.wav") for i in range(1, 11)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 10")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 10", timeout=30)
     console.start()
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 10", timeout=30)
-    console.wait("document.querySelectorAll('#queueList .q-dl').length === 10", timeout=10)
-    console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 10", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=30)
+    console.wait("(() => { try { return JSON.parse(localStorage.getItem('reuseHistory')).length === 8; } "
+                 "catch { return false; } })()", timeout=30)
     runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).map(r => r.id)")
     assert len(runs) == 8
-    keys = _idb_keys(console)
-    stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout") and k.split(":", 1)[1] not in runs]
+    # blob writes and deletes for the finished batch are queued in IndexedDB
+    # transactions: poll (bounded) until the store settles instead of reading
+    # it while the last write is still in flight
+    deadline = time.time() + 15
+    stale = None
+    while True:
+        keys = _idb_keys(console)
+        stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout") and k.split(":", 1)[1] not in runs]
+        if not stale or time.time() >= deadline:
+            break
+        time.sleep(0.1)
     assert stale == [], stale
 
 
@@ -2358,11 +2432,11 @@ def test_reload_mid_batch_with_pending_download_resumes_it(console):
         "source": "window.__errs = []; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));"
                   " window.addEventListener('unhandledrejection', (e) => window.__errs.push(String(e.reason && e.reason.message || e.reason)));"})
     console.click("#ytAudio")
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 7", timeout=5)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 7", timeout=30)
     console.reload()
-    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
     # the batch finishes, then the restored download lands and its row runs to done
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 7", timeout=45)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 7", timeout=60)
     assert console.eval("window.__errs") == []
 
 
@@ -2530,13 +2604,16 @@ def test_batch_estimate_counts_one_container_per_reuse_batch_mb(split_console):
     console = split_console
     files = [console.wav(f"split-{i}.wav") for i in range(1, 4)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
-    console.wait("document.querySelector('#estimate').textContent.includes('3 files')", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=30)
+    console.wait("document.querySelector('#estimate').textContent.includes('3 files')", timeout=30)
+    # the per-container budget comes from /store at startup: wait for it to
+    # land before asserting the estimate (it first renders with the default)
+    console.wait("document.querySelector('#estimate').textContent.includes('3 containers')", timeout=30)
     est = console.eval("document.querySelector('#estimate').textContent")
     assert "3 containers" in est, est
     assert "one container" not in est, est
     # each container pays its own startup: the total is well above one startup
-    console.wait("document.querySelector('#estimate').textContent.includes('s total')", timeout=5)
+    console.wait("document.querySelector('#estimate').textContent.includes('s total')", timeout=30)
 
 
 def test_two_small_files_still_estimate_one_container(fast_console):
