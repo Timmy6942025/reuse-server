@@ -1337,3 +1337,45 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   so it is not hit there, but any code path that builds two enhancers in
   one process would silently lose the fused kernels. Follow-up for
   `server_cuda.py` (not owned by this change).
+## Console e2e flake hardening round 2
+
+- **Problem.** After the CI split (#89) and the first Windows hardening pass
+  (#90), the console e2e shards still flaked under load on the hosted Ubuntu
+  and Windows runners. The failures were test-side timing races (the tests
+  passed locally on macOS and on the other OS), not console bugs:
+  - `test_youtube_bot_check_offers_native_setup_and_builds_it` asserted the
+    `#ytStatus` text right after `#ytSetup` hid, but `ytStartSetup` hides the
+    row before `await checkYouTube()` and only then writes "native YouTube
+    downloader ready"; the assertion read the previous "prove it is human"
+    text.
+  - `test_reload_mid_single_job_reattaches` used a 20 s wait for the reloaded
+    result and a 1.44 s single-job window to catch the running state.
+  - `test_pause_resume_batch_path` depended on the 1.44 s window between the
+    first and second file finishing to click pause in-page.
+  - `test_failed_youtube_download_retries_from_queue` reused the stub's
+    fail-once URL across the module server and asserted the error row before
+    first waiting for the queue row to render.
+  - `test_batch_finish_drops_evicted_run_blobs` polled IndexedDB for 15 s and
+    used the helper's 10 s `#run` enabled wait.
+  - `test_reload_mid_batch_with_pending_download_resumes_it` waited 60 s for
+    the restored batch and pending YouTube row to finish without first waiting
+    for the restored queue to render.
+  - `test_batch_history_runs_reopen_results_and_zip_all` already compares
+    sorted zip entry names (also kept).
+- **Fix (tests only; `web/index.html` unchanged).** `Console.wait` defaults to
+  30 s and `Console.start` waits 30 s for `#run` to be enabled. Added a
+  module-scoped slow stub server (`SLOW_STUB_TICK = 0.2`, 4.8 s per file) and
+  `slow_console` for the pause and mid-single-job reload tests so the mid-file
+  window is wide even on a loaded runner. The bot-check test waits for the
+  ready status text; the pending-download reload test waits for the restored
+  rows before waiting up to 90 s for the batch and download to finish; the
+  failed-download test uses a unique flaky URL per run. Every assertion is
+  unchanged.
+- **Verification.** Targeted runs before the change: 6 tests passed 3/3 under
+  6 CPU-burn processes (the flakes did not reproduce on this macOS machine).
+  After the change: the seven tests passed 7/7 three times under 12 CPU-burn
+  processes, and `test_reload_mid_batch_with_pending_download_resumes_it`
+  passed 10/10 repeats under load. Full suite: `1295 passed, 38 skipped`
+  (8m45s); `scripts/check_docs.py` 17 checks and
+  `scripts/check_attribution.py --range origin/main..HEAD` clean. No Modal GPU
+  spend.
