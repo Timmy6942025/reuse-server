@@ -1108,3 +1108,7 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   five named tests passed 20/20 locally, i.e. the flakes did not reproduce on
   this machine; they did on Windows CI). Full suite and docs/attribution
   checks below in the PR. No Modal GPU spend.
+- **Container estimate.** `test_batch_estimate_counts_one_container_per_reuse_batch_mb`
+  now waits for `/store`'s `batch_bytes` budget to reach the estimate
+  (`3 containers`) instead of asserting right after the files render with the
+  default one-container estimate.

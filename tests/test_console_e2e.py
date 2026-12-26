@@ -2604,13 +2604,16 @@ def test_batch_estimate_counts_one_container_per_reuse_batch_mb(split_console):
     console = split_console
     files = [console.wav(f"split-{i}.wav") for i in range(1, 4)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
-    console.wait("document.querySelector('#estimate').textContent.includes('3 files')", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=30)
+    console.wait("document.querySelector('#estimate').textContent.includes('3 files')", timeout=30)
+    # the per-container budget comes from /store at startup: wait for it to
+    # land before asserting the estimate (it first renders with the default)
+    console.wait("document.querySelector('#estimate').textContent.includes('3 containers')", timeout=30)
     est = console.eval("document.querySelector('#estimate').textContent")
     assert "3 containers" in est, est
     assert "one container" not in est, est
     # each container pays its own startup: the total is well above one startup
-    console.wait("document.querySelector('#estimate').textContent.includes('s total')", timeout=5)
+    console.wait("document.querySelector('#estimate').textContent.includes('s total')", timeout=30)
 
 
 def test_two_small_files_still_estimate_one_container(fast_console):
