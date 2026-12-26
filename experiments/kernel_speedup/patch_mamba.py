@@ -60,6 +60,37 @@ VARIANTS: dict[str, dict] = {
     # built with --full as selective_scan_cuda_patched.so and mounted at
     # /kernel/ship in modal_app.py
     "ship": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True},
+    # scan-kernel tuning variants (same `fwd_dt` entry point as ship):
+    "s16": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True},
+    "s8": {"kernel": "warp", "rows_freq": 4, "items_freq": 8, "rows_time": 4, "items_time": 8, "fused_dt": True},
+    "s8x2": {"kernel": "warp", "rows_freq": 4, "items_freq": 8, "rows_time": 4, "items_time": 8, "fused_dt": True,
+             "defines": {"WARP_SCAN_SPLIT": 2}},
+    "s8m8": {"kernel": "warp", "rows_freq": 4, "items_freq": 8, "rows_time": 4, "items_time": 8, "fused_dt": True,
+             "defines": {"WARP_SCAN_MIN_BLOCKS": 8}},
+    "s16x2": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+              "defines": {"WARP_SCAN_SPLIT": 2}},
+    "s16r8": {"kernel": "warp", "rows_freq": 8, "items_freq": 16, "rows_time": 8, "items_time": 16, "fused_dt": True},
+    "s16r16": {"kernel": "warp", "rows_freq": 16, "items_freq": 16, "rows_time": 16, "items_time": 16, "fused_dt": True},
+    "s16ns": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+              "defines": {"WARP_SCAN_SINGLE_SYNC": 1}},
+    "s16r8ns": {"kernel": "warp", "rows_freq": 8, "items_freq": 16, "rows_time": 8, "items_time": 16, "fused_dt": True,
+                "defines": {"WARP_SCAN_SINGLE_SYNC": 1}},
+    "mem0": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+             "defines": {"WARP_SCAN_SKIP_STATES": 1}},
+    "s16cs": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+              "defines": {"WARP_SCAN_STREAM_IO": 1}},
+    "s16csz": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+               "defines": {"WARP_SCAN_STREAM_IO": 1, "WARP_SCAN_PREFETCH_Z": 1}},
+    "s16z": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+             "defines": {"WARP_SCAN_PREFETCH_Z": 1}},
+    "s16m5": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+              "defines": {"WARP_SCAN_MIN_BLOCKS": 5}},
+    "s16m6": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+              "defines": {"WARP_SCAN_MIN_BLOCKS": 6}},
+    "s16g": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+             "defines": {"WARP_SCAN_GRID_SWAP": 1}},
+    "s16gcs": {"kernel": "warp", "rows_freq": 4, "items_freq": 16, "rows_time": 4, "items_time": 16, "fused_dt": True,
+               "defines": {"WARP_SCAN_GRID_SWAP": 1, "WARP_SCAN_STREAM_IO": 1}},
 }
 
 
@@ -188,7 +219,7 @@ selective_scan_fwd_dt(const at::Tensor &u, const at::Tensor &dt_x, const at::Ten
         TORCH_CHECK(D.stride(-1) == 1 || D.size(-1) == 1);
         CHECK_SHAPE(D, dim);
     }
-    const int n_chunks = (seqlen + 511) / 512;
+    const int n_chunks = seqlen <= 512 ? (seqlen + {cf} - 1) / {cf} : (seqlen + {ct} - 1) / {ct};
     at::Tensor out_z = torch::empty_like(z);
     SSMParamsBase params;
     set_ssm_params_fwd(params, batch_size, dim, seqlen, dstate, n_groups, n_chunks, true, true,
@@ -215,15 +246,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fwd_dt", &selective_scan_fwd_dt, "Selective scan forward with fused dt projection");
 }"""
 
-DT_KERNEL_FN = r"""
+def _dt_kernel_fn(rows_f: int, items_f: int, rows_t: int, items_t: int) -> str:
+    return f"""
 template<typename input_t, typename weight_t>
-void selective_scan_fwd_dt_cuda(SSMParamsBase &params, cudaStream_t stream) {
-    selective_scan_fwd_warp_dt_launch<4, 16, input_t, weight_t>(params, stream);
-}
+void selective_scan_fwd_dt_cuda(SSMParamsBase &params, cudaStream_t stream) {{
+    if (params.seqlen <= 512) {{
+        selective_scan_fwd_warp_dt_launch<{rows_f}, {items_f}, input_t, weight_t>(params, stream);
+    }} else {{
+        selective_scan_fwd_warp_dt_launch<{rows_t}, {items_t}, input_t, weight_t>(params, stream);
+    }}
+}}
 """
 
 
-def _apply_dt_patch(root: Path) -> None:
+def _apply_dt_patch(root: Path, rows_f: int = 4, items_f: int = 16,
+                    rows_t: int = 4, items_t: int = 16) -> None:
     """Add the fused dt_proj + scan forward entry point (inference path)."""
     hdr = root / "csrc/selective_scan/selective_scan.h"
     htext = hdr.read_text()
@@ -246,12 +283,14 @@ void selective_scan_fwd_dt_cuda(SSMParamsBase &params, cudaStream_t stream);"""
     m.def("fwd", &selective_scan_fwd, "Selective scan forward");
     m.def("bwd", &selective_scan_bwd, "Selective scan backward");
 }"""
-        ctext = _replace(ctext, old_mod, DT_CPP_FN.lstrip("\n"))
+        cf, ct = 32 * items_f, 32 * items_t
+        cpp_fn = DT_CPP_FN.replace("{cf}", str(cf)).replace("{ct}", str(ct))
+        ctext = _replace(ctext, old_mod, cpp_fn.lstrip("\n"))
         cpp.write_text(ctext)
     fwd = root / "csrc/selective_scan/selective_scan_fwd_kernel.cuh"
     ftext = fwd.read_text()
     if "selective_scan_fwd_dt_cuda" not in ftext:
-        ftext = ftext.rstrip("\n") + "\n" + DT_KERNEL_FN.lstrip("\n")
+        ftext = ftext.rstrip("\n") + "\n" + _dt_kernel_fn(rows_f, items_f, rows_t, items_t).lstrip("\n")
         fwd.write_text(ftext)
     for name, itype in (("bf16", "at::BFloat16"), ("fp16", "at::Half"), ("fp32", "float")):
         cu = root / f"csrc/selective_scan/selective_scan_fwd_{name}.cu"
@@ -268,9 +307,14 @@ def _apply_warp(root: Path, spec: dict) -> None:
     bwd = root / "csrc/selective_scan/selective_scan_bwd_kernel.cuh"
     cpp = root / "csrc/selective_scan/selective_scan.cpp"
     header = Path(__file__).resolve().parent / "selective_scan_fwd_warp.cuh"
-    shutil.copy2(header, root / "csrc/selective_scan/selective_scan_fwd_warp.cuh")
+    dst_header = root / "csrc/selective_scan/selective_scan_fwd_warp.cuh"
+    shutil.copy2(header, dst_header)
     rows_f, items_f = int(spec["rows_freq"]), int(spec["items_freq"])
     rows_t, items_t = int(spec["rows_time"]), int(spec["items_time"])
+    defines = spec.get("defines") or {}
+    if defines:
+        prefix = "".join(f"#define {k} {v}\n" for k, v in defines.items())
+        dst_header.write_text(prefix + dst_header.read_text())
     text = fwd.read_text()
     text = _replace(
         text,
@@ -336,7 +380,7 @@ def _apply_warp(root: Path, spec: dict) -> None:
     )
     cpp.write_text(ctext)
     if spec.get("fused_dt"):
-        _apply_dt_patch(root)
+        _apply_dt_patch(root, rows_f, items_f, rows_t, items_t)
 
 
 def apply_patch(root: Path, spec: dict) -> None:
