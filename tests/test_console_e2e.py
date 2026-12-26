@@ -2634,3 +2634,105 @@ def test_out_of_order_results_keep_history_and_blobs_in_index_order(fast_console
     stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout")
              and k.split(":", 1)[1] not in ids]
     assert stale == [], stale
+
+
+# ---------------------------------------------------------------- large playlist UX
+def _yt_queue_playlist(console, n: int, list_id: str = "PL30") -> None:
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.fill("#ytUrl", f"https://www.youtube.com/playlist?list={list_id}&count={n}")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=10)
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'", timeout=10)
+    console.wait(f"document.querySelectorAll('#ytList input[type=checkbox]').length === {n}", timeout=10)
+    console.click("#ytQueue")
+    console.wait(f"document.querySelectorAll('#queueList .q-item').length === {n}", timeout=10)
+
+
+def test_youtube_queue_rows_show_size_and_format_once_downloaded(console):
+    """Queue rows carry the download size and format as soon as the server
+    ingest reports them, and the estimate area summarises the whole queue."""
+    n = 4
+    _yt_queue_playlist(console, n, "PLsize")
+    console.wait("document.querySelector('#queueList .q-item.resolving, #queueList .q-item.downloading') !== null",
+                 timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-size').length") == 0
+    console.wait(f"[...document.querySelectorAll('#queueList .q-state')].length === {n} && "
+                 "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=40)
+    console.wait(f"document.querySelectorAll('#queueList .q-size').length === {n}", timeout=10)
+    rows = console.eval("[...document.querySelectorAll('#queueList .q-item')].map("
+                        "li => li.querySelector('.q-size').textContent)")
+    assert all(re.match(r"^\d+(\.\d+)? (B|KB|MB|GB) · (wav|m4a|mp4|webm)$", t) for t in rows), rows
+    saved = console.eval("JSON.parse(localStorage.getItem('reuseQueue')).items")
+    assert [it["yt"]["ext"] for it in saved] == ["wav"] * n, saved
+    assert all(it["yt"]["size"] > 0 for it in saved), saved
+    assert all(t.endswith(" · " + it["yt"]["ext"]) for t, it in zip(rows, saved)), (rows, saved)
+    summary = console.eval("document.querySelector('#queueSummary').textContent")
+    assert summary.startswith(f"{n} files · "), summary
+    assert summary.endswith(" · one container · L40S"), summary
+    assert re.search(r"\d+(\.\d+)? (KB|MB|GB)", summary), summary
+
+
+def test_queue_summary_line_shows_total_size_containers_and_gpu(fast_console):
+    console = fast_console
+    files = [console.wav(f"sum-{i}.wav") for i in range(1, 4)]
+    total = sum(p.stat().st_size for p in files)
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.wait("document.querySelector('#queueSummary') !== null", timeout=10)
+    summary = console.eval("document.querySelector('#queueSummary').textContent")
+    assert summary == f"3 files · {total / 1024:.1f} KB · one container · L40S", summary
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    # a small batch prefetches its results, so the server-held hint stays out of the way
+    assert console.eval("document.querySelector('#batchHint').hidden") is True
+
+
+def test_big_batch_results_hint_and_lazy_zip(fast_console):
+    n = 15
+    console = fast_console
+    files = [console.wav(f"held-{i:02d}.wav") for i in range(1, n + 1)]
+    console.upload(*files)
+    console.wait(f"document.querySelectorAll('#queueList .q-item').length === {n}")
+    assert console.eval("document.querySelector('#batchHint').hidden") is True
+    console.start()
+    console.wait(f"document.querySelectorAll('#queueList .q-item.done').length === {n}", timeout=60)
+    console.wait("document.querySelector('#batchHint').hidden === false", timeout=10)
+    hint = console.eval("document.querySelector('#batchHint').textContent")
+    assert "results stay on the server" in hint and "download" in hint, hint
+    assert console.eval("(() => { const h = document.querySelector('#batchHint'); "
+                        "return h.closest('.batch-actions') !== null && "
+                        "h.closest('.batch-actions').contains(document.querySelector('#batchDownload')); })()") is True
+    hrefs = console.eval("[...document.querySelectorAll('#queueList .q-dl')].map(a => a.getAttribute('href'))")
+    assert len(hrefs) == n and all(re.match(r"^/batch/[0-9a-f]+/file/\d+/result$", u) for u in hrefs), hrefs
+    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:"))] == []
+    console.wait("document.querySelector('#batchDownload').getAttribute('aria-disabled') === 'false'", timeout=10)
+    console.eval("""(() => {
+      window.__zipBlob = null;
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { if (b && b.type === 'application/zip') window.__zipBlob = b; return orig(b); };
+      HTMLAnchorElement.prototype.click = function () {};
+    })()""")
+    console.click("#batchDownload")
+    console.wait("window.__zipBlob !== null", timeout=30)
+    assert len(_zip_names(console)) == n
+    # the zip fetched each result on demand: they still live on the server
+    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:"))] == []
+    assert console.eval("document.querySelector('#batchHint').hidden") is False
+
+
+def test_youtube_queue_hint_for_lazy_sources_appears_and_clears(fast_console):
+    console = fast_console
+    assert console.eval("document.querySelector('#queueHint').hidden") is True
+    _yt_queue_playlist(console, 3, "PLhint")
+    console.wait("document.querySelector('#queueHint').hidden === false", timeout=5)
+    hint = console.eval("document.querySelector('#queueHint').textContent")
+    assert "YouTube sources stay on the server" in hint, hint
+    console.wait("document.querySelectorAll('#queueList .q-size').length === 3", timeout=20)
+    title = console.eval("document.querySelector('#queueList .q-size').title")
+    assert "fetches it only when needed" in title, title
+    console.click("#queueClear")
+    console.wait("document.querySelector('#queuePanel').hidden === true", timeout=10)
+    assert console.eval("document.querySelector('#queueHint').hidden") is True
