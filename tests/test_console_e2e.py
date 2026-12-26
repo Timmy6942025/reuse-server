@@ -34,6 +34,9 @@ WEB = ROOT / "web"
 # page's 500 ms batch poll so pause/stop/reload clicks land mid-file even on a
 # loaded CI runner (0.02 s left only a ~0.48 s window and flaked).
 STUB_TICK = "0.06"
+# Mid-file actions (pause after the first file, reload a single running job)
+# need a window wide enough to land even on a heavily loaded CI runner.
+SLOW_STUB_TICK = "0.2"
 
 
 def find_chrome() -> str | None:
@@ -390,7 +393,7 @@ class Console:
     def eval(self, expr: str, timeout: float = 20):
         return self.cdp.eval(expr, timeout=timeout)
 
-    def wait(self, expr: str, timeout: float = 15, desc: str | None = None):
+    def wait(self, expr: str, timeout: float = 30, desc: str | None = None):
         return wait_for(self.cdp, expr, timeout=timeout, desc=desc)
 
     def wav(self, name: str, seconds: float = 0.3) -> Path:
@@ -416,7 +419,7 @@ class Console:
 
     def start(self, cdp: CDP | None = None) -> None:
         target = cdp or self.cdp
-        wait_for(target, "document.querySelector('#run').disabled === false", timeout=10)
+        wait_for(target, "document.querySelector('#run').disabled === false", timeout=30)
         target.eval("document.querySelector('#run').click()")
 
     def fill(self, selector: str, value: str) -> None:
@@ -511,6 +514,40 @@ def fast_stub_server(tmp_path_factory):
     log.close()
 
 
+@pytest.fixture(scope="module")
+def slow_stub_server(tmp_path_factory):
+    port = _free_port()
+    log_path = tmp_path_factory.mktemp("slowstub") / "server.log"
+    log = open(log_path, "wb")
+    proc = subprocess.Popen(
+        [sys.executable, str(WEB / "dev_server.py"), "--stub", "--port", str(port),
+         "--stub-tick", SLOW_STUB_TICK],
+        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=log)
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            log.flush()
+            raise RuntimeError(f"slow stub server exited: {log_path.read_text(errors='replace')[-2000:]}")
+        try:
+            with urllib.request.urlopen(base + "/store", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        proc.kill()
+        log.flush()
+        raise RuntimeError(f"slow stub server never came up: {log_path.read_text(errors='replace')[-2000:]}")
+    yield base
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+    log.close()
+
+
 @pytest.fixture
 def browser(tmp_path):
     b = Browser(CHROME, tmp_path / "profile")
@@ -578,6 +615,14 @@ def fast_console(fast_stub_server, browser, tmp_path):
     wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=30)
     wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=30)
     return Console(fast_stub_server, browser, cdp, tmp_path)
+
+
+@pytest.fixture
+def slow_console(slow_stub_server, browser, tmp_path):
+    cdp = open_page(browser, slow_stub_server + "/")
+    wait_for(cdp, "document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    wait_for(cdp, "document.querySelector('#ytUrl').disabled === false", timeout=30)
+    return Console(slow_stub_server, browser, cdp, tmp_path)
 
 
 def _batch_status(base: str, batch_id: str) -> dict:
@@ -728,17 +773,22 @@ def test_youtube_playlist_select_entries_add_to_queue_and_batch_ingest(console):
 
 
 def test_youtube_bot_check_offers_native_setup_and_builds_it(console):
-    console.click("#ytToggle")
-    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    console.yt_open()
     console.fill("#ytUrl", "https://www.youtube.com/watch?v=botcheck")
     press_key(console.cdp, "Enter")
-    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
+    console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.click("#ytAudio")
-    console.wait("document.querySelector('#ytSetup').hidden === false", timeout=10)
+    console.wait("document.querySelector('#ytSetup').hidden === false", timeout=30)
     assert "one click" in console.eval("document.querySelector('#ytSetupNote').textContent")
+    console.wait("document.querySelector('#ytStatus').textContent.includes('prove it is human')", timeout=30)
     assert "prove it is human" in console.eval("document.querySelector('#ytStatus').textContent")
     console.click("#ytSetupBtn")
-    console.wait("document.querySelector('#ytSetup').hidden === true", timeout=10)
+    # the setup row hides before checkYouTube() finishes, so wait for the status
+    # text itself instead of asserting immediately after the panel hides
+    console.wait("document.querySelector('#ytSetup').hidden === true && "
+                 "document.querySelector('#ytStatus').textContent.includes('native YouTube downloader ready')",
+                 timeout=30)
     assert "native YouTube downloader ready" in console.eval(
         "document.querySelector('#ytStatus').textContent")
 
@@ -822,20 +872,21 @@ def test_stop_cancels_running_batch(console):
     assert st.get("stage") == "cancelled", st
 
 
-def test_pause_resume_batch_path(console):
+def test_pause_resume_batch_path(slow_console):
+    console = slow_console
     files = [console.wav(f"p{i}.wav") for i in range(1, 5)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
-    # Files run one at a time (STUB_TICK = 0.06 -> 1.44 s each). A CDP polling
-    # roundtrip can miss the window between "1 done" and "2 done" under load,
-    # so click pause in-page the moment the first row turns done.
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 4", timeout=30)
+    # Files run one at a time (SLOW_STUB_TICK = 0.2 -> 4.8 s each), so the
+    # window between "1 done" and "2 done" is wide even on a loaded runner.
+    # Click pause in-page the moment the first row turns done.
     console.eval("""(() => {
       window.__pausedWhenDone = null;
       const list = document.querySelector('#queueList');
       const check = () => {
         const done = list.querySelectorAll('.q-item.done').length;
         const running = list.querySelectorAll('.q-item.running').length;
-        if (done >= 1 && running >= 1 && document.querySelector('#queuePause').hidden === false) {
+        if (done === 1 && running >= 1 && document.querySelector('#queuePause').hidden === false) {
           window.__pausedWhenDone = { done, running };
           document.querySelector('#queuePause').click();
           obs.disconnect();
@@ -846,11 +897,11 @@ def test_pause_resume_batch_path(console):
       check();
     })()""")
     console.start()
-    console.wait("document.querySelector('#queuePause').hidden === false")
-    console.wait("window.__pausedWhenDone !== null", timeout=15)
-    console.wait("document.querySelector('#queuePause').textContent === 'resume'")
-    console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
-    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
+    console.wait("document.querySelector('#queuePause').hidden === false", timeout=30)
+    console.wait("window.__pausedWhenDone !== null", timeout=30)
+    console.wait("document.querySelector('#queuePause').textContent === 'resume'", timeout=30)
+    console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=30)
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=30)
     assert console.eval("document.querySelectorAll('#queueList .q-item.done').length") == 2
     assert console.eval("document.querySelectorAll('#queueList .q-item.queued').length") == 2
     assert console.eval("document.querySelectorAll('#queueList .q-item.running').length") == 0
@@ -862,10 +913,10 @@ def test_pause_resume_batch_path(console):
     assert [f["status"] for f in st["files"]] == ["done", "done", "cancelled", "cancelled"]
 
     console.click("#queuePause")
-    console.wait("document.querySelector('#queuePause').textContent === 'pause'")
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 4", timeout=20)
-    console.wait("document.querySelectorAll('#queueList .q-dl').length === 4", timeout=10)
-    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
+    console.wait("document.querySelector('#queuePause').textContent === 'pause'", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 4", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-dl').length === 4", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=30)
 
 
 def test_pause_survives_reload_and_resume_continues(console):
@@ -1668,11 +1719,14 @@ def test_transient_fetch_retry_recovers_and_exhaustion_is_recorded(fast_console)
 def test_failed_youtube_download_retries_from_queue(fast_console):
     console = fast_console
     console.yt_open()
-    console.fill("#ytUrl", "https://youtu.be/flaky-one")
+    # the stub fails a flaky URL only on its first attempt for the whole server
+    # process: use a unique one so reruns against the same module server still fail
+    console.fill("#ytUrl", f"https://youtu.be/flaky-{os.urandom(4).hex()}")
     press_key(console.cdp, "Enter")
     console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
     console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.click("#ytAudio")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1", timeout=30)
     console.wait("document.querySelectorAll('#queueList .q-item.error').length === 1", timeout=30)
     console.wait("document.querySelector('#errCount').textContent === '1'", timeout=30)
     assert "simulated transient download failure" in console.eval(
@@ -2143,7 +2197,7 @@ def test_batch_finish_drops_evicted_run_blobs(fast_console):
     # blob writes and deletes for the finished batch are queued in IndexedDB
     # transactions: poll (bounded) until the store settles instead of reading
     # it while the last write is still in flight
-    deadline = time.time() + 15
+    deadline = time.time() + 30
     stale = None
     while True:
         keys = _idb_keys(console)
@@ -2325,17 +2379,18 @@ def test_server_history_download_all_zips_server_results(fast_stub_server, brows
     assert sorted(names) == ["dep-a.enhanced.wav", "dep-b.enhanced.wav"]
 
 
-def test_reload_mid_single_job_reattaches(console):
+def test_reload_mid_single_job_reattaches(slow_console):
+    console = slow_console
     console.upload(console.wav("single-mid.wav"))
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1", timeout=30)
     console.start()
-    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
-    console.wait("document.querySelectorAll('#queueList .q-item.running').length === 1", timeout=5)
-    console.wait("localStorage.getItem('reuseActive') !== null", timeout=5)
+    console.wait("document.querySelector('#run').classList.contains('stop') && "
+                 "document.querySelectorAll('#queueList .q-item.running').length === 1 && "
+                 "localStorage.getItem('reuseActive') !== null", timeout=30)
     console.reload()
-    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
-    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
-    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=10)
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=30)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=30)
     assert console.eval("document.querySelector('#download').getAttribute('download')") == "single-mid.enhanced.wav"
 
 
@@ -2412,10 +2467,10 @@ def test_reload_mid_batch_with_pending_download_resumes_it(console):
     # the YouTube download is still pending, even on a slow CI runner
     files = [console.wav(f"ovf-{i}.wav") for i in range(1, 7)]
     console.upload(*files)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 6")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 6", timeout=30)
     console.start()
-    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=10)
-    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=10)
+    console.wait("document.querySelector('#run').classList.contains('stop')", timeout=30)
+    console.wait("(() => { try { return !!(JSON.parse(localStorage.getItem('reuseQueue') || '{}').batch || {}).id; } catch { return false; } })()", timeout=30)
     # wait until the batch is actually running (not still collecting uploads)
     console.wait("""(async () => {
       const q = JSON.parse(localStorage.getItem('reuseQueue') || '{}');
@@ -2423,20 +2478,24 @@ def test_reload_mid_batch_with_pending_download_resumes_it(console):
       const r = await fetch('/batch/' + q.batch.id);
       if (!r.ok) return false;
       return (await r.json()).stage === 'running';
-    })()""", timeout=20)
-    console.click("#ytToggle")
+    })()""", timeout=30)
+    console.yt_open()
     console.fill("#ytUrl", "https://youtu.be/ovfdl001")
     press_key(console.cdp, "Enter")
-    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'", timeout=30)
+    console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.cdp.call("Page.addScriptToEvaluateOnNewDocument", {
         "source": "window.__errs = []; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));"
                   " window.addEventListener('unhandledrejection', (e) => window.__errs.push(String(e.reason && e.reason.message || e.reason)));"})
     console.click("#ytAudio")
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 7", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 7 && "
+                 "document.querySelectorAll('#queueList .q-yt').length === 1", timeout=30)
     console.reload()
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 7", timeout=30)
     # the batch finishes, then the restored download lands and its row runs to done
-    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 7", timeout=60)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 7", timeout=90,
+                 desc="restored batch and pending download rows done")
     assert console.eval("window.__errs") == []
 
 
