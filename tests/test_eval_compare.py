@@ -439,6 +439,16 @@ def test_cli_list_and_errors(tmp_path, capsys):
                    "--builtin"]) == 2  # missing output directories
 
 
+def test_listening_notes_non_object_json_is_pending(tmp_path):
+    m = _load()
+    p = tmp_path / "notes.json"
+    for body in ("[]", '"hello"', "42"):
+        p.write_text(body)
+        res = m.read_listening_notes(str(p), ["clip-noisy"])
+        assert res["status"] == "pending", (body, res)
+        assert "JSON object" in res["reason"]
+
+
 def test_perf_compare_handles_missing_values():
     m = _load()
     p = m._perf({"seconds": 10.0, "gpu": "L40S", "cost_usd": 0.01, "audio_seconds": 60.0}, 60.0)

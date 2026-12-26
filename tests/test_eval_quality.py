@@ -383,6 +383,21 @@ def test_real_suite_fetch_flag_and_fetch_only(tmp_path, monkeypatch, capsys):
     assert len(calls) == 2
 
 
+def test_real_suite_fetch_runtime_error_is_reported(tmp_path, monkeypatch, capsys):
+    m = _load()
+    manifest, _ = _real_suite(tmp_path)
+    for p in (tmp_path / "clips").glob("*.wav"):
+        p.unlink()
+
+    def boom(manifest_path=None, out_dir=None, force=False, quiet=False):
+        raise RuntimeError("download failed: https://example.com/x.wav")
+
+    monkeypatch.setattr(m.FETCH, "fetch_suite", boom)
+    rc = m.main(["--run", "--suite", "real", "--manifest", str(manifest), "--fetch"])
+    assert rc == 2
+    assert "download failed" in capsys.readouterr().err
+
+
 def test_real_suite_gate_fail(tmp_path, monkeypatch, capsys):
     m = _load()
     manifest, _ = _real_suite(tmp_path)

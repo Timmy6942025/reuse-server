@@ -218,7 +218,7 @@ def _iir_filt(hsos: np.ndarray, x: np.ndarray) -> np.ndarray:
 
 def _dc_block(data: np.ndarray, nsamples: int, p: _Params) -> None:
     ofs = p.sb
-    facc = float(data[ofs:nsamples - ofs].sum() / nsamples)
+    facc = float(data[ofs:nsamples - ofs].sum() / (nsamples - 2 * ofs))
     data[ofs:nsamples - ofs] -= facc
     for count in range(p.downsample):
         w = (0.5 + count) / p.downsample

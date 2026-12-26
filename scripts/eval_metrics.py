@@ -97,6 +97,7 @@ METRIC_SPECS = {
 }
 
 DEFAULT_METRICS = ("si_sdr", "lsd", "stoi", "pesq", "hf_db", "max_abs", "snr_db")
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".mp4", ".aiff", ".aif")
 
 
 def _load_pure_pesq():
@@ -226,8 +227,12 @@ def _stft_frames(x: np.ndarray, win_size: int = 256, fft_size: int = 512,
                  overlap: int = 2) -> np.ndarray:
     hop = win_size // overlap
     w = np.hanning(win_size + 2)[1:-1]
+    if len(x) <= win_size:
+        return np.zeros((0, fft_size // 2 + 1), dtype=complex)
     frames = [np.fft.rfft(w * x[i:i + win_size], n=fft_size)
               for i in range(0, len(x) - win_size, hop)]
+    if not frames:
+        return np.zeros((0, fft_size // 2 + 1), dtype=complex)
     return np.array(frames)
 
 
@@ -246,9 +251,13 @@ def _overlap_and_add(frames: np.ndarray, hop: int) -> np.ndarray:
 
 def _remove_silent_frames(x: np.ndarray, y: np.ndarray, dyn_range: float = 40.0,
                           framelen: int = 256, hop: int = 128):
+    if len(x) <= framelen:
+        return np.zeros(0), np.zeros(0)
     w = np.hanning(framelen + 2)[1:-1]
     x_frames = np.array([w * x[i:i + framelen] for i in range(0, len(x) - framelen, hop)])
     y_frames = np.array([w * y[i:i + framelen] for i in range(0, len(x) - framelen, hop)])
+    if x_frames.ndim == 1 or len(x_frames) == 0:
+        return np.zeros(0), np.zeros(0)
     x_energies = 20 * np.log10(np.linalg.norm(x_frames, axis=1) + EPS)
     mask = (np.max(x_energies) - dyn_range - x_energies) < 0
     return _overlap_and_add(x_frames[mask], hop), _overlap_and_add(y_frames[mask], hop)
@@ -265,6 +274,8 @@ def stoi(cand: np.ndarray, ref: np.ndarray, sr: int) -> float:
         x = _resample_oct(x, 10000, int(sr))
         y = _resample_oct(y, 10000, int(sr))
     x, y = _remove_silent_frames(x, y)
+    if len(x) == 0:
+        return 1e-5
     x_spec = _stft_frames(x).T
     y_spec = _stft_frames(y).T
     n_frames = 30
@@ -447,7 +458,7 @@ def _match_outputs(cand_dir: Path, ref_dir: Path) -> list[tuple[Path, Path]]:
     def index(d: Path) -> dict[str, Path]:
         out = {}
         for p in sorted(d.iterdir()):
-            if not p.is_file():
+            if not p.is_file() or p.suffix.lower() not in AUDIO_EXTS:
                 continue
             stem = p.stem
             if stem.endswith(".enhanced"):
@@ -568,7 +579,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         rows = []
         for cand_p, ref_p in pairs:
-            res = score_files(cand_p, ref_p, a.ref_kind, metrics, a.pesq_mode)
+            try:
+                res = score_files(cand_p, ref_p, a.ref_kind, metrics, a.pesq_mode)
+            except (FileNotFoundError, ValueError, subprocess.CalledProcessError) as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
             rows.append({"name": cand_p.name, "metrics": res})
             parts = "  ".join(f"{k} {_fmt_value(k, v)}" for k, v in res.items())
             print(f"{cand_p.name:<32} {parts}")

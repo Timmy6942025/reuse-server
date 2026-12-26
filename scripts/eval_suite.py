@@ -9,6 +9,7 @@ scripts/eval_quality.py (runs the gate on them). It has no third-party imports.
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -61,7 +62,8 @@ def validate_transform(spec, where: str) -> dict:
     if kind not in TRANSFORMS:
         _fail(where, f"unknown transform type {kind!r} (expected one of {', '.join(TRANSFORMS)})")
     if kind == "mix_noise":
-        if not isinstance(spec.get("snr_db"), (int, float)):
+        snr = spec.get("snr_db")
+        if not isinstance(snr, (int, float)) or not math.isfinite(snr):
             _fail(where, "mix_noise needs numeric snr_db")
         validate_source(spec.get("noise"), where + ".noise")
     elif kind == "convolve_rir":
@@ -73,8 +75,9 @@ def validate_transform(spec, where: str) -> dict:
         t = spec.get("threshold")
         if not isinstance(t, (int, float)) or not (0 < t <= 1):
             _fail(where, "clip threshold must be in (0, 1]")
-    for key in ("start_s", "duration_s"):
-        if key in spec and (not isinstance(spec[key], (int, float)) or spec[key] < 0):
+    for key in ("start_s", "duration_s", "noise_offset_s"):
+        if key in spec and (not isinstance(spec[key], (int, float))
+                            or not math.isfinite(spec[key]) or spec[key] < 0):
             _fail(where, f"{key} must be a non-negative number")
     return spec
 

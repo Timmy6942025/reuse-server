@@ -147,6 +147,25 @@ def test_manifest_rejects_bad_inputs(suite):
         {"type": "convolve_rir", "rir": good["source"], "rir_channel": -1})), "rir_channel")
 
 
+def test_manifest_rejects_non_finite_and_negative_transform_numbers(suite):
+    base = json.loads(json.dumps(suite.load_manifest()))
+    noisy_idx = next(i for i, c in enumerate(base["clips"])
+                     if c["transform"]["type"] == "mix_noise")
+    for value in (float("nan"), float("inf")):
+        m = json.loads(json.dumps(base))
+        m["clips"][noisy_idx]["transform"]["snr_db"] = value
+        with pytest.raises(ValueError, match="snr_db"):
+            suite.validate_manifest(m, "test.json")
+        m = json.loads(json.dumps(base))
+        m["clips"][noisy_idx]["transform"]["start_s"] = value
+        with pytest.raises(ValueError, match="start_s"):
+            suite.validate_manifest(m, "test.json")
+    m = json.loads(json.dumps(base))
+    m["clips"][noisy_idx]["transform"]["noise_offset_s"] = -1.0
+    with pytest.raises(ValueError, match="noise_offset_s"):
+        suite.validate_manifest(m, "test.json")
+
+
 def test_validate_source_kinds(suite):
     sha = "0" * 64
     base = {"dataset_name": "d", "license": "CC0", "attribution": "a", "sha256": sha}

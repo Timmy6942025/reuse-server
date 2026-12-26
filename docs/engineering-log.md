@@ -1034,3 +1034,41 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `tests/test_youtube.py`, `tests/test_dev_server.py` and
   `tests/test_cli_helpers.py`; the lifecycle test checks the ingest reports
   `ext: "m4a"` and serves `audio/mp4`. No Modal GPU spend.
+
+## Eval harness and metrics bug sweep
+
+- **PESQ DC removal (`scripts/pesq_pure.py`).** `_dc_block` subtracted the
+  5-sample mean over the active interior divided by the whole padded length
+  (`Nsamples` = signal + 2 x SEARCHBUFFER x downsample) instead of the
+  interior length (`Nsamples - 2 * ofs`), leaving ~37 % of a DC offset in the
+  signal before filtering and alignment. It now divides by the interior
+  length, matching the ITU P.862 reference.
+- **STOI on short signals (`scripts/eval_metrics.py`).** Signals shorter than
+  one 256-sample frame (e.g. < 26 ms at 16 kHz, < 410 samples at 16 kHz after
+  resampling to 10 kHz) raised `numpy.exceptions.AxisError` inside
+  `_remove_silent_frames`, so `stoi` and `score_pair` reported a spurious
+  error for the same inputs that already use the `1e-5` short-signal sentinel.
+  Empty frame sets now return that sentinel consistently.
+- **Metrics CLI directory mode (`scripts/eval_metrics.py`).** `--cand-dir` /
+  `--ref-dir` matched every regular file by stem (so a shared `manifest.json`
+  or `.DS_Store` was fed to ffprobe) and let scoring errors (e.g. sample-rate
+  mismatch) escape as tracebacks. Matching is now limited to audio
+  extensions, and per-pair failures print `error: ...` and exit 2 like the
+  single-file mode.
+- **Listening notes parsing (`scripts/eval_compare.py`).** A valid JSON notes
+  file that was not an object (`[]`, `"x"`, `42`) crashed
+  `read_listening_notes` with `AttributeError`; it now returns `pending` with
+  a reason instead of raising during the comparison pipeline.
+- **Fetch failures in `eval_quality.py`.** `--run --suite real --fetch` let
+  `RuntimeError` from `fetch_eval_suite` (e.g. a failed download) escape as a
+  traceback; `main` now catches it and exits 2.
+- **Real-suite manifest validation (`scripts/eval_suite.py`).** Non-finite
+  `snr_db` / `start_s` / `duration_s` values and negative or non-finite
+  `noise_offset_s` passed validation (NaN comparisons are false) and failed
+  later in fetching. `validate_transform` now rejects non-finite numbers and
+  validates `noise_offset_s`.
+- **Tests.** Added regression tests (all fail on the pre-fix scripts) in
+  `tests/test_pesq_pure.py`, `tests/test_eval_metrics.py`,
+  `tests/test_eval_compare.py`, `tests/test_eval_quality.py` and
+  `tests/test_eval_suite.py`. `python scripts/check_docs.py` (17 checks) and
+  `python scripts/check_attribution.py` pass; no Modal spend.
