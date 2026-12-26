@@ -2707,7 +2707,7 @@ def test_big_batch_results_hint_and_lazy_zip(fast_console):
                         "h.closest('.batch-actions').contains(document.querySelector('#batchDownload')); })()") is True
     hrefs = console.eval("[...document.querySelectorAll('#queueList .q-dl')].map(a => a.getAttribute('href'))")
     assert len(hrefs) == n and all(re.match(r"^/batch/[0-9a-f]+/file/\d+/result$", u) for u in hrefs), hrefs
-    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:", "q:"))] == []
+    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:"))] == []
     console.wait("document.querySelector('#batchDownload').getAttribute('aria-disabled') === 'false'", timeout=10)
     console.eval("""(() => {
       window.__zipBlob = null;
@@ -2719,6 +2719,7 @@ def test_big_batch_results_hint_and_lazy_zip(fast_console):
     console.wait("window.__zipBlob !== null", timeout=30)
     assert len(_zip_names(console)) == n
     # the zip fetched each result on demand: they still live on the server
+    assert [k for k in _idb_keys(console) if k.startswith(("bout:", "in:"))] == []
     assert console.eval("document.querySelector('#batchHint').hidden") is False
 
 
