@@ -526,6 +526,19 @@ def test_fused_mamba_pre_matches_stock_ops():
     assert torch.equal(x_dbl[:, 4:20], x_dbl_ref[..., 4:20].transpose(1, 2))
     assert torch.equal(x_dbl[:, 20:36], x_dbl_ref[..., 20:36].transpose(1, 2))
 
+    # flip_x reads the real rows in reverse: identical to running on the
+    # flipped (and re-padded) input, including zero padding past L
+    Lp = L + 5
+    x_pad = torch.nn.functional.pad(x, (0, 0, 0, Lp - L))
+    x_flip = torch.nn.functional.pad(torch.flip(x, dims=[1]), (0, 0, 0, Lp - L))
+    c_flip, z_flip, xd_flip = TorchFusedLN().mamba_pre(
+        x_pad, in_w, conv_w, conv_b, xp_w, B, Lp, flip_x=True, src_len=L)
+    c_base, z_base, xd_base = TorchFusedLN().mamba_pre(
+        x_flip, in_w, conv_w, conv_b, xp_w, B, Lp)
+    assert torch.equal(c_flip, c_base) and torch.equal(z_flip, z_base)
+    assert torch.equal(xd_flip, xd_base)
+    assert not torch.equal(c_flip, conv_out)
+
 
 def test_cuda_fused_ln_mamba_pre_passes_fp32_conv_weights():
     torch = pytest.importorskip("torch")
@@ -550,6 +563,30 @@ def test_cuda_fused_ln_mamba_pre_passes_fp32_conv_weights():
     assert seen["conv_w"].dtype == torch.float32 and seen["conv_w"].is_contiguous()
     assert seen["conv_b"].dtype == torch.float32 and seen["conv_b"].is_contiguous()
     assert torch.equal(seen["conv_w"], conv_w) and torch.equal(seen["conv_b"], conv_b)
+    assert w.has_mamba_pre_flip is False
+
+    # extension with mamba_pre_ex: xp_w zero-padded to 64 rows and flip_x passed
+    class ModEx:
+        def mamba_pre_ex(self, x, in_w, conv_w, conv_b, xp_w, B, L, flip_x, src_len):
+            seen.update(xp_w=xp_w, flip_x=flip_x, B=B, L=L, src_len=src_len)
+            return x, x, x
+
+    w2 = CudaFusedLN(ModEx())
+    assert w2.has_mamba_pre_flip is True
+    w2.mamba_pre(x, in_w, conv_w, conv_b, xp_w, 2, 8, flip_x=True)
+    xp = seen["xp_w"]
+    assert seen["flip_x"] is True and (seen["B"], seen["L"]) == (2, 8)
+    assert seen["src_len"] == 8
+    w2.mamba_pre(x, in_w, conv_w, conv_b, xp_w, 2, 8, flip_x=True, src_len=6)
+    assert seen["src_len"] == 6
+    assert xp.dtype == torch.bfloat16 and xp.shape == (64, 256) and xp.is_contiguous()
+    assert torch.equal(xp[:36], xp_w.to(torch.bfloat16))
+    assert torch.equal(xp[36:], torch.zeros(28, 256, dtype=torch.bfloat16))
+    # cached: same tensor back, and the 64-row input is passed through as-is
+    assert w2._bf16_xproj(xp_w) is xp
+    xp64 = torch.zeros(64, 256, dtype=torch.bfloat16)
+    w2.mamba_pre(x, in_w, conv_w, conv_b, xp64, 2, 8)
+    assert seen["xp_w"] is w2._bf16_xproj(xp64) and seen["flip_x"] is False
 
 
 def test_mamba_fused_respects_control_flags_and_shape_checks(monkeypatch):
@@ -915,6 +952,114 @@ def test_tfmamba_block_forward_fused_mamba_post_path(monkeypatch):
     assert last[0] is False and last[4:9] == (b, f, t, pad_f, 0)
     assert last[9:] == (False, False, True, False)
     assert y_last.shape == (b, c, t, f)
+
+
+def test_tfmamba_block_forward_fused_flip_path(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+    import reuse_core.pytorch_model as pm
+
+    scans = []
+
+    class Scan:
+        def fwd_dt(self, *args):
+            scans.append(args[0].shape)
+            return (args[0],)
+
+    ssi = types.ModuleType("mamba_ssm.ops.selective_scan_interface")
+    ssi.selective_scan_cuda = Scan()
+    mamba = types.ModuleType("mamba_ssm")
+    ops = types.ModuleType("mamba_ssm.ops")
+    ops.selective_scan_interface = ssi
+    mamba.ops = ops
+    ein = types.ModuleType("einops")
+    ein.rearrange = lambda x, pattern: x.transpose(1, 2)
+    for name, mod in {"mamba_ssm": mamba, "mamba_ssm.ops": ops,
+                      "mamba_ssm.ops.selective_scan_interface": ssi, "einops": ein}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    cfg = {"model_cfg": {"hid_feature": 64, "d_state": 16, "d_conv": 4, "expand": 4}}
+    blk = pm.TFMambaBlock(cfg)
+    blk.pad_mode = 3
+    b, t, f, c = 1, 8, 6, 64
+    pad_t, pad_f = blk._pad_to(t), blk._pad_to(f)
+    s_fp32 = torch.randn(b * f, t, c)
+    s_bf16 = torch.zeros(b * f, pad_t, c, dtype=torch.bfloat16)
+    s_flip = torch.ones(b * f, pad_t, c, dtype=torch.bfloat16)
+    pre_calls, post_calls = [], []
+
+    class Fused:
+        has_mamba_pre = True
+        use_mamba_pre = True
+        has_mamba_pre_flip = True
+        has_mamba_post = True
+        use_mamba_post = True
+
+        def mamba_pre(self, x, in_w, conv_w, conv_b, xp_w, B, L, flip_x=False, src_len=0):
+            pre_calls.append((x.data_ptr(), B, L, flip_x, src_len))
+            return (torch.zeros(B, 256, L, dtype=torch.bfloat16),
+                    torch.zeros(B, 256, L, dtype=torch.bfloat16),
+                    torch.zeros(B, 36, L, dtype=torch.bfloat16))
+
+        def scan_params(self, fw):
+            return (torch.zeros(256, 16), torch.ones(256), torch.zeros(256),
+                    torch.zeros(256, 4, dtype=torch.bfloat16))
+
+        def mamba_post(self, z_fw, z_bw, residual, mb, B, L, J, Lp, Lp_next,
+                       transpose_out, write_fp32, write_bf16, write_flip):
+            post_calls.append((mb is blk.time_mamba, B, L, J, Lp, Lp_next, write_flip))
+            if transpose_out:
+                return (torch.zeros(B * L * J, 64),
+                        torch.zeros(B * L, Lp_next, 64, dtype=torch.bfloat16),
+                        torch.zeros(0, dtype=torch.bfloat16))
+            return None, torch.zeros(B * J * L, 64, dtype=torch.bfloat16), None
+
+    fused = Fused()
+    y = blk.forward_fused(s_fp32, s_bf16, s_flip, fused, b, t, f, is_last=False)
+    assert len(pre_calls) == 4 and len(scans) == 4
+    # backward scans read the same tensor as the forward scan with flip_x
+    assert pre_calls[0][0] == pre_calls[1][0] and pre_calls[0][3] is False
+    assert pre_calls[1][3] is True and pre_calls[1][4] == t
+    assert pre_calls[0][0] == s_bf16.data_ptr() and pre_calls[2][0] == pre_calls[3][0]
+    assert pre_calls[2][3] is False and pre_calls[3][3] is True and pre_calls[3][4] == f
+    # s_flip is never read and mamba_post never writes y_flip
+    assert s_flip.data_ptr() not in {p[0] for p in pre_calls}
+    assert [p[-1] for p in post_calls] == [False, False]
+    assert post_calls[0][0] is True and post_calls[1][0] is False
+    assert isinstance(y, tuple) and len(y) == 3 and y[2].numel() == 0
+
+    # scan-pair failure after mamba_post: y_flip is reconstructed for the tail
+    class Fused2(Fused):
+        def norm_residual(self, out, residual, w, b_, eps, B, L, J, Lp_next,
+                          transpose_out, write_fp32, write_bf16, write_flip):
+            if transpose_out:
+                return (torch.zeros(B * L * J, 64),
+                        torch.zeros(B * L, Lp_next, 64, dtype=torch.bfloat16),
+                        None)
+            return None, torch.zeros(B * J * L, 64, dtype=torch.bfloat16), None
+
+    seen_flip = {}
+
+    def fake_fwd(self, x_bf16, xb_bf16, x_fp32, fused):
+        seen_flip["xb"] = xb_bf16.shape
+        return torch.zeros(x_bf16.shape[0] * (t if x_bf16.shape[0] == b * f else f), 64,
+                           dtype=torch.bfloat16)
+
+    pairs = {"n": 0}
+
+    def fake_pair(self, x_bf16, xb_bf16, fused, flip_bw=False, real_len=0):
+        pairs["n"] += 1
+        if pairs["n"] == 1:
+            zeros = (torch.zeros(x_bf16.shape[0], 256, x_bf16.shape[1], dtype=torch.bfloat16),)
+            return zeros, zeros
+        return None, None
+
+    monkeypatch.setattr(pm.MambaBlock, "forward_fused", fake_fwd)
+    monkeypatch.setattr(pm.MambaBlock, "_mamba_scan_pair", fake_pair)
+    y2 = blk.forward_fused(s_fp32, s_bf16, s_flip, Fused2(), b, t, f, is_last=False)
+    assert pairs["n"] == 2 and seen_flip["xb"] == (b * t, pad_f, 64)
+    assert isinstance(y2, tuple) and len(y2) == 3
 
 
 def test_tfmamba_block_forward_fused_mamba_post_fallback(monkeypatch):

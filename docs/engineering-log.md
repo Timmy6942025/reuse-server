@@ -1379,3 +1379,67 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   (8m45s); `scripts/check_docs.py` 17 checks and
   `scripts/check_attribution.py --range origin/main..HEAD` clean. No Modal GPU
   spend.
+
+
+
+## Block kernels round 2: WMMA x_proj and no y_flip materialization (REUS-100)
+
+- **Profile (30 s / 48 kHz probe `speech30.wav`, shipped bf16 path, L40S).**
+  encoder 58.3 ms, 30 Mamba blocks 755.7 ms, decoders 25.7 ms, e2e 0.840 s.
+  Blocks by kernel: `mamba_pre` 334.6 ms (120 calls, 2.79 ms/call), patched
+  scan `selective_scan_fwd_warp` 282.4 ms (120 calls, 2.35 ms/call),
+  `mamba_post` 121.6 ms (60 calls), `prep_input` 0.7 ms, remaining glue
+  ~16 ms.
+- **`mamba_pre` x_proj on WMMA (`fused_ln.cu`).** The scalar x_proj row
+  helper (per-thread fp32 dot products over 256 d for 36 outputs) is replaced
+  by bf16 WMMA tiles: A = the conv+silu staging `cs` viewed as [64 l × 64 d]
+  col-major (ld 64), B = the x_proj weight zero-padded to 64 rows viewed as
+  [64 d × 64 o] col-major (ld 256); the 8 warps cover the 4×4 16×16 tiles.
+  The x_proj accumulators stay in registers across the four x chunks, are
+  parked in `cbuf` after the eight-chunk loop, and export to the `x_dbl`
+  layout. `mamba_pre_kernel` uses 68 registers, 0 spills; isolated 2.135 ms
+  (time 481×1536) / 2.215 ms (freq 1501×512). A 36-row `xp_w` passed to the
+  extension is zero-padded on the host; `CudaFusedLN` caches the padded bf16
+  weight.
+- **No y_flip materialization.** `mamba_pre_ex(..., flip_x, src_len)` (the
+  `mamba_pre` entry point is unchanged) reads the first `src_len` input rows
+  in reverse and zero-fills the padded tail inside the pre kernel, so the
+  backward branch consumes the unflipped `y_bf16` directly (verified
+  bit-identical to the explicit flipped-and-padded input). `TFMambaBlock.forward_fused`
+  now passes `write_flip=False` to `mamba_post`, dropping the y_flip buffer
+  and its duplicate transpose/pad writes; `_flip_pad` reconstructs y_flip only
+  if the second scan pair fails mid-block. `REUSE_MAMBA_PRE`,
+  `REUSE_MAMBA_POST`, `REUSE_FUSED_LN_SO` gates and the pure-torch/stock
+  fallbacks are unchanged; an older `.so` without `mamba_pre_ex`
+  (`has_mamba_pre_flip` false) keeps the write_flip path.
+- **Numerics.** The WMMA x_proj fp32 accumulation order differs from the
+  previous scalar sum: x_dbl matches the reference within 1-2 bf16 ulp
+  (1-24 diffs per 4.6k-36.9k elements; 5/5040 vs stock on real checkpoint
+  weights), conv_out/z unchanged (0-1 ulp). The flipped read is bit-identical.
+  30 s probe fresh-process A/B candidate vs base: SI-SDR 47.68 dB, max abs
+  0.0052. 600 s CLI output candidate vs base: SI-SDR 47.7 dB, max abs 0.0065
+  (mono) / 0.0081 (stereo) — the same bf16 accumulation-order jitter class as
+  the original fused `mamba_pre` (47.79 dB / 0.0067).
+- **Performance (L40S, shipped config).** 30 s probe fresh-process A/B
+  (2 runs each): 0.8414 s base (0.8276/0.8551) → 0.8024 s candidate
+  (0.8009/0.8040) = **1.049x, −39 ms**; profile: `mamba_pre` 329.9 → 311.2
+  ms/window, `mamba_post` 121.3 → 114.6 ms/window, scan unchanged. 600 s real
+  CLI (`--sr 48000 --amp bf16 --out-ext flac`): mono GPU pass 23.0 → 22.7 s
+  (gpu_only 22.4 → 22.1), stereo GPU pass 48.4 → 44.4 s (gpu_only 47.4 →
+  43.5, −8.2%; rtf_gpu 0.079 → 0.072).
+- **Quality.** Real 20-clip suite (`scripts/eval_quality.py --suite real
+  --run`) gate **PASS**: worst SI-SDR 42.50 dB (reverb-librispeech-large;
+  42.69 before), worst LSD 0.24 (0.26 before), mean 44.27 vs 44.31, 9 clips
+  better / 10 worse / 1 equal (worst −0.57 dB, best +0.65 dB) — symmetric
+  bf16-order jitter. 9-condition clean-GT suite with `--control`: container
+  noise floor 0.0000; candidate versus production max abs 0.000 on all 9
+  clips when run on the same shipped build.
+- **Tests.** `tests/test_reuse_core.py`: flip_x reference check (flipped read
+  equals explicit flipped padded input), `CudaFusedLN` padding/pass-through
+  of `xp_w` and the `flip_x/src_len` args, and the `forward_fused` flip path
+  (backward scans get `flip_x` with real lengths t/f, `s_flip` unread,
+  `write_flip` false, y_flip rebuilt on a failed scan pair). `bench_block.py`
+  gains `kernel_checks` and `ab_fresh`; `modal_kernel.py` gains
+  `block_profile`, `block_checks`, `block_ab_fresh`, `ship_ln`. The new
+  `reuse_fused_ln.so` replaced `/kernel/ship/reuse_fused_ln.so` (previous
+  backed up at `/kernel/test/reuse_fused_ln_prev.so`). No deploys.

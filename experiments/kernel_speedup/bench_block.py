@@ -403,13 +403,192 @@ def verify_mamba_pre(wav_raw: bytes, repeats: int = 4) -> dict:
     return out
 
 
+def load_ext(path: str):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("reuse_fused_ln", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def kernel_checks(so_path: str = "/kernel/test/reuse_fused_ln.so") -> dict:
+    """mamba_pre WMMA x_proj + flip_x checks against the reference and stock ops."""
+    from reuse_core.fused_ln import CudaFusedLN, TorchFusedLN
+
+    ext = load_ext(so_path)
+    out: dict = {"so_path": so_path, "has_mamba_pre": hasattr(ext, "mamba_pre"),
+                 "has_mamba_pre_ex": hasattr(ext, "mamba_pre_ex")}
+    if not out["has_mamba_pre_ex"]:
+        return out
+    cuda = CudaFusedLN(ext)
+    ref = TorchFusedLN()
+    torch.manual_seed(0)
+    in_w = torch.randn(512, 64, device="cuda") * 0.1
+    conv_w = torch.randn(256, 4, device="cuda") * 0.2
+    conv_b = torch.randn(256, device="cuda") * 0.1
+    xp_w = torch.randn(36, 256, device="cuda") * 0.1
+
+    checks = {}
+    for (B, L) in [(2, 64), (2, 65), (3, 130), (2, 512)]:
+        for flip in (False, True):
+            torch.manual_seed(B * 1000 + L)
+            x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+            c = cuda.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L, flip_x=flip)
+            r = ref.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L, flip_x=flip)
+            rec = {}
+            for name, a, b in zip(("conv_out", "z", "x_dbl"), c, r):
+                d = (a.float() - b.float()).abs()
+                rec[name] = {"max_abs": float(d.max()), "num_diff": int((a != b).sum()),
+                             "numel": a.numel()}
+            checks[f"B{B}_L{L}_flip{int(flip)}"] = rec
+    out["vs_reference"] = checks
+
+    eq = {}
+    for (B, L) in [(2, 70), (3, 130)]:
+        torch.manual_seed(B * 7 + L)
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        Lp = L + 37
+        xp = torch.nn.functional.pad(x, (0, 0, 0, 37))
+        xf = torch.nn.functional.pad(torch.flip(x, dims=[1]), (0, 0, 0, 37))
+        a = cuda.mamba_pre(xp, in_w, conv_w, conv_b, xp_w, B, Lp, flip_x=True, src_len=L)
+        b = cuda.mamba_pre(xf, in_w, conv_w, conv_b, xp_w, B, Lp)
+        eq[f"B{B}_L{L}"] = all(torch.equal(i, j) for i, j in zip(a, b))
+    out["flip_equals_explicit"] = eq
+
+    from server_cuda import CudaEnhancer
+
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    fw = enh.model.TSMamba[0].time_mamba.forward_blocks
+    from causal_conv1d import causal_conv1d_fn
+
+    stock = {}
+    for flip in (False, True):
+        torch.manual_seed(7)
+        B, L = 2, 70
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        c, z, xd = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                  fw.conv1d.bias, fw.x_proj.weight, B, L, flip_x=flip,
+                                  src_len=L if flip else 0)
+        xin = torch.flip(x, dims=[1]).contiguous() if flip else x
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            xz = torch.nn.functional.linear(xin, fw.in_proj.weight).transpose(1, 2).contiguous()
+            xpart, zpart = xz[:, :256], xz[:, 256:]
+            co = causal_conv1d_fn(xpart, fw.conv1d.weight.view(256, 4), fw.conv1d.bias,
+                                  activation="silu")
+            xdb = torch.nn.functional.linear(
+                co.transpose(1, 2), fw.x_proj.weight).transpose(1, 2).contiguous()
+        rec = {}
+        for name, a, b in zip(("conv_out", "z", "x_dbl"), (c, z, xd), (co, zpart, xdb)):
+            d = (a.float() - b.float()).abs()
+            rec[name] = {"max_abs": float(d.max()), "mean_abs": float(d.mean()),
+                         "num_diff": int((a != b).sum()), "numel": a.numel()}
+        stock[f"flip{int(flip)}"] = rec
+    out["vs_stock"] = stock
+
+    ms = {}
+    for name, (B, L) in {"time_481x1536": (481, 1536), "freq_1501x512": (1501, 512)}.items():
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        ms[name] = {f"flip{int(f)}": time_cuda(
+            lambda: cuda.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L, flip_x=f), n=5, warmup=2)
+            for f in (False, True)}
+        del x
+        torch.cuda.empty_cache()
+    out["kernel_ms"] = ms
+    return out
+
+
+_AB_SUBPROC = r'''
+import json, os, sys, time
+sys.path.insert(0, "/root")
+import numpy as np, torch
+from server_cuda import CudaEnhancer
+wav = np.load("/tmp/ab_wav.npy")
+enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+enh(wav, 48000)
+torch.cuda.synchronize()
+ts = []
+y = None
+for _ in range(3):
+    torch.cuda.synchronize()
+    t0 = time.time()
+    y = enh(wav, 48000)
+    torch.cuda.synchronize()
+    ts.append(round(time.time() - t0, 4))
+np.save("/tmp/ab_out_%s.npy" % os.environ["AB_TAG"], y)
+prof = {}
+with torch.no_grad():
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as pr:
+        enh(wav, 48000)
+        torch.cuda.synchronize()
+for evt in pr.key_averages():
+    us = getattr(evt, "self_device_time_total", 0.0) or getattr(evt, "self_cuda_time_total", 0.0)
+    if us > 0:
+        prof[evt.key[:90]] = [evt.count, round(us / 1000.0, 2)]
+print(json.dumps({"tag": os.environ["AB_TAG"], "ts": ts, "median": sorted(ts)[1],
+                  "flags": {"pre": getattr(enh.fused_ln, "has_mamba_pre", False),
+                            "flip": getattr(enh.fused_ln, "has_mamba_pre_flip", False),
+                            "post": getattr(enh.fused_ln, "has_mamba_post", False)},
+                  "prof": prof}))
+'''
+
+
+def ab_fresh(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
+             cand_so: str = "/kernel/test/reuse_fused_ln.so", runs: int = 2) -> dict:
+    """Fresh-process A/B of two extensions through the production bf16 path."""
+    import os
+    import subprocess
+    import sys
+
+    wav = decode_wav(wav_raw)
+    np.save("/tmp/ab_wav.npy", wav)
+    script = "/tmp/ab_sub.py"
+    with open(script, "w") as f:
+        f.write(_AB_SUBPROC)
+    env0 = dict(os.environ)
+    env0.pop("REUSE_MAMBA_POST", None)
+    env0.pop("REUSE_MAMBA_PRE", None)
+    res = {"base": [], "cand": []}
+    for r in range(runs):
+        order = [("base", base_so), ("cand", cand_so)] if r % 2 == 0 else [("cand", cand_so),
+                                                                           ("base", base_so)]
+        for name, so in order:
+            env = dict(env0)
+            env["REUSE_FUSED_LN_SO"] = so
+            env["AB_TAG"] = f"{name}_{r}"
+            p = subprocess.run([sys.executable, script], capture_output=True, text=True, env=env,
+                               timeout=600)
+            line = [ln for ln in p.stdout.splitlines() if ln.startswith("{")]
+            if not line:
+                res[name].append({"error": (p.stderr or p.stdout)[-800:]})
+                continue
+            res[name].append(json.loads(line[-1]))
+    out = {"runs": res}
+    for name in ("base", "cand"):
+        meds = [r["median"] for r in res[name] if "median" in r]
+        if meds:
+            out[f"{name}_medians"] = meds
+            out[f"{name}_mean"] = round(sum(meds) / len(meds), 4)
+    if "base_mean" in out and "cand_mean" in out:
+        out["speedup"] = round(out["base_mean"] / out["cand_mean"], 4)
+        yb = np.load("/tmp/ab_out_base_0.npy")
+        yc = np.load("/tmp/ab_out_cand_0.npy")
+        out["si_sdr_cand_vs_base"] = round(si_sdr(yc, yb), 2)
+        out["max_abs_cand_vs_base"] = float(np.abs(yc - yb).max())
+        out["byte_identical"] = bool(np.array_equal(yb, yc))
+    return out
+
+
 if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["profile", "verify"])
+    ap.add_argument("mode", choices=["profile", "verify", "checks"])
     ap.add_argument("--wav", required=True)
     a = ap.parse_args()
+    if a.mode == "checks":
+        print(json.dumps(kernel_checks(), indent=1))
+        raise SystemExit(0)
     raw = Path(a.wav).read_bytes()
     fn = {"profile": profile, "verify": verify_mamba_pre}[a.mode]
     print(json.dumps(fn(raw), indent=1))
