@@ -413,6 +413,9 @@ _HTTP_5XX_RE = re.compile(r"http error 5\d\d")
 _HTTP_4XX_RE = re.compile(r"http error 4\d\d")
 _BOT_CHECK = ("confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm",
               "not a bot")
+# A 403 on the media transfer (not the watch page) is YouTube throttling the
+# signed stream URL: it clears on a fresh attempt, unlike a webpage 403.
+_MEDIA_403 = ("unable to download video data: http error 403",)
 
 
 def _is_transient(text: str) -> bool:
@@ -421,6 +424,8 @@ def _is_transient(text: str) -> bool:
     if any(m in low for m in _NON_RETRYABLE):
         return False
     if any(m in low for m in _BOT_CHECK):
+        return True
+    if any(m in low for m in _MEDIA_403):
         return True
     if _HTTP_4XX_RE.search(low) and "http error 429" not in low:
         return False
