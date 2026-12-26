@@ -83,6 +83,17 @@ def test_stoi_and_pesq_behaviour():
     assert m.stoi(s48, s48, sr48) > 0.99
 
 
+def test_stoi_short_signals_return_sentinel_instead_of_raising():
+    m = _load()
+    for n in (1, 10, 64, 100, 256, 300, 400):
+        x = 0.1 * np.ones(n)
+        for sr in (10000, 16000, 48000):
+            assert m.stoi(x, x, sr) == 1e-5, (n, sr)
+    res = m.score_pair(0.1 * np.ones(100), 0.1 * np.ones(100), 16000, "clean", ["stoi"])
+    assert res["stoi"]["value"] == 1e-5
+    assert res["stoi"]["error"] is None
+
+
 def test_score_pair_labels_reference_and_applicability():
     m = _load()
     sr = 16000
@@ -156,6 +167,36 @@ def test_cli_scores_pair_and_dirs(tmp_path, capsys):
     res = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
     assert len(res["rows"]) == 1 and res["rows"][0]["name"] == "a.enhanced.wav"
     assert set(res["rows"][0]["metrics"]) == {"si_sdr", "lsd"}
+
+
+def test_cli_dir_mode_ignores_non_audio_and_reports_mismatch(tmp_path, capsys):
+    m = _load()
+    sr = 16000
+    clean = _speech(sr, sr)
+    noisy = clean + 0.01 * np.random.default_rng(5).standard_normal(len(clean))
+    cdir, rdir = tmp_path / "cand_dir", tmp_path / "ref_dir"
+    cdir.mkdir()
+    rdir.mkdir()
+    _write_wav(cdir / "a.enhanced.wav", noisy, sr)
+    _write_wav(rdir / "a.wav", clean, sr)
+    for d in (cdir, rdir):
+        (d / "manifest.json").write_text("{}")
+        (d / ".DS_Store").write_bytes(b"\x00")
+    rc = m.main(["--cand-dir", str(cdir), "--ref-dir", str(rdir), "--ref-kind", "clean",
+                 "--metrics", "si_sdr", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    res = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+    assert [r["name"] for r in res["rows"]] == ["a.enhanced.wav"]
+
+    bad_dir = tmp_path / "bad_dir"
+    bad_dir.mkdir()
+    _write_wav(bad_dir / "b.enhanced.wav", noisy, 48000)
+    _write_wav(rdir / "b.wav", clean, sr)
+    rc = m.main(["--cand-dir", str(bad_dir), "--ref-dir", str(rdir), "--ref-kind", "clean",
+                 "--metrics", "si_sdr"])
+    assert rc == 2
+    assert "sample rate mismatch" in capsys.readouterr().err
 
 
 def test_cli_errors(tmp_path, capsys):

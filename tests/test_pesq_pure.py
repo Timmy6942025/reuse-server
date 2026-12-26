@@ -89,6 +89,18 @@ def test_errors():
         m.pesq(x, x, 44100, "wb")  # unsupported rate
 
 
+def test_dc_block_removes_interior_dc_offset():
+    m = _load()
+    p = m._Params(16000, "wb")
+    info = m._new_signal(np.ones(16000), p)
+    data = info["data"].copy()
+    nsamples = info["Nsamples"]
+    data[:] = 1.0
+    m._dc_block(data, nsamples, p)
+    interior = data[p.sb:nsamples - p.sb]
+    assert abs(float(interior.mean())) < 1e-9, float(interior.mean())
+
+
 def test_matches_reference_package_when_installed():
     pesq_pkg = pytest.importorskip("pesq")
     m = _load()

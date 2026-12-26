@@ -1025,7 +1025,10 @@ def read_listening_notes(path: str | None, clip_ids: list[str]) -> dict:
     except Exception as e:
         return {"status": "pending", "notes_file": str(p), "clips": {},
                 "reason": f"cannot parse notes file: {e}"}
-    clips = data.get("clips", data if isinstance(data, dict) else {})
+    if not isinstance(data, dict):
+        return {"status": "pending", "notes_file": str(p), "clips": {},
+                "reason": "notes file must be a JSON object with a clips map"}
+    clips = data.get("clips", data)
     verdicts = {}
     missing = []
     worse = []

@@ -579,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                           fetch=a.fetch, save_samples=a.save_samples,
                           compare_production=a.compare_production,
                           production_config=a.production_config)
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, FileNotFoundError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     except SystemExit as e:
