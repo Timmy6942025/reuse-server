@@ -20,6 +20,29 @@
 #include "selective_scan_common.h"
 #include "static_switch.h"
 
+// Tuning knobs (overridable per build variant by defining them before include).
+#ifndef WARP_SCAN_SPLIT
+#define WARP_SCAN_SPLIT 1
+#endif
+#ifndef WARP_SCAN_MIN_BLOCKS
+#define WARP_SCAN_MIN_BLOCKS 0
+#endif
+#ifndef WARP_SCAN_SKIP_STATES
+#define WARP_SCAN_SKIP_STATES 0
+#endif
+#ifndef WARP_SCAN_SINGLE_SYNC
+#define WARP_SCAN_SINGLE_SYNC 0
+#endif
+#ifndef WARP_SCAN_STREAM_IO
+#define WARP_SCAN_STREAM_IO 0
+#endif
+#ifndef WARP_SCAN_PREFETCH_Z
+#define WARP_SCAN_PREFETCH_Z 0
+#endif
+#ifndef WARP_SCAN_GRID_SWAP
+#define WARP_SCAN_GRID_SWAP 0
+#endif
+
 template<int kNRows_, int kNItems_, bool kIsEvenLen_, bool kIsVariableB_, bool kIsVariableC_,
          bool kHasZ_, typename input_t_, typename weight_t_, bool kFuseDt_ = false>
 struct Selective_Scan_fwd_warp_traits {
@@ -32,7 +55,8 @@ struct Selective_Scan_fwd_warp_traits {
     static constexpr int kChunkSize = 32 * kNItems;
     static constexpr bool kFuseDt = kFuseDt_;
     static constexpr int kDtRank = 4;
-    static constexpr int kMinBlocks = kNThreads <= 128 ? 4 : 2;
+    static constexpr int kMinBlocks = WARP_SCAN_MIN_BLOCKS > 0 ? WARP_SCAN_MIN_BLOCKS
+                                    : (kNThreads <= 128 ? 4 : (kNThreads <= 256 ? 2 : 1));
     static constexpr int kNBytes = sizeof(input_t);
     static_assert(kNBytes == 2 || kNBytes == 4);
     static constexpr int kNElts = kNBytes == 4 ? 4 : constexpr_min(8, kNItems);
@@ -77,7 +101,7 @@ __device__ __forceinline__ float4 shfl_f4(float4 v, int src) {
                        __shfl_sync(0xffffffffu, v.z, src), __shfl_sync(0xffffffffu, v.w, src));
 }
 
-template<typename Ktraits>
+template<typename Ktraits, bool kStream = false>
 __device__ __forceinline__ void load_warp_input(const typename Ktraits::input_t *ptr,
         typename Ktraits::input_t (&vals)[Ktraits::kNItems], int rem, int lane) {
     constexpr int kNItems = Ktraits::kNItems;
@@ -86,7 +110,10 @@ __device__ __forceinline__ void load_warp_input(const typename Ktraits::input_t 
         const vec_t *vptr = reinterpret_cast<const vec_t *>(ptr) + lane * Ktraits::kNLoads;
         auto &v = reinterpret_cast<vec_t(&)[Ktraits::kNLoads]>(vals);
         #pragma unroll
-        for (int k = 0; k < Ktraits::kNLoads; ++k) { v[k] = vptr[k]; }
+        for (int k = 0; k < Ktraits::kNLoads; ++k) {
+            if constexpr (kStream && WARP_SCAN_STREAM_IO) { v[k] = __ldcs(&vptr[k]); }
+            else { v[k] = vptr[k]; }
+        }
     } else {
         const int base = lane * kNItems;
         #pragma unroll
@@ -124,7 +151,7 @@ __device__ __forceinline__ void load_dt_x(const SSMParamsBase &params, int batch
         + batch_id * params.dt_x_batch_stride + chunk_start;
     #pragma unroll
     for (int r = 0; r < Ktraits::kDtRank; ++r) {
-        load_warp_input<Ktraits>(base + r * params.dt_x_rank_stride, vals[r], rem, lane);
+        load_warp_input<Ktraits, true>(base + r * params.dt_x_rank_stride, vals[r], rem, lane);
     }
 }
 
@@ -140,7 +167,10 @@ __device__ __forceinline__ void store_warp_output(typename Ktraits::input_t *ptr
         vec_t *vptr = reinterpret_cast<vec_t *>(ptr) + lane * Ktraits::kNLoads;
         auto &v = reinterpret_cast<vec_t(&)[Ktraits::kNLoads]>(write_vals);
         #pragma unroll
-        for (int k = 0; k < Ktraits::kNLoads; ++k) { vptr[k] = v[k]; }
+        for (int k = 0; k < Ktraits::kNLoads; ++k) {
+            if constexpr (WARP_SCAN_STREAM_IO) { __stcs(&vptr[k], v[k]); }
+            else { vptr[k] = v[k]; }
+        }
     } else {
         const int base = lane * kNItems;
         #pragma unroll
@@ -261,6 +291,96 @@ __device__ __forceinline__ void warp_scan_state(
 }
 
 template<typename Ktraits>
+__device__ __forceinline__ void warp_scan_prefix_fast(
+        typename Ktraits::scan_t (&data)[Ktraits::kNItems],
+        typename Ktraits::scan_t &prefix, int lane) {
+    constexpr int kNItems = Ktraits::kNItems;
+    float a_acc, y_acc;
+#if WARP_SCAN_SPLIT >= 2
+    constexpr int kHalf = kNItems / 2;
+    float a0 = 1.f, y0 = 0.f;
+    #pragma unroll
+    for (int i = 0; i < kHalf; ++i) {
+        float ai = data[i].x, bi = data[i].y;
+        a0 = ai * a0;
+        y0 = fmaf(ai, y0, bi);
+        data[i] = make_float2(a0, y0);
+    }
+    float a1 = 1.f, y1 = 0.f;
+    #pragma unroll
+    for (int i = kHalf; i < kNItems; ++i) {
+        float ai = data[i].x, bi = data[i].y;
+        a1 = ai * a1;
+        y1 = fmaf(ai, y1, bi);
+        data[i] = make_float2(a1, y1);
+    }
+    #pragma unroll
+    for (int i = kHalf; i < kNItems; ++i) {
+        float aj = data[i].x, yj = data[i].y;
+        data[i] = make_float2(aj * a0, fmaf(aj, y0, yj));
+    }
+    a_acc = a1 * a0;
+    y_acc = fmaf(a1, y0, y1);
+#else
+    {
+        float a = 1.f, y = 0.f;
+        #pragma unroll
+        for (int i = 0; i < kNItems; ++i) {
+            float ai = data[i].x, bi = data[i].y;
+            a = ai * a;
+            y = fmaf(ai, y, bi);
+            data[i] = make_float2(a, y);
+        }
+        a_acc = a;
+        y_acc = y;
+    }
+#endif
+    float2 wacc = make_float2(a_acc, y_acc);
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        float2 other = shfl_up_f2(wacc, offset);
+        if (lane >= offset) { wacc = ssm_op_f2(other, wacc); }
+    }
+    float2 prev = shfl_up_f2(wacc, 1);
+    float2 lane_prefix = (lane > 0) ? prev : make_float2(1.f, 0.f);
+    float2 base = ssm_op_f2(prefix, lane_prefix);
+    #pragma unroll
+    for (int i = 0; i < kNItems; ++i) {
+        data[i].y = fmaf(data[i].x, base.y, data[i].y);
+    }
+    float2 chunk_agg = shfl_f2(wacc, 31);
+    prefix = ssm_op_f2(prefix, chunk_agg);
+}
+
+template<typename Ktraits>
+__device__ __forceinline__ void warp_scan_state_fast(
+        const typename Ktraits::input_t (&B_raw)[Ktraits::kNItems],
+        const typename Ktraits::input_t (&C_raw)[Ktraits::kNItems],
+        const float (&delta_vals)[Ktraits::kNItems],
+        const float (&delta_u_vals)[Ktraits::kNItems],
+        float (&out_vals)[Ktraits::kNItems],
+        float A_val,
+        typename Ktraits::scan_t &prefix,
+        int rem, int lane_id) {
+    constexpr int kNItems = Ktraits::kNItems;
+    typename Ktraits::scan_t data[kNItems];
+    #pragma unroll
+    for (int i = 0; i < kNItems; ++i) {
+        float a = exp2f(delta_vals[i] * A_val);
+        float b = float(B_raw[i]) * delta_u_vals[i];
+        if constexpr (!Ktraits::kIsEvenLen) {
+            if (lane_id * kNItems + i >= rem) { a = 1.f; b = 0.f; }
+        }
+        data[i] = make_float2(a, b);
+    }
+    warp_scan_prefix_fast<Ktraits>(data, prefix, lane_id);
+    #pragma unroll
+    for (int i = 0; i < kNItems; ++i) {
+        out_vals[i] = fmaf(float(C_raw[i]), data[i].y, out_vals[i]);
+    }
+}
+
+template<typename Ktraits>
 __global__ __launch_bounds__(Ktraits::kNThreads, Ktraits::kMinBlocks)
 void selective_scan_fwd_warp_kernel(SSMParamsBase params) {
     constexpr bool kIsComplex = Ktraits::kIsComplex;
@@ -274,8 +394,8 @@ void selective_scan_fwd_warp_kernel(SSMParamsBase params) {
     using weight_t = typename Ktraits::weight_t;
     using scan_t = typename Ktraits::scan_t;
 
-    const int batch_id = blockIdx.x;
-    const int dim_id = blockIdx.y;
+    const int batch_id = WARP_SCAN_GRID_SWAP ? blockIdx.y : blockIdx.x;
+    const int dim_id = WARP_SCAN_GRID_SWAP ? blockIdx.x : blockIdx.y;
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int dim = dim_id * kNRows + warp_id;
@@ -314,7 +434,7 @@ void selective_scan_fwd_warp_kernel(SSMParamsBase params) {
         const int chunk_start = chunk * kChunkSize;
         const int rem = params.seqlen - chunk_start;
         input_t u_vals[kNItems];
-        load_warp_input<Ktraits>(u + chunk_start, u_vals, rem, lane_id);
+        load_warp_input<Ktraits, true>(u + chunk_start, u_vals, rem, lane_id);
 
         float delta_vals[kNItems], delta_u_vals[kNItems], out_vals[kNItems];
         if constexpr (Ktraits::kFuseDt) {
@@ -345,52 +465,67 @@ void selective_scan_fwd_warp_kernel(SSMParamsBase params) {
             }
         }
 
-        for (int state_idx = 0; state_idx < params.dstate; ++state_idx) {
+        input_t z_pref[kNItems];
+        if constexpr (kHasZ && WARP_SCAN_PREFETCH_Z) {
+            input_t *z_early = reinterpret_cast<input_t *>(params.z_ptr) + batch_id * params.z_batch_stride
+                + dim * params.z_d_stride + chunk_start;
+            load_warp_input<Ktraits, true>(z_early, z_pref, rem, lane_id);
+        }
+        for (int state_idx = 0; state_idx < (WARP_SCAN_SKIP_STATES ? 0 : params.dstate); ++state_idx) {
             weight_t A_val = A[state_idx * params.A_dstate_stride];
             constexpr float kLog2e = M_LOG2E;
             if constexpr (!kIsComplex) { A_val *= kLog2e; }
             else { A_val.real_ *= kLog2e; }
-            weight_t B_vals[kNItems], C_vals[kNItems];
-            weight_t BC_val;
-            if constexpr (kIsVariableB) {
-                load_warp_weight<Ktraits>(Bvar + state_idx * params.B_dstate_stride + chunk_start, B_vals, rem, lane_id);
-                if constexpr (!kIsVariableC) {
-                    BC_val = reinterpret_cast<weight_t *>(params.C_ptr)[dim * params.C_d_stride + state_idx * params.C_dstate_stride];
-                }
-            }
-            if constexpr (kIsVariableC) {
-                load_warp_weight<Ktraits>(Cvar + state_idx * params.C_dstate_stride + chunk_start, C_vals, rem, lane_id);
-                if constexpr (!kIsVariableB) {
-                    BC_val = reinterpret_cast<weight_t *>(params.B_ptr)[dim * params.B_d_stride + state_idx * params.B_dstate_stride];
-                }
-            }
-            if constexpr (!kIsVariableB && !kIsVariableC) {
-                BC_val = reinterpret_cast<weight_t *>(params.B_ptr)[dim * params.B_d_stride + state_idx * params.B_dstate_stride]
-                       * reinterpret_cast<weight_t *>(params.C_ptr)[dim * params.C_d_stride + state_idx * params.C_dstate_stride];
-            }
-            if constexpr (!kIsVariableB) {
-                #pragma unroll
-                for (int i = 0; i < kNItems; ++i) {
-                    if constexpr (kIsVariableC) { C_vals[i] = BC_val * C_vals[i]; }
-                    else { C_vals[i] = BC_val; }
-                    B_vals[i] = weight_t(1.f);
-                }
-            } else if constexpr (!kIsVariableC) {
-                #pragma unroll
-                for (int i = 0; i < kNItems; ++i) { C_vals[i] = BC_val; }
-            }
             scan_t prefix;
             if constexpr (!kIsComplex) { prefix = make_float2(1.f, 0.f); }
             else { prefix = make_float4(1.f, 0.f, 0.f, 0.f); }
             if (chunk > 0) { prefix = smem_prefix[state_idx]; }
-            warp_scan_state<Ktraits>(B_vals, C_vals, delta_vals, delta_u_vals, out_vals,
-                                     A_val, prefix, rem, lane_id);
+            if constexpr (!kIsComplex && kIsVariableB && kIsVariableC) {
+                input_t B_raw[kNItems], C_raw[kNItems];
+                load_warp_input<Ktraits>(Bvar + state_idx * params.B_dstate_stride + chunk_start, B_raw, rem, lane_id);
+                load_warp_input<Ktraits>(Cvar + state_idx * params.C_dstate_stride + chunk_start, C_raw, rem, lane_id);
+                warp_scan_state_fast<Ktraits>(B_raw, C_raw, delta_vals, delta_u_vals, out_vals,
+                                              float(A_val), prefix, rem, lane_id);
+            } else {
+                weight_t B_vals[kNItems], C_vals[kNItems];
+                weight_t BC_val;
+                if constexpr (kIsVariableB) {
+                    load_warp_weight<Ktraits>(Bvar + state_idx * params.B_dstate_stride + chunk_start, B_vals, rem, lane_id);
+                    if constexpr (!kIsVariableC) {
+                        BC_val = reinterpret_cast<weight_t *>(params.C_ptr)[dim * params.C_d_stride + state_idx * params.C_dstate_stride];
+                    }
+                }
+                if constexpr (kIsVariableC) {
+                    load_warp_weight<Ktraits>(Cvar + state_idx * params.C_dstate_stride + chunk_start, C_vals, rem, lane_id);
+                    if constexpr (!kIsVariableB) {
+                        BC_val = reinterpret_cast<weight_t *>(params.B_ptr)[dim * params.B_d_stride + state_idx * params.B_dstate_stride];
+                    }
+                }
+                if constexpr (!kIsVariableB && !kIsVariableC) {
+                    BC_val = reinterpret_cast<weight_t *>(params.B_ptr)[dim * params.B_d_stride + state_idx * params.B_dstate_stride]
+                           * reinterpret_cast<weight_t *>(params.C_ptr)[dim * params.C_d_stride + state_idx * params.C_dstate_stride];
+                }
+                if constexpr (!kIsVariableB) {
+                    #pragma unroll
+                    for (int i = 0; i < kNItems; ++i) {
+                        if constexpr (kIsVariableC) { C_vals[i] = BC_val * C_vals[i]; }
+                        else { C_vals[i] = BC_val; }
+                        B_vals[i] = weight_t(1.f);
+                    }
+                } else if constexpr (!kIsVariableC) {
+                    #pragma unroll
+                    for (int i = 0; i < kNItems; ++i) { C_vals[i] = BC_val; }
+                }
+                warp_scan_state<Ktraits>(B_vals, C_vals, delta_vals, delta_u_vals, out_vals,
+                                         A_val, prefix, rem, lane_id);
+            }
             if (lane_id == 0) {
                 smem_prefix[state_idx] = prefix;
                 if (params.x_ptr != nullptr) { x[chunk * params.dstate + state_idx] = prefix; }
             }
-            __syncwarp();
+            if constexpr (!WARP_SCAN_SINGLE_SYNC) { __syncwarp(); }
         }
+        if constexpr (WARP_SCAN_SINGLE_SYNC) { __syncwarp(); }
 
         input_t *out = reinterpret_cast<input_t *>(params.out_ptr) + batch_id * params.out_batch_stride
             + dim * params.out_d_stride + chunk_start;
@@ -400,7 +535,12 @@ void selective_scan_fwd_warp_kernel(SSMParamsBase params) {
             input_t *z = reinterpret_cast<input_t *>(params.z_ptr) + batch_id * params.z_batch_stride
                 + dim * params.z_d_stride + chunk_start;
             input_t z_vals[kNItems];
-            load_warp_input<Ktraits>(z, z_vals, rem, lane_id);
+            if constexpr (WARP_SCAN_PREFETCH_Z) {
+                #pragma unroll
+                for (int i = 0; i < kNItems; ++i) { z_vals[i] = z_pref[i]; }
+            } else {
+                load_warp_input<Ktraits, true>(z, z_vals, rem, lane_id);
+            }
             #pragma unroll
             for (int i = 0; i < kNItems; ++i) {
                 float z_val = float(z_vals[i]);
@@ -421,7 +561,8 @@ void selective_scan_fwd_warp_launch(SSMParamsBase &params, cudaStream_t stream) 
                 BOOL_SWITCH(params.z_ptr != nullptr, kHasZ, [&] {
                     using Ktraits = Selective_Scan_fwd_warp_traits<kNRows, kNItems, kIsEvenLen, kIsVariableB, kIsVariableC, kHasZ, input_t, weight_t, kFuseDt>;
                     const size_t prefix_bytes = (size_t(kNRows) * params.dstate * sizeof(typename Ktraits::scan_t) + 15) & ~size_t(15);
-                    dim3 grid(params.batch, params.dim / kNRows);
+                    dim3 grid(WARP_SCAN_GRID_SWAP ? params.dim / kNRows : params.batch,
+                              WARP_SCAN_GRID_SWAP ? params.batch : params.dim / kNRows);
                     auto kernel = &selective_scan_fwd_warp_kernel<Ktraits>;
                     kernel<<<grid, Ktraits::kNThreads, int(prefix_bytes), stream>>>(params);
                     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -436,7 +577,8 @@ void selective_scan_fwd_warp_dt_launch(SSMParamsBase &params, cudaStream_t strea
     BOOL_SWITCH(params.seqlen % (32 * kNItems) == 0, kIsEvenLen, [&] {
         using Ktraits = Selective_Scan_fwd_warp_traits<kNRows, kNItems, kIsEvenLen, true, true, true, input_t, weight_t, true>;
         const size_t prefix_bytes = (size_t(kNRows) * params.dstate * sizeof(typename Ktraits::scan_t) + 15) & ~size_t(15);
-        dim3 grid(params.batch, params.dim / kNRows);
+        dim3 grid(WARP_SCAN_GRID_SWAP ? params.dim / kNRows : params.batch,
+                  WARP_SCAN_GRID_SWAP ? params.batch : params.dim / kNRows);
         auto kernel = &selective_scan_fwd_warp_kernel<Ktraits>;
         kernel<<<grid, Ktraits::kNThreads, int(prefix_bytes), stream>>>(params);
         C10_CUDA_KERNEL_LAUNCH_CHECK();

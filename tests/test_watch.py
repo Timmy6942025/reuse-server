@@ -237,6 +237,144 @@ def test_watch_interval_must_be_positive():
         cli._pos_secs("-1")
 
 
+def test_watch_once_with_no_files_does_not_wait_for_settle(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    folder.mkdir()
+
+    def fail_sleep(_seconds):
+        raise AssertionError("--once slept with nothing to settle")
+
+    monkeypatch.setattr(cli.time, "sleep", fail_sleep)
+
+    rc = cli.main(["watch", str(folder), "--once", "--settle", "30"])
+
+    assert rc == 0
+    assert "no new audio/video files" in capsys.readouterr().err
+
+
+def test_watch_once_stops_cleanly_on_ctrl_c_during_the_wave(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    _touch(folder / "a.wav")
+
+    def cancel(_ns):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "cmd_enhance", cancel)
+
+    try:
+        rc = cli.main(["watch", str(folder), "--once", "--settle", "0"])
+    except KeyboardInterrupt:
+        pytest.fail("KeyboardInterrupt escaped --once")
+
+    assert rc == 130
+    err = capsys.readouterr().err
+    assert "stopped watching" in err
+    assert "Traceback" not in err
+
+
+def test_watch_once_stops_cleanly_on_ctrl_c_during_the_settle_wait(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    _touch(folder / "a.wav")
+
+    def interrupt(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", interrupt)
+
+    try:
+        rc = cli.main(["watch", str(folder), "--once", "--settle", "5"])
+    except KeyboardInterrupt:
+        pytest.fail("KeyboardInterrupt escaped the settle wait")
+
+    assert rc == 130
+    err = capsys.readouterr().err
+    assert "stopped watching" in err
+    assert "Traceback" not in err
+
+
+def test_watch_accepts_a_hop_over_30_when_a_preset_pins_the_window(tmp_path, monkeypatch):
+    folder = tmp_path / "drop"
+    _touch(folder / "a.wav")
+    seen = []
+    monkeypatch.setattr(cli, "cmd_enhance", lambda ns: seen.append(ns) or 0)
+
+    rc = cli.main(["watch", str(folder), "--once", "--settle", "0",
+                   "--preset", "quality", "--hop", "35"])
+
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0].preset == "quality"
+    assert seen[0].hop == 35
+
+
+def test_watch_rejects_an_out_dir_that_is_not_a_folder(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    folder.mkdir()
+    out_file = _touch(tmp_path / "not-a-folder")
+    called = []
+    monkeypatch.setattr(cli, "cmd_enhance", lambda ns: called.append(ns) or 0)
+
+    rc = cli.main(["watch", str(folder), "--once", "--out-dir", str(out_file)])
+
+    assert rc == 2
+    assert "not a folder" in capsys.readouterr().err
+    assert called == []
+
+    def stop(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", stop)
+    rc = cli.main(["watch", str(folder), "--out-dir", str(out_file)])
+    assert rc == 2
+    assert "not a folder" in capsys.readouterr().err
+
+
+def test_watch_rejects_an_unreadable_folder(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    folder.mkdir()
+    orig_iterdir = Path.iterdir
+
+    def deny(self):
+        if self == folder:
+            raise PermissionError(13, "Permission denied", str(folder))
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", deny)
+
+    rc = cli.main(["watch", str(folder), "--once"])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "cannot read folder" in err
+    assert "Traceback" not in err
+
+
+def test_watch_loop_warns_once_when_the_watched_folder_vanishes(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "drop"
+    _touch(folder / "a.wav")
+    moved = tmp_path / "moved"
+    monkeypatch.setattr(cli, "cmd_enhance", lambda ns: 0)
+    sleeps = []
+
+    def fake_sleep(_seconds):
+        sleeps.append(_seconds)
+        if len(sleeps) == 1:
+            folder.rename(moved)
+        elif len(sleeps) >= 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+
+    try:
+        rc = cli.main(["watch", str(folder), "--interval", "0.01", "--settle", "0"])
+    except KeyboardInterrupt:
+        pytest.fail("KeyboardInterrupt escaped the watch loop")
+
+    assert rc == 130
+    err = capsys.readouterr().err
+    assert err.count("missing or unreadable") == 1
+
+
 # ---------------------------------------------------------------- watch loop
 def test_watch_loop_picks_up_new_files_across_polls_and_stops_on_ctrl_c(
         tmp_path, monkeypatch, capsys):
@@ -407,6 +545,53 @@ def test_quick_action_cli_installs_into_home_and_uninstalls(tmp_path, monkeypatc
     assert "not installed" in capsys.readouterr().out
 
 
+def test_quick_action_reports_an_install_error_cleanly(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_quick_action_home", lambda: tmp_path)
+
+    def boom(*_a, **_k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cli, "_quick_action_install", boom)
+
+    rc = cli.main(["quick-action", "install"])
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "Traceback" not in err
+
+
+def test_quick_action_refuses_to_install_over_a_file_at_the_bundle_path(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_quick_action_home", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which",
+                        lambda name: "/usr/local/bin/reuse" if name == "reuse" else None)
+    _touch(cli._quick_action_dir(tmp_path), b"stray")
+
+    rc = cli.main(["quick-action", "install"])
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "Traceback" not in err
+
+
+def test_quick_action_uninstall_removes_a_stray_file_at_the_bundle_path(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_quick_action_home", lambda: tmp_path)
+    bundle = cli._quick_action_dir(tmp_path)
+    _touch(bundle, b"stray")
+
+    rc = cli.main(["quick-action", "uninstall"])
+
+    assert rc == 0
+    assert not bundle.exists()
+    assert "removed Finder Quick Action" in capsys.readouterr().out
+
+
 def test_quick_action_script_enhances_selected_files_and_skips_existing(tmp_path):
     bash = shutil.which("bash")
     if sys.platform == "win32" or not bash:
@@ -486,6 +671,59 @@ def test_quick_action_script_handles_hostile_filenames_and_mixed_case_video(tmp_
     assert (nested / "in there.enhanced.flac").is_file()
     assert not (tmp_path / "done.enhanced.enhanced.flac").exists()
     assert "skipping done.enhanced.flac (already enhanced)" in r.stdout
+
+
+def test_quick_action_script_keeps_the_picture_for_other_video_containers(tmp_path):
+    bash = shutil.which("bash")
+    if sys.platform == "win32" or not bash:
+        pytest.skip("bash not available")
+    log = tmp_path / "args.log"
+    fake_reuse = tmp_path / "reuse"
+    fake_reuse.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$@" >> "{log}"\n'
+        'if [ "$1" = "enhance" ]; then : > "$3"; fi\n')
+    fake_reuse.chmod(fake_reuse.stat().st_mode | stat.S_IXUSR)
+    script = tmp_path / "action.sh"
+    script.write_text(cli._quick_action_script(str(fake_reuse)))
+    paths = []
+    for name in ["phone.m4v", "capture.AVI", "band.mkv"]:
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        paths.append(p)
+
+    r = subprocess.run([bash, str(script), *map(str, paths)], capture_output=True, text=True)
+
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "phone.enhanced.mp4").is_file()
+    assert (tmp_path / "capture.enhanced.mp4").is_file()
+    assert (tmp_path / "band.enhanced.mp4").is_file()
+
+
+def test_quick_action_script_skips_already_enhanced_names_in_any_case(tmp_path):
+    bash = shutil.which("bash")
+    if sys.platform == "win32" or not bash:
+        pytest.skip("bash not available")
+    log = tmp_path / "args.log"
+    fake_reuse = tmp_path / "reuse"
+    fake_reuse.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$@" >> "{log}"\n'
+        'if [ "$1" = "enhance" ]; then : > "$3"; fi\n')
+    fake_reuse.chmod(fake_reuse.stat().st_mode | stat.S_IXUSR)
+    script = tmp_path / "action.sh"
+    script.write_text(cli._quick_action_script(str(fake_reuse)))
+    paths = []
+    for name in ["DONE.ENHANCED.FLAC", "OLD.Enhanced-1.WAV"]:
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        paths.append(p)
+
+    r = subprocess.run([bash, str(script), *map(str, paths)], capture_output=True, text=True)
+
+    assert r.returncode == 0, r.stderr
+    assert not log.exists()
+    assert r.stdout.lower().count("already enhanced") == 2
 
 
 def test_watch_scan_includes_m4v_and_avi_but_not_typescript(tmp_path):

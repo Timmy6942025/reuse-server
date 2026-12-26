@@ -1148,6 +1148,119 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `speech_metrics`, silent/empty analysis, encode formats/lengths, and the
   numpy STFT/ISTFT roundtrip, short-input padding and edge cases. No Modal GPU
   spend.
+## CI wall time: split console e2e, shard both suites, cached setup
+
+- **Problem.** One `pytest tests/ -q` job per OS serialized the headless-Chrome
+  console e2e tests (58 tests, ~5 min) behind the other ~1190 tests, so the
+  Ubuntu leg took 8m36s and the Windows leg 13m45s; every job also re-ran
+  `pip install --upgrade pip`, uncached pip downloads and `choco install
+  ffmpeg` (Windows 24s).
+- **Change.** `test` is now a matrix of `suite` (`unit`: `tests/ --ignore=tests/test_console_e2e.py`,
+  `console-e2e`: `tests/test_console_e2e.py`) x `shard` (`1/2`, `2/2`) x OS
+  (8 jobs) plus `guardrails`. `tests/conftest.py` reads
+  `REUSE_TEST_SHARD=INDEX/TOTAL` and keeps every `TOTAL`-th collected item
+  (interleaved, so slow and fast files split across shards); unset runs the
+  whole suite. `actions/setup-python` caches pip via `pyproject.toml`, the pip
+  upgrade and full `apt-get update` are gone (Linux ffmpeg with
+  `--no-install-recommends`), and Windows downloads the static ffmpeg
+  essentials build once into a cached `C:\tools\ffmpeg\bin`. Superseded runs
+  on a PR are cancelled.
+- **Numbers** (PR #89, run 51887222180, all 9 checks green). Slowest job per OS:
+  Ubuntu 8m36s -> 3m33s (unit 1/2 3m33s, unit 2/2 3m14s, e2e 1/2 2m46s, e2e 2/2
+  2m57s), Windows 13m45s -> 3m55s (unit 1/2 3m47s, unit 2/2 3m42s, e2e 1/2
+  3m40s, e2e 2/2 3m55s); the whole run is 3m57s. Setup inside a job: Ubuntu
+  deps 17s (was 12s cold + upgrade), ffmpeg 18s; Windows deps 33s (was 49s),
+  ffmpeg 4s on a cache hit (was 24s). Every test still runs: the unit and
+  console-e2e jobs partition the suite, and the two shards of each job
+  partition that suite in turn (`REUSE_TEST_SHARD` unset runs everything).
+
+## Scan kernel profile and tuning sweep (REUS-101)
+
+- **Profile of the shipped 30 s / 48 kHz bf16 window (L40S SM89,
+  `speech30.wav`, patched scan + fused LN/conv/pre/post).** Window 0.8055 s
+  (2 runs: 0.8034 / 0.8076 s). The fused `fwd_dt` scan kernel runs 120 times
+  per window (30 TFMamba blocks x 2 branches x time/freq): 60 calls of the
+  time shape (B=481, dim=256, L=1536) at 2.211 ms median = 132.5 ms, and 60
+  calls of the freq shape (B=1501, dim=256, L=512) at 2.310 ms median =
+  138.7 ms. **Scan total 271.2 ms = 33.7 % of the window**, the largest single
+  kernel group. Measured with the per-call CUDA-event wrapper +
+  `torch.cuda.Event` timing in `experiments/kernel_speedup/bench_scan.py`
+  (`window_profile`), run through the new `modal_scan.py` harness.
+- **Where the scan time goes.** A diagnostic build with the 16-state loop
+  skipped (`mem0` variant: only the chunk prologue, dt projection/softplus,
+  z/silu and out store remain) takes 1.66 ms (time shape) / 1.76 ms (freq
+  shape), i.e. **74 % of the scan time is streaming u, z and out** (3 x 378 MB
+  bf16 per call at ~680 GB/s of the L40S' ~860 GB/s). The state loop adds
+  ~0.58 ms/call (dynamic issue count ~0.74 ms at 100 % issue), so the kernel
+  is jointly memory- and issue-bound with good overlap. Padded (even-length
+  vectorized) shapes beat the unpadded masked path by >2x (2.7 vs 6.3 ms), so
+  `pad_mode=3` stays essential.
+- **Tuning sweep (all negative or neutral; no kernel change shipped; the
+  `/kernel/ship` `.so` was left untouched).** Built with `patch_mamba.py`
+  tuning variants and timed interleaved (ABBA, 8 repeats, `fwd_dt` at both
+  production shapes; `bench_scan.scan_bench`):
+  - Rewritten two-component scan (float h + per-lane (a, y) totals, bf16 B/C
+    loads without the fp32 weight arrays, warp-scan-only y combine; `s16`):
+    bit-identical output (0 diffs of 190M), ptxas emits the same 792-instruction
+    kernel as the shipped build -> same speed (0.98-1.01x).
+  - items=8 (`s8`, 64-80 regs, up to 8 blocks/SM): 0.84x; split the per-thread
+    chain in two (`s8x2`, `s16x2`): 0.81x / 0.95x; forced 5 or 6 blocks/SM
+    (`s16m5`/`s16m6`, 96 regs with spills): 0.81x / 0.73x.
+  - kNRows=8 / 16 (`s16r8`/`s16r16`, more B/C reuse per block): 0.79x / 0.64x.
+  - Remove the per-state `__syncwarp` (`s16ns`): 1.00x; streaming cache hints
+    `__ldcs`/`__stcs` for u/z/out (`s16cs`), early z prefetch (`s16z`),
+    combined (`s16csz`): 0.96-0.98x; batch-major grid (`s16g`): 0.84x.
+  - Quality of every candidate matched the shipped kernel (bf16 vs fp32
+    `fwd_dt` reference: 55.61 / 55.60 dB SI-SDR for all builds; stock-wheel
+    `fwd` from the same inputs differs by up to 4.0).
+  - The tuning knobs stay in `selective_scan_fwd_warp.cuh` as compile-time
+    macros (defaults compile to the shipped code) so the sweep is reproducible
+    with `patch_mamba.py` variants (`s16`, `s8`, `s8x2`, `s8m8`, `s16x2`,
+    `s16r8`, `s16r16`, `s16ns`, `s16r8ns`, `mem0`, `s16cs`, `s16csz`, `s16z`,
+    `s16m5`, `s16m6`, `s16g`, `s16gcs`). `fwd_dt` now dispatches per bucket
+    (`rows_freq/items_freq` for seqlen <= 512, `rows_time/items_time` above)
+    with a matching `n_chunks` formula.
+- **Harness.** New `experiments/kernel_speedup/bench_scan.py` (fwd_dt
+  check/timing, fp32 parity, window profile via per-call CUDA events) and
+  `experiments/kernel_speedup/modal_scan.py` (parallel variant builds,
+  profile/bench/fresh-process window runs, volume list/copy, SASS counts);
+  ephemeral `modal run` only. New tests cover the per-bucket `fwd_dt`
+  dispatch, variant defines and the default `ship` header.
+- **Next lever for window time (outside this kernel).** The scan's floor is
+  the 3-tensor stream (u, z, out = 1.13 GB per call, 136 GB per window), so
+  removing the scan output round-trip by fusing the scan epilogue into
+  `mamba_post` (or folding the scan into `mamba_pre`) is where the remaining
+  ~70 ms+ of the scan's share can go; no micro-tiling of this kernel moves
+  the 0.805 s window by more than noise.
+
+
+## Watch and Finder Quick Action reliability fixes
+
+- **`reuse watch --once` Ctrl-C.** An interrupt during the `--settle` wait or
+  the enhancement wave escaped as a raw `KeyboardInterrupt` traceback instead
+  of stopping cleanly; `--once` now prints `stopped watching <folder>` and
+  exits 130 like the watch loop.
+- **Watch startup validation.** `reuse watch` refuses an `--out-dir` that is an
+  existing file (exit 2, `is not a folder`) before polling instead of failing
+  every wave, refuses an unreadable watched folder (`cannot read folder`,
+  exit 2), and skips the `--settle` wait in `--once` when no candidate files
+  exist. `--preset quality --hop 35` is accepted like in `reuse enhance` (the
+  preset pins a 24 s window, so `--hop` is not capped by the automatic-window
+  limit).
+- **Watched folder vanishing.** A folder renamed or unmounted while watching
+  logs one `missing or unreadable; waiting for it to come back` line instead
+  of polling silently forever, and resumes when it returns.
+- **Quick Action script.** Already-enhanced names are skipped case-insensitively
+  (`DONE.ENHANCED.FLAC` was previously re-encoded), and the other video
+  containers Finder sends (`m4v`, `avi`, `3gp`, `flv`, `wmv`, `mpg`, `mpeg`,
+  alongside `mp4`/`mov`/`mkv`/`webm`) keep the picture as `.enhanced.mp4`
+  instead of falling back to audio-only FLAC.
+- **Quick Action error paths.** `reuse quick-action install` / `uninstall`
+  report filesystem errors (`error: ...`, exit 1) instead of a traceback, and
+  uninstall removes a stray file or symlink at the bundle path.
+- **Tests.** Regression tests in `tests/test_watch.py` cover each case (37 pass
+  in that module); full suite green, `check_docs.py` 17 checks pass. No Modal
+  GPU spend.
 
 ## Stereo batch estimate for lazy YouTube playlists
 
@@ -1162,8 +1275,8 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   probed the file for duration; it now keeps the channel count from the same
   ffprobe call and exposes it as additive `channels` in `_ingest_view`. Batch
   ingest stores it on the item and `_batch_view` reports it per file. The stub
-  YouTube download writes 48 kHz stereo WAVs and reports `channels: 2`, with
-  playlist entries carrying their duration in the stub URL for estimate tests.
+  YouTube playlist supports 48 kHz stereo downloads and duration-carrying entries
+  for the estimate test.
 - **Console pricing uses per-item channels.** `estimateFor(gpu, secs, channels)`
   accepts an explicit channel count (falling back to `inInfo.ch` for the
   unchanged single-file path). `batchEstimatePlan` passes each item's count via
@@ -1180,3 +1293,4 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   node test covers `batchEstimatePlan` channel handling for stereo, mono and
   uploaded items, and dev-server tests cover channels in the ingest view,
   stub download and batch view. No Modal GPU spend.
+

@@ -4504,6 +4504,15 @@ def _pos_secs(s: str) -> float:
     return v
 
 
+def _watch_readable(folder: Path) -> bool:
+    """Whether the folder can be listed right now."""
+    try:
+        next(folder.iterdir(), None)
+    except OSError:
+        return False
+    return True
+
+
 def _watch_scan(folder: Path, out_dir: Path, ext: str) -> dict[Path, tuple[int, int]]:
     """Top-level media files in folder -> (size, mtime_ns), skipping partials and existing outputs."""
     found: dict[Path, tuple[int, int]] = {}
@@ -4626,39 +4635,62 @@ def cmd_watch(args) -> int:
     if args.window is not None and args.window > 30:
         print("error: --window max is 30 s (GPU memory)", file=sys.stderr)
         return 2
-    if args.hop is not None and args.hop > 30 and (args.window is None or args.window == 0):
+    eff_window = (args.window if args.window is not None
+                  else (PRESETS.get(args.preset or "", {}).get("window") or 0))
+    if args.hop is not None and args.hop > 30 and not eff_window:
         print("error: --hop max is 30 s with an automatic window", file=sys.stderr)
         return 2
     folder = Path(args.folder).expanduser()
     if not folder.is_dir():
         print(f"error: {folder} is not a folder", file=sys.stderr)
         return 2
+    if not _watch_readable(folder):
+        print(f"error: cannot read folder {folder}", file=sys.stderr)
+        return 2
     out_dir = Path(args.out_dir or cfg_file.get("out_dir") or folder / "enhanced").expanduser()
     if out_dir.resolve() == folder.resolve():
         print("error: --out-dir must be a different folder from the watched folder", file=sys.stderr)
         return 2
+    if out_dir.exists() and not out_dir.is_dir():
+        print(f"error: {out_dir} is not a folder", file=sys.stderr)
+        return 2
     ext = args.out_ext or "flac"
     interval, settle = args.interval, args.settle
     if args.once:
-        candidates = _watch_scan(folder, out_dir, ext)
-        if settle > 0:
-            pending = {p: (sig, time.monotonic()) for p, sig in candidates.items()}
-            time.sleep(settle)
+        try:
             candidates = _watch_scan(folder, out_dir, ext)
-            ready = _watch_stable(candidates, pending, time.monotonic(), settle)
-        else:
-            ready = sorted(candidates, key=lambda p: p.name.casefold())
-        if not ready:
-            print(f"no new audio/video files in {folder}", file=sys.stderr)
-            return 0
-        return _watch_run_wave(args, ready, out_dir)
+            if settle > 0 and candidates:
+                pending = {p: (sig, time.monotonic()) for p, sig in candidates.items()}
+                time.sleep(settle)
+                candidates = _watch_scan(folder, out_dir, ext)
+                ready = _watch_stable(candidates, pending, time.monotonic(), settle)
+            else:
+                ready = sorted(candidates, key=lambda p: p.name.casefold())
+            if not ready:
+                print(f"no new audio/video files in {folder}", file=sys.stderr)
+                return 0
+            return _watch_run_wave(args, ready, out_dir)
+        except KeyboardInterrupt:
+            print(f"\nstopped watching {folder}", file=sys.stderr)
+            return 130
 
     _watch_log(f"watching {folder} -> {out_dir} "
                f"(poll {interval:g} s, settle {settle:g} s; Ctrl-C to stop)")
     pending: dict[Path, tuple[tuple[int, int], float]] = {}
     attempted: dict[Path, tuple[int, int]] = {}
+    folder_gone = False
     try:
         while True:
+            if not _watch_readable(folder):
+                if not folder_gone:
+                    _watch_log(f"watched folder {folder} is missing or unreadable; "
+                               f"waiting for it to come back")
+                    folder_gone = True
+                pending.clear()
+                attempted.clear()
+                time.sleep(interval)
+                continue
+            folder_gone = False
             candidates = _watch_scan(folder, out_dir, ext)
             for path in list(attempted):
                 if candidates.get(path) != attempted[path]:
@@ -4715,7 +4747,8 @@ for f in "$@"; do
   [ "$dir" = "$f" ] && dir=.
   [ -n "$dir" ] || dir=/
   name=${{f##*/}}
-  case "$name" in
+  name_lc=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+  case "$name_lc" in
     *.enhanced.*|*.enhanced-*.*)
       echo "reuse: skipping $name (already enhanced)"
       continue ;;
@@ -4724,7 +4757,8 @@ for f in "$@"; do
   ext=${{name##*.}}
   ext_lc=$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')
   case "$ext_lc" in
-    mp4|MP4|mov|MOV|mkv|MKV|webm|WEBM) out_ext=mp4 ;;
+    mp4|MP4|mov|MOV|mkv|MKV|webm|WEBM|m4v|M4V|avi|AVI|3gp|3GP|flv|FLV|wmv|WMV|mpg|MPG|mpeg|MPEG)
+      out_ext=mp4 ;;
     *) out_ext=flac ;;
   esac
   out="$dir/$stem.enhanced.$out_ext"
@@ -4832,6 +4866,9 @@ def _quick_action_install(home: Path | None = None, command: str | None = None) 
 
 def _quick_action_uninstall(home: Path | None = None) -> bool:
     bundle = _quick_action_dir(home)
+    if bundle.is_symlink() or bundle.is_file():
+        bundle.unlink()
+        return True
     if not bundle.exists():
         return False
     shutil.rmtree(bundle)
@@ -4844,14 +4881,23 @@ def cmd_quick_action(args) -> int:
         return 2
     if args.action == "install":
         command = _quick_action_command()
-        bundle = _quick_action_install(_quick_action_home(), command)
+        try:
+            bundle = _quick_action_install(_quick_action_home(), command)
+        except OSError as e:
+            print(f"error: cannot install the Finder Quick Action: {e}", file=sys.stderr)
+            return 1
         print(f"installed Finder Quick Action '{QUICK_ACTION_NAME}' -> {bundle}")
         print(f"  runs: {command} enhance <selected files>")
         print(f"  Finder: right-click selected audio/video -> Quick Actions -> '{QUICK_ACTION_NAME}'")
         print("  not listed? enable it in System Settings > Keyboard > Keyboard Shortcuts > "
               "Services (or relaunch Finder)")
         return 0
-    if _quick_action_uninstall(_quick_action_home()):
+    try:
+        removed = _quick_action_uninstall(_quick_action_home())
+    except OSError as e:
+        print(f"error: cannot remove the Finder Quick Action: {e}", file=sys.stderr)
+        return 1
+    if removed:
         print(f"removed Finder Quick Action '{QUICK_ACTION_NAME}'")
     else:
         print(f"Finder Quick Action '{QUICK_ACTION_NAME}' is not installed")

@@ -487,6 +487,40 @@ def test_warp_patch_fused_dt_adds_entry_point(tmp_path):
         assert f"selective_scan_fwd_dt_cuda<{itype}, float>" in cu
 
 
+def test_warp_patch_dt_dispatch_follows_bucket_config(tmp_path):
+    tree = _make_mamba_tree(tmp_path)
+    spec = {"kernel": "warp", "rows_freq": 4, "items_freq": 8,
+            "rows_time": 4, "items_time": 16, "fused_dt": True}
+    patch_mamba.apply_patch(tree, spec)
+    cs = tree / "csrc" / "selective_scan"
+    fwd = (cs / "selective_scan_fwd_kernel.cuh").read_text()
+    dt_body = fwd[fwd.index("selective_scan_fwd_dt_cuda"):]
+    assert "selective_scan_fwd_warp_dt_launch<4, 8, input_t, weight_t>" in dt_body
+    assert "selective_scan_fwd_warp_dt_launch<4, 16, input_t, weight_t>" in dt_body
+    cpp = (cs / "selective_scan.cpp").read_text()
+    assert "const int n_chunks = seqlen <= 512 ? (seqlen + 256 - 1) / 256 : (seqlen + 512 - 1) / 512;" in cpp
+
+
+def test_warp_patch_defines_prepended_to_header(tmp_path):
+    tree = _make_mamba_tree(tmp_path)
+    spec = {"kernel": "warp", "rows_freq": 4, "items_freq": 16,
+            "rows_time": 4, "items_time": 16, "fused_dt": True,
+            "defines": {"WARP_SCAN_SPLIT": 2, "WARP_SCAN_STREAM_IO": 1}}
+    patch_mamba.apply_patch(tree, spec)
+    hdr = (tree / "csrc" / "selective_scan" / "selective_scan_fwd_warp.cuh").read_text()
+    assert hdr.startswith("#define WARP_SCAN_SPLIT 2\n#define WARP_SCAN_STREAM_IO 1\n")
+    assert "#pragma once" in hdr
+
+
+def test_warp_patch_ship_keeps_default_kernel_config(tmp_path):
+    tree = _make_mamba_tree(tmp_path)
+    patch_mamba.apply_patch(tree, patch_mamba.VARIANTS["ship"])
+    hdr = (tree / "csrc" / "selective_scan" / "selective_scan_fwd_warp.cuh").read_text()
+    assert not hdr.startswith("#define")
+    for name in ("s16", "s8", "mem0"):
+        assert name in patch_mamba.VARIANTS
+
+
 def test_warp_patch_without_fused_dt_skips_entry_point(tmp_path):
     tree = _make_mamba_tree(tmp_path)
     patch_mamba.apply_patch(tree, patch_mamba.VARIANTS["w4i16"])
