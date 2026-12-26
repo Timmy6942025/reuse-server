@@ -1148,3 +1148,28 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `speech_metrics`, silent/empty analysis, encode formats/lengths, and the
   numpy STFT/ISTFT roundtrip, short-input padding and edge cases. No Modal GPU
   spend.
+## CI wall time: split console e2e, shard both suites, cached setup
+
+- **Problem.** One `pytest tests/ -q` job per OS serialized the headless-Chrome
+  console e2e tests (58 tests, ~5 min) behind the other ~1190 tests, so the
+  Ubuntu leg took 8m36s and the Windows leg 13m45s; every job also re-ran
+  `pip install --upgrade pip`, uncached pip downloads and `choco install
+  ffmpeg` (Windows 24s).
+- **Change.** `test` is now a matrix of `suite` (`unit`: `tests/ --ignore=tests/test_console_e2e.py`,
+  `console-e2e`: `tests/test_console_e2e.py`) x `shard` (`1/2`, `2/2`) x OS
+  (8 jobs) plus `guardrails`. `tests/conftest.py` reads
+  `REUSE_TEST_SHARD=INDEX/TOTAL` and keeps every `TOTAL`-th collected item
+  (interleaved, so slow and fast files split across shards); unset runs the
+  whole suite. `actions/setup-python` caches pip via `pyproject.toml`, the pip
+  upgrade and full `apt-get update` are gone (Linux ffmpeg with
+  `--no-install-recommends`), and Windows downloads the static ffmpeg
+  essentials build once into a cached `C:\tools\ffmpeg\bin`. Superseded runs
+  on a PR are cancelled.
+- **Numbers** (PR #89, run 51887222180, all 9 checks green). Slowest job per OS:
+  Ubuntu 8m36s -> 3m33s (unit 1/2 3m33s, unit 2/2 3m14s, e2e 1/2 2m46s, e2e 2/2
+  2m57s), Windows 13m45s -> 3m55s (unit 1/2 3m47s, unit 2/2 3m42s, e2e 1/2
+  3m40s, e2e 2/2 3m55s); the whole run is 3m57s. Setup inside a job: Ubuntu
+  deps 17s (was 12s cold + upgrade), ffmpeg 18s; Windows deps 33s (was 49s),
+  ffmpeg 4s on a cache hit (was 24s). Every test still runs: the unit and
+  console-e2e jobs partition the suite, and the two shards of each job
+  partition that suite in turn (`REUSE_TEST_SHARD` unset runs everything).
