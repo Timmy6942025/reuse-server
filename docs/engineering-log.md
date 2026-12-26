@@ -1072,3 +1072,39 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `tests/test_eval_compare.py`, `tests/test_eval_quality.py` and
   `tests/test_eval_suite.py`. `python scripts/check_docs.py` (17 checks) and
   `python scripts/check_attribution.py` pass; no Modal spend.
+
+## Console e2e flake hardening
+
+- **Problem.** The Windows CI runner failed intermittently on console e2e tests
+  under CPU load. The failures were test-side races, not console bugs:
+  - `test_youtube_paste_box_enter_quality_buttons_and_single_video_queues`
+    clicked `#ytToggle` blindly after a download. Loading the downloaded file
+    calls `ytOpen(false)` to tuck the panel away asynchronously, so the click
+    could close an already open panel and the wait for `open === 'true'` timed
+    out.
+  - `test_scope_empty_state_waveform_lanes_and_spectrogram_are_not_clipped`
+    sampled layout rects on a single frame and read canvas pixels right after
+    `#scope.has` (which is set before the preview decode draws the waveform),
+    and allowed only 10 s for the reloaded queue/blob to restore.
+  - `test_failed_youtube_download_retries_from_queue`,
+    `test_batch_history_runs_reopen_results_and_zip_all` and
+    `test_batch_finish_drops_evicted_run_blobs` used 10-15 s waits, read
+    IndexedDB while the batch's final blob writes/deletes were still queued in
+    transactions, and clicked `#downloadAll` without waiting for its
+    `aria-disabled` flag.
+  - `test_pause_resume_batch_path` polled from Python for the single 1-done
+    window; under load the poll could skip from 0 to 2 done. It now clicks
+    pause from an in-page `MutationObserver` when the first row finishes.
+- **Fix (tests only; `web/index.html` unchanged).** `wait_for` and the page
+  load/ready waits default to 30 s; the flaky tests use explicit 30 s waits.
+  Added `Console.yt_open()` (clicks the toggle only when the panel is closed),
+  in-page scope probes that wait for stable geometry (three identical layout
+  frames) and poll canvas pixels until the waveform/spectrogram is actually
+  drawn, a bounded IndexedDB settle poll for the eviction test, and longer
+  reload timeouts. The zip assertion compares sorted names. Every assertion is
+  unchanged.
+- **Verification.** Local macOS CPU-burn loop (6 busy processes, targeted e2e
+  tests repeated 3x): 21/21 passed after the change (before the change the
+  five named tests passed 20/20 locally, i.e. the flakes did not reproduce on
+  this machine; they did on Windows CI). Full suite and docs/attribution
+  checks below in the PR. No Modal GPU spend.
