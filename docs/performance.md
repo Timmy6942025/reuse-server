@@ -690,6 +690,8 @@ Changes made to cut that down:
 | `cpu=2.0` on the GPU class | default grant is 0.125 cores; ffmpeg decode/encode + OLA run on CPU |
 | `scaledown_window=10` | the default 60 s idle window bills an L40S at full rate between requests |
 | `_import_mamba()` stub package + meta-device Mamba init (REUS-77) | skips `mamba_ssm`'s top-level imports (transformers, 307 modules, ~0.6 s) and the random init of the Mamba blocks the checkpoint overwrites (~1 s); cold load in the probe 4.45/3.48 s → 3.14/3.14 s |
+| one meta Mamba prototype per shape + `copy.deepcopy` (REUS-103) | constructing all 120 fused Mamba modules spent ~0.5-1 s in Python/meta dispatch; `CudaEnhancer` init on ephemeral L40S 1.96 s → 1.50 s (two runs 1.494 / 1.496 s) |
+| `_import_mamba()` reuses its stub package on repeat calls (REUS-103) | a second `CudaEnhancer` in the same process used to hit `from mamba_ssm import Mamba` on the stub and silently fall back to the pure-torch loop (~100x slower); it now gets the same fused kernels |
 
 Measured on L40S (SM89, pre-kernel stock path), 30 s stereo clip at 48 kHz,
 fp32:
@@ -737,6 +739,19 @@ chosen rate, identical output). Fewer passes than 27 windows would need a
 hop above 22 s, i.e. context below 4 s, which REUS-78 measured failing the
 LSD tolerance (wideband/reverb +0.168..+0.358), so the 30 / 22 / 4 default
 is unchanged.
+
+Follow-up init trim (REUS-103, `CudaEnhancer` on ephemeral L40S, same probe
+shape): `CudaEnhancer` init **1.96 s → 1.494 / 1.496 s** (deepcopying one
+meta-device Mamba prototype per shape instead of building 120 modules; the
+isolated loop cost 1.0 s vs 0.039 s for 119 deepcopies, and a deterministic
+4 s probe output hash is byte-identical before and after). A second `CudaEnhancer`
+in the same process now reuses the `mamba_ssm` stub and stays on the fused
+path (`use_fused`/`patched_scan` True, init 0.24 s, identical output hash);
+previously it fell back to the pure-torch loop. The 1 s `load()` warmup was
+kept: removing it only moves its ~0.8 s process-global cuDNN/kernel setup to
+the job's first window (net saving ~0.1-0.2 s) and the deployed snapshot needs
+it. Weight loading (38 MB safetensors: 0.034 s CPU read + 0.034 s `.to(cuda)`)
+is faster via CPU than `load_file(..., device="cuda")` (0.158 s), so it stays.
 
 `STARTUP_S = 16` stays a conservative upper bound for `modal run` (REUS-14's
 21.3 s included a 55 MB upload); the deployed snapshot constant is 4 s.
