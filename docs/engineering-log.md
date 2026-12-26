@@ -1443,3 +1443,34 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `block_profile`, `block_checks`, `block_ab_fresh`, `ship_ln`. The new
   `reuse_fused_ln.so` replaced `/kernel/ship/reuse_fused_ln.so` (previous
   backed up at `/kernel/test/reuse_fused_ln_prev.so`). No deploys.
+
+## Auto-rate band density without mask passes (REUS-114)
+
+- **Where the `analyze(speech=False)` time went** (600 s 48 kHz mono FLAC,
+  `~/.capy/work/reus102/mono600.flac`, idle M-series, median of 7): ffprobe
+  26 ms, ffmpeg decode of the 120 s window 48 ms, Hanning window 30 ms,
+  `rfft` + `|X|^2` 32 ms, `rfftfreq` + `digitize` 12 ms, 60-band boolean-mask
+  density loop 55 ms, 100 ms RMS 1 ms. The earlier 2.75-3.10 s figure for
+  the same call was measured under the swarm's heavy CPU load; idle baseline
+  is 207 ms wall / 156 ms CPU.
+- **Slice per band.** `rfftfreq` is monotone, so each of the 59 geomspace
+  bands is a contiguous run of rfft bins. `analyze()` now computes the first
+  bin of each band with `_first_bins_at()` (same `ceil(edge / val)` boundaries
+  as the digitized grid, checked against `searchsorted(rfftfreq, edge)` in a
+  test, including sr where Nyquist < 50 Hz) and takes `X[a:b].mean()` per band
+  instead of `X[band == i].mean()` 59 times. `X[a:b].mean()` is the same
+  contiguous reduction as the masked copy, so every density and the chosen
+  edge are bit-identical; `full` (speech=True) results also match on all 30
+  clip/spans.
+- **Result.** Median 206.7 -> 143.0 ms wall, 156.0 -> 91.7 ms CPU (-31 % /
+  -41 %) on the 600 s file; bandwidth 4498.8 Hz unchanged. All 30 captures
+  (9 condition clips, 20 real suite clips, 600 s file) keep identical
+  `bandwidth_hz`, `noise_floor_dbfs`, `clipped_frac` and recommended rate;
+  condition table: clean 32000, clipped 48000, codec 32000, noisy 48000,
+  quiet_intro 32000, reverb 32000, sr16k 32000 (edge 6.18 kHz, native 16k),
+  stereo 48000, wideband 48000. `recommend_sr` and `analyze` signatures
+  unchanged; the speech=True path is untouched.
+- **Tests.** `tests/test_pipeline.py`: `test_auto_rate_distinguishes_narrowband_and_wideband`
+  pins 32 kHz on a 1 kHz tone and native 48 kHz on full-band noise;
+  `test_band_bin_boundaries_match_rfftfreq` pins the slice boundaries.
+- **No deploy, no GPU spend.**
