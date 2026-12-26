@@ -1224,3 +1224,22 @@ def test_decode_to_raw_matches_the_pipe_reference(tmp_path, channels, out_channe
     assert n == ref_n == info.duration_s * SR
     assert got_raw.read_bytes() == ref_raw.read_bytes()
     assert np.array_equal(env, ref_env)
+
+
+# ---------------------------------------------------------------- auto rate
+def test_auto_rate_skips_the_unused_speech_metrics(tmp_path, monkeypatch):
+    """The automatic rate only needs the content edge: the speech metrics in
+    analyze() cost seconds on a long file and recommend_sr never reads them."""
+    import pipeline as mod
+
+    src = make_wav(tmp_path / "in.wav", sr=SR, seconds=1.0, channels=1, freq=440)
+    seen = []
+    real = mod.analyze
+
+    def spy(path, *args, **kwargs):
+        seen.append(kwargs)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "analyze", spy)
+    _process(src, tmp_path / "out.wav", sr=0)
+    assert seen and seen[0].get("speech") is False

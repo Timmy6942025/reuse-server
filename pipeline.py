@@ -369,7 +369,9 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                     raise ValueError(f"the crop starts at {start:.2f} s, past the end of the "
                                      f"video ({video_end:.2f} s)")
         if sr <= 0:
-            sr, why = recommend_sr(analyze(src))
+            # only the content edge and native rate pick the rate: the speech
+            # metrics cost several seconds on a long file and are unused here
+            sr, why = recommend_sr(analyze(src, speech=False))
             if report:
                 report("analyzing", sample_rate=sr, reason=why)
         if not 8000 <= sr <= 48000:
@@ -826,7 +828,9 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                                      f"video ({video_end:.2f} s)")
         auto_sr_why = None
         if sr <= 0:
-            sr, auto_sr_why = recommend_sr(analyze(src))
+            # only the content edge and native rate pick the rate: the speech
+            # metrics cost several seconds on a long file and are unused here
+            sr, auto_sr_why = recommend_sr(analyze(src, speech=False))
         if not 8000 <= sr <= 48000:
             raise ValueError(f"sample rate must be between 8000 and 48000 Hz, got {sr}")
         if window > 30:
