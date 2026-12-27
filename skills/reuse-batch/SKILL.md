@@ -125,12 +125,13 @@ The model is `batch_cost.py`, shared by the dry run, the batch summary and the
 audit script:
 
 - GPU seconds per stereo audio-second at L40S (SM89), bf16, 50 % overlap
-  (calibrated to the Dec 24-25 sm_89-only kernels - see
-  `docs/performance.md`): 48 kHz **0.11**, 32 kHz **0.08**, 24 kHz **0.058**,
-  16 kHz **0.038** (measured production: 600 s stereo GPU pass 45.5 s at the
-  default context-padded 30/22 windowing = 0.076 GPU-only RTF, 0.682 of the
-  50 % table; the old pre-kernel measurement was 0.317 steady state / 0.327
-  including decode + FLAC encode).
+  (calibrated to the Dec 26-27 sm_89-only kernels #96 + #100 - see
+  `docs/performance.md`): 48 kHz **0.096**, 32 kHz **0.070**, 24 kHz **0.051**,
+  16 kHz **0.033** (measured production on current main `17ad3df5`: 600 s
+  stereo GPU pass 39.5 s at the default context-padded 30/22 windowing =
+  0.066 GPU-only RTF, 0.682 of the 50 % table; 600 s mono GPU pass 19.8 s =
+  0.033 GPU-only; the old pre-kernel measurement was 0.317 steady state /
+  0.327 including decode + FLAC encode).
 - Channels run sequentially: mono output, mono files and identical channels
   cost **0.5x** (`MONO_FACTOR`); extra channels cost `channels / 2` stereo
   passes (the table is stereo). `--amp none` costs **1.12x**. With no explicit
@@ -169,12 +170,12 @@ then to dollars at $1.99/h for L40S (×1.05 for CPU/RAM):
 
 | settings | RTF | 10 h audio | 50 h audio |
 |---|---|---|---|
-| wideband, stereo, 48 kHz, context-padded default | 0.075 | ~0.75 GPU-h, ~$1.6 | ~3.8 GPU-h, ~$7.8 |
-| `--mono` (48 kHz), context-padded default | 0.0375 | ~0.38 GPU-h, ~$0.8 | ~1.9 GPU-h, ~$3.9 |
-| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.055 | ~0.55 GPU-h, ~$1.1 | ~2.7 GPU-h, ~$5.7 |
-| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.027 | ~0.27 GPU-h, ~$0.6 | ~1.4 GPU-h, ~$2.9 |
-| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.084 | ~0.84 GPU-h, ~$1.8 | ~4.2 GPU-h, ~$8.8 |
-| explicit `--hop` (Hann 50 % overlap), stereo, 48 kHz | 0.11 | ~1.1 GPU-h, ~$2.3 | ~5.5 GPU-h, ~$11.5 |
+| wideband, stereo, 48 kHz, context-padded default | 0.065 | ~0.65 GPU-h, ~$1.4 | ~3.3 GPU-h, ~$6.8 |
+| `--mono` (48 kHz), context-padded default | 0.033 | ~0.33 GPU-h, ~$0.7 | ~1.6 GPU-h, ~$3.4 |
+| band-limited (`--sr 0` picks 32 kHz) or `--preset fast`, stereo, context-padded default | 0.048 | ~0.48 GPU-h, ~$1.0 | ~2.4 GPU-h, ~$5.0 |
+| `--mono --sr 0` (typical speech archive, 32 kHz mono), context-padded default | 0.024 | ~0.24 GPU-h, ~$0.5 | ~1.2 GPU-h, ~$2.5 |
+| `--amp none` (fp32), stereo, 48 kHz, context-padded default | 0.073 | ~0.73 GPU-h, ~$1.5 | ~3.7 GPU-h, ~$7.7 |
+| explicit `--hop` (Hann 50 % overlap), stereo, 48 kHz | 0.096 | ~0.96 GPU-h, ~$2.0 | ~4.8 GPU-h, ~$10.0 |
 
 These come from the measured RTF table in `docs/performance.md` and
 `batch_cost.py`: 32 kHz is 0.73x of 48 kHz, fp32 is 1.12x, and mono is 0.5x
@@ -182,16 +183,16 @@ These come from the measured RTF table in `docs/performance.md` and
 50 % table (30 s window, 4 s context each side, 22 s hop). `--sr 0` is the
 default - the rate comes from the content, so wideband files run at their own
 rate (the estimate assumes 48 kHz) and band-limited ones at 32 kHz. These are
-calibrated to the Dec 24-25 sm_89-only kernels on L40S (SM89): measured
-production 600 s stereo GPU pass 45.5 s at the default context-padded 30/22
-windowing = 0.076 GPU-only RTF (0.682 of the 50 % table -> 0.11 stereo at
-50 % overlap); 600 s mono GPU pass 25.1 s = 0.042 GPU-only, matching
-`MONO_FACTOR = 0.5`. The balanced context default (REUS-78: 4 s context,
-8 s crossfade, 22 s hop, 27 windows) measures 43.3 s / $0.0242 for the 600 s
-mono file (GPU pass 25.1 s, GPU-only RTF 0.042) and 64.05 s / $0.0344 for the
-600 s stereo file (GPU pass 45.5 s, GPU-only RTF 0.076); explicit `--hop 15`
-on the same branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577 stereo
-(REUS-73). With the REUS-77 wall-overhead changes the REUS-74 config
+calibrated to the Dec 26-27 sm_89-only kernels on L40S (SM89): measured
+production on current main `17ad3df5`: 600 s stereo GPU pass 39.5 s at the
+default context-padded 30/22 windowing = 0.066 GPU-only RTF (0.682 of the
+50 % table -> 0.096 stereo at 50 % overlap); 600 s mono GPU pass 19.8 s =
+0.033 GPU-only, matching `MONO_FACTOR = 0.5`. The current end-to-end 600 s
+numbers (real CLI, 2 runs each) are 37.62 s / $0.0217 mono and 63.42 s /
+$0.0367 stereo; the Dec 25 REUS-78 baseline was 43.3 s / $0.0242 mono (GPU
+pass 25.1 s) and 64.05 s / $0.0344 stereo (GPU pass 45.5 s); explicit
+`--hop 15` on that branch measures 56.1 s / $0.0312 mono and 99.3 s / $0.0577
+stereo (REUS-73); with the REUS-77 wall-overhead changes the REUS-74 config
 measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo in batch mode
 (4-run means; server-side elapsed 22.2 s / 44.1 s, outputs byte-identical).
 H100 (SM90) falls back to

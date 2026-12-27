@@ -246,9 +246,10 @@ for 240 s -> ~1.2 s fixed + ~2.5 ms/audio-s. Startup: **21.3 s** from call to
 first container event including the 54.9 MB upload; total wall 108.89 s, cost
 $0.0602 at $1.99/h. `STARTUP_S` stays **16 s** as the container constant (the
 upload is priced through the container count). The RTF table was then
-0.31 / 0.22 / 0.16 / 0.105 (48 / 32 / 24 / 16 kHz), recalibrated to
-`{48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}` after the Dec 24-25
-sm_89 kernels; see the cost-estimate recalibration entry below. Mono/identical
+0.31 / 0.22 / 0.16 / 0.105 (48 / 32 / 24 / 16 kHz), recalibrated after the
+Dec 24-25 sm_89 kernels (that table is superseded by the Dec 27 table,
+`{48000: 0.096, 32000: 0.070, 24000: 0.051, 16000: 0.033}` on current main
+`17ad3df5`); see the cost-estimate recalibration entries below. Mono/identical
 channels 0.5x, `--amp none` 1.12x.
 
 **Tests:** the suite grew from 81 passed before the batch work to **278 passed**
@@ -967,11 +968,13 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   54.8 s / $0.0303 (measured 56.1 s / $0.0312). `sr=0` still prices at 48 kHz
   (never understate).
 - **CLI cost model (`batch_cost.py`, `skills/reuse-batch/scripts/audit.py`).**
-  `RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}` (L40S
-  SM89, bf16, 50 % overlap, stereo), calibrated from the measured production
-  runs: 600 s stereo GPU pass 45.5 s at the default 30/22 windowing = 0.076
-  GPU-only RTF (0.682 of the 50 % table -> 0.11); 600 s mono GPU pass 25.1 s =
-  0.042 GPU-only, matching `MONO_FACTOR = 0.5`. Dry-run estimates: 600 s mono
+  The `RTF_48K` table (L40S SM89, bf16, 50 % overlap, stereo) was calibrated
+  from the measured production runs: 600 s stereo GPU pass 45.5 s at the
+  default 30/22 windowing = 0.076 GPU-only RTF (0.682 of the 50 % table ->
+  0.11); 600 s mono GPU pass 25.1 s = 0.042 GPU-only, matching
+  `MONO_FACTOR = 0.5`. (Recalibrated on Dec 27 to
+  `RTF_48K = {48000: 0.096, 32000: 0.070, 24000: 0.051, 16000: 0.033}` after
+  the #96/#100 kernels; see the pre-demo refresh entry below.) Dry-run estimates: 600 s mono
   41.2 s / $0.0239 (measured 43.3 s / $0.0242), 600 s stereo 63.7 s / $0.0370
   (measured 64.05 s / $0.0344), explicit `--hop 15` mono 51.7 s / $0.0300
   (measured 56.1 s / $0.0312) - all within 10 %.
@@ -1562,3 +1565,43 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   that would otherwise land on the job's first window, and the deployed
   snapshot needs it). Output hash of a deterministic 4 s probe is unchanged
   (`e4378840...`) across warm, cold and second-enhancer calls. No deploys.
+
+## Pre-demo refresh: current-main e2e, estimate recalibration, repo hygiene (REUS-115)
+
+- **Repo hygiene.** `.gitignore` now ignores `.DS_Store` and `.agents/`, so
+  `git status` is clean and `reuse --version` prints `0.1.0+17ad3df5` without
+  `.dirty`.
+- **Current main e2e (L40S SM89, main `17ad3df5`, real CLI, `--sr 48000 --amp
+  bf16 --out-ext flac`, default context-padded 30/22/4 windowing, 2 runs
+  each).** 600 s mono 48 kHz WAV: wall 39.23 / 36.01 s (mean 37.62 s, RTF
+  0.063), GPU pass 19.8 / 19.7 s, cost $0.0225 / $0.0208 (mean $0.0217;
+  $0.130/audio-hour), FLAC 53.66 MB. 600 s stereo 48 kHz WAV: wall 63.24 /
+  63.60 s (mean 63.42 s, RTF 0.106), GPU pass 39.6 / 39.4 s, cost $0.0366 /
+  $0.0368 (mean $0.0367; $0.220/audio-hour), FLAC 104.97 MB.
+- **30 s window.** Shipped bf16 path on a fresh L40S container (30 s clip,
+  `scan_proj` + `use_scan_proj` active): 0.7079 / 0.7041 / 0.7059 s, median
+  **0.7059 s** (matches #100's 0.7104 s fresh-process median).
+- **Estimate recalibration.** `batch_cost.RTF_48K` moved to `{48000: 0.096,
+  32000: 0.070, 24000: 0.051, 16000: 0.033}` (600 s stereo GPU pass 39.5 s at
+  0.682 of the 50 % table -> 0.096; mono 19.8 s = 0.033, `MONO_FACTOR = 0.5`);
+  the CLI dry run now quotes 38.3 s / $0.0224 mono and 58.1 s / $0.0321
+  stereo for 600 s, matching the measured 37.62 s / $0.0217 and 63.42 s /
+  $0.0367. `skills/reuse-batch/scripts/audit.py` carries the same table.
+  `web/index.html`: `GPU_RTF` L40S 0.0375 -> **0.033**, `RATE_SCALE`
+  0.34 / 0.53 / 0.73, and per-channel cost is now linear (chScale 1 / 2; the
+  old 1.1 mono factor is gone - measured 19.8 s mono vs 39.5 s stereo GPU
+  pass), quoting 38.3 s / $0.0212 mono and 58.1 s / $0.0321 stereo.
+- **Quality gate.** `docs/quality.md` records a "Current main (`17ad3df5`)"
+  note above the historical 2026-12-25 `0c459137` table: #96 measured worst
+  42.50 dB / LSD 0.24 / mean 44.27; #100 measured worst 41.96 dB
+  (`reverb-librispeech-large`) / LSD 0.26 / mean 44.18, gate PASS (floor 40).
+  README and `docs/performance.md` quality mentions point to it.
+- **Headline docs.** README "Performance", `docs/performance.md` "Measured on
+  this project", the cost tables and both skills (`reuse`, `reuse-batch`) now
+  lead with the `17ad3df5` numbers (0.706 s window, 0.033 / 0.096 RTF, 37.62 s
+  / $0.0217 mono, 63.42 s / $0.0367 stereo), keeping the Dec 25 rows as
+  history.
+- **Tests.** `test_estimate.py`, `test_cli_helpers.py`, `test_docs_guard.py`,
+  `test_docs_examples.py`, `test_audit.py`, `test_dev_server.py` and
+  `test_console_e2e.py` pinned to the new constants. Modal spend ~$0.25; no
+  deploys.

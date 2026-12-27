@@ -10,3 +10,5 @@ logs_*.log
 *.egg-info/
 media/
 eval_clips/
+.DS_Store
+.agents/
