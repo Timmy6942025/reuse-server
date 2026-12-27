@@ -11,6 +11,7 @@ Requires: torch (CUDA), mamba-ssm, causal-conv1d.
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib.util
 import json
 import os
@@ -37,24 +38,31 @@ def _import_mamba():
     Mamba block. A stub package with the real __path__ lets the submodule
     import run without the unused top-level imports; any unexpected layout
     falls back to the normal import.
+
+    The stub stays in sys.modules, so a repeat call (a second CudaEnhancer in
+    the same process) must reuse it: `from mamba_ssm import Mamba` would fail
+    on the stub and silently drop the enhancer to the pure-torch loop.
     """
     import importlib.util
     import sys
     import types
 
-    if "mamba_ssm" not in sys.modules:
+    pkg = sys.modules.get("mamba_ssm")
+    if pkg is None:
         spec = importlib.util.find_spec("mamba_ssm")
         if spec is not None and spec.submodule_search_locations:
             pkg = types.ModuleType("mamba_ssm")
             pkg.__path__ = list(spec.submodule_search_locations)
+            pkg.__reuse_stub__ = True
             sys.modules["mamba_ssm"] = pkg
-            try:
-                from mamba_ssm.modules.mamba_simple import Mamba
-                return Mamba
-            except Exception:
-                for name in [n for n in sys.modules
-                             if n == "mamba_ssm" or n.startswith("mamba_ssm.")]:
-                    sys.modules.pop(name, None)
+    if getattr(pkg, "__reuse_stub__", False):
+        try:
+            from mamba_ssm.modules.mamba_simple import Mamba
+            return Mamba
+        except Exception:
+            for name in [n for n in sys.modules
+                         if n == "mamba_ssm" or n.startswith("mamba_ssm.")]:
+                sys.modules.pop(name, None)
     from mamba_ssm import Mamba
     return Mamba
 
@@ -240,16 +248,22 @@ class CudaEnhancer:
         if use_fused:
             # The fused Mamba blocks are overwritten by the checkpoint right
             # after this: build them on the meta device so their random init
-            # costs no CPU time or memory (~1 s of cold-start saved), then
-            # assign the loaded weights directly.
+            # costs no CPU time or memory, then assign the loaded weights
+            # directly. Constructing 120 Mamba modules costs ~1 s even on the
+            # meta device; deepcopying one prototype per shape costs ~0.04 s.
+            protos: dict = {}
             for blk in model.TSMamba:
                 for mb in (blk.time_mamba, blk.freq_mamba):
                     for attr in ("forward_blocks", "backward_blocks"):
                         old = getattr(mb, attr)
-                        new = Mamba(d_model=old.d_model, d_state=old.d_state,
-                                    d_conv=old.d_conv, expand=old.d_inner // old.d_model,
-                                    device="meta")
-                        setattr(mb, attr, new)
+                        key = (old.d_model, old.d_state, old.d_conv,
+                               old.d_inner // old.d_model)
+                        proto = protos.get(key)
+                        if proto is None:
+                            proto = Mamba(d_model=key[0], d_state=key[1],
+                                          d_conv=key[2], expand=key[3], device="meta")
+                            protos[key] = proto
+                        setattr(mb, attr, copy.deepcopy(proto))
         from safetensors.torch import load_file
         model.load_state_dict(load_file(str(wd / "model.safetensors")), strict=True,
                               assign=use_fused)

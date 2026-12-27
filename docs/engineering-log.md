@@ -1506,3 +1506,59 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `--bak` path. The new `reuse_fused_ln.so` replaced
   `/kernel/ship/reuse_fused_ln.so`; REUS-100's build is backed up at
   `/kernel/test/reuse_fused_ln_r100.so`. No deploys.
+## Auto-rate band density without mask passes (REUS-114)
+
+- **Where the `analyze(speech=False)` time went** (600 s 48 kHz mono FLAC,
+  `~/.capy/work/reus102/mono600.flac`, idle M-series, median of 7): ffprobe
+  26 ms, ffmpeg decode of the 120 s window 48 ms, Hanning window 30 ms,
+  `rfft` + `|X|^2` 32 ms, `rfftfreq` + `digitize` 12 ms, 60-band boolean-mask
+  density loop 55 ms, 100 ms RMS 1 ms. The earlier 2.75-3.10 s figure for
+  the same call was measured under the swarm's heavy CPU load; idle baseline
+  is 207 ms wall / 156 ms CPU.
+- **Slice per band.** `rfftfreq` is monotone, so each of the 59 geomspace
+  bands is a contiguous run of rfft bins. `analyze()` now computes the first
+  bin of each band with `_first_bins_at()` (same `ceil(edge / val)` boundaries
+  as the digitized grid, checked against `searchsorted(rfftfreq, edge)` in a
+  test, including sr where Nyquist < 50 Hz) and takes `X[a:b].mean()` per band
+  instead of `X[band == i].mean()` 59 times. `X[a:b].mean()` is the same
+  contiguous reduction as the masked copy, so every density and the chosen
+  edge are bit-identical; `full` (speech=True) results also match on all 30
+  clip/spans.
+- **Result.** Median 206.7 -> 143.0 ms wall, 156.0 -> 91.7 ms CPU (-31 % /
+  -41 %) on the 600 s file; bandwidth 4498.8 Hz unchanged. All 30 captures
+  (9 condition clips, 20 real suite clips, 600 s file) keep identical
+  `bandwidth_hz`, `noise_floor_dbfs`, `clipped_frac` and recommended rate;
+  condition table: clean 32000, clipped 48000, codec 32000, noisy 48000,
+  quiet_intro 32000, reverb 32000, sr16k 32000 (edge 6.18 kHz, native 16k),
+  stereo 48000, wideband 48000. `recommend_sr` and `analyze` signatures
+  unchanged; the speech=True path is untouched.
+- **Tests.** `tests/test_pipeline.py`: `test_auto_rate_distinguishes_narrowband_and_wideband`
+  pins 32 kHz on a 1 kHz tone and native 48 kHz on full-band noise;
+  `test_band_bin_boundaries_match_rfftfreq` pins the slice boundaries.
+- **No deploy, no GPU spend.**
+
+## Second-enhancer mamba import and CudaEnhancer init trim (REUS-103)
+
+- **Second enhancer fallback fixed (`server_cuda.py`).** `_import_mamba()` left
+  its stub `mamba_ssm` package (no top-level `Mamba`) in `sys.modules`, so a
+  second `CudaEnhancer` in the same process did `from mamba_ssm import Mamba`
+  against the stub, failed, and silently kept the pure-torch loop (~100x
+  slower). The stub is now marked (`__reuse_stub__`) and every later call
+  imports `mamba_ssm.modules.mamba_simple.Mamba` through its `__path__`
+  without running the package `__init__`. Probe on L40S: a second enhancer
+  built 0.24 s after the first with `use_fused`/`patched_scan` True, real
+  `Mamba` blocks, and the same output hash. Regression tests in
+  `tests/test_mamba_import.py` (no torch needed; stubbed torch + a fake
+  `mamba_ssm` tree whose top-level `__init__` raises): repeat `_import_mamba()`
+  and two `CudaEnhancer(...)` instances keep the fused path.
+- **Init trim.** Constructing the 120 fused `Mamba` modules on the meta device
+  cost ~1 s of Python/meta dispatch; building one prototype per shape and
+  `copy.deepcopy` (119 copies 0.039 s) cut the isolated loader step and
+  `CudaEnhancer` init on ephemeral L40S from **1.956 s to 1.494 / 1.496 s**
+  (two runs, `probe.py` init+warm flow, L40S SM89 with the patched scan,
+  fused LN and fused conv kernels all active). Weight load (0.034 s safetensors
+  CPU + 0.034 s copy) is faster than `load_file(device="cuda")` (0.158 s); the
+  `load()` 1 s warmup is kept (its ~0.8 s is process-global cuDNN/kernel setup
+  that would otherwise land on the job's first window, and the deployed
+  snapshot needs it). Output hash of a deterministic 4 s probe is unchanged
+  (`e4378840...`) across warm, cold and second-enhancer calls. No deploys.
