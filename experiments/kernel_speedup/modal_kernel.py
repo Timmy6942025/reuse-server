@@ -537,7 +537,7 @@ def torch_tests(expr: str = "fused or mamba",
     env["PYTHONPATH"] = "/root"
     env["REUSE_FUSED_LN_SO"] = so_path
     r = subprocess.run([sys.executable, "-m", "pytest", "tests/test_reuse_core.py", "-q",
-                        "-k", expr, "-p", "no:cacheprovider"],
+                        "--tb=line", "-k", expr, "-p", "no:cacheprovider"],
                        cwd="/root", capture_output=True, text=True, env=env)
     return r.stdout[-4000:] + r.stderr[-2000:] + f"\nrc={r.returncode}"
 
@@ -789,12 +789,42 @@ def block_checks_main(so_path: str = "/kernel/test/reuse_fused_ln.so"):
 
 
 @app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
+def scan_proj_checks(so_path: str = "/kernel/test/reuse_fused_ln.so") -> str:
+    sys.path.insert(0, "/root")
+    import bench_block
+
+    return json.dumps(bench_block.scan_proj_checks(so_path))
+
+
+@app.local_entrypoint()
+def scan_proj_checks_main(so_path: str = "/kernel/test/reuse_fused_ln.so"):
+    print(scan_proj_checks.remote(so_path))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=900, volumes={"/kernel": builds})
 def block_ab_fresh(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
                    cand_so: str = "/kernel/test/reuse_fused_ln.so", runs: int = 2) -> str:
     sys.path.insert(0, "/root")
     import bench_block
 
     return json.dumps(bench_block.ab_fresh(wav_raw, base_so=base_so, cand_so=cand_so, runs=runs))
+
+
+@app.function(image=GPU_IMAGE, gpu="L40S", timeout=1800, volumes={"/kernel": builds})
+def block_long_ab(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
+                  cand_so: str = "/kernel/test/reuse_fused_ln.so", seconds: int = 600) -> str:
+    sys.path.insert(0, "/root")
+    import bench_block
+
+    return json.dumps(bench_block.long_ab(wav_raw, base_so=base_so, cand_so=cand_so,
+                                          seconds=seconds))
+
+
+@app.local_entrypoint()
+def block_long_ab_main(wav: str = "", base_so: str = "/kernel/ship/reuse_fused_ln.so",
+                       cand_so: str = "/kernel/test/reuse_fused_ln.so", seconds: int = 600):
+    print(block_long_ab.remote(Path(wav).read_bytes(), base_so=base_so, cand_so=cand_so,
+                               seconds=seconds))
 
 
 @app.local_entrypoint()
@@ -806,12 +836,13 @@ def block_ab_fresh_main(wav: str = "", base_so: str = "/kernel/ship/reuse_fused_
 
 @app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
 def ship_ln(so_path: str = "/kernel/test/reuse_fused_ln.so",
-            backup: bool = True) -> str:
+            backup: bool = True,
+            bak: str = "/kernel/test/reuse_fused_ln_prev.so") -> str:
     import shutil
     from pathlib import Path
 
     ship = Path("/kernel/ship/reuse_fused_ln.so")
-    bak = Path("/kernel/test/reuse_fused_ln_prev.so")
+    bak = Path(bak)
     out = []
     if backup and ship.exists() and not bak.exists():
         shutil.copy2(ship, bak)
@@ -822,9 +853,26 @@ def ship_ln(so_path: str = "/kernel/test/reuse_fused_ln.so",
     return "; ".join(out)
 
 
+@app.function(image=BUILD_IMAGE, cpu=2, timeout=300, volumes={"/kernel": builds})
+def so_res(so_path: str = "/kernel/test/reuse_fused_ln.so") -> str:
+    import subprocess
+
+    r = subprocess.run(["cuobjdump", "--dump-resource-usage", so_path],
+                       capture_output=True, text=True)
+    out = [ln for ln in (r.stdout + r.stderr).splitlines()
+           if "Function" in ln or "REG" in ln or "STACK" in ln or "SHARED" in ln]
+    return "\n".join(out)
+
+
 @app.local_entrypoint()
-def ship_ln_main(so_path: str = "/kernel/test/reuse_fused_ln.so", backup: bool = True):
-    print(ship_ln.remote(so_path, backup=backup))
+def so_res_main(so_path: str = "/kernel/test/reuse_fused_ln.so"):
+    print(so_res.remote(so_path))
+
+
+@app.local_entrypoint()
+def ship_ln_main(so_path: str = "/kernel/test/reuse_fused_ln.so", backup: bool = True,
+                 bak: str = "/kernel/test/reuse_fused_ln_prev.so"):
+    print(ship_ln.remote(so_path, backup=backup, bak=bak))
 
 
 @app.local_entrypoint()

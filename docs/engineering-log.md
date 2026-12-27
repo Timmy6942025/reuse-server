@@ -1443,3 +1443,66 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `block_profile`, `block_checks`, `block_ab_fresh`, `ship_ln`. The new
   `reuse_fused_ln.so` replaced `/kernel/ship/reuse_fused_ln.so` (previous
   backed up at `/kernel/test/reuse_fused_ln_prev.so`). No deploys.
+
+## Block kernels round 3: fused scan + out_proj, no out_z round trip
+
+- **What was cut.** Each Mamba branch wrote a `[B, 256, L]` scan output
+  (`out_z`) with the z gate applied, then `mamba_post` read it back for the
+  256 -> 64 `out_proj` GEMM. `scan_proj_kernel` (`fused_ln.cu`) runs the
+  patched scan's `fwd_dt` epilogue and then the out_proj WMMA in the same
+  kernel: 256 threads per batch row, one thread per d with its 16 states in
+  registers (`template<kPosMajor>`), 64-step chunks, staged `sX[64][40]` x
+  tile (dt 0-3, B 8-23, C 24-39) and a 64x64 bf16 WMMA with 8 warps x 2
+  n-tiles over k = 0,16,...,240, bf16 bias added with the same double
+  rounding `mamba_post` uses. Output is the compact `y_out[64][B][L]` (4x
+  smaller), so `out_z` is never materialized. 128 registers, 0 spills,
+  41,984 B smem, 2 blocks/SM.
+- **Companion kernels.** `mamba_post_proj_kernel` is `mamba_post` minus the
+  out_proj GEMM, reading the compact `[B*J, 64, Lp]` tensors through a staged
+  `sQ` tile (124 registers). `mamba_pre_pm` is the existing `mamba_pre`
+  (WMMA x_proj) with a pos-major `[B, L, 256]` u/z export built from
+  `cs`/`cbuf` with packed 2 x uint4 stores (76 registers) so the scan's
+  per-position loads are coalesced across the 32 d of a warp; u/z are
+  bit-identical to the dim-major export (verified). Python: `CudaFusedLN`
+  gains `scan_proj`, `mamba_post_proj`, `mamba_pre(pos_major=...)`,
+  `has_scan_proj`, `has_mamba_pre_pm`, gate `REUSE_SCAN_PROJ` (default on),
+  with `TorchFusedLN` references; `MambaBlock._mamba_scan_proj` /
+  `_mamba_scan_pair_proj` and `TFMambaBlock.forward_fused` take the compact
+  path and fall back to `_mamba_scan_pair` + `mamba_post` (also on an older
+  `.so`, which lacks `mamba_pre_pm`).
+- **Negative results (same L40S).** Warp-cooperative scan (items=2): 7.7 ms;
+  scalar (uncoalesced) loads: 12.3 ms; bulk-load variant: 4.17 ms; pos-major
+  u/z with the unvectorized dim-major pre export: 1024 ms/window in the
+  30 s A/B; `yv[16]`-unrolled pre (174 registers): only 1.011x; an
+  smem-transpose `mamba_pre` and T=32 / T=64 staged scans were all slower
+  than the shipped choice.
+- **Kernel-only (L40S).** `scan_proj` 2.135 ms (time 481x1536) / 2.054 ms
+  (freq 1501x512) vs `fwd_dt` 2.206 / 2.332 ms; `mamba_post_proj` 1.088 ms
+  vs `mamba_post` 1.907 ms; `mamba_pre_pm` 2.819 / 3.173 ms (costs ~0.7-0.9
+  ms per call against the dim-major pre, paid back by the scan and post
+  savings).
+- **Numerics.** Scan vs `fwd_dt` + the double-rounded out_proj: 0.1-0.4 % of
+  elements differ, max abs 0.03125 / 0.015625; vs an fp32 torch reference
+  SI-SDR 83.49 / 82.42 dB. `mamba_post_proj` vs `mamba_post` 1 ulp.
+- **Performance (shipped config, fresh processes).** 30 s probe A/B (2 runs):
+  0.7932 -> 0.7104 s = **1.117x**; profile per 30 s window: `mamba_pre` 302.9
+  -> 303.6 ms, scan 283.3 -> 256.9 ms (`scan_proj`), `mamba_post` 114.0 ->
+  59.0 ms (`mamba_post_proj`). 600 s gate (mono / stereo): mono 20.739 ->
+  18.816 s (1.102x), stereo 43.081 -> 38.295 s (1.125x).
+- **Quality.** 30 s probe candidate vs base: SI-SDR 47.2 dB, max abs 0.0038;
+  600 s output: SI-SDR 46.54 dB (mono) / 46.70 dB (stereo), max abs 0.0067 —
+  the same bf16 accumulation-order jitter class as earlier rounds. Real
+  20-clip suite (`scripts/eval_quality.py --suite real --run`) gate **PASS**:
+  worst SI-SDR 41.96 dB (reverb-librispeech-large), worst LSD 0.26 dB, mean
+  44.18 dB.
+- **Tests.** `tests/test_reuse_core.py`: `scan_proj` vs an independent fp32
+  recurrence + the strided double-rounded out_proj (also with D/bias absent),
+  `mamba_post_proj` vs `mamba_post` (one ulp, bit-identical plain output),
+  the `CudaFusedLN` wrapper flags and pos-major args, and the
+  `TFMambaBlock.forward_fused` compact path (fallback included). GPU torch
+  run: 27 passed (`--expr "fused or mamba"`). `bench_block.py` gains
+  `scan_proj_checks` and `long_ab`; `modal_kernel.py` gains
+  `scan_proj_checks`, `block_long_ab`, `torch_tests`, `ship_ln` with a
+  `--bak` path. The new `reuse_fused_ln.so` replaced
+  `/kernel/ship/reuse_fused_ln.so`; REUS-100's build is backed up at
+  `/kernel/test/reuse_fused_ln_r100.so`. No deploys.

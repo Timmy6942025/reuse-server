@@ -818,6 +818,193 @@ def test_fused_mamba_post_matches_stock_ops():
         assert torch.equal(y_p[1], ref_p)
 
 
+def test_fused_scan_proj_matches_scan_then_out_proj():
+    torch = pytest.importorskip("torch")
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(11)
+    B, L = 2, 24
+    fused = TorchFusedLN()
+    x = torch.randn(B, L, 64).to(torch.bfloat16)
+    in_w = torch.randn(512, 64) * 0.1
+    conv_w = torch.randn(256, 4) * 0.2
+    conv_b = torch.randn(256) * 0.1
+    xp_w = torch.randn(36, 256) * 0.1
+    u, z, x_dbl = fused.mamba_pre(x, in_w, conv_w, conv_b, xp_w, B, L)
+    A = -torch.exp(torch.randn(256, 16) * 0.5)
+    D = torch.randn(256)
+    dt_bias = torch.randn(256) * 0.1
+    dt_w = (torch.randn(256, 4) * 0.1).to(torch.bfloat16)
+    w_proj = torch.randn(64, 256) * 0.1
+    b_proj = torch.randn(64) * 0.05
+    y = fused.scan_proj(u, z, x_dbl, dt_w, A, D, dt_bias, w_proj, b_proj, B, L)
+    assert y.shape == (B, 64, L) and y.dtype == torch.bfloat16 and y.stride(-1) == 1
+
+    # independent two-step: fp32 recurrence (state outer) -> z gate -> bf16 ->
+    # the strided double-rounded out_proj that mamba_post applies
+    dv = dt_bias[None, :, None] + torch.einsum("dr,brl->bdl", dt_w.float(), x_dbl[:, :4].float())
+    dv = torch.where(dv <= 20.0, torch.log1p(torch.exp(dv)), dv)
+    raw = torch.zeros_like(u.float())
+    for s in range(16):
+        a = torch.exp2(dv * (A[:, s] * 1.4426950408889634)[None, :, None])
+        bterm = dv * u.float() * x_dbl[:, 4 + s][:, None, :].float()
+        h = torch.zeros(B, 256)
+        acc = torch.zeros(B, 256, L)
+        for t in range(L):
+            h = a[:, :, t] * h + bterm[:, :, t]
+            acc[:, :, t] = h
+        raw = raw + acc * x_dbl[:, 20 + s][:, None, :].float()
+    gate = z.float() / (1.0 + torch.exp(-z.float()))
+    out_z = ((D[None, :, None] * u.float() + raw) * gate).to(torch.bfloat16)
+    ref = (out_z.float().transpose(1, 2) @ w_proj.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+    ref = (ref.float() + b_proj.to(torch.bfloat16).float()).to(torch.bfloat16).transpose(1, 2)
+    d = (y.float() - ref.float()).abs()
+    assert float(d.max()) <= 0.05
+    assert int((y != ref).sum()) < 0.05 * y.numel()
+
+    # D and the out_proj bias are optional
+    y0 = fused.scan_proj(u, z, x_dbl, dt_w, A, None, dt_bias, w_proj, None, B, L)
+    out_nod = (raw * gate).to(torch.bfloat16)
+    ref0 = (out_nod.float().transpose(1, 2) @ w_proj.to(torch.bfloat16).float().t()).to(
+        torch.bfloat16).transpose(1, 2)
+    d0 = (y0.float() - ref0.float()).abs()
+    assert y0.shape == (B, 64, L) and float(d0.max()) <= 0.05
+    assert int((y0 != ref0).sum()) < 0.05 * y0.numel()
+    assert not torch.equal(y0, y)
+
+
+def test_fused_mamba_post_proj_matches_mamba_post():
+    torch = pytest.importorskip("torch")
+    import types
+    from reuse_core.fused_ln import TorchFusedLN
+
+    torch.manual_seed(17)
+    B, L, J, Lp, Lp_next, D = 2, 70, 5, 128, 8, 64
+
+    def mk_lin(out_f, in_f, bias):
+        m = torch.nn.Linear(in_f, out_f, bias=bias)
+        with torch.no_grad():
+            m.weight.copy_(torch.randn(out_f, in_f) * 0.1)
+            if bias:
+                m.bias.copy_(torch.randn(out_f) * 0.05)
+        return m
+
+    fused = TorchFusedLN()
+    for bias in (False, True):
+        mb = types.SimpleNamespace(
+            forward_blocks=types.SimpleNamespace(out_proj=mk_lin(D, 256, bias)),
+            backward_blocks=types.SimpleNamespace(out_proj=mk_lin(D, 256, bias)),
+            output_proj=mk_lin(D, 128, True),
+            norm=torch.nn.LayerNorm(D),
+        )
+        with torch.no_grad():
+            mb.norm.weight.copy_(1.0 + 0.1 * torch.randn(D))
+            mb.norm.bias.copy_(0.1 * torch.randn(D))
+        z_fw = (torch.randn(256, B * J, Lp) * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        z_bw = (torch.randn(256, B * J, Lp) * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        residual = torch.randn(B * J, L, D)
+
+        def lin_strided(z, w, b):
+            y = (z.float().transpose(1, 2) @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+            if b is not None:
+                y = (y.float() + b.to(torch.bfloat16).float()).to(torch.bfloat16)
+            return y.transpose(1, 2).contiguous()
+
+        y_fw = lin_strided(z_fw, mb.forward_blocks.out_proj.weight, mb.forward_blocks.out_proj.bias)
+        y_bw = lin_strided(z_bw, mb.backward_blocks.out_proj.weight, mb.backward_blocks.out_proj.bias)
+        ref = fused.mamba_post(z_fw, z_bw, residual, mb, B, L, J, Lp, Lp_next,
+                               True, True, True, True)
+        got = fused.mamba_post_proj(y_fw, y_bw, residual, mb, B, L, J, Lp, Lp_next,
+                                    True, True, True, True)
+        for a, b in zip(ref, got):
+            assert a.shape == b.shape and torch.equal(a, b)
+        ref_p = fused.mamba_post(z_fw, z_bw, residual, mb, B, L, J, Lp, 0, False, False, True, False)
+        got_p = fused.mamba_post_proj(y_fw, y_bw, residual, mb, B, L, J, Lp, 0,
+                                     False, False, True, False)
+        assert got_p[0].numel() == 0 and got_p[2].numel() == 0
+        assert torch.equal(ref_p[1], got_p[1])
+
+
+def test_cuda_fused_ln_scan_proj_wrapper_and_flags(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import types
+    from reuse_core.fused_ln import CudaFusedLN
+
+    class OnlyPost:
+        def mamba_post(self, *a):
+            raise AssertionError("not called")
+
+    assert CudaFusedLN(OnlyPost()).has_scan_proj is False
+    monkeypatch.setenv("REUSE_SCAN_PROJ", "0")
+    assert CudaFusedLN(OnlyPost()).use_scan_proj is False
+    monkeypatch.delenv("REUSE_SCAN_PROJ")
+    assert CudaFusedLN(OnlyPost()).use_scan_proj is True
+
+    seen = {}
+
+    class Ext:
+        def mamba_pre_pm(self, *a):
+            raise AssertionError("not called")
+
+        def scan_proj(self, u, z, x_dbl, dt_w, A, D, delta_bias, w_proj, b_proj, B, L,
+                      pos_major):
+            seen["scan"] = (u, z, x_dbl, dt_w, A, D, delta_bias, w_proj, b_proj, B, L,
+                            pos_major)
+            return torch.zeros(64, B, L, dtype=torch.bfloat16)
+
+        def mamba_post_proj(self, y_fw, y_bw, residual, w_out, b_out, norm_w, norm_b,
+                            eps, B, L, J, Lp, Lp_next, transpose_out, write_fp32,
+                            write_bf16, write_flip):
+            seen["post"] = (y_fw, y_bw, residual, w_out, b_out, norm_w, norm_b, eps, B, L, J,
+                            Lp, Lp_next, transpose_out, write_fp32, write_bf16, write_flip)
+            return (torch.empty(0), torch.zeros(2, 3, 64, dtype=torch.bfloat16), torch.empty(0))
+
+    w = CudaFusedLN(Ext())
+    assert w.has_scan_proj is True
+
+    def mk_lin(out_f, in_f, bias):
+        return torch.nn.Linear(in_f, out_f, bias=bias)
+
+    mb = types.SimpleNamespace(
+        output_proj=mk_lin(64, 128, True),
+        norm=torch.nn.LayerNorm(64),
+    )
+    u = torch.zeros(2, 256, 8, dtype=torch.bfloat16)
+    z = torch.zeros(2, 256, 8, dtype=torch.bfloat16)
+    x_dbl = torch.zeros(2, 36, 8, dtype=torch.bfloat16)
+    dt_w = torch.zeros(256, 4, dtype=torch.bfloat16)
+    A = torch.zeros(256, 16)
+    D = torch.ones(256)
+    db = torch.zeros(256)
+    w_proj = torch.randn(64, 256)
+    b_proj = torch.randn(64)
+    y = w.scan_proj(u, z, x_dbl, dt_w, A, D, db, w_proj, b_proj, 2, 8)
+    assert y.shape == (2, 64, 8) and y.stride(1) == 2 * 8
+    s = seen["scan"]
+    assert s[0] is u and s[1] is z and s[2] is x_dbl and s[3] is dt_w and s[4] is A
+    assert s[5].dtype == torch.float32 and s[5].shape == (256,)
+    assert s[6].dtype == torch.float32
+    assert s[7].dtype == torch.bfloat16 and s[7].shape == (64, 256)
+    assert s[8].dtype == torch.bfloat16 and s[8].shape == (64,)
+    assert (s[9], s[10]) == (2, 8) and s[11] is True
+    w.scan_proj(u, z, x_dbl, dt_w, A, None, db, w_proj, None, 2, 8)
+    assert seen["scan"][5].numel() == 0 and seen["scan"][8].numel() == 0
+
+    y_c = torch.zeros(2, 64, 8, dtype=torch.bfloat16)
+    res = torch.zeros(2, 4, 64)
+    y_f, y_b, y_fl = w.mamba_post_proj(y_c, y_c, res, mb, 1, 4, 2, 8, 3, True, True, True, False)
+    assert y_f is None and y_fl is None and y_b.shape == (2, 3, 64)
+    a = seen["post"]
+    assert a[0] is y_c and a[1] is y_c and a[2] is res
+    assert a[3].dtype == torch.bfloat16 and a[4].dtype == torch.bfloat16
+    assert a[5].dtype == torch.float32 and a[6].dtype == torch.float32
+    assert a[7] == float(mb.norm.eps) and a[8:13] == (1, 4, 2, 8, 3)
+    assert a[13:] == (True, True, True, False)
+    with pytest.raises(ValueError):
+        bad = torch.zeros(2, 8, 64, dtype=torch.bfloat16)
+        w.mamba_post_proj(y_c, bad, res, mb, 1, 4, 2, 8, 3, True, True, True, False)
+
+
 def test_cuda_fused_ln_mamba_post_wrapper_and_flags(monkeypatch):
     torch = pytest.importorskip("torch")
     import types
@@ -952,6 +1139,132 @@ def test_tfmamba_block_forward_fused_mamba_post_path(monkeypatch):
     assert last[0] is False and last[4:9] == (b, f, t, pad_f, 0)
     assert last[9:] == (False, False, True, False)
     assert y_last.shape == (b, c, t, f)
+
+
+def test_tfmamba_block_forward_fused_scan_proj_path(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+    import reuse_core.pytorch_model as pm
+
+    calls = {"fwd_dt": 0}
+
+    class Scan:
+        def fwd_dt(self, *args):
+            calls["fwd_dt"] += 1
+            return (args[0],)
+
+    ssi = types.ModuleType("mamba_ssm.ops.selective_scan_interface")
+    ssi.selective_scan_cuda = Scan()
+    mamba = types.ModuleType("mamba_ssm")
+    ops = types.ModuleType("mamba_ssm.ops")
+    ops.selective_scan_interface = ssi
+    mamba.ops = ops
+    for name, mod in {"mamba_ssm": mamba, "mamba_ssm.ops": ops,
+                      "mamba_ssm.ops.selective_scan_interface": ssi}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    cfg = {"model_cfg": {"hid_feature": 64, "d_state": 16, "d_conv": 4, "expand": 4}}
+    blk = pm.TFMambaBlock(cfg)
+    blk.pad_mode = 3
+    b, t, f, c = 1, 8, 6, 64
+    pad_t, pad_f = blk._pad_to(t), blk._pad_to(f)
+    s_fp32 = torch.randn(b * f, t, c)
+    s_bf16 = torch.zeros(b * f, pad_t, c, dtype=torch.bfloat16)
+    s_flip = torch.zeros(b * f, pad_t, c, dtype=torch.bfloat16)
+    proj_calls, post_calls, pre_calls = [], [], []
+
+    class Fused:
+        has_mamba_pre = True
+        use_mamba_pre = True
+        has_mamba_pre_flip = True
+        has_mamba_pre_pm = True
+        has_mamba_post = True
+        use_mamba_post = True
+        has_scan_proj = True
+        use_scan_proj = True
+
+        def mamba_pre(self, x, in_w, conv_w, conv_b, xp_w, B, L, flip_x=False, src_len=0,
+                      pos_major=False):
+            assert pos_major is True
+            pre_calls.append((B, L, flip_x, src_len))
+            return (torch.zeros(B, 256, L, dtype=torch.bfloat16),
+                    torch.zeros(B, 256, L, dtype=torch.bfloat16),
+                    torch.zeros(B, 36, L, dtype=torch.bfloat16))
+
+        def scan_params(self, fw):
+            return (torch.zeros(256, 16), torch.ones(256), torch.zeros(256),
+                    torch.zeros(256, 4, dtype=torch.bfloat16))
+
+        def scan_proj(self, u, z, x_dbl, dt_w, A, D, delta_bias, w, bias, B, L):
+            assert u.shape == (B, 256, L) and w.shape == (64, 256)
+            proj_calls.append((B, L, bias is not None))
+            return torch.zeros(B, 64, L, dtype=torch.bfloat16)
+
+        def mamba_post(self, *a, **k):
+            raise AssertionError("mamba_post must not be used on the compact path")
+
+        def mamba_post_proj(self, y_fw, y_bw, residual, mb, B, L, J, Lp, Lp_next,
+                            transpose_out, write_fp32, write_bf16, write_flip):
+            post_calls.append((mb is blk.time_mamba, y_fw.shape, y_bw.shape, residual.shape,
+                               B, L, J, Lp, Lp_next, transpose_out, write_fp32,
+                               write_bf16, write_flip))
+            if transpose_out:
+                return (torch.zeros(B * L * J, 64),
+                        torch.zeros(B * L, Lp_next, 64, dtype=torch.bfloat16),
+                        torch.zeros(0, dtype=torch.bfloat16))
+            return None, torch.zeros(B * J * L, 64, dtype=torch.bfloat16), None
+
+    fused = Fused()
+    y = blk.forward_fused(s_fp32, s_bf16, s_flip, fused, b, t, f, is_last=False)
+    assert calls["fwd_dt"] == 0
+    # 2 branches x (time, freq); backward pre reads the same tensor flipped
+    assert [p[:2] for p in pre_calls] == [(b * f, pad_t)] * 2 + [(b * t, pad_f)] * 2
+    assert [p[2] for p in pre_calls] == [False, True, False, True]
+    assert [p[3] for p in pre_calls] == [0, t, 0, f]
+    assert [p[:2] for p in proj_calls] == [(b * f, pad_t)] * 2 + [(b * t, pad_f)] * 2
+    assert len(post_calls) == 2
+    tm, fm = post_calls
+    assert tm[0] is True and fm[0] is False
+    # compact scan outputs are [B*J, 64, Lp]
+    assert tm[1] == (b * f, 64, pad_t) and tm[2] == (b * f, 64, pad_t)
+    assert tm[3] == (b * f, t, 64)
+    assert tm[4:9] == (b, t, f, pad_t, pad_f)
+    assert tm[9:] == (True, True, True, False)
+    assert fm[1] == (b * t, 64, pad_f) and fm[2] == (b * t, 64, pad_f)
+    assert fm[3] == (b * t, f, 64)
+    assert fm[4:9] == (b, f, t, pad_f, pad_t)
+    assert fm[9:] == (True, True, True, False)
+    assert isinstance(y, tuple) and len(y) == 3 and y[1].shape == (b * f, pad_t, 64)
+
+    post_calls.clear()
+    y_last = blk.forward_fused(s_fp32, s_bf16, s_flip, fused, b, t, f, is_last=True)
+    assert len(post_calls) == 2
+    last = post_calls[1]
+    assert last[0] is False and last[4:9] == (b, f, t, pad_f, 0)
+    assert last[9:] == (False, False, True, False)
+    assert y_last.shape == (b, c, t, f)
+
+    # the gate turns the compact path off again
+    class NoProj(Fused):
+        use_scan_proj = False
+        has_scan_proj = False
+
+        def mamba_post(self, z_fw, z_bw, residual, mb, B, L, J, Lp, Lp_next,
+                       transpose_out, write_fp32, write_bf16, write_flip):
+            post_calls.append((mb is blk.time_mamba, z_fw.shape, B, L, J, Lp, Lp_next))
+            if transpose_out:
+                return (torch.zeros(B * L * J, 64),
+                        torch.zeros(B * L, Lp_next, 64, dtype=torch.bfloat16),
+                        torch.zeros(0, dtype=torch.bfloat16))
+            return None, torch.zeros(B * J * L, 64, dtype=torch.bfloat16), None
+
+    proj_calls.clear()
+    post_calls.clear()
+    y2 = blk.forward_fused(s_fp32, s_bf16, s_flip, NoProj(), b, t, f, is_last=False)
+    assert proj_calls == [] and len(post_calls) == 2
+    assert post_calls[0][1] == (b * f, 256, pad_t)
+    assert isinstance(y2, tuple) and len(y2) == 3
 
 
 def test_tfmamba_block_forward_fused_flip_path(monkeypatch):
@@ -1670,3 +1983,4 @@ def test_mag_phase_stft_np_pads_short_inputs_with_zeros(monkeypatch):
             assert np.allclose(pha, np.angle(spec).astype(np.float32), atol=1e-5), n
     finally:
         sys.modules.pop("reuse_core.stft", None)
+
