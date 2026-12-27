@@ -150,7 +150,7 @@ def test_estimate_model_intro_matches_calibrated_constants() -> None:
     end = text.index("### Calibration from real runs", start)
     block = text[start:end]
     assert "pre-kernel L40S (SM89) measurements with the stock" not in block
-    assert "calibrated to the Dec 24-25" in block
+    assert "calibrated to the Dec 26-27" in block
 
 
 def test_readme_repo_layout_lists_reuse_core() -> None:

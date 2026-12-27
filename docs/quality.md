@@ -129,6 +129,22 @@ clips are fetched.
 
 ## Measured results
 
+### Current main (`17ad3df5`)
+
+The shipped block kernels changed the bf16-vs-fp32 difference after the
+baseline below. Re-measured on Modal L40S (SM89) with the same suite and
+flags (`python scripts/eval_quality.py --suite real --run`):
+
+- **#96 (`faa3cd3d`, fused block kernels round 2):** gate **PASS**,
+  worst-clip SI-SDR **42.50 dB** (`reverb-librispeech-large`), worst LSD
+  **0.24 dB**, mean SI-SDR **44.27 dB**.
+- **#100 (`17ad3df5`, block kernels round 3: scan output fused into
+  `out_proj`):** gate **PASS**, worst-clip SI-SDR **41.96 dB**
+  (`reverb-librispeech-large`), worst LSD **0.26 dB**, mean SI-SDR
+  **44.18 dB** — 1.96 dB above the 40 dB floor.
+
+### 2026-12-25 baseline (`0c459137`, historical)
+
 Measured 2026-12-25 on Modal L40S (SM89), main `0c459137` plus this branch
 (`cudnn.benchmark=False`, deterministic production), candidate = current
 production `48 kHz bf16` (`--sr 48000`) against the fp32 reference output

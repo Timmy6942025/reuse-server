@@ -263,34 +263,33 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
 
 L40S (SM89) is $1.99/h; H100 $4.29/h. Rule of thumb: a 30 s clip is ~1-2 cents
 including container startup, a 10-minute stereo file is ~$0.04 at 48 kHz with
-the context-padded default (~$0.06 with explicit `--hop 15` Hann 30/15;
+the context-padded default (~$0.07 with explicit `--hop 15` Hann 30/15;
 ~$0.03 at 32 kHz - where band-limited speech runs by default), and a mono
 source is 0.5x that (channels run sequentially). `--amp none` adds ~12 %.
-These come from the shared `batch_cost.py` model, calibrated to the Dec 24-25
-sm_89-only kernels on L40S (SM89): RTF 0.11 at 48 kHz, 0.08 at 32 kHz, 0.058
-at 24 kHz, 0.038 at 16 kHz (stereo, bf16, 50 % overlap; measured production
-600 s stereo GPU pass 45.5 s at the default context-padded 30/22 windowing =
-0.076 GPU-only RTF, 0.682 of the 50 % table; the old pre-kernel measurement
-was 0.317 steady state / 0.327 incl. decode + FLAC encode); the default
-context-padded chunks (30 s window, 4 s context each side, 22 s hop) price at
-0.682 of that table (0.075 for stereo 48 kHz, 0.0375 mono); per-file CPU
-1.2 s + 2.5 ms/audio-s for FLAC; startup 16 s per container (a conservative
-upper bound: measured 8.8 s call -> first event ephemeral with a small upload,
-21.3 s in REUS-14 including a 55 MB upload; 1.8-3.9 s call -> first event on a
-snapshot-restored deployed app) dominates very short clips. With the sm_89-only
-kernels the measured mono 48 kHz bf16 25 % overlap rate is 0.062 GPU-only
-(L40S, Dec 25: 37.4 s GPU pass, 57.4 s end-to-end wall, ~$0.033 for a 600 s
-file with the pipeline-efficiency integration; production 77.0 s / $0.045 on
-current main; see `docs/performance.md`). The balanced context default
-(REUS-78: 4 s context, 8 s crossfade, 22 s hop, 27 windows) measures 43.3 s /
-$0.0242 for the 600 s mono file (GPU pass 25.1 s, GPU-only RTF 0.042); the
-REUS-74 2 s-context default on current main `510931a1` measures 44.6 s /
-$0.0232 for the 600 s mono file (GPU pass 23.4 s, GPU-only RTF 0.039) and
-71.8 s / $0.0388 for the 600 s stereo file (GPU pass 45.5 s, GPU-only RTF
-0.076); explicit `--hop 15` on the same branch measures 56.1 s / $0.0312 mono
-and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77 wall-overhead changes the REUS-74 config
-measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364 stereo in batch mode
-(4-run means; server-side elapsed 22.2 s / 44.1 s, outputs byte-identical).
+These come from the shared `batch_cost.py` model, calibrated to the Dec 26-27
+sm_89-only kernels (#96 + #100) on L40S (SM89): RTF 0.096 at 48 kHz, 0.070 at
+32 kHz, 0.051 at 24 kHz, 0.033 at 16 kHz (stereo, bf16, 50 % overlap;
+measured production on current main `17ad3df5`: 600 s stereo GPU pass 39.5 s
+at the default context-padded 30/22 windowing = 0.066 GPU-only RTF, 0.682 of
+the 50 % table; 600 s mono GPU pass 19.8 s = 0.033 GPU-only; the old
+pre-kernel measurement was 0.317 steady state / 0.327 incl. decode + FLAC
+encode); the default context-padded chunks (30 s window, 4 s context each
+side, 22 s hop) price at 0.682 of that table (0.065 for stereo 48 kHz, 0.033
+mono); per-file CPU 1.2 s + 2.5 ms/audio-s for FLAC; `STARTUP_S = 16` s per
+container (a conservative upper bound: measured 8.8 s call -> first event
+ephemeral with a small upload, 21.3 s in REUS-14 including a 55 MB upload;
+1.8-3.9 s call -> first event on a snapshot-restored deployed app) dominates
+very short clips. With the sm_89-only kernels the measured 600 s real-CLI e2e
+on current main `17ad3df5` is 37.62 s wall / $0.0217 mono (GPU pass 19.8 s)
+and 63.42 s wall / $0.0367 stereo (GPU pass 39.5 s); the Dec 25 REUS-78
+baseline was 43.3 s / $0.0242 mono (GPU pass 25.1 s, GPU-only RTF 0.042) and
+64.05 s / $0.0344 stereo (GPU pass 45.5 s, GPU-only RTF 0.076); the REUS-74
+2 s-context default on `510931a1` measures 44.6 s / $0.0232 for the 600 s
+mono file (GPU pass 23.4 s); explicit `--hop 15` measures 56.1 s / $0.0312
+mono and 99.3 s / $0.0577 stereo (REUS-73). With the REUS-77 wall-overhead
+changes the REUS-74 config measures 44.3 s / $0.0242 mono and 66.2 s / $0.0364
+stereo in batch mode (4-run means; server-side elapsed 22.2 s / 44.1 s,
+outputs byte-identical).
 With `--deployed` /
 `REUSE_DEPLOYED=1` the estimate and summary use the deployed snapshot startup
 constant of 4 s instead of 16 s (and note the 10 s scaledown idle). If a run

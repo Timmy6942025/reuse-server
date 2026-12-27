@@ -2068,18 +2068,19 @@
     24000: 'extension to 12 kHz', 16000: 'extension to 8 kHz · cheapest',
   };
   // steady-state RTF at 48 kHz, mono, bf16, default context-padded windowing
-  // (30 s window, 22 s hop = 1.364 passes; measured on L40S SM89 after the
-  // Dec 24-25 kernels: 600 s mono 43.3 s wall / 25.1 s GPU pass, 600 s stereo
-  // 64.05 s wall / 45.5 s GPU pass); updateEstimate scales it by rate /
-  // channels / precision / overlap.
+  // (30 s window, 22 s hop = 1.364 passes; measured on L40S SM89 on current
+  // main 17ad3df5 after the fused block kernels #96 + #100: 600 s mono 37.6 s
+  // wall / 19.8 s GPU pass, 600 s stereo 63.4 s wall / 39.5 s GPU pass, so
+  // channels are linear); estimateFor scales it by rate / channels / precision
+  // / overlap.
   // STARTUP_S is the measured cold-start overhead (container + model load +
   // kernel JIT: 30 s clips took 32 s fp32 / 22 s bf16 on L40S).
-  const GPU_RTF = { L40S: 0.0375, H100: 0.036 };
+  const GPU_RTF = { L40S: 0.033, H100: 0.036 };
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
   const STARTUP_S = 16;                          // fitted cold start of `modal run`
   const FIXED_FILE_S = 2.5;                       // measured per-file decode/encode overhead (60 s stereo runs)
   const LOSSY_TAIL_S = 5.5;                      // streaming mp3/m4a encoder tail after the GPU pass (616 s stereo measured 5.8 s)
-  const RATE_SCALE = { 16000: 0.33, 24000: 0.5, 32000: 0.7, 48000: 1.0, 0: 1.0 };  // 32 k measured at 0.71
+  const RATE_SCALE = { 16000: 0.34, 24000: 0.53, 32000: 0.73, 48000: 1.0, 0: 1.0 };  // batch_cost.RTF_48K ratios
   const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
   const FP32_SCALE = 1.12;                       // measured fp32 vs bf16
   const AUTO_COVERAGE = 30 / 22;                 // auto context-padded windowing: 30 s window, 22 s hop = 1.364 passes
@@ -4884,10 +4885,9 @@
     // sr=0 (auto) is deliberately estimated at the 48 kHz price: never understate
     const rateScale = RATE_SCALE[Number(srSel.value)] || 1;
     const ch = Number(channels) || Number(inInfo.ch) || 1;
-    // per-channel is not exactly linear: measured 23.0 s stereo vs 13.6 s mono
-    // for the same 60 s file, so mono is 0.55x of stereo, not 0.5x; beyond
-    // stereo the channels run one after another, so cost stays linear in ch
-    const chScale = (ch === 1 || chanSel.value === 'mono') ? 1.1 : Math.max(2, ch);
+    // channels run one after another: measured 600 s stereo GPU pass 39.5 s vs
+    // mono 19.8 s on current main 17ad3df5, so mono is 0.5x of stereo
+    const chScale = (ch === 1 || chanSel.value === 'mono') ? 1 : Math.max(2, ch);
     const ampScale = ampSel.value === 'bf16' ? 1 : FP32_SCALE;
     const win = Number(winIn.value) || 0, hop = Number(hopIn.value) || 0;
     const coverage = win > 0 && hop > 0 ? Math.min(2, Math.max(1, win / hop)) : AUTO_COVERAGE;

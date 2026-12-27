@@ -6,13 +6,13 @@ runner imports `price_seconds` and `STARTUP_S` to price measured
 container-seconds instead of wall time.
 
 Every rate here is L40S (SM89), bf16, 50 % overlap, 2 channels unless the name
-says otherwise. The table is calibrated to the Dec 24-25 sm_89 kernels
-(`mamba_post` + balanced context edges) from the measured production runs:
-600 s stereo at the default context-padded windowing (30 s window, 22 s hop =
-0.682 of the 50 % table) takes a 45.5 s GPU pass, i.e. 0.11 stereo per
-audio-second at 50 % overlap; 600 s mono takes a 25.1 s GPU pass, matching
-`MONO_FACTOR = 0.5`. The other rates keep the ~0.73 / 0.53 / 0.35 ratios of
-48 kHz. A file whose duration fits in one window (including the automatic
+says otherwise. The table is calibrated to the Dec 26-27 sm_89 kernels
+(fused block kernels #96 + scan-output fusion #100) from the measured
+production runs: 600 s stereo at the default context-padded windowing (30 s
+window, 22 s hop = 0.682 of the 50 % table) takes a 39.5 s GPU pass, i.e.
+0.096 stereo per audio-second at 50 % overlap; 600 s mono takes a 19.8 s GPU
+pass, matching `MONO_FACTOR = 0.5`. The other rates keep the ~0.73 / 0.53 /
+0.34 ratios of 48 kHz. A file whose duration fits in one window (including the automatic
 window for files up to 30 s) runs one exact pass, so `overlap_factor` is 0.5
 for it.
 
@@ -28,7 +28,7 @@ STARTUP_S = 16.0          # per container call (cold start on `modal run`; conse
 DEPLOYED_STARTUP_S = 4.0  # snapshot-restored deployed app (measured 1.8-3.9 s call -> first event)
 SCALEDOWN_S = 10.0        # modal_app.py scaledown_window: idle billing after the last call
 CPU_RAM_FACTOR = 1.05     # CPU/RAM while the container runs (~5%)
-RTF_48K = {48000: 0.11, 32000: 0.08, 24000: 0.058, 16000: 0.038}
+RTF_48K = {48000: 0.096, 32000: 0.070, 24000: 0.051, 16000: 0.033}
 
 MONO_FACTOR = 0.5         # channels run sequentially: one pass is half a stereo pass
 AMP_FACTOR_NONE = 1.12    # bf16 off costs ~12 %

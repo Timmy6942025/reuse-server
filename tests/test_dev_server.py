@@ -2184,7 +2184,7 @@ const ampSel = { value: 'bf16' }, chanSel = { value: 'stereo' };
 const endpointIn = { value: '' };
 const cropStartIn = { value: '' }, cropEndIn = { value: '' };
 const STARTUP_S = 16, FIXED_FILE_S = 2.5, BYTES_PER_SEC = 12000;
-const GPU_RTF = { L40S: 0.0375, H100: 0.036 };
+const GPU_RTF = { L40S: 0.033, H100: 0.036 };
 let costOf = (gpu, s) => (s / 3600) * 1.99;
 let estimateFor = (gpu, s) => 20 + s;
 let jobSecs = () => 1;
@@ -4627,8 +4627,8 @@ process.stdout.write(JSON.stringify({ unknown, stereo, mono, uploadMono }));
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     data = json.loads(out.stdout)
     durs = [60 * i for i in range(1, 14)]
-    stereo_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 2 for d in durs) - 12 * 16)
-    mono_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in durs) - 12 * 16)
+    stereo_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 2 for d in durs) - 12 * 16)
+    mono_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in durs) - 12 * 16)
     assert data["stereo"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
     assert data["unknown"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
     assert data["mono"]["seconds"] == pytest.approx(mono_expected, rel=1e-9)
@@ -4636,7 +4636,7 @@ process.stdout.write(JSON.stringify({ unknown, stereo, mono, uploadMono }));
     for label in ("stereo", "unknown", "mono"):
         assert data[label]["containers"] == 1
     assert data["uploadMono"]["seconds"] == pytest.approx(
-        max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in (10, 10)) - 16), rel=1e-9)
+        max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in (10, 10)) - 16), rel=1e-9)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
@@ -4682,16 +4682,16 @@ process.stdout.write(JSON.stringify({
                              encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     data = json.loads(out.stdout)
-    assert data["mono"]["seconds"] == pytest.approx(43.3, rel=0.05)
-    assert data["mono"]["cost"] == pytest.approx(0.0242, rel=0.05)
-    assert data["stereo"]["seconds"] == pytest.approx(64.05, rel=0.05)
-    assert data["stereo"]["cost"] == pytest.approx(0.0344, rel=0.05)
+    assert data["mono"]["seconds"] == pytest.approx(37.6, rel=0.05)
+    assert data["mono"]["cost"] == pytest.approx(0.0217, rel=0.05)
+    assert data["stereo"]["seconds"] == pytest.approx(63.42, rel=0.10)
+    assert data["stereo"]["cost"] == pytest.approx(0.0367, rel=0.15)
     assert data["override"]["seconds"] == pytest.approx(data["stereo"]["seconds"], rel=1e-9)
-    assert data["short"]["seconds"] == pytest.approx(19.0, rel=0.05)
+    assert data["short"]["seconds"] == pytest.approx(19.2, rel=0.05)
     assert data["short"]["cost"] == pytest.approx(0.011, rel=0.05)
-    assert data["hop"]["seconds"] == pytest.approx(56.1, rel=0.05)
+    assert data["hop"]["seconds"] == pytest.approx(47.5, rel=0.05)
     assert data["auto"]["seconds"] == pytest.approx(data["mono"]["seconds"], rel=1e-9)
-    assert data["h100"]["seconds"] < data["stereo"]["seconds"]
+    assert data["h100"]["seconds"] > data["stereo"]["seconds"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")

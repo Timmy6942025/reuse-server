@@ -1913,9 +1913,9 @@ def test_large_compressed_file_previews_at_reduced_rate_and_estimates_real_durat
     specs = console.eval("document.querySelector('#fspecs').textContent")
     assert "16 kHz" in specs and "2 ch" in specs, specs
     console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
-    console.wait("document.querySelector('#estimate').textContent.includes('64 s')", timeout=10)
+    console.wait("document.querySelector('#estimate').textContent.includes('59 s')", timeout=10)
     est = console.eval("document.querySelector('#estimate').textContent")
-    assert "$0.04" in est, est
+    assert "$0.03" in est, est
     wave_px = console.eval("""(() => {
       const c = document.querySelector('#filewave');
       const img = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
@@ -2643,7 +2643,7 @@ def test_large_stereo_files_keep_full_range_spectrogram_and_label_stereo_lanes(c
     specs = console.eval("document.querySelector('#fspecs').textContent")
     assert "12 kHz" in specs and "2 ch" in specs, specs
     est = console.eval("document.querySelector('#estimate').textContent")
-    assert "83 s" in est and "$0.05" in est, est
+    assert "75 s" in est and "$0.04" in est, est
     check_wave_lanes()
     check_spec_full_range()
 
@@ -2827,8 +2827,8 @@ def test_stereo_youtube_playlist_batch_estimate_prices_each_item_as_stereo(fast_
     durs = [it["yt"]["duration"] for it in saved]
     assert durs == [60.0 * i for i in range(1, n + 1)], durs
     est = console.eval("document.querySelector('#estimate').textContent")
-    stereo = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 2 for d in durs) - (n - 1) * 16)
-    mono = max(16 + 2.5, sum(16 + 2.5 + d * 0.0375 * 1.1 for d in durs) - (n - 1) * 16)
+    stereo = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 2 for d in durs) - (n - 1) * 16)
+    mono = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in durs) - (n - 1) * 16)
     assert f"{stereo / 60:.1f} min total" in est, (est, stereo, mono, durs)
     assert f"{mono / 60:.1f} min total" not in est, (est, stereo, mono)
     assert stereo > 1.5 * mono
