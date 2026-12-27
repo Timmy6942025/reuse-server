@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import statistics
 import time
 import wave
@@ -528,9 +529,248 @@ for evt in pr.key_averages():
 print(json.dumps({"tag": os.environ["AB_TAG"], "ts": ts, "median": sorted(ts)[1],
                   "flags": {"pre": getattr(enh.fused_ln, "has_mamba_pre", False),
                             "flip": getattr(enh.fused_ln, "has_mamba_pre_flip", False),
-                            "post": getattr(enh.fused_ln, "has_mamba_post", False)},
+                            "post": getattr(enh.fused_ln, "has_mamba_post", False),
+                            "proj": getattr(enh.fused_ln, "has_scan_proj", False),
+                            "use_proj": getattr(enh.fused_ln, "use_scan_proj", None)},
                   "prof": prof}))
 '''
+
+
+def scan_proj_checks(so_path: str = "/kernel/test/reuse_fused_ln.so") -> dict:
+    """scan_proj / mamba_post_proj kernel checks vs the fwd_dt + out_proj path."""
+    from reuse_core.fused_ln import CudaFusedLN, TorchFusedLN
+
+    ext = load_ext(so_path)
+    out: dict = {"so_path": so_path, "has_scan_proj": hasattr(ext, "scan_proj"),
+                 "has_mamba_post_proj": hasattr(ext, "mamba_post_proj")}
+    if not out["has_scan_proj"]:
+        return out
+    cuda = CudaFusedLN(ext)
+    from server_cuda import CudaEnhancer
+    from mamba_ssm.ops import selective_scan_interface as ssi
+
+    enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+    scan = ssi.selective_scan_cuda
+    tmb = enh.model.TSMamba[0].time_mamba
+    fmb = enh.model.TSMamba[0].freq_mamba
+
+    checks = {}
+    torch.manual_seed(0)
+    for tag, fw, (B, L) in (
+            ("time_4x256", tmb.forward_blocks, (4, 256)),
+            ("freq_4x256", fmb.backward_blocks, (4, 256)),
+            ("time_3x512", tmb.backward_blocks, (3, 512)),
+            ("freq_2x128", fmb.forward_blocks, (2, 128))):
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        conv_out, z, x_dbl = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                            fw.conv1d.bias, fw.x_proj.weight, B, L)
+        up, zp, x_dbl_p = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                         fw.conv1d.bias, fw.x_proj.weight, B, L, pos_major=True)
+        A, Dv, dt_bias, dt_w = cuda.scan_params(fw)
+        # base path: fwd_dt scan then the strided double-rounded out_proj
+        out_z = scan.fwd_dt(conv_out, x_dbl[:, :4], dt_w, A, x_dbl[:, 4:20].unsqueeze(1),
+                            x_dbl[:, 20:36].unsqueeze(1), Dv, z, dt_bias, True)[0]
+        wb = fw.out_proj.weight.to(torch.bfloat16)
+        with torch.no_grad():
+            yb = (out_z.float().transpose(1, 2) @ wb.float().t()).to(torch.bfloat16)
+            if fw.out_proj.bias is not None:
+                yb = (yb.float() + fw.out_proj.bias.to(torch.bfloat16).float()).to(torch.bfloat16)
+            yb = yb.transpose(1, 2)
+            yc = cuda.scan_proj(up, zp, x_dbl_p, dt_w, A, Dv, dt_bias, fw.out_proj.weight,
+                                fw.out_proj.bias, B, L)
+        rec = {"shape": list(yc.shape), "strides": list(yc.stride()),
+               "pos_major_pm_eq": bool(torch.equal(up.transpose(1, 2), conv_out)
+                                       and torch.equal(zp.transpose(1, 2), z)),
+               "num_diff_vs_fwd_dt_linear": int((yc != yb).sum()), "numel": yc.numel(),
+               "max_abs_vs_fwd_dt_linear": float((yc.float() - yb.float()).abs().max())}
+        del x, conv_out, z, x_dbl, up, zp, x_dbl_p, out_z, yb, yc
+        torch.cuda.empty_cache()
+        checks[tag] = rec
+    out["scan_proj_vs_fwd_dt_out_proj"] = checks
+
+    # fp32 reference (pure torch scan) on a small shape
+    rec = {}
+    for tag, fw, (B, L) in (("time_2x128", tmb.forward_blocks, (2, 128)),
+                            ("freq_2x192", fmb.backward_blocks, (2, 192))):
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        up, zp, x_dbl = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                       fw.conv1d.bias, fw.x_proj.weight, B, L, pos_major=True)
+        A, Dv, dt_bias, dt_w = cuda.scan_params(fw)
+        yc = cuda.scan_proj(up, zp, x_dbl, dt_w, A, Dv, dt_bias, fw.out_proj.weight,
+                            fw.out_proj.bias, B, L)
+        with torch.no_grad():
+            yr = TorchFusedLN().scan_proj(up, zp, x_dbl, dt_w, A, Dv, dt_bias,
+                                          fw.out_proj.weight, fw.out_proj.bias, B, L).cuda()
+        d = (yc.float() - yr.float()).abs()
+        a = yc.detach().float().cpu().numpy().ravel()
+        b = yr.detach().float().cpu().numpy().ravel()
+        sig = float((b * b).sum())
+        noise = float(((a - b) ** 2).sum())
+        rec[tag] = {"max_abs": float(d.max()), "num_diff": int((yc != yr).sum()),
+                    "numel": yc.numel(),
+                    "si_sdr_db": round(10 * math.log10(sig / max(noise, 1e-30)), 2)}
+        del x, up, zp, x_dbl, yc, yr
+        torch.cuda.empty_cache()
+    out["scan_proj_vs_fp32_reference"] = rec
+
+    # mamba_post_proj vs mamba_post on identical branch outputs
+    post = {}
+    B, J, L, D = 1, 4, 192, 64
+    yf = (torch.randn(D, B * J, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+    yb2 = (torch.randn(D, B * J, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+    residual = torch.randn(B * J, L, 64, device="cuda")
+    for name, mb in (("time", tmb), ("freq", fmb)):
+        zf = (torch.randn(256, B * J, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        zb = (torch.randn(256, B * J, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        wf = mb.forward_blocks.out_proj.weight.to(torch.bfloat16)
+        wb_ = mb.backward_blocks.out_proj.weight.to(torch.bfloat16)
+        bf_ = mb.forward_blocks.out_proj.bias
+        bb_ = mb.backward_blocks.out_proj.bias
+        cf = (zf.float().transpose(1, 2) @ wf.float().t()).to(torch.bfloat16)
+        if bf_ is not None:
+            cf = (cf.float() + bf_.to(torch.bfloat16).float()).to(torch.bfloat16)
+        cb = (zb.float().transpose(1, 2) @ wb_.float().t()).to(torch.bfloat16)
+        if bb_ is not None:
+            cb = (cb.float() + bb_.to(torch.bfloat16).float()).to(torch.bfloat16)
+        cf = cf.transpose(1, 2).contiguous()
+        cb = cb.transpose(1, 2).contiguous()
+        with torch.no_grad():
+            r0 = cuda.mamba_post(zf, zb, residual, mb, B, L, J, L, L, True, True, True, True)
+            r1 = cuda.mamba_post_proj(cf, cb, residual, mb, B, L, J, L, L, True, True, True, True)
+        post[name] = [{"num_diff": int((a != b).sum()), "numel": a.numel(),
+                       "max_abs": float((a.float() - b.float()).abs().max())}
+                      for a, b in zip(r0, r1)]
+        del zf, zb, r0, r1
+        torch.cuda.empty_cache()
+    out["mamba_post_proj_vs_mamba_post"] = post
+
+    # timing at the production shapes (kernel only)
+    ms = {}
+    for tag, fw, (B, L) in (("time_481x1536", tmb.forward_blocks, (481, 1536)),
+                            ("freq_1501x512", fmb.backward_blocks, (1501, 512))):
+        x = torch.randn(B, L, 64, device="cuda", dtype=torch.bfloat16)
+        conv_out, z, x_dbl = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                            fw.conv1d.bias, fw.x_proj.weight, B, L)
+        up, zp, x_dbl_p = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                         fw.conv1d.bias, fw.x_proj.weight, B, L, pos_major=True)
+        A, Dv, dt_bias, dt_w = cuda.scan_params(fw)
+        with torch.no_grad():
+            t_pre = time_cuda(lambda: cuda.mamba_pre(x, fw.in_proj.weight,
+                                                     fw.conv1d.weight.view(256, 4),
+                                                     fw.conv1d.bias, fw.x_proj.weight, B, L,
+                                                     pos_major=True), n=5, warmup=2)
+            t_new = time_cuda(lambda: cuda.scan_proj(up, zp, x_dbl_p, dt_w, A, Dv, dt_bias,
+                                                     fw.out_proj.weight, fw.out_proj.bias, B, L),
+                              n=5, warmup=2)
+            t_scan = time_cuda(lambda: scan.fwd_dt(conv_out, x_dbl[:, :4], dt_w, A,
+                                                   x_dbl[:, 4:20].unsqueeze(1),
+                                                   x_dbl[:, 20:36].unsqueeze(1), Dv, z, dt_bias, True),
+                               n=5, warmup=2)
+        mm = enh.model.TSMamba[0].time_mamba if tag.startswith("time") else enh.model.TSMamba[0].freq_mamba
+        up, zp, x_dbl_p = cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                         fw.conv1d.bias, fw.x_proj.weight, B, L, pos_major=True)
+        with torch.no_grad():
+            t_pre = time_cuda(lambda: cuda.mamba_pre(x, fw.in_proj.weight, fw.conv1d.weight.view(256, 4),
+                                                     fw.conv1d.bias, fw.x_proj.weight, B, L,
+                                                     pos_major=True), n=5, warmup=2)
+        zf = (torch.randn(256, B, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        zb = (torch.randn(256, B, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        cf = (torch.randn(64, B, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        cb = (torch.randn(64, B, L, device="cuda") * 0.5).to(torch.bfloat16).permute(1, 0, 2)
+        res = torch.randn(B, L, 64, device="cuda")
+        with torch.no_grad():
+            t_post = time_cuda(lambda: cuda.mamba_post(zf, zb, res, mm, 1, L, B, L, B,
+                                                       True, True, True, False), n=5, warmup=2)
+            t_postp = time_cuda(lambda: cuda.mamba_post_proj(cf, cb, res, mm, 1, L, B, L, B,
+                                                             True, True, True, False), n=5, warmup=2)
+        ms[tag] = {"scan_proj_ms": round(t_new, 3), "fwd_dt_ms": round(t_scan, 3),
+                   "mamba_pre_pm_ms": round(t_pre, 3),
+                   "mamba_post_ms": round(t_post, 3), "mamba_post_proj_ms": round(t_postp, 3)}
+        del zf, zb, cf, cb, res
+        torch.cuda.empty_cache()
+        del x, conv_out, z, x_dbl, up, zp, x_dbl_p
+        torch.cuda.empty_cache()
+    out["kernel_ms"] = ms
+    return out
+
+
+_LONG_SUBPROC = r'''
+import json, os, sys, time
+sys.path.insert(0, "/root")
+import numpy as np, torch
+from server_cuda import CudaEnhancer
+wav = np.load("/tmp/long_wav.npy")
+enh = CudaEnhancer(weights_dir="/root/weights", amp="bf16", pad_mode=3)
+W, HOP = 30 * 48000, 22 * 48000
+def run_channel(c):
+    n = len(c)
+    y = np.zeros(n, dtype=np.float32)
+    for i0 in range(0, max(n - W, 0) + 1, HOP):
+        seg = c[i0:i0 + W]
+        if len(seg) < W:
+            seg = np.pad(seg, (0, W - len(seg)))
+        out = enh(seg, 48000)
+        end = min(i0 + W, n)
+        y[i0:end] = out[:end - i0]
+    return y
+def run(x):
+    if x.ndim == 1:
+        return run_channel(x)
+    return np.stack([run_channel(x[:, c]) for c in range(x.shape[1])], axis=1)
+enh(wav[:W] if wav.ndim == 1 else wav[:W, 0], 48000)
+torch.cuda.synchronize()
+t0 = time.time()
+y = run(wav)
+torch.cuda.synchronize()
+dt = round(time.time() - t0, 3)
+np.save("/tmp/long_out_%s.npy" % os.environ["AB_TAG"], y)
+print(json.dumps({"tag": os.environ["AB_TAG"], "seconds": dt, "dur": round(len(wav) / 48000.0, 1),
+                  "proj": getattr(enh.fused_ln, "has_scan_proj", False),
+                  "use_proj": getattr(enh.fused_ln, "use_scan_proj", None)}))
+'''
+
+
+def long_ab(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
+            cand_so: str = "/kernel/test/reuse_fused_ln.so", seconds: int = 600) -> dict:
+    """600 s GPU-pass A/B: mono and stereo, base vs cand extension, fresh processes."""
+    import os
+    import subprocess
+    import sys
+
+    wav = decode_wav(wav_raw)
+    n = seconds * SR
+    mono = np.tile(wav, int(np.ceil(n / len(wav))))[:n].astype(np.float32)
+    rng = np.random.default_rng(0)
+    st2 = np.roll(mono, 4800) * 0.9 + rng.standard_normal(n).astype(np.float32) * 0.005
+    script = "/tmp/long_sub.py"
+    with open(script, "w") as f:
+        f.write(_LONG_SUBPROC)
+    env0 = dict(os.environ)
+    env0.pop("REUSE_MAMBA_POST", None)
+    env0.pop("REUSE_MAMBA_PRE", None)
+    env0.pop("REUSE_SCAN_PROJ", None)
+    out = {}
+    for tag, arr in (("mono", mono.reshape(-1, 1)), ("stereo", np.stack([mono, st2], axis=1))):
+        np.save("/tmp/long_wav.npy", arr)
+        rec = {}
+        for name, so in (("base", base_so), ("cand", cand_so)):
+            env = dict(env0)
+            env["REUSE_FUSED_LN_SO"] = so
+            env["AB_TAG"] = f"{tag}_{name}"
+            p = subprocess.run([sys.executable, script], capture_output=True, text=True, env=env,
+                               timeout=1200)
+            line = [ln for ln in p.stdout.splitlines() if ln.startswith("{")]
+            rec[name] = json.loads(line[-1]) if line else {"error": (p.stderr or p.stdout)[-600:]}
+        if "seconds" not in rec.get("base", {}) or "seconds" not in rec.get("cand", {}):
+            out[tag] = rec
+            continue
+        yb = np.load(f"/tmp/long_out_{tag}_base.npy")
+        yc = np.load(f"/tmp/long_out_{tag}_cand.npy")
+        rec["speedup"] = round(rec["base"]["seconds"] / rec["cand"]["seconds"], 4)
+        rec["si_sdr_cand_vs_base"] = round(si_sdr(yc, yb), 2)
+        rec["max_abs_cand_vs_base"] = float(np.abs(np.asarray(yc) - np.asarray(yb)).max())
+        out[tag] = rec
+    return out
 
 
 def ab_fresh(wav_raw: bytes, base_so: str = "/kernel/ship/reuse_fused_ln.so",
