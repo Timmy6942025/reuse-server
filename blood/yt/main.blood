@@ -349,7 +349,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.write_out(USAGE) ?? ()
         return 0
     }
-    provide { http.Client.Host, http.tls.Live } {
+    provide { http.Client.Host, http.tls.Live, tls.Unaudited } {
         match try { run(opts)? } {
             .Ok(code) => code,
             .Err(e) => {

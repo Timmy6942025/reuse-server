@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "blood_audio_eval.main"
     deps: [
-        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "audio", source: .Blood }
         Dep { name: "flac", source: .Blood }
     ]
 }
