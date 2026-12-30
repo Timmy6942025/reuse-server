@@ -103,3 +103,29 @@ WAV round-trip is bit-exact (max_abs_diff 0 over 28.8 M frames). The ratio
 differs from the 0.0.22 speech clip (2.98x vs ffmpeg) because this synthetic
 clip is noisier and compresses less (42.7 MB vs 19.1 MB FLAC); `pkg/flac` code
 is identical, so there is no regression.
+
+## 0.0.27 re-check (2026-12-30)
+
+Both Blood packages were upgraded from `v0.0.23` to `v0.0.27` (commit
+`635fdfc3b31d`). `pkg/flac`'s locked hash changed (`5a656833...` ->
+`4c9b314e...`, 0.0.24 ownership/visibility rewrite; the API used here is
+unchanged), and 0.0.26 dropped `pkg/audio`'s filesystem WAV writers and moved
+it to `caps: []` (the in-memory `decode_wav`/`encode_wav_*` functions are
+unchanged; 0.0.27 added no `pkg/audio` API). Re-ran `blood-eval bench` on a
+fresh 600 s mono 16-bit synthetic clip (48 kHz, 28.8 M frames, 57,600,044-byte
+WAV, 47,729,536-byte ffmpeg FLAC; local arm64, median of 3):
+
+| operation | audio s | Blood ms | production ms | production tool | Blood vs production |
+|---|---:|---:|---:|---|---|
+| flac_encode | 600.0 | 138.05 | 406.98 | ffmpeg -c:a flac | 2.95x faster |
+| flac_encode | 600.0 | 138.05 | 254.36 | soundfile.write FLAC | 1.84x faster |
+| flac_decode | 600.0 | 200.26 | 111.74 | ffmpeg -f f32le | 0.56x faster |
+| flac_decode | 600.0 | 200.26 | 197.51 | soundfile.read | 0.99x faster |
+
+Blood FLAC output 47,743,835 bytes vs ffmpeg 47,729,536 bytes (+0.03%); WAV ->
+FLAC -> WAV round-trip is bit-exact (max_abs_diff 0 over 28.8 M frames).
+Other bench ops on the same clip: WAV decode 49.82 ms, WAV encode PCM16 18.01
+ms, PCM24 76.94 ms, f32 16.27 ms, QA analyze 1040.26 ms, SI-SDR 32.87 ms, LSD
+1668.22 ms, frame SI-SDR 94.04 ms. The encode/decode ratios differ from the
+0.0.23 re-check because the synthetic clip differs (47.7 MB vs 42.7 MB FLAC)
+and 0.0.24-0.0.27 rebuilt `pkg/flac`; there is no regression signal.

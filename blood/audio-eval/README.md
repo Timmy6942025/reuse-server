@@ -1,6 +1,6 @@
 # blood-audio-eval
 
-A native [Blood](https://github.com/anomalyco/blood) 0.0.23 prototype for RE-USE:
+A native [Blood](https://github.com/anomalyco/blood) 0.0.27 prototype for RE-USE:
 audio quality evaluation, listening-sample export, a native WAV/FLAC front-end and
 a benchmark harness. It is exploratory and opt-in; production code is unchanged.
 
@@ -23,15 +23,17 @@ a benchmark harness. It is exploratory and opt-in; production code is unchanged.
 
 ## Requirements
 
-- Blood 0.0.23 toolchain:
-  `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` (do not change the global
+- Blood 0.0.27 toolchain:
+  `export PATH="$HOME/.blood/toolchains/v0.0.27:$PATH"` (do not change the global
   `~/.blood/default` symlink).
-- Dependencies are pinned in `package.lock` to `refs/tags/v0.0.23`
-  (`pkg/audio` with `.Fs`, `pkg/flac`).
-- After upgrading the toolchain, run `blood pkg fetch` once to refresh the locked git
-  dependencies (0.0.23 bumps the receipt domains and disables Git `replace` refs).
-  The workspace cache now lives outside the checkout under `<cache>/v1/ws/<key>/f36/`
-  and locked packages under `<cache>/v1/pkgs/`; `.blood/` is no longer used.
+- Dependencies are pinned in `package.lock` to `refs/tags/v0.0.27`
+  (`pkg/audio` with `caps: []`, `pkg/flac`).
+- After upgrading the toolchain, run `blood pkg update` and `blood pkg fetch` once to
+  refresh the locked git dependencies (0.0.27 pins `refs/tags/v0.0.27`; 0.0.26 dropped
+  the filesystem WAV writers and moved `pkg/audio` to `caps: []`, so the `audio` `Dep`
+  needs no `.Fs`). The workspace cache now lives outside the checkout under
+  `<cache>/v1/ws/<key>/f36/` and locked packages under `<cache>/v1/pkgs/`; `.blood/` is
+  no longer used.
 
 ## Build and test
 
@@ -70,25 +72,39 @@ The 40 dB SI-SDR guardrail against fp32 is a floor, not proof of quality parity.
 Use `compare` on the same held-out recordings and settings, inspect the worst
 frame/clip, and listen to the exported samples.
 
-## Implementation notes and v0.0.23 API gaps
+## Implementation notes and v0.0.27 API gaps
 
 - `pkg/audio`'s `Buffer`, `WavClip`, `LufsStats` and `QaReport` fields are still
-  private in 0.0.23 with no public sample accessors, so an external package cannot
-  read decoded samples or LUFS fields directly (0.0.23 only made `Chord.notes`
-  public and added `Chord.count`, neither used here). This prototype parses WAV
-  itself, uses `pkg/flac` for FLAC (public `Audio`/`Format` fields), and obtains QA
-  metrics by round-tripping through a 32-bit float WAV into `audio.decode_wav` +
+  private in 0.0.27 with no public sample or LUFS accessors (`Buffer` exposes
+  only `frames`, `all_finite`, `onset_frame`, `onset_ns` and `silent`; `QaReport`
+  exposes `to_json`/`to_table`), so an external package still cannot read decoded
+  samples or LUFS fields directly. This prototype parses WAV itself, uses
+  `pkg/flac` for FLAC (public `Audio`/`Format` fields), and obtains QA metrics by
+  round-tripping through a 32-bit float WAV into `audio.decode_wav` +
   `audio.analyze_qa` + `QaReport.to_json()` (parsed with `std.json.Cursor`).
-- `pkg/audio`'s `fft_radix2_inplace` recomputes twiddles per frame; the prototype
-  uses its own f64 radix-2 FFT plan with precomputed twiddles, which matches
-  numpy's FFT to ~1e-13 dB on SI-SDR/LSD.
-- `pkg/gpu` is a host-agnostic resource/lease/cache layer with a simulator and
-  `pkg/shader` is WGSL fragment shaders with a CPU interpreter; 0.0.23 still has
-  no CUDA/PTX compute backend, so it cannot replace the L40S CUDA kernels.
-- `pkg/flac` is the standout and is unchanged in 0.0.23 (same `blake3` hash as
-  0.0.22): native FLAC encode is ~2.1-3.0x faster than ffmpeg/soundfile on a
-  600 s mono 16-bit clip with a slightly smaller output, and bit-exact; decode is
-  on par with soundfile but slower than ffmpeg.
+  0.0.26 dropped the filesystem WAV writers (`audio.write_wav`,
+  `audio.write_wav_i16`, `Score.render_wav`, `Score.render_loop_wav`) and moved
+  `pkg/audio` to `caps: []`; the in-memory `decode_wav`/`encode_wav_*` functions
+  are unchanged and the `audio` `Dep` no longer requests `.Fs`. 0.0.27 added no
+  `pkg/audio` API (`crop`/`resample_region` landed in `pkg/image`; bandlimited
+  `Track.grains` resampling landed in `pkg/audio/sfx`, which this prototype
+  does not depend on).
+- `pkg/audio`'s `fft_radix2_inplace` is now a tiled f32 SIMD FFT (64-entry
+  twiddle tiles, f32x4/f32x8 butterflies; 0.0.27) rather than the scalar
+  per-butterfly version of 0.0.23, but it still rebuilds twiddles on every call
+  and computes in f32. The prototype keeps its own f64 radix-2 FFT plan with
+  precomputed twiddles, which matches numpy's FFT to ~1e-13 dB on SI-SDR/LSD.
+- `pkg/gpu` is still a host-agnostic resource/lease/cache layer with a simulator
+  and `pkg/shader` is WGSL fragment shaders with a CPU interpreter; 0.0.27 still
+  has no CUDA/PTX compute backend, so it cannot replace the L40S CUDA kernels.
+- `pkg/flac`'s locked hash changed since 0.0.23 (`5a656833…` -> `4c9b314e…`,
+  0.0.24 ownership/visibility rewrite; the API used here is unchanged). Native
+  FLAC encode is still the standout: the 0.0.27 re-check on a fresh synthetic
+  600 s mono 16-bit clip measured 2.95x faster than ffmpeg (1.84x faster than
+  soundfile), bit-exact round-trip, output within 0.03% of ffmpeg's size; decode
+  is on par with soundfile but slower than ffmpeg. The earlier 0.0.23 re-check
+  measured ~2.1-3.0x faster than ffmpeg/soundfile with a slightly smaller output
+  on a different clip.
 
 ## Benchmark driver
 

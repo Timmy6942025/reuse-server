@@ -1,7 +1,7 @@
 # blood-yt
 
 A native YouTube downloader prototype written in [Blood](https://github.com/anomalyco/blood)
-(0.0.23). It takes a YouTube video, playlist, or channel URL and downloads audio or video
+(0.0.27). It takes a YouTube video, playlist, or channel URL and downloads audio or video
 into an output directory. Video mode downloads best video + best audio and muxes them with
 `ffmpeg -c copy`.
 
@@ -12,9 +12,9 @@ unaudited). It is the automatic fallback when yt-dlp is missing or YouTube answe
 
 ## Requirements
 
-- Blood 0.0.23 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`,
+- Blood 0.0.27 toolchain (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.27`,
   then `export PATH="$HOME/.blood/bin:$PATH"`; or use an installed toolchain directly with
-  `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` without changing `~/.blood/default`).
+  `export PATH="$HOME/.blood/toolchains/v0.0.27:$PATH"` without changing `~/.blood/default`).
   macOS 15+ arm64 or Linux x86-64-v3.
 - `ffmpeg` on `PATH` for video mode.
 
@@ -28,10 +28,13 @@ blood test
 blood build -o blood-yt
 ```
 
-After upgrading the toolchain, run `blood pkg fetch` once to refresh the locked git
-dependencies (0.0.23 bumps the receipt domains and disables Git `replace` refs).
-The workspace cache now lives outside the checkout under `<cache>/v1/ws/<key>/f36/`
-and locked packages under `<cache>/v1/pkgs/`; `.blood/` is no longer used.
+After upgrading the toolchain, run `blood pkg update` to re-pin `package.lock` to the new
+`refs/tags/vX.Y.Z` and `blood pkg fetch` once to refresh the locked git dependencies.
+0.0.27 makes TLS an explicit `tls.Tls` capability: `package.blood` declares `tls` as a
+direct dep, root `Grant` entries carry `source: .Blood`, and `main` provides
+`tls.Unaudited` alongside `http.Client.Host` and `http.tls.Live`. The workspace cache
+now lives outside the checkout under `<cache>/v1/ws/<key>/f36/` and locked packages under
+`<cache>/v1/pkgs/`; `.blood/` is no longer used.
 
 ## Usage
 
@@ -100,7 +103,7 @@ Verified against live YouTube (December 2026):
 a bot" check: `blood-yt <url> --list --json` for listings and
 `blood-yt <url> --mode audio|video --out DIR --json` for downloads. No cookies or password
 prompts are involved. `reuse youtube-setup` from a repo checkout (or the local console's **Set
-up native YouTube downloader** button) installs the Blood 0.0.23 toolchain into `~/.blood` if
+up native YouTube downloader** button) installs the Blood 0.0.27 toolchain into `~/.blood` if
 absent and builds `~/.cache/reuse/blood-yt`; `blood/yt` is not shipped in the wheel, so
 uvx/uv tool installs need a clone for this step. `REUSE_BLOOD_YT` points at a
 specific binary, and `REUSE_YT_BACKEND=blood` tries blood-yt first with yt-dlp

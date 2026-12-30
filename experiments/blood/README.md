@@ -1,6 +1,6 @@
 # Blood prototype benchmark driver
 
-Driver, reference metrics CLI and measured results for the Blood 0.0.23 audio
+Driver, reference metrics CLI and measured results for the Blood 0.0.27 audio
 eval/front-end prototype in [`blood/audio-eval/`](../../blood/audio-eval/).
 Production code is unchanged; nothing here is imported by the CLI or the
 server.
@@ -17,10 +17,10 @@ server.
 
 ## Reproduce
 
-Build the prototype (Blood 0.0.23 toolchain; do not change `~/.blood/default`):
+Build the prototype (Blood 0.0.27 toolchain; do not change `~/.blood/default`):
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.27:$PATH"
 cd blood/audio-eval
 blood pkg lock && blood pkg fetch && blood check && blood test && blood lint && blood build -o blood-eval
 ```
@@ -75,8 +75,10 @@ local arm64 for isolated ops, L40S for end-to-end):
   decode 1.70x faster than ffmpeg; WAV PCM16 encode 3.77x faster than
   soundfile; FLAC decode 0.58x ffmpeg; QA 0.83x ffmpeg ebur128; SI-SDR/LSD
   slower than numpy. The 0.0.23 re-check on a fresh synthetic 600 s clip
-  (pkg/flac unchanged) measured FLAC encode 2.34x faster than ffmpeg (1.22x
-  vs soundfile), bit-exact, smaller output; see `RESULTS.md`.
+  measured FLAC encode 2.34x faster than ffmpeg (1.22x vs soundfile),
+  bit-exact, smaller output; the 0.0.27 re-check on a fresh synthetic 600 s
+  clip measured 2.95x faster than ffmpeg (1.84x vs soundfile), bit-exact,
+  output within 0.03% of ffmpeg's size; see `RESULTS.md`.
 - **Real CLI front-end**: WAV -> FLAC 0.287 s vs ffmpeg 0.435 s / soundfile
   0.424 s; FLAC -> WAV f32 0.333 s vs ffmpeg 0.112 s / soundfile 0.303 s.
 - **End-to-end CLI** (production CLI unchanged, 30 s / 25% overlap, bf16):

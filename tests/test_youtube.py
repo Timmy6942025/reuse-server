@@ -830,6 +830,77 @@ def test_setup_blood_installs_the_toolchain_when_missing(tmp_path, monkeypatch):
     assert res2["ok"] is False and res2["error"] == "no curl"
 
 
+def test_blood_toolchain_pin_matches_package_locks():
+    pin = yt.BLOOD_TOOLCHAIN_VERSION
+    parts = pin.lstrip("v").split(".")
+    assert pin.startswith("v") and len(parts) == 3 and all(p.isdigit() for p in parts)
+    root = Path(yt.__file__).resolve().parent
+    for rel in ("blood/yt/package.lock", "blood/audio-eval/package.lock"):
+        lock = (root / rel).read_text(encoding="utf-8")
+        assert f'ref: "refs/tags/{pin}"' in lock, rel
+
+
+def test_install_blood_toolchain_runs_the_official_installer_at_the_pin(tmp_path, monkeypatch):
+    curl = tmp_path / "curl"
+    curl.write_text("#!/bin/sh\n")
+    curl.chmod(0o755)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == str(curl):
+            Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "installed blood", "")
+
+    monkeypatch.setattr(yt.shutil, "which", lambda name: str(curl) if name == "curl" else None)
+    monkeypatch.setattr(yt.subprocess, "run", fake_run)
+    notes = []
+    ok, err = yt._install_blood_toolchain(notes.append)
+    assert ok is True and err == ""
+    assert len(calls) == 2
+    assert calls[0][0] == str(curl) and yt.BLOOD_INSTALL_URL in calls[0]
+    assert calls[1][0] == "sh"
+    assert calls[1][2:] == ["--version", yt.BLOOD_TOOLCHAIN_VERSION.lstrip("v")]
+    assert "installed blood" in notes[0]
+
+
+def test_install_blood_toolchain_reports_missing_curl_and_installer_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(yt.shutil, "which", lambda name: None)
+    ok, err = yt._install_blood_toolchain(lambda msg: None)
+    assert ok is False and "curl" in err
+    curl = tmp_path / "curl"
+    curl.write_text("#!/bin/sh\n")
+    curl.chmod(0o755)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == str(curl):
+            Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    monkeypatch.setattr(yt.shutil, "which", lambda name: str(curl) if name == "curl" else None)
+    monkeypatch.setattr(yt.subprocess, "run", fake_run)
+    ok, err = yt._install_blood_toolchain(lambda msg: None)
+    assert ok is False and "exit 1" in err
+
+
+def test_find_blood_toolchain_prefers_the_pinned_version(tmp_path, monkeypatch):
+    pinned = tmp_path / ".blood" / "toolchains" / yt.BLOOD_TOOLCHAIN_VERSION / "blood"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_text("#!/bin/sh\n")
+    pinned.chmod(0o755)
+    other = tmp_path / "other-blood"
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+    monkeypatch.setattr(yt.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv(yt.BLOOD_TOOLCHAIN_ENV, raising=False)
+    monkeypatch.setattr(yt.shutil, "which", lambda name: str(other) if name == "blood" else None)
+    assert yt.find_blood_toolchain() == str(pinned)
+    pinned.unlink()
+    assert yt.find_blood_toolchain() == str(other)
+
+
 def test_cli_youtube_setup_prints_json_and_exit_code(monkeypatch, capsys):
     import cli
     seen = {}

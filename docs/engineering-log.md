@@ -1605,3 +1605,58 @@ the default context to 4 s):** mono 44.63 → 44.31 s mean (median 45.72 →
   `test_docs_examples.py`, `test_audit.py`, `test_dev_server.py` and
   `test_console_e2e.py` pinned to the new constants. Modal spend ~$0.25; no
   deploys.
+
+## Blood 0.0.27 upgrade (REUS-116)
+
+- **Toolchain.** Installed `v0.0.27` into `~/.blood/toolchains/v0.0.27` with the
+  official installer (`sh install.sh --version 0.0.27 --no-default`, the same
+  command `youtube.py` runs without touching `~/.blood/default`, which stays
+  `v0.0.26`); `blood --version` reports `blood 0.0.27 (#fcb6d629, store vintage
+  #b6a0044a)`. `youtube.py` `BLOOD_TOOLCHAIN_VERSION` is now `v0.0.27`.
+- **blood/yt.** `package.lock` re-pinned to `refs/tags/v0.0.27` (commit
+  `635fdfc3b31d`): `http`, `http.tls`, `schedule`, `tls`, `tls.io` and the
+  transitive `html`. `package.blood` adds `Dep { name: "tls", source: .Blood,
+  caps: [.Fs] }` (0.0.27's explicit `tls.Tls` capability), drops the old
+  transitive `Grant { via: ["http", "tls"], caps: [.Fs] }`, and adds
+  `source: .Blood` to the remaining root `Grant` entries. `main.blood` provides
+  `tls.Unaudited` alongside `http.Client.Host` and `http.tls.Live` (0.0.27
+  removed `http.ClientTls`/`tls.UnauditedStore` and requires `tls.Tls` on
+  `http.Client.Live`/`http.tls.Live`). The 0.0.24/0.0.26 migration sheets had
+  nothing to rewrite (`blood rewrite --to 0.0.27 --from 0.0.23`: 0 files, 6
+  notes; only the `http.ClientError.status` note matched unrelated
+  `HttpStream.status()` calls).
+- **blood/audio-eval.** `package.lock` re-pinned to `refs/tags/v0.0.27`
+  (`audio` `c9d28973...`, `flac` `4c9b314e...`); the `audio` `Dep` drops
+  `caps: [.Fs]` because 0.0.26 dropped the filesystem WAV writers and moved
+  `pkg/audio` to `caps: []`. Version strings in `main.blood`/`listen.blood`
+  now say `Blood 0.0.27`.
+- **API gaps after 0.0.26/0.0.27.** `pkg/audio`'s `Buffer`/`WavClip`/`LufsStats`/
+  `QaReport` fields are still private with no public sample or LUFS accessors
+  (no `pkg/audio` API changes in 0.0.27); `fft_radix2_inplace` is now a tiled
+  f32 SIMD FFT (64-entry twiddle tiles, f32x4/f32x8 butterflies) but still
+  rebuilds twiddles per call and computes in f32, so the prototype keeps its
+  f64 plan. `pkg/gpu` still has no CUDA/PTX backend. 0.0.27's
+  `crop`/`resample_region` are `pkg/image`, and bandlimited `Track.grains`
+  resampling is `pkg/audio/sfx` (not a dependency here). Only the `audio` `.Fs`
+  cap was adopted; no other code changes were worthwhile.
+- **Verification (v0.0.27 toolchain).** Both packages: `blood check` ok,
+  `blood test` 34/34 (yt) and 13/13 (audio-eval), `blood lint` 0 findings,
+  `blood build` ok. `reuse youtube-setup --force` from the checkout rebuilt
+  `~/.cache/reuse/blood-yt` (2,078,656 bytes) using
+  `~/.blood/toolchains/v0.0.27/blood`; live YouTube checks succeeded:
+  `--list --json` returned "Me at the zoo" (`jNQXAC9IVRw`, 19 s, jawed) and
+  `--mode audio` downloaded a 309,288-byte, 19.06 s m4a.
+- **Audio-eval 0.0.27 re-check (fresh 600 s mono 16-bit synthetic clip, local
+  arm64, median of 3).** FLAC encode 138.05 ms vs ffmpeg 406.98 ms (2.95x
+  faster) and soundfile 254.36 ms (1.84x faster), output 47,743,835 vs
+  47,729,536 bytes (+0.03%), WAV -> FLAC -> WAV bit-exact (max_abs_diff 0 over
+  28.8 M frames); FLAC decode 200.26 ms vs ffmpeg 111.74 ms (0.56x) and
+  soundfile 197.51 ms (0.99x); QA analyze 1040.26 ms. Full table in
+  `experiments/blood/RESULTS.md`.
+- **Tests.** `tests/test_youtube.py` adds pin-consistency coverage
+  (`BLOOD_TOOLCHAIN_VERSION` matches both `package.lock` `refs/tags/...`),
+  `_install_blood_toolchain` invokes `sh install.sh --version 0.0.27` (and
+  reports missing curl / installer failures), and `find_blood_toolchain`
+  prefers the pinned toolchain over `PATH`. Full suite 1310 passed / 43
+  skipped; `scripts/check_docs.py` 17/17; attribution clean. No Modal spend,
+  no deploys.
