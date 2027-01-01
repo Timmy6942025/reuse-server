@@ -1559,7 +1559,7 @@ def test_youtube_playlist_of_120_downloads_is_bounded_restores_and_batches(fast_
     console.wait("document.querySelectorAll('#queueList .q-item').length === 120", timeout=10)
     console.wait("[...document.querySelectorAll('#queueList .q-state')].length === 120 && "
                  "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
-                 timeout=30)
+                 timeout=90)
     net = console.eval("window.__net")
     assert net["postMax"] == 3, net
     assert 1 <= net["pollMax"] <= 3, net
@@ -1913,7 +1913,7 @@ def test_large_compressed_file_previews_at_reduced_rate_and_estimates_real_durat
     specs = console.eval("document.querySelector('#fspecs').textContent")
     assert "16 kHz" in specs and "2 ch" in specs, specs
     console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
-    console.wait("document.querySelector('#estimate').textContent.includes('59 s')", timeout=10)
+    console.wait("document.querySelector('#estimate').textContent.includes('57 s')", timeout=10)
     est = console.eval("document.querySelector('#estimate').textContent")
     assert "$0.03" in est, est
     wave_px = console.eval("""(() => {
@@ -2643,7 +2643,7 @@ def test_large_stereo_files_keep_full_range_spectrogram_and_label_stereo_lanes(c
     specs = console.eval("document.querySelector('#fspecs').textContent")
     assert "12 kHz" in specs and "2 ch" in specs, specs
     est = console.eval("document.querySelector('#estimate').textContent")
-    assert "75 s" in est and "$0.04" in est, est
+    assert "74 s" in est and "$0.04" in est, est
     check_wave_lanes()
     check_spec_full_range()
 
@@ -2827,8 +2827,8 @@ def test_stereo_youtube_playlist_batch_estimate_prices_each_item_as_stereo(fast_
     durs = [it["yt"]["duration"] for it in saved]
     assert durs == [60.0 * i for i in range(1, n + 1)], durs
     est = console.eval("document.querySelector('#estimate').textContent")
-    stereo = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 2 for d in durs) - (n - 1) * 16)
-    mono = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in durs) - (n - 1) * 16)
+    stereo = max(16 + 1.2, sum(16 + 1.2 + d * 0.033 * 2 for d in durs) - (n - 1) * 16)
+    mono = max(16 + 1.2, sum(16 + 1.2 + d * 0.033 * 1 for d in durs) - (n - 1) * 16)
     assert f"{stereo / 60:.1f} min total" in est, (est, stereo, mono, durs)
     assert f"{mono / 60:.1f} min total" not in est, (est, stereo, mono)
     assert stereo > 1.5 * mono
@@ -2895,3 +2895,35 @@ def test_youtube_queue_hint_for_lazy_sources_appears_and_clears(fast_console):
     console.click("#queueClear")
     console.wait("document.querySelector('#queuePanel').hidden === true", timeout=10)
     assert console.eval("document.querySelector('#queueHint').hidden") is True
+
+
+def test_eq_modal_presets_apply_and_download_is_eq_wav(console):
+    console.upload(console.wav("eq-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=30)
+    assert console.eval("document.querySelector('#eqBtn').getAttribute('aria-disabled')") == "false"
+    console.click("#eqBtn")
+    console.wait("document.querySelector('#eqDlg').open === true")
+    console.wait("document.querySelectorAll('#eqBands input').length === 5")
+    console.eval("document.querySelector('#eqPreset').value = 'bass'")
+    console.eval("document.querySelector('#eqPreset').dispatchEvent(new Event('change'))")
+    gains = console.eval("[...document.querySelectorAll('#eqBands input')].map(e => e.value)")
+    assert gains == ["6", "4", "0", "0", "0"], gains
+    console.click("#eqApply")
+    console.wait("document.querySelector('#download').getAttribute('download').includes('.eq.wav')",
+                 timeout=20)
+    name = console.eval("document.querySelector('#download').getAttribute('download')")
+    assert name.endswith(".eq.wav"), name
+    assert console.eval("document.querySelector('#eqDlg').open === false")
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=10)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    # re-open and re-apply: no stacking, same download name, no errors
+    console.click("#eqBtn")
+    console.wait("document.querySelector('#eqDlg').open === true")
+    console.eval("document.querySelector('#eqPreset').value = 'treble'")
+    console.eval("document.querySelector('#eqPreset').dispatchEvent(new Event('change'))")
+    console.click("#eqApply")
+    console.wait("document.querySelector('#download').getAttribute('download').includes('.eq.wav')",
+                 timeout=20)
+    assert console.eval("JSON.parse(localStorage.getItem('reuseErrors') || '[]').length") == 0

@@ -61,7 +61,8 @@ import youtube as yt  # the YouTube adapter: links in, media files out (yt-dlp)
 
 ROOT = Path(__file__).resolve().parent
 JOBS: dict[str, dict] = {}
-FILES: dict[str, bytes] = {}
+FILES: dict[str, bytes] = {}  # small single-job results (kept in memory)
+JOB_FILES: dict[str, Path] = {}  # large single-job results (streamed from disk)
 BATCHES: dict[str, dict] = {}
 INGESTS: dict[str, dict] = {}   # YouTube downloads waiting for a batch slot
 PASSTHROUGH: Path | None = None
@@ -77,16 +78,25 @@ STUB_TICK = 0.06  # seconds per fake progress tick in --stub mode
 STUB_FAIL_ONCE: set[str] = set()  # stub filenames containing "fail" that already failed once
 STUB_YT_FAIL_ONCE: set[str] = set()  # stub YouTube URLs containing "flaky" that failed once
 LINK = {"proc": None, "url": "", "state": "idle", "error": ""}  # browser sign-in flow
-MAX_BODY = 512 * 1048576
+MAX_BODY = 8 * 1024 * 1048576  # per-upload cap, streamed to disk (REUSE_MAX_FILE_MB)
+DISK_THRESHOLD = 256 * 1048576  # results above this stay on disk, never in RAM
 MAX_JOBS = 50
-MAX_STORE = 16 * 1024 * 1048576  # live batch staging + stored results budget
-MAX_MEMORY = 1024 * 1048576  # single-job payloads kept in memory
+MAX_STORE = 256 * 1024 * 1048576  # live batch/playlist staging + stored results budget
+MAX_MEMORY = 256 * 1048576  # small single-job payloads kept in memory
 MAX_BATCH_FILES = 500
 MAX_BATCHES = 20  # batch results live in temp dirs, not only in memory
-MAX_INGEST = 16 * 1024 * 1048576  # disk budget for downloads waiting on a batch
+MAX_INGEST = 256 * 1024 * 1048576  # disk budget for playlist downloads waiting on a batch
 MAX_INGEST_ITEMS = 500  # matches MAX_BATCH_FILES: a full playlist can wait for its batch
-MAX_TOTAL_MB = 16384.0  # default per-batch / per-download cap (REUSE_MAX_TOTAL_MB)
-YT_DOWNLOAD_CONCURRENCY = 3  # yt-dlp processes at once, even if many requests arrive
+MAX_TOTAL_MB = 262144.0  # 256 GB per batch / playlist (REUSE_MAX_TOTAL_MB)
+def _yt_concurrency() -> int:
+    try:
+        n = int(os.environ.get("REUSE_YT_DOWNLOAD_CONCURRENCY") or 3)
+    except ValueError:
+        n = 3
+    return max(1, min(8, n))
+
+
+YT_DOWNLOAD_CONCURRENCY = _yt_concurrency()  # 3 by default; override with REUSE_YT_DOWNLOAD_CONCURRENCY
 YT_DL_SEM = threading.BoundedSemaphore(YT_DOWNLOAD_CONCURRENCY)
 INGEST_TTL_S = 6 * 3600  # an unclaimed download is scratch, not a library
 EVICT_GRACE_S = 60  # a result the page has not fetched yet must not vanish under us
@@ -370,7 +380,7 @@ def _deliver_callback(url: str, payload: dict, *, timeout: float | None = None,
 def _callback_job_payload(job_id: str, rec: dict) -> dict:
     stage = rec.get("stage", "unknown")
     ext = rec.get("fmt", "flac")
-    size = int(rec.get("size") or len(FILES.get(job_id, b"")))
+    size = int(rec.get("size") or len(FILES.get(job_id, b"")) or _job_file_bytes(job_id))
     base = (rec.get("base_url") or "").rstrip("/")
     path = f"/jobs/{job_id}/result"
     url = f"{base}{path}" if base else path
@@ -493,7 +503,7 @@ def _maybe_callback_batch(batch_id: str) -> dict | None:
 def _result_job_view(job_id: str, st: dict) -> dict:
     stage = st.get("stage", "unknown")
     fmt = st.get("fmt", "flac")
-    size = int(st.get("size") or len(FILES.get(job_id, b"")))
+    size = int(st.get("size") or len(FILES.get(job_id, b"")) or _job_file_bytes(job_id))
     created = st.get("created") or st.get("updated_at") or 0
     finished = st.get("finished") or st.get("updated_at") or 0
     name = st.get("filename") or f"{job_id}.{fmt}"
@@ -555,6 +565,7 @@ def _cleanup_expired(now: float | None = None) -> dict:
             if ts and ts < cutoff:
                 JOBS.pop(k, None)
                 FILES.pop(k, None)
+                _drop_job_file(k)
                 removed["jobs"] += 1
         for k, b in list(BATCHES.items()):
             if not isinstance(b, dict) or b.get("stage") not in TERMINAL:
@@ -609,9 +620,27 @@ def _cors_origins() -> list[str]:
     return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
 
 
+def _drop_job_file(k: str) -> None:
+    """Remove a disk-backed single-job result and its temp dir (call under LOCK)."""
+    p = JOB_FILES.pop(k, None)
+    if p is not None:
+        shutil.rmtree(p.parent, ignore_errors=True)
+
+
+def _job_file_bytes(k: str) -> int:
+    p = JOB_FILES.get(k)
+    if p is None:
+        return 0
+    try:
+        return p.stat().st_size
+    except OSError:
+        return 0
+
+
 def _store_bytes() -> int:
-    """Bytes parked in memory or reserved by live batches."""
+    """Bytes parked in memory, on disk for single jobs, or reserved by live batches."""
     total = sum(len(v) for v in FILES.values())
+    total += sum(_job_file_bytes(k) for k in JOB_FILES)
     for b in BATCHES.values():
         if b.get("stage") in TERMINAL:
             continue
@@ -650,7 +679,7 @@ def _batch_cleanup_deleted(batch_id: str) -> None:
 
 def _evictable_job_bytes_locked() -> int:
     """Bytes held by finished single-job payloads that eviction may drop."""
-    return sum(len(FILES.get(k, b"")) for k, st in JOBS.items()
+    return sum(len(FILES.get(k, b"")) + _job_file_bytes(k) for k, st in JOBS.items()
                if isinstance(st, dict) and st.get("stage") in TERMINAL
                and not _recently_finished(st))
 
@@ -665,7 +694,8 @@ def _evict_locked(need: int = 0) -> None:
         st = JOBS.get(k) or {}
         if st.get("stage") not in TERMINAL or _recently_finished(st):
             continue  # never evict a live job
-        total -= len(FILES.pop(k, b""))
+        total -= len(FILES.pop(k, b"")) + _job_file_bytes(k)
+        _drop_job_file(k)
         JOBS.pop(k, None)
     # finished batches keep their results in temp dirs: cap the count, not just memory
     for k in list(BATCHES):
@@ -687,6 +717,7 @@ def _evict_memory_locked(need: int) -> None:
         if st.get("stage") not in TERMINAL or _recently_finished(st):
             continue
         FILES.pop(k, None)
+        _drop_job_file(k)
         JOBS.pop(k, None)
 
 
@@ -705,8 +736,8 @@ def _batch_group_bytes() -> int:
 
 
 def _store_view() -> dict:
-    return {"bytes": _store_bytes(), "max": _max_store_bytes(), "jobs": len(JOBS),
-            "batches": len(BATCHES), "batch_bytes": _batch_group_bytes()}
+    return {"bytes": _store_bytes(), "max": _max_store_bytes(), "max_file": _max_file_bytes(),
+            "jobs": len(JOBS), "batches": len(BATCHES), "batch_bytes": _batch_group_bytes()}
 
 
 def _probe_duration(payload: bytes) -> float:
@@ -861,12 +892,26 @@ FAILED_RE = re.compile(r"^\s*(\S+)\s*:\s+(.+?)\s*$")
 STAGED_RE = re.compile(r"^\d{4}\.")
 DONE_RE = re.compile(r"(\d{4})\.enhanced\.[A-Za-z0-9]+$")
 WARN_RE = re.compile(r"^(?:.*?:\d+:\s*)?(?:UserWarning|DeprecationWarning|FutureWarning|"
-                     r"RuntimeWarning|ResourceWarning):|^warnings\.warn\(")
+                     r"RuntimeWarning|ResourceWarning|ServerWarning):|^warnings\.warn\(")
 
 
 def _is_warning_line(line: str) -> bool:
-    """Python warning noise (e.g. Modal's ~/.modal.toml permissions) is not batch log."""
+    """Python/Modal warning noise (e.g. ~/.modal.toml permissions) is not CLI output."""
     return bool(WARN_RE.match((line or "").strip()))
+
+
+def _failure_tail(log: list[str], n: int = 3) -> str:
+    """Last meaningful lines of an enhance log for an error message.
+
+    Warnings and progress-bar redraws must never crowd out the actual failure:
+    Modal >=1.5 emits startup warnings that otherwise become the whole message.
+    """
+    clean = [ln for ln in log if not _is_warning_line(ln)
+             and "█" not in ln and "░" not in ln]
+    if not clean:
+        # A silent kill still has progress state; warnings alone are not a cause.
+        clean = [ln for ln in log if not _is_warning_line(ln)]
+    return " | ".join(clean[-n:])
 
 
 def _parse_done(line: str) -> tuple[int, str] | None:
@@ -1042,17 +1087,39 @@ def youtube_status() -> dict:
         "setup_stage": "done" if blood_ok else setup["stage"],
         "setup_error": setup["error"],
         "setup_command": "reuse youtube-setup",
+        "cookies": yt.COOKIES_CACHE.is_file(),
     }
 
 
 def _youtube_error_payload(e: yt.YouTubeError) -> dict:
     """A resolve/download error, flagging the native-downloader setup on a bot check."""
     payload = {"detail": str(e), "kind": e.kind}
+    low = str(e).lower()
+    if e.reason == "bot_check" or any(k in low for k in (
+            "age-restricted", "private video", "sign in to confirm", "cookies")):
+        payload["needs_login"] = True
     if e.reason == "bot_check" and yt.blood_command() is None:
         payload["needs_setup"] = True
         payload["setup_available"] = yt.setup_available()
         payload["setup_command"] = "reuse youtube-setup"
     return payload
+
+
+def _browser_from_ua(ua: str) -> str | None:
+    """Infer the viewer's browser from the HTTP User-Agent so cookies work for
+    anyone automatically - no client-side detection or export step needed."""
+    low = (ua or "").lower()
+    if "edg/" in low:
+        return "edge"
+    if "firefox/" in low:
+        return "firefox"
+    if "brave" in low:
+        return "brave"
+    if "chrome/" in low or "chromium" in low:
+        return "chrome"
+    if "safari/" in low:
+        return "safari"
+    return None
 
 
 def _stub_resolve(link: str) -> dict:
@@ -1255,7 +1322,8 @@ def _youtube_download(ingest_id: str) -> None:
             _ingest_touch(ingest_id, stage="downloading", progress=round(frac, 4))
 
         info: dict = {}
-        path = yt.download(url, d, quality, on_progress=progress, register=register, info=info)
+        path = yt.download(url, d, quality, on_progress=progress, register=register, info=info,
+                           cookies_from_browser=rec.get("cookies_from_browser"))
         size = path.stat().st_size
         if size <= 0:
             raise yt.YouTubeError("the download produced no media file", "error")
@@ -1631,7 +1699,7 @@ def _run_modal_batch(batch_id: str) -> None:
             gone = batch_id not in BATCHES
         if gone:  # deleted while running: the runner owns the dir cleanup
             return
-        tail = " | ".join(log[-3:])
+        tail = _failure_tail(log)
         message = "" if rc == 0 else (tail or f"exit {rc}")
         if timed_out["hit"]:
             message = f"timed out after {int(deadline)} s" + (f" · {tail}" if tail else "")
@@ -1899,7 +1967,7 @@ def _probe(path: Path) -> tuple[float, int, int]:
     return float(d["format"]["duration"]), int(st["sample_rate"]), int(st["channels"])
 
 
-def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> None:
+def _run_modal_job(job_id: str, payload: bytes | Path, suffix: str, params: dict) -> None:
     """Enhance through `modal run` on this repo: real GPU, no public endpoint."""
     import shutil
     import tempfile
@@ -1919,7 +1987,11 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
             if job_id in DELETED:
                 return
         src = Path(d) / ("input" + (suffix or ".wav"))
-        src.write_bytes(payload)
+        if isinstance(payload, (bytes, bytearray)):
+            src.write_bytes(payload)
+        else:
+            shutil.copyfile(payload, src)  # streamed upload: never buffered in RAM
+            shutil.rmtree(Path(payload).parent, ignore_errors=True)
         with LOCK:
             FILES.pop(job_id, None)  # the runner's copy is on disk: never hold it twice
         fmt = params.get("fmt")
@@ -1950,7 +2022,18 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
             cancelled = job_id in CANCELED
         if cancelled:  # asked to stop before the process was even registered
             _stop_proc(proc)
-        killer = threading.Timer(1800, proc.kill)  # never wedge a thread forever
+        # Scale the kill deadline to the audio like batches do: a flat 30 min
+        # kills a slow/queued long file silently, with no diagnostic on stdout.
+        # Use the same size-based duration estimate as the probe fallback so no
+        # extra ffprobe subprocess runs on every job.
+        deadline = _batch_deadline([max(2.0, src.stat().st_size / 12000.0)])
+        timed_out = {"hit": False}
+
+        def kill_on_deadline() -> None:
+            timed_out["hit"] = True
+            proc.kill()
+
+        killer = threading.Timer(max(60.0, deadline - (time.time() - t0)), kill_on_deadline)
         killer.start()
         try:
             last = ""
@@ -1989,6 +2072,8 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                 if not line or line == last:
                     continue
                 last = line
+                if _is_warning_line(line):
+                    continue  # Modal's startup warnings are not job output
                 log = (log + [line])[-300:]
                 m = re.search(r"(\d{1,3}(?:\.\d)?)%", line) if ("█" in line or "░" in line) else None
                 upd = {"log": log, "elapsed": round(time.time() - t0, 1)}
@@ -2006,13 +2091,21 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
             cancelled = job_id in CANCELED
         if cancelled:
             raise RuntimeError("cancelled")
+        tail = _failure_tail(log)
+        if timed_out["hit"]:
+            raise RuntimeError(f"timed out after {int(deadline)} s" + (f" · {tail}" if tail else ""))
         if proc.returncode != 0:
-            raise RuntimeError("modal run failed: " + (" | ".join(log[-3:]) or f"exit {proc.returncode}"))
-        data = dst.read_bytes()
+            rc = proc.returncode
+            why = f"signal {-rc}" if rc < 0 else f"exit {rc}"
+            raise RuntimeError(f"modal run failed ({why})" + (f": {tail}" if tail else ""))
+        size = dst.stat().st_size
         with LOCK:
             if job_id in DELETED:
                 return
-            FILES[job_id] = data
+            if size <= DISK_THRESHOLD:
+                FILES[job_id] = dst.read_bytes()
+            else:
+                JOB_FILES[job_id] = dst  # multi-hundred-MB results stay off the heap
         try:
             dur, out_sr, ch = _probe(dst)
         except Exception:
@@ -2027,7 +2120,7 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
                                 "base_url": base_url, "log": log,
                                 "duration": round(dur, 1), "window": round(window, 1), "hop": round(hop, 1),
                                 "sample_rate": out_sr, "channels": ch,
-                                "size": len(data), "fmt": fmt}
+                                "size": size, "fmt": fmt}
         _maybe_callback_job(job_id)
     except Exception as e:
         with LOCK:
@@ -2045,7 +2138,11 @@ def _run_modal_job(job_id: str, payload: bytes, suffix: str, params: dict) -> No
             PROCS.pop(job_id, None)
             CANCELED.discard(job_id)
             DELETED.discard(job_id)
-        shutil.rmtree(d, ignore_errors=True)
+            keep_dir = job_id in JOB_FILES and job_id in JOBS and JOBS[job_id].get("stage") == "done"
+        if not keep_dir:  # a disk-backed result owns its temp dir until fetched/evicted
+            shutil.rmtree(d, ignore_errors=True)
+        if isinstance(payload, (str, Path)):
+            shutil.rmtree(Path(payload).parent, ignore_errors=True)
 
 
 class _Server(ThreadingHTTPServer):
@@ -2175,9 +2272,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         if not head:
+            # Stream in 1 MB pieces: a 100-500 MB result must not be copied into
+            # a second full-size bytes object or written in one giant call.
             try:
-                self.wfile.write(read(start, end + 1))
-            except (BrokenPipeError, ConnectionResetError):
+                conn = getattr(self, "connection", None)
+                if conn is not None:
+                    conn.settimeout(max(getattr(self, "timeout", 0) or 0, 1800.0))
+                pos = start
+                while pos <= end:
+                    nxt = min(end + 1, pos + 1048576)
+                    self.wfile.write(read(pos, nxt))
+                    pos = nxt
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
 
     def _send_media(self, payload: bytes, ctype: str, head: bool = False,
@@ -2238,6 +2344,44 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "short body")
             return None
         return b"".join(chunks)
+
+    def _body_file(self, dest: Path) -> Path | None:
+        """Stream a validated request body straight to `dest` (multi-GB, no RAM spike)."""
+        if self.headers.get("Transfer-Encoding"):
+            self.send_error(411, "Content-Length required")
+            return None
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.send_error(400, "bad Content-Length")
+            return None
+        limit = _max_file_bytes()
+        if n < 0:
+            self.send_error(400, "bad Content-Length")
+            return None
+        if n > limit:
+            self._json({"detail": f"audio too large ({_mb_label(limit)} MB max)"}, 413)
+            return None
+        left = n
+        try:
+            self.connection.settimeout(_upload_timeout_s())
+        except OSError:
+            pass
+        try:
+            with dest.open("wb") as fh:
+                while left:
+                    chunk = self.rfile.read(min(left, 1048576))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    left -= len(chunk)
+        except TimeoutError:
+            self._json({"detail": "upload timed out"}, 408)
+            return None
+        if left:
+            self.send_error(400, "short body")
+            return None
+        return dest
 
     def do_HEAD(self):
         self.do_GET()
@@ -2378,6 +2522,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 st = JOBS.get(job_id)
                 payload = FILES.get(job_id, b"")
+                disk_result = JOB_FILES.get(job_id)
             if len(parts) == 2 and st and st.get("stage") in TERMINAL:
                 _maybe_callback_job(job_id)
                 with LOCK:
@@ -2391,8 +2536,13 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         payload = PASSTHROUGH.read_bytes()
                         ctype = mimetypes.guess_type(PASSTHROUGH.name)[0] or ctype
+                        disk_result = None
                     except OSError:
                         pass
+                if disk_result is not None:
+                    if not disk_result.is_file():
+                        return self.send_error(404)
+                    return self._send_file(disk_result, ctype, head=self.command == "HEAD")
                 return self._send_media(payload, ctype, head=self.command == "HEAD")
             return self._json(st or {"stage": "unknown"})
         self.send_error(404)
@@ -2429,6 +2579,25 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"connected": False, "detail": str(e)[:300]}, 400)
             return self._json(st)
+        if path == "/youtube/cookies":
+            raw = self._body()
+            if raw is None:
+                return
+            if not raw or len(raw) > 2 * 1048576:
+                return self._json({"detail": "cookies file must be under 2 MB"}, 400)
+            text = raw.decode("utf-8", errors="replace")
+            if "\t" not in text and "youtube.com" not in text.lower():
+                return self._json({"detail": "that file does not look like a Netscape cookies.txt"}, 400)
+            cache = yt.COOKIES_CACHE
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + ".tmp")
+            tmp.write_text(text)
+            tmp.replace(cache)
+            try:
+                cache.chmod(0o600)
+            except OSError:
+                pass
+            return self._json({"ok": True})
         if path == "/youtube/setup":
             raw = self._body()
             if raw is None:
@@ -2468,7 +2637,9 @@ class Handler(BaseHTTPRequestHandler):
                             "setup_command": "reuse youtube-setup"}, 400)
                     return self._json(_stub_resolve(link))
                 try:
-                    return self._json(yt.resolve(link))
+                    chosen = (body.get("cookies_from_browser")
+                              if isinstance(body, dict) else None)
+                    return self._json(yt.resolve(link, cookies_from_browser=chosen))
                 except yt.YouTubeError as e:
                     return self._json(_youtube_error_payload(e), 400)
                 except Exception as e:
@@ -2485,6 +2656,7 @@ class Handler(BaseHTTPRequestHandler):
                     "title": str(body.get("title") or "")[:200], "duration": 0.0, "size": 0,
                     "path": "", "error": "", "created": time.time(), "finished": None,
                     "dir": tempfile.mkdtemp(prefix="reuse_yt_"),
+                    "cookies_from_browser": body.get("cookies_from_browser"),
                 }
             _start_youtube_download(ingest_id)
             return self._json({"ingest": ingest_id, "quality": quality})
@@ -2501,12 +2673,45 @@ class Handler(BaseHTTPRequestHandler):
                 # SIGINT lets the CLI stop its Modal app cleanly; SIGKILL is the backstop
                 _stop_proc(proc)
             return self._json({"cancelled": cancelled})
+        if path == "/cli/sync":
+            raw = self._body()
+            if raw is None:
+                return
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self._json({"detail": "invalid JSON"}, 400)
+            if not isinstance(body, dict) or not str(body.get("job") or ""):
+                return self._json({"detail": "a job id is required"}, 400)
+            job_id = str(body["job"])[:32]
+            stage = str(body.get("stage") or "running")[:32]
+            with LOCK:
+                st = dict(JOBS.get(job_id) or {})
+                st.update({k: v for k, v in body.items() if k not in ("job", "result_path")})
+                st["source"] = "cli"
+                st["created"] = st.get("created") or time.time()
+                st["updated"] = time.time()
+                if stage in TERMINAL:
+                    st["finished"] = st.get("finished") or st["updated"]
+                JOBS[job_id] = st
+                rp = body.get("result_path")
+                if rp and stage == "done":
+                    p = Path(str(rp))
+                    if p.is_file():
+                        JOB_FILES[job_id] = p
+                        st["size"] = st.get("size") or p.stat().st_size
+                        JOBS[job_id] = st
+                if stage in ("error", "cancelled"):
+                    _drop_job_file(job_id)
+                _evict_locked()
+            return self._json({"ok": True, "job": job_id})
         if path == "/store/clear":
             freed = 0
             _cleanup_expired()
             with LOCK:
                 for k in [k for k, v in JOBS.items() if (v or {}).get("stage") in TERMINAL]:
-                    freed += len(FILES.pop(k, b""))
+                    freed += len(FILES.pop(k, b"")) + _job_file_bytes(k)
+                    _drop_job_file(k)
                     JOBS.pop(k, None)
                 for k in [k for k, b in BATCHES.items() if b.get("stage") in TERMINAL]:
                     freed += sum(len(f["data"]) for f in BATCHES[k]["files"] if f.get("data"))
@@ -2582,40 +2787,60 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(payload, code)
             if action == "upload":
                 q = parse_qs(urlparse(self.path).query)
-                payload = self._body()  # always drained, even when the write is refused
-                if payload is None:
-                    return
                 try:
                     index = int((q.get("index") or [""])[0])
                 except ValueError:
+                    self._body()  # drain before answering
                     return self._json({"detail": "index must be an integer"}, 400)
-                with LOCK:
-                    b = BATCHES.get(batch_id)
-                    if b is None:
-                        return self._json({"detail": "no such batch"}, 404)
-                    if b["stage"] != "collecting":
-                        return self._json({"detail": "batch already started"}, 409)
-                    if not 0 <= index < len(b["files"]):
-                        return self._json({"detail": "index out of range"}, 400)
-                    entry = b["files"][index]
-                    if entry["data"] is not None or entry.get("staged") or entry.get("staging"):
-                        return self._json({"detail": "file already uploaded"}, 409)
-                    if not payload:
-                        return self._json({"detail": "empty upload"}, 400)
-                    total_cap = _max_total_bytes()
-                    batch_bytes = sum(int(f.get("size") or 0) for f in b["files"])
-                    if batch_bytes + len(payload) > total_cap:
-                        return self._json({"detail": f"batch upload too large ({_mb_label(total_cap)} MB max)"}, 413)
-                    if _store_bytes() - _evictable_job_bytes_locked() + len(payload) > _max_store_bytes():
-                        return self._json({"detail": "server storage is full - clear results and retry"}, 507)
-                    _evict_locked(need=len(payload))
-                    entry["data"] = payload
-                    entry["size"] = len(payload)
-                duration = _probe_duration(payload)  # ffprobe is slow: never under the lock
-                with LOCK:
-                    entry["duration"] = round(duration, 2)
-                return self._json({"ok": True, "index": index, "received": len(payload),
-                                   "duration": round(duration, 2)})
+                # Stream into a temp dir first, so a batch deleted mid-upload never
+                # leaves a half-written staged file under the batch's own dir.
+                updir = Path(tempfile.mkdtemp(prefix="reuse_up_"))
+                try:
+                    with LOCK:
+                        b = BATCHES.get(batch_id)
+                        suffix = (b["files"][index]["suffix"] if b and 0 <= index < len(b["files"])
+                                  else ".wav")
+                    staged = updir / f"input{suffix}"
+                    got = self._body_file(staged)
+                    if got is None:
+                        return
+                    size = staged.stat().st_size
+                    with LOCK:
+                        b = BATCHES.get(batch_id)
+                        if b is None:
+                            return self._json({"detail": "no such batch"}, 404)
+                        if b["stage"] != "collecting":
+                            return self._json({"detail": "batch already started"}, 409)
+                        if not 0 <= index < len(b["files"]):
+                            return self._json({"detail": "index out of range"}, 400)
+                        entry = b["files"][index]
+                        if entry["data"] is not None or entry.get("staged") or entry.get("staging"):
+                            return self._json({"detail": "file already uploaded"}, 409)
+                        if not size:
+                            return self._json({"detail": "empty upload"}, 400)
+                        total_cap = _max_total_bytes()
+                        batch_bytes = sum(int(f.get("size") or 0) for f in b["files"])
+                        if batch_bytes + size > total_cap:
+                            return self._json({"detail": f"batch upload too large ({_mb_label(total_cap)} MB max)"}, 413)
+                        if _store_bytes() - _evictable_job_bytes_locked() + size > _max_store_bytes():
+                            return self._json({"detail": "server storage is full - clear results and retry"}, 507)
+                        _evict_locked(need=size)
+                        batch_dir = Path(b.get("dir", ""))
+                        final = batch_dir / "src" / f"{index + 1:04d}{suffix}"
+                        final.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(staged), str(final))
+                        entry["staged"] = str(final)
+                        entry["size"] = size
+                    try:
+                        duration, _sr, _ch = _probe(final)
+                    except Exception:
+                        duration = max(size / 12000.0, 0.1)
+                    with LOCK:
+                        entry["duration"] = round(duration, 2)
+                    return self._json({"ok": True, "index": index, "received": size,
+                                       "duration": round(duration, 2)})
+                finally:
+                    shutil.rmtree(updir, ignore_errors=True)
             if action == "start":
                 raw = self._body()
                 if raw is None:
@@ -2660,37 +2885,48 @@ class Handler(BaseHTTPRequestHandler):
                 (q.get("callback_url") or q.get("callback") or [""])[0])
         except ValueError as e:
             return self._json({"detail": str(e)}, 400)
-        payload = self._body()
-        if payload is None:
+        name = Path((q.get("filename") or ["input.wav"])[0]).name or "input.wav"
+        updir = Path(tempfile.mkdtemp(prefix="reuse_up_"))
+        up = updir / ("input" + (Path(name).suffix or ".wav"))
+        got = self._body_file(up)
+        if got is None:
+            shutil.rmtree(updir, ignore_errors=True)
             return
-        if not payload:
+        size = up.stat().st_size
+        if not size:
+            shutil.rmtree(updir, ignore_errors=True)
             return self._json({"detail": "empty upload"}, 400)
         _cleanup_expired()
         job_id = uuid.uuid4().hex[:12]
         host = (self.headers.get("Host") or "").strip()
         base_url = f"http://{host}" if host else ""
-        filename = Path((q.get("filename") or ["input.wav"])[0]).name or "input.wav"
         with LOCK:
-            if len(payload) > _max_total_bytes():
+            if size > _max_total_bytes():
+                shutil.rmtree(updir, ignore_errors=True)
                 return self._json({"detail": f"audio too large ({_mb_label(_max_total_bytes())} MB max)"}, 413)
-            cap = min(_max_store_bytes(), MAX_MEMORY)
-            if _memory_bytes() - _evictable_job_bytes_locked() + len(payload) > cap:
+            if _store_bytes() - _evictable_job_bytes_locked() + size > _max_store_bytes():
+                shutil.rmtree(updir, ignore_errors=True)
                 return self._json({"detail": "server storage is full - clear finished results and retry"}, 507)
-            _evict_memory_locked(len(payload))
-            FILES[job_id] = payload
+            _evict_locked(need=size)
+            if MODAL_MODE:
+                payload = up  # streamed straight to disk: never buffered in RAM
+            else:
+                payload = up.read_bytes()  # stub path keeps its in-memory semantics
+                shutil.rmtree(updir, ignore_errors=True)
+                FILES[job_id] = payload
             JOBS[job_id] = {"stage": "submitted", "elapsed": 0.0,
-                            "created": time.time(), "filename": filename,
+                            "created": time.time(), "filename": name,
                             "callback_url": callback_url, "base_url": base_url}
             _evict_locked()  # finished jobs first, and keep the job count bounded
         if MODAL_MODE:
             gpu = params.get("gpu") if str(params.get("gpu")) in ("L40S", "H100") else "L40S"
-            suffix = Path((q.get("filename") or ["input.wav"])[0]).suffix or ".wav"
+            suffix = Path(name).suffix or ".wav"
             threading.Thread(target=_run_modal_job,
                              args=(job_id, payload, suffix, params), daemon=True).start()
             return self._json({"job": job_id, "gpu": gpu})
         duration = _probe_duration(payload)
         # the stub returns the input unchanged, so label it with the input's own type
-        suffix = Path((q.get("filename") or ["input.wav"])[0]).suffix.lower().lstrip(".")
+        suffix = Path(name).suffix.lower().lstrip(".")
         fmt = suffix if suffix in ("wav", "flac", "mp3", "m4a", "mp4") else "wav"
         threading.Thread(target=_walk_job, args=(job_id, duration, fmt), daemon=True).start()
         self._json({"job": job_id, "gpu": "stub"})
@@ -2699,11 +2935,12 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             st = JOBS.get(job_id) or {}
             live = bool(st) and st.get("stage") not in TERMINAL
-            had = job_id in JOBS or job_id in FILES
+            had = job_id in JOBS or job_id in FILES or job_id in JOB_FILES
             if live:
                 CANCELED.add(job_id)  # stop the runner and keep it from re-adding the job
                 DELETED.add(job_id)
             FILES.pop(job_id, None)
+            _drop_job_file(job_id)
             JOBS.pop(job_id, None)
             proc = PROCS.get(job_id)
         if live:
@@ -2777,5 +3014,29 @@ if __name__ == "__main__":
     if args.passthrough:
         PASSTHROUGH = Path(args.passthrough)
     srv = _Server(("127.0.0.1", args.port), Handler)
-    print(f"serving http://127.0.0.1:{args.port}  ({'modal' if MODAL_MODE else 'stub'} job API)")
-    srv.serve_forever()
+    url = f"http://127.0.0.1:{args.port}"
+    if sys.stdout.isatty():
+        # OSC 8 hyperlink + underline: Cmd/ctrl-click opens the console directly
+        # in terminals that support it (iTerm2, Terminal.app, VS Code, ...).
+        shown = f"\x1b]8;;{url}\x1b\\\x1b[4m{url}\x1b[0m\x1b]8;;\x1b\\"
+    else:
+        shown = url
+    print(f"serving {shown}  ({'modal' if MODAL_MODE else 'stub'} job API)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopping console…", flush=True)
+        with LOCK:
+            CANCELED.update(k for k, st in JOBS.items()
+                            if isinstance(st, dict) and st.get("stage") not in TERMINAL)
+            CANCELED.update(k for k, b in BATCHES.items()
+                            if isinstance(b, dict) and b.get("stage") not in TERMINAL)
+            procs = [p for p in list(PROCS.values()) if p.poll() is None]
+            ingests = [p for p in list(INGEST_PROCS.values()) if p.poll() is None]
+        for p in procs + ingests:
+            try:
+                _stop_proc(p)
+            except Exception:
+                pass
+        srv.server_close()
+        print("stopped", flush=True)

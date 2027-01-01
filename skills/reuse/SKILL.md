@@ -1,6 +1,6 @@
 ---
 name: reuse
-description: How to run RE-USE speech enhancement (denoise, dereverb, restore, bandwidth-extend) on Modal GPUs with the `reuse` CLI or local web console from the reuse-server project. Use this whenever the user wants to clean up speech audio, remove background noise or reverb, restore a muffled or band-limited recording, wants a noisy podcast/interview/sermon/voice memo enhanced, or asks about RE-USE, reuse-server or `reuse enhance`. Also use it when a task involves enhancing audio at 8-48 kHz, processing very long recordings with bounded memory, or estimating Modal GPU time and cost for an audio job.
+description: How to run RE-USE speech enhancement (denoise, dereverb, restore, bandwidth-extend) on Modal GPUs with the `reuse` CLI or local web console from the reuse-server project. Use this whenever the user wants to clean up speech audio, remove background noise or reverb, restore a muffled or band-limited recording, wants a noisy podcast/interview/sermon/voice memo enhanced, or asks about RE-USE, reuse-server, "re use", "reuse", or `reuse enhance`. Also use it when a task involves enhancing audio at 8-48 kHz, processing very long recordings with bounded memory, estimating Modal GPU time and cost for an audio job, finding a YouTube video by description and enhancing its audio, cropping to a time range, applying post-process EQ, waiting on a console job, or opening the RE-USE web console. The user should never have to name yt-dlp, flags, or tools - translate their intent into the right `reuse` command or console action yourself.
 ---
 
 # Using RE-USE Server
@@ -9,6 +9,11 @@ RE-USE is NVIDIA's universal speech-enhancement model (9.6 M-param SEMamba):
 it denoises, dereverbates, fixes clipping/codec damage and extends bandwidth,
 8-48 kHz in and out. This project runs it on Modal GPUs. This skill is about
 *using* it, not training or modifying it.
+
+**Audio only - it does NOT enhance video.** RE-USE is a speech model: it never
+changes the picture, resolution, frame rate or video codec. With `--out-ext mp4`
+it replaces only the soundtrack and copies the original video stream unchanged
+(the picture is not re-encoded or sharpened). Default output is FLAC audio only.
 
 **Local-only: never deploy.** reuse-server is meant to run on the user's machine.
 `reuse web` is the local console (binds `127.0.0.1` only); GPU jobs run
@@ -122,7 +127,7 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
      (`<title>.enhanced.<ext>`, falling back to the video id), de-duplicated
      with `-1`/`-2` when titles collide. Audio only by default; `--out-ext mp4`
      downloads the video and keeps the picture. Playlists and channels resolve
-     first (up to 200 entries, with a note when truncated); local files and
+     first (up to 300 entries, with a note when truncated); local files and
      links can mix in one batch. Downloads go to a temp folder that is cleaned
      up on exit, failure or Ctrl-C. `--skip-existing` checks the manifest by
      the video's canonical URL before downloading, so finished videos are not
@@ -413,7 +418,7 @@ YouTube downloads/ingest records and their `/results/yt/{id}` staging dirs).
 Ops hardening is configurable: per-token/IP rate limiting
 (`REUSE_RATE_LIMIT_RPM` default 120, `REUSE_RATE_LIMIT_BURST` default 40;
 `X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS` is set), upload
-caps (`REUSE_MAX_FILE_MB` default 512, `REUSE_MAX_TOTAL_MB` default 1024,
+caps (`REUSE_MAX_FILE_MB` default 8192, `REUSE_MAX_TOTAL_MB` default 262144,
 `REUSE_MAX_STORE_MB` default 1024, `REUSE_MAX_BATCH_FILES` default 500,
 enforced atomically within a container for uploads, batch ingests and YouTube
 downloads; Modal Dicts have no compare-and-set and the lock is per-container,
@@ -538,3 +543,138 @@ python scripts/check_attribution.py # commit messages carry no attribution trail
   warning).
 - Ctrl-C in a batch cleans up `.part` files, prints the summary, emits
   `"cancelled": true` in `--json`, and exits 130.
+
+## One-shot "Jarvis" flow (natural language)
+
+When the user says something like *"use re-use and enhance the sermon where
+Tim Keller talks about prodigal son"* or *"find the video about X and clean
+the audio, save to ~/Desktop"*, do this:
+
+1. **Search YouTube** with the free OSS `yt-dlp` (already the project's adapter):
+   ```bash
+   yt-dlp --dump-json --no-playlist "ytsearch5:<natural-language description>" 2>/dev/null
+   ```
+   Each line is a video JSON with `title`, `id`, `webpage_url`, `duration`,
+   `thumbnail`, `channel`, `upload_date`. Pick the top 3-5 matches.
+
+2. **Present them to the user for confirmation** before spending money or GPU:
+   show title, channel, duration, thumbnail URL and the link. Ask which one (or
+   none). Never enhance without confirmation - the description may be vague.
+
+3. **Ask the two things worth asking, in plain words**, then enhance:
+   - "Audio only (smaller, faster) or keep the video picture (MP4)?"
+     -> `--out-ext flac` (default) or `--out-ext mp4`.
+   - "Where should I save it?" -> default to `~/Desktop` (or `./enhanced` if
+     no Desktop) unless they say otherwise; pass `--out-dir <dest>`.
+   Then run:
+   ```bash
+   reuse enhance "<webpage_url>" --out-dir <dest> --out-ext <flac|mp4>
+   ```
+   For a playlist/channel, the link resolves to up to 300 entries and runs as
+   one batch. Public videos download without any login; if a video is
+   age-restricted/private, simply tell the user "Sign in to YouTube" and let
+   them load a cookies.txt in the console (or set `REUSE_YT_COOKIES` /
+   `REUSE_YT_COOKIES_FROM_BROWSER` for the CLI). Crop/trim, loudness, preset
+   and other flags are optional and only asked about if the user mentions them.
+
+4. **Report back** with the output path, duration, sample rate, and cost (from
+   the receipt or `--json`).
+
+Everything else in this skill (analyze, batch, presets, crop, loudness, watch,
+YouTube downloads, cost estimate, dry-run, config) is reachable the same way:
+translate the user's intent into the matching `reuse ...` flags from the
+sections above. When in doubt, `reuse <subcommand> --help` is authoritative
+and `reuse doctor` diagnoses setup.
+
+## Opening the web UI (before, during, or after a job)
+
+If the user says "open it in the web UI", "show me in the browser", "open the
+console", or similar, do this - the console is local-only on 127.0.0.1:
+
+1. Make sure it is running: `reuse web` (starts `127.0.0.1:8765`, free, no
+   account beyond Modal). Run it in the background if it is not already up -
+   even if no job has started yet.
+2. Open it in the user's default browser. **Hard rule: never use the
+   harness's built-in browser tab tool (OpenCode browser, browse, agent-browser,
+   Playwright) for this** - those open an agent-side browser, not the user's.
+   Use the OS default browser commands, which open the user's default browser
+   (if their default browser is Ardia, that is where it opens - logins and
+   cookies included):
+   - macOS: `open http://127.0.0.1:8765`
+   - Linux: `xdg-open http://127.0.0.1:8765`
+   - Windows: `start http://127.0.0.1:8765`
+   - or: `python3 -c "import webbrowser; webbrowser.open('http://127.0.0.1:8765')"`
+   Do not call Ardia by name or launch it directly unless it already is the
+   user's default browser.
+3. **Before the run starts** (user asks for progress before you launched
+   anything): open the console first, then start the run so the page shows it
+   live:
+   - Start it from the console by uploading the file:
+     `curl -s -X POST --data-binary @<file> "http://127.0.0.1:8765/enhance?filename=<name>&sr=0&window=0&hop=0&gpu=L40S"`
+     - take the returned `job` id and open the deep link
+       `http://127.0.0.1:8765/?job=<id>` in the user's browser - the page polls
+       it live (stage, %, last log line) until it lands in Results.
+   - Or run `reuse enhance ...` from the CLI while the console is up: the job
+     syncs live into the same console (`/cli/sync`), prints its own deep link
+     `console: http://127.0.0.1:8765/?job=<id>`, and the same live bar shows it.
+4. **After it started**: the deep link lands on the exact run; finished runs
+   open the result, running ones show the live bar. Mid-run "how much
+   longer?" -> `reuse status <id>`.
+   In the console, tick **Save next to input** once (pick the input folder) and
+   enhanced files are written straight into that folder automatically - no
+   manual Download step. From the CLI, the equivalent is
+   `reuse enhance in.wav --out-dir <input folder> --force` (writes
+   `<stem>.enhanced.<ext>` beside the source without overwriting it).
+   Every CLI job prints a deep link like `http://127.0.0.1:8765/?job=<id>` (plus `reuse status <id>` / `reuse wait <id>`); open that URL in the user's browser to land on that exact job.
+
+## "Jarvis" rules for the agent
+
+- Never ask the user to name `yt-dlp`, flags, tools, or endpoints. They say
+  "use re-use to find/clean/enhance X" and you pick the commands.
+- **Time ranges / crops**: if the user mentions a start or range ("from 15
+  seconds", "15 s to 2:30", "the first minute", "only from 0:45 to 1:20",
+  "just the last 30 seconds"), translate it straight to `--start`/`--end`
+  (seconds, supports `mm:ss`/`hh:mm:ss` via the CLI) without asking. Never
+  ask whether they want a crop if they did not mention one. The web console
+  has the same Crop (s) start/end inputs and uses them automatically.
+- Always confirm a YouTube match before spending GPU money: show title,
+  channel, duration, thumbnail and link, then wait for "yes".
+- For age-restricted/private videos, tell the user to sign in to YouTube in
+  the browser they are using RE-USE in and pick that browser in the console's
+  console detects it from the browser automatically (or set
+  `REUSE_YT_COOKIES_FROM_BROWSER`). No cookie export or devtools needed.
+- For huge files, the console now streams uploads to disk (8 GB default cap,
+  raise with `REUSE_MAX_FILE_MB`); just run it, no special steps.
+- Report back with output path, duration, sample rate, and cost.
+
+## Full end-to-end agent mode
+
+- **Wait for the job and report**: after starting a console/CLI job, run
+  `reuse wait <job>` (or poll `GET /jobs/<job>` until `stage` is `done`,
+  `error` or `cancelled`). It waits (up to 4 h), shows stage/progress, then
+  prints the result URL, duration and size (`--json` for structured output).
+  Always report the absolute output path and the actual wall time/cost.
+  When someone asks "how much longer?" mid-run, answer with
+  `reuse status <job>` (one-shot, non-blocking: stage, %, elapsed and ETA from
+  progress) - or `GET /jobs/<job>` if talking to the console API directly.
+- **Content-based crop**: "only the speech part" -> `reuse analyze <file> --json`
+  and use `suggested_crop`. "the part where they say X" on YouTube ->
+  `reuse transcript "<url>" --query "X"` to get the timestamp, then
+  `reuse enhance "<url>" --start <t-2> --end <t+30>`. Never ask for a crop
+  unless the user mentions one.
+- **EQ from natural language**: `--eq voice|music|bass|treble|deess|flat`
+  (same 5 bands as the web UI modal), or custom `--eq-bands 80:4,320:2,5120:-3`
+  (Hz:dB, ±12). "warmer/fuller" -> `bass` or `music`; "clearer speech" ->
+  `voice`; "less hiss/sibilance" -> `deess`. Runs locally after the GPU pass.
+- **Playlist curation**: `--limit N` takes the first N videos; `--min-duration S`
+  skips shorts. For a big playlist, show the count and total duration first.
+- **One-command setup**: `reuse init` installs yt-dlp, installs both skills
+  globally (`~/.agents/skills`), checks Modal sign-in and runs `reuse doctor`.
+  If something fails, check `reuse doctor` before asking the user: not signed
+  in -> `modal setup`; missing yt-dlp -> `pip install yt-dlp`; bot-check ->
+  `reuse youtube-setup` (needs a checkout); age-restricted -> sign into YouTube in the browser
+  in their browser - the console detects it automatically.
+- **Delivery**: `--name STEM` names the single-file output, `--out-dir` picks
+  the folder, `--open` opens the finished file (or batch folder) in the
+  default app. For "send it to me", report the absolute path and offer to
+  open it.

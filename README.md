@@ -26,6 +26,10 @@ Set up RE-USE Server for me. 1. Install this repo's two skills (`reuse` and `reu
 
 The skills live in this repo under [`skills/`](skills/) - they teach any agent
 the CLI, the web console, the API, batch planning, cost rules and pitfalls.
+To **update** the skills later (when `skills/` changes in the repo), run:
+`npx skills update reuse reuse-batch -y` (or `npx skills update` to refresh
+everything). `reuse update` also refreshes installed skill copies automatically
+when the repo's `skills/` directory changed.
 
 ## Quick start
 
@@ -469,7 +473,7 @@ the video id when the title has no usable characters), de-duplicated with
 its native m4a stream (no WAV transcode, so a 10-minute video is ~10 MB
 instead of ~115 MB); `--out-ext mp4` downloads the video instead and keeps
 the picture. Playlists and channels resolve first (the same
-`--flat-playlist` listing the web console uses, up to 200 entries with a note
+`--flat-playlist` listing the web console uses, up to 300 entries with a note
 when truncated); local files and links can be mixed in one batch. Downloads go
 to a temporary folder that is removed when the command exits, including on
 failure or Ctrl-C.
@@ -492,8 +496,12 @@ pip install "reuse-server[youtube]"   # or: pip install yt-dlp
 ```
 
 Without either backend the command exits 2 with the install hint (and `--json`
-carries it in `error`). A signed-in yt-dlp session is still available as an
-advanced option with `REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER`. A failed download inside a playlist is reported and counted in
+carries it in `error`). For age-restricted or private videos the console has a
+"Use my YouTube login" dropdown that auto-detects the browser the user is in -
+they just sign in to YouTube there (no cookie export or devtools), and the
+choice is remembered. The same is available to the CLI through
+`REUSE_YT_COOKIES` / `REUSE_YT_COOKIES_FROM_BROWSER`. A failed download inside
+a playlist is reported and counted in
 `failed` / `failed_files` (keyed by the video URL) while the rest of the batch
 continues; if every download fails the command exits 2 without launching a
 container. `--skip-existing` checks the manifest by the video's canonical URL
@@ -694,7 +702,7 @@ YouTube downloads/ingest records and their `/results/yt/{id}` staging dirs.
 bucket (`REUSE_RATE_LIMIT_RPM` default `120`, `REUSE_RATE_LIMIT_BURST` default
 `40`; `429` + `Retry-After`; `X-Forwarded-For` is ignored unless
 `REUSE_TRUSTED_PROXY_HOPS` is set), caps uploads per file and per batch
-(`REUSE_MAX_FILE_MB` default `512`, `REUSE_MAX_TOTAL_MB` default `1024`,
+(`REUSE_MAX_FILE_MB` default `8192`, `REUSE_MAX_TOTAL_MB` default `262144`,
 `REUSE_MAX_STORE_MB` default `1024`, `REUSE_MAX_BATCH_FILES` default `500`,
 enforced atomically within a container for uploads, batch ingests and YouTube
 downloads; Modal Dicts have no compare-and-set and the lock is per-container,

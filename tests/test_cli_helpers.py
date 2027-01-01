@@ -1541,3 +1541,42 @@ def test_enhance_youtube_cross_run_duplicate_title_does_not_overwrite(tmp_path, 
     man = cli._load_manifest(out)["files"]
     assert man["https://www.youtube.com/watch?v=aaaaaaaaaaa"]["output"] == "Same.enhanced.flac"
     assert man["https://www.youtube.com/watch?v=bbbbbbbbbbb"]["output"] == "Same.enhanced-1.flac"
+
+
+def test_job_eta_from_progress_and_elapsed():
+    assert cli._job_eta({"progress": 0.5, "elapsed": 60}) == "60 s"
+    assert cli._job_eta({"progress": 0.0, "elapsed": 60}) == "?"
+    assert cli._job_eta({"progress": 1.0, "elapsed": 60}) == "?"
+
+
+def test_status_prints_eta_without_waiting(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_console_job", lambda base, job: (
+        {"stage": "running", "progress": 0.5, "elapsed": 60.0,
+         "filename": "a.wav", "gpu": "L40S", "log": ["decoding"]}, 0))
+    assert cli.main(["status", "abc123"]) == 0
+    out = capsys.readouterr().out
+    assert "50%" in out and "60 s left" in out
+    assert cli.main(["status", "abc123", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["eta"] == "60 s" and data["progress"] == 0.5
+
+
+def test_quiet_deprecated_generator_warning(monkeypatch):
+    tb_seen, gu_seen = [], []
+
+    tb = types.SimpleNamespace(print_server_warning=tb_seen.append)
+    gu = types.SimpleNamespace(print_server_warning=gu_seen.append)
+    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "modal._traceback", tb)
+    monkeypatch.setitem(sys.modules, "modal._utils", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "modal._utils.grpc_utils", gu)
+
+    cli._quiet_deprecated_generator_warning()
+    cli._quiet_deprecated_generator_warning()  # idempotent
+    for fn in (tb.print_server_warning, gu.print_server_warning):
+        fn("<modal-server>:0: ServerWarning: Enhance.run_batch: Generator Functions "
+           "are deprecated and will be removed in a future release.")
+        fn("<modal-server>:0: ServerWarning: something important")
+
+    assert tb_seen == ["<modal-server>:0: ServerWarning: something important"]
+    assert gu_seen == ["<modal-server>:0: ServerWarning: something important"]

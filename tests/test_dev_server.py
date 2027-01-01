@@ -33,6 +33,7 @@ def clean_state():
     """Each test gets an empty job store; the module's state is restored after."""
     with ds.LOCK:
         jobs, files = dict(ds.JOBS), dict(ds.FILES)
+        job_files = dict(ds.JOB_FILES)
         batches = dict(ds.BATCHES)
         ingests = dict(ds.INGESTS)
         canceled, procs, link = set(ds.CANCELED), dict(ds.PROCS), dict(ds.LINK)
@@ -43,6 +44,7 @@ def clean_state():
         ds.STUB_YT_FAIL_ONCE.clear()
         ds.JOBS.clear()
         ds.FILES.clear()
+        ds.JOB_FILES.clear()
         ds.BATCHES.clear()
         ds.INGESTS.clear()
         ds.CANCELED.clear()
@@ -67,6 +69,8 @@ def clean_state():
         ds.JOBS.update(jobs)
         ds.FILES.clear()
         ds.FILES.update(files)
+        ds.JOB_FILES.clear()
+        ds.JOB_FILES.update(job_files)
         ds.CANCELED.clear()
         ds.CANCELED.update(canceled)
         ds.DELETED.clear()
@@ -550,6 +554,70 @@ def test_store_clear_keeps_live_work(http_server):
     assert ds.FILES.get("live") == b"y" * 10
 
 
+def test_serving_line_is_a_clickable_terminal_link():
+    import os
+    import pty
+    import select as _select
+    import signal as _signal
+    import socket as _socket
+
+    with _socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    master, slave = pty.openpty()
+    p = subprocess.Popen([sys.executable, str(ds.ROOT / "dev_server.py"), "--port", str(port)],
+                         stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    try:
+        buf = b""
+        deadline = time.time() + 10
+        while time.time() < deadline and b"serving" not in buf:
+            r, _, _ = _select.select([master], [], [], 0.2)
+            if r:
+                try:
+                    buf += os.read(master, 4096)
+                except OSError:
+                    break
+        os.killpg(p.pid, _signal.SIGINT)
+        p.wait(timeout=10)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, _signal.SIGKILL)
+            p.wait()
+        os.close(master)
+    text = buf.decode(errors="replace")
+    assert f"\x1b]8;;http://127.0.0.1:{port}\x1b\\" in text
+    assert "\x1b[4m" in text
+
+
+def test_ctrl_c_shuts_down_without_a_traceback():
+    import signal as _signal
+    import socket as _socket
+
+    with _socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    exe = [sys.executable, str(ds.ROOT / "dev_server.py"), "--port", str(port)]
+    p = subprocess.Popen(exe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline and p.poll() is None:
+            try:
+                with _socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        p.send_signal(_signal.SIGINT)
+        out, err = p.communicate(timeout=10)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.communicate()
+    assert p.returncode == 0, (p.returncode, out, err)
+    assert "stopped" in out
+    assert "Traceback" not in err and "KeyboardInterrupt" not in err
+
+
 def test_store_view_reports_the_budget(monkeypatch, http_server):
     monkeypatch.setattr(ds, "MAX_STORE", 1234)
     with ds.LOCK:
@@ -557,8 +625,8 @@ def test_store_view_reports_the_budget(monkeypatch, http_server):
 
     st = json.loads(_request(f"{http_server}/store")[1])
 
-    assert st == {"bytes": 10, "max": 1234, "jobs": 0, "batches": 0,
-                  "batch_bytes": 256 * 1048576}
+    assert st == {"bytes": 10, "max": 1234, "max_file": ds.MAX_BODY,
+                  "jobs": 0, "batches": 0, "batch_bytes": 256 * 1048576}
     monkeypatch.setenv("REUSE_BATCH_MB", "0")
     assert json.loads(_request(f"{http_server}/store")[1])["batch_bytes"] == 0
     monkeypatch.setenv("REUSE_BATCH_MB", "64")
@@ -945,6 +1013,8 @@ def test_batch_note_ignores_a_done_line_without_an_output_file():
      "can be accessed by other users", True),
     ("  warnings.warn(", True),
     ("DeprecationWarning: old thing", True),
+    ("<modal-server>:0: ServerWarning: Enhance.run_batch, Enhance.run_stream: "
+     "Generator Functions are deprecated and will be removed in a future release.", True),
     ("[1/2] ████ 50.0% 1.0/2.0 s", False),
     ("0001.wav: decode failed", False),
     ("batch done in 3 s: 2 enhanced, 0 failed", False),
@@ -990,6 +1060,54 @@ def test_modal_batch_filters_python_warning_lines_from_the_log(monkeypatch):
     assert any("[1/1]" in ln for ln in log)
     assert any("0001.enhanced.flac" in ln for ln in log)
     assert b["files"][0]["status"] == "done"
+
+
+def test_failure_tail_ignores_warnings_and_progress_redraws():
+    lines = [
+        "/Users/x/modal/config.py:393: UserWarning: config permissions",
+        "  warnings.warn(",
+        "<modal-server>:0: ServerWarning: Generator Functions are deprecated",
+        "████░░░░ 50.0%   5.0/10.0 s",
+        "error: not signed in - run `modal setup`",
+    ]
+    assert ds._failure_tail(lines) == "error: not signed in - run `modal setup`"
+    assert ds._failure_tail(lines[:3]) == ""  # warnings alone are not a failure cause
+    assert "50.0%" in ds._failure_tail(lines[:4])  # a silent kill keeps progress
+
+
+def test_modal_job_filters_warnings_and_reports_the_real_error(monkeypatch):
+    class FakeProc:
+        returncode = 2
+        stdout = io.StringIO(
+            "/Users/x/modal/config.py:393: UserWarning: config permissions\n"
+            "  warnings.warn(\n"
+            "<modal-server>:0: ServerWarning: Enhance.run_batch, Enhance.run_stream: "
+            "Generator Functions are deprecated and will be removed in a future release.\n"
+            "error: not signed in - run `modal setup`\n")
+
+        def __init__(self, cmd, **kw):
+            pass
+
+        def poll(self):
+            return 2
+
+        def wait(self):
+            return 2
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
+    ds.JOBS["j1"] = {"stage": "submitted"}
+
+    ds._run_modal_job("j1", b"audio", ".wav", {})
+
+    st = ds.JOBS["j1"]
+    assert st["stage"] == "error"
+    assert "not signed in" in st["message"]
+    assert "ServerWarning" not in st["message"]
+    assert "warnings.warn" not in st["message"]
+    assert not any(ds._is_warning_line(ln) for ln in st["log"])
 
 
 def test_batch_ingest_rounds_duration_to_two_decimals(http_server, tmp_path):
@@ -2658,6 +2776,9 @@ let ytInfo = { available: true, hint: '', mp4: true, version: '' };
 let mp4Batch = false;
 let queue = [], busy = false, queueDone = false, batch = null, file = null;
 const outfmtSel = { value: 'flac' };
+const ytCookiesSel = { value: '', options: [], addEventListener() {} };
+const lsGet = () => '', lsSet = () => {};
+const navigator = { userAgent: '' };
 let renderQueue = () => {}, saveQueue = () => {}, updateEstimate = () => {};
 const qid = () => 'q' + Math.random().toString(36).slice(2, 8);
 const recordError = () => {};
@@ -2796,7 +2917,8 @@ process.stdout.write(JSON.stringify(out));
     assert "added" in out["audio"]["status"] and "audio only" in out["audio"]["status"], out
     assert out["audio"]["queue"] == [{"title": "Song", "quality": "audio"}], out
     assert out["audio"]["downloads"] == [{"title": "Song", "quality": "audio"}], out
-    assert out["audio"]["resolveBody"] == {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}, out
+    assert out["audio"]["resolveBody"] == {
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "cookies_from_browser": None}, out
     assert out["video"]["stage"] == "input" and "video · MP4" in out["video"]["status"], out
     assert out["video"]["queue"] == [{"title": "Song", "quality": "audio"},
                                      {"title": "Song", "quality": "video"}], out
@@ -4163,7 +4285,7 @@ def test_batch_ingest_enforces_caps_dev_server(http_server, tmp_path, monkeypatc
 
 
 def test_youtube_download_reports_probed_channels_in_the_ingest_view(monkeypatch, tmp_path):
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
         p = Path(dest) / "clip.m4a"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x" * 100)
@@ -4203,7 +4325,7 @@ def test_batch_ingest_carries_channels_into_the_batch_view(http_server, tmp_path
 
 
 def test_youtube_download_enforces_caps_dev_server(monkeypatch, tmp_path):
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
         p = Path(dest) / "clip.wav"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x" * 10000)
@@ -4627,8 +4749,8 @@ process.stdout.write(JSON.stringify({ unknown, stereo, mono, uploadMono }));
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     data = json.loads(out.stdout)
     durs = [60 * i for i in range(1, 14)]
-    stereo_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 2 for d in durs) - 12 * 16)
-    mono_expected = max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in durs) - 12 * 16)
+    stereo_expected = max(16 + 1.2, sum(16 + 1.2 + d * 0.033 * 2 for d in durs) - 12 * 16)
+    mono_expected = max(16 + 1.2, sum(16 + 1.2 + d * 0.033 * 1 for d in durs) - 12 * 16)
     assert data["stereo"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
     assert data["unknown"]["seconds"] == pytest.approx(stereo_expected, rel=1e-9)
     assert data["mono"]["seconds"] == pytest.approx(mono_expected, rel=1e-9)
@@ -4636,7 +4758,7 @@ process.stdout.write(JSON.stringify({ unknown, stereo, mono, uploadMono }));
     for label in ("stereo", "unknown", "mono"):
         assert data[label]["containers"] == 1
     assert data["uploadMono"]["seconds"] == pytest.approx(
-        max(16 + 2.5, sum(16 + 2.5 + d * 0.033 * 1 for d in (10, 10)) - 16), rel=1e-9)
+        max(16 + 1.2, sum(16 + 1.2 + d * 0.033 * 1 for d in (10, 10)) - 16), rel=1e-9)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
@@ -4683,13 +4805,13 @@ process.stdout.write(JSON.stringify({
     assert out.returncode == 0, f"node failed: {out.stderr}\n{out.stdout}"
     data = json.loads(out.stdout)
     assert data["mono"]["seconds"] == pytest.approx(37.6, rel=0.05)
-    assert data["mono"]["cost"] == pytest.approx(0.0217, rel=0.05)
-    assert data["stereo"]["seconds"] == pytest.approx(63.42, rel=0.10)
-    assert data["stereo"]["cost"] == pytest.approx(0.0367, rel=0.15)
+    assert data["mono"]["cost"] == pytest.approx(0.02045, rel=0.05)
+    assert data["stereo"]["seconds"] == pytest.approx(56.8, rel=0.10)
+    assert data["stereo"]["cost"] == pytest.approx(0.0315, rel=0.15)
     assert data["override"]["seconds"] == pytest.approx(data["stereo"]["seconds"], rel=1e-9)
-    assert data["short"]["seconds"] == pytest.approx(19.2, rel=0.05)
-    assert data["short"]["cost"] == pytest.approx(0.011, rel=0.05)
-    assert data["hop"]["seconds"] == pytest.approx(47.5, rel=0.05)
+    assert data["short"]["seconds"] == pytest.approx(17.86, rel=0.05)
+    assert data["short"]["cost"] == pytest.approx(0.0099, rel=0.05)
+    assert data["hop"]["seconds"] == pytest.approx(46.2, rel=0.05)
     assert data["auto"]["seconds"] == pytest.approx(data["mono"]["seconds"], rel=1e-9)
     assert data["h100"]["seconds"] > data["stereo"]["seconds"]
 
@@ -5361,7 +5483,7 @@ def test_youtube_download_kills_the_process_when_the_record_is_gone(monkeypatch,
 
     proc = FakeProc()
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
         with ds.LOCK:
             ds.INGESTS.pop("i1", None)
         register(proc)

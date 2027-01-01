@@ -44,7 +44,7 @@ from pathlib import Path
 
 INSTALL_HINT = 'pip install "reuse-server[youtube]"   (or: pip install yt-dlp)'
 SETUP_HINT = "run `reuse youtube-setup` (or click Set up native YouTube downloader in the console)"
-MAX_ENTRIES = 200
+MAX_ENTRIES = 300
 AUDIO_FORMAT = "m4a"  # native YouTube audio container; no transcode, ~10x smaller than WAV
 BACKEND_ENV = "REUSE_YT_BACKEND"  # blood | yt-dlp (default)
 BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
@@ -53,6 +53,7 @@ BLOOD_TOOLCHAIN_VERSION = "v0.0.27"
 BLOOD_INSTALL_URL = "https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh"
 BLOOD_TIMEOUT_S = 3600
 COOKIES_ENV = "REUSE_YT_COOKIES"  # path to a Netscape cookies.txt
+COOKIES_CACHE = Path.home() / ".cache" / "reuse" / "cookies.txt"  # uploaded from the console
 COOKIES_FROM_BROWSER_ENV = "REUSE_YT_COOKIES_FROM_BROWSER"  # chrome | safari | firefox | edge
 RETRY_BACKOFF_S = 1.5  # pause before the single retry of a transient failure
 
@@ -308,15 +309,17 @@ def effective_backend() -> str:
     return "yt-dlp"
 
 
-def cookies_args() -> list[str]:
-    """yt-dlp's cookie flags from the environment; the file wins over the browser.
-
-    REUSE_YT_COOKIES is a path to a Netscape cookies.txt; REUSE_YT_COOKIES_FROM_BROWSER
-    names a browser profile yt-dlp can read (chrome, safari, firefox, edge, ...).
-    Only the path is ever reported - cookie contents are never read into logs.
+def cookies_args(browser: str | None = None) -> list[str]:
+    """yt-dlp's cookie flags. `browser` (chrome, safari, firefox, edge, ...) is the
+    easiest path for a console user - it tells yt-dlp to read that browser's cookie
+    store itself, with no export step. Otherwise REUSE_YT_COOKIES (a file) or
+    REUSE_YT_COOKIES_FROM_BROWSER (an env var) is used. Only the path/name is ever
+    reported - cookie contents are never read into logs.
     """
+    if browser:
+        return ["--cookies-from-browser", browser]
     path = (os.environ.get(COOKIES_ENV) or "").strip()
-    browser = (os.environ.get(COOKIES_FROM_BROWSER_ENV) or "").strip()
+    env_browser = (os.environ.get(COOKIES_FROM_BROWSER_ENV) or "").strip()
     if path:
         p = Path(path).expanduser()
         if not p.exists():
@@ -329,8 +332,10 @@ def cookies_args() -> list[str]:
         except OSError:
             raise YouTubeError(f"{COOKIES_ENV} is not a readable file: {p}", "error") from None
         return ["--cookies", str(p)]
-    if browser:
-        return ["--cookies-from-browser", browser]
+    if COOKIES_CACHE.is_file() and COOKIES_CACHE.stat().st_size > 0:
+        return ["--cookies", str(COOKIES_CACHE)]
+    if env_browser:
+        return ["--cookies-from-browser", env_browser]
     return []
 
 
@@ -470,6 +475,9 @@ def failure_message(text: str) -> str:
         return "YouTube no longer offers a usable format for this video - update yt-dlp."
     if "http error 429" in low or "too many requests" in low:
         return "YouTube is rate-limiting this machine - wait a minute and retry."
+    if any(m in low for m in _MEDIA_403):
+        return ("YouTube's signed download URL was refused mid-transfer - a fresh "
+                "extraction resumes the partial file from where it stopped.")
     for line in plain.splitlines():
         line = line.strip()
         if line.upper().startswith("ERROR:"):
@@ -478,7 +486,7 @@ def failure_message(text: str) -> str:
     return tail[-1][:300] if tail else "yt-dlp failed"
 
 
-def resolve(url: str, timeout: int = 120) -> dict:
+def resolve(url: str, timeout: int = 120, cookies_from_browser: str | None = None) -> dict:
     """What a link points at: one video, or the (flat) list of a playlist or channel.
 
     yt-dlp is tried first (`--flat-playlist` keeps a 500-video channel to one
@@ -498,7 +506,7 @@ def resolve(url: str, timeout: int = 120) -> dict:
         except _BloodFallback as e:
             blood_err = str(e)
     try:
-        return _ytdlp_resolve(url, deadline)
+        return _ytdlp_resolve(url, deadline, cookies_from_browser=cookies_from_browser)
     except YouTubeError as e:
         if (e.kind == "missing" or e.reason == "bot_check") and not tried_blood \
                 and blood_command() is not None:
@@ -512,10 +520,18 @@ def resolve(url: str, timeout: int = 120) -> dict:
         raise
 
 
-def _ytdlp_resolve(url: str, deadline: float) -> dict:
+def _cookie_error(text: str) -> bool:
+    low = (text or "").lower()
+    return ("cookies database" in low or "cookie database" in low
+            or "failed to decrypt" in low or "cannot decrypt" in low
+            or "cookies" in low and ("keyring" in low or "keychain" in low))
+
+
+def _ytdlp_resolve(url: str, deadline: float, cookies_from_browser: str | None = None) -> dict:
     """yt-dlp's flat listing, retried once on a transient failure."""
+    cookie_args = cookies_args(cookies_from_browser)
     args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
-            "--no-warnings", "--no-progress", *cookies_args(), url]
+            "--no-warnings", "--no-progress", *cookie_args, url]
     last_timeout: YouTubeError | None = None
     for attempt in range(2):
         remaining = deadline - time.monotonic()
@@ -546,6 +562,13 @@ def _ytdlp_resolve(url: str, deadline: float) -> dict:
                 raise YouTubeError("yt-dlp returned an unexpected shape", "error")
             return summarize(data, url)
         text = r.stderr or r.stdout or ""
+        if attempt == 0 and cookie_args and _cookie_error(text):
+            # unreadable browser cookies (missing DB or keychain denial) must
+            # never block public videos: retry with no cookies at all.
+            cookie_args = []
+            args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
+                    "--no-warnings", "--no-progress", url]
+            continue
         if attempt == 0 and _is_transient(text) and deadline - time.monotonic() > RETRY_BACKOFF_S:
             time.sleep(RETRY_BACKOFF_S)
             continue
@@ -806,7 +829,8 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
 
 
 def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
-             register=None, info: dict | None = None) -> Path:
+             register=None, info: dict | None = None,
+             cookies_from_browser: str | None = None) -> Path:
     """Fetch one video into `dest` (its own folder) and return the media file.
 
     Audio: the best audio stream kept native (m4a from yt-dlp and blood-yt; no
@@ -829,7 +853,8 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
         except _BloodFallback as e:
             blood_err = str(e)  # missing binary, a non-zero exit or a failed row: yt-dlp is the backstop
     try:
-        path = _ytdlp_download(url, dest, quality, on_progress, register)
+        path = _ytdlp_download(url, dest, quality, on_progress, register,
+                               cookies_from_browser=cookies_from_browser)
         if info is not None:
             info["backend"] = "yt-dlp"
         return path
@@ -848,50 +873,72 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
         raise
 
 
-def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register) -> Path:
+def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register,
+                    cookies_from_browser: str | None = None) -> Path:
     """yt-dlp: the default downloader (maintained, Unlicense, handles format churn)."""
     dest = Path(dest)
-    cmd = [*command(), "--no-playlist", "--no-warnings", "--newline", "--progress",
-           "--restrict-filenames", "-o", str(dest / "%(id)s.%(ext)s"), *cookies_args()]
-    if quality == "video":
-        cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-                "--merge-output-format", "mp4", "--remux-video", "mp4"]
-    else:
-        cmd += ["-f", f"bestaudio[ext={AUDIO_FORMAT}]/bestaudio/best"]
+    cookie_args = cookies_args(cookies_from_browser)
     dest.mkdir(parents=True, exist_ok=True)
-    for attempt in range(2):
-        try:
-            proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, errors="replace", bufsize=1)
-        except OSError as e:
-            raise YouTubeError(f"yt-dlp could not run: {e}", "missing") from None
-        if register is not None:
-            register(proc)
-        log: list[str] = []
-        saw_progress = False
-        try:
-            for line in proc.stdout:
-                line = ANSI_RE.sub("", line).rstrip()
-                if not line:
-                    continue
-                log = (log + [line])[-40:]
-                frac = parse_progress(line)
-                if frac is not None:
-                    saw_progress = True
-                    if on_progress is not None:
-                        on_progress(frac)
-            rc = proc.wait()
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-        if rc == 0:
-            break
-        text = "\n".join(log)
-        if attempt == 0 and not saw_progress and _is_transient(text):
-            time.sleep(RETRY_BACKOFF_S)
-            continue
-        reason = "bot_check" if _is_bot_check(text) else ""
-        raise YouTubeError(failure_message(text), "error", reason=reason)
+    # Isolated cache: a stale cached player/signature is a known cause of 403
+    # on the media transfer, and never touches other yt-dlp users on the machine.
+    # --continue + native retries let yt-dlp resume .part files on HTTP hiccups.
+    with tempfile.TemporaryDirectory(prefix="reuse_ytdlp_") as cache_dir:
+        def build_cmd():
+            out = [*command(), "--no-playlist", "--no-warnings", "--newline", "--progress",
+                   "--restrict-filenames", "-o", str(dest / "%(id)s.%(ext)s"), *cookie_args,
+                   "--continue", "--retries", "5", "--fragment-retries", "10",
+                   "--cache-dir", cache_dir]
+            if quality == "video":
+                out += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                        "--merge-output-format", "mp4", "--remux-video", "mp4"]
+            else:
+                out += ["-f", f"bestaudio[ext={AUDIO_FORMAT}]/bestaudio/best"]
+            return out
+        cmd = build_cmd()
+        for attempt in range(2):
+            try:
+                proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True,
+                                        errors="replace", bufsize=1)
+            except OSError as e:
+                raise YouTubeError(f"yt-dlp could not run: {e}", "missing") from None
+            if register is not None:
+                register(proc)
+            log: list[str] = []
+            saw_progress = False
+            try:
+                for line in proc.stdout:
+                    line = ANSI_RE.sub("", line).rstrip()
+                    if not line:
+                        continue
+                    log = (log + [line])[-40:]
+                    frac = parse_progress(line)
+                    if frac is not None:
+                        saw_progress = True
+                        if on_progress is not None:
+                            on_progress(frac)
+                rc = proc.wait()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            if rc == 0:
+                break
+            text = "\n".join(log)
+            low = ANSI_RE.sub("", text).lower()
+            media_403 = any(m in low for m in _MEDIA_403)
+            if attempt == 0 and cookie_args and _cookie_error(text):
+                # unreadable browser cookies (missing DB / keychain denial) must
+                # not block the download: retry without cookies.
+                cookie_args = []
+                cmd = build_cmd()
+                continue
+            if attempt == 0 and (media_403 or (not saw_progress and _is_transient(text))):
+                # A fresh yt-dlp process re-extracts a fresh signed URL and
+                # --continue resumes the .part file instead of restarting.
+                time.sleep(RETRY_BACKOFF_S)
+                continue
+            reason = "bot_check" if _is_bot_check(text) else ""
+            raise YouTubeError(failure_message(text), "error", reason=reason)
     try:
         entries = list(dest.iterdir())
     except OSError:

@@ -2,8 +2,11 @@
 
     reuse enhance in.wav out.wav
     reuse enhance in.wav out.wav --preset fast
-    reuse enhance in.wav out.wav --start 12 --end 42
+    reuse enhance in.wav out.wav --start 12 --end 42 --eq voice
+    reuse enhance "https://youtube.com/watch?v=..." --out-dir ~/Desktop
     reuse analyze in.wav
+    reuse wait <job-id>       # wait for a console job and print its result
+    reuse init                # one-command setup (yt-dlp, skills, Modal check)
     reuse doctor
     reuse web
 
@@ -39,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import unicodedata
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -144,7 +148,7 @@ DEFAULT_CONFIG = Path("~/.config/reuse/config.toml")
 _CONFIG_KEYS = (
     "preset", "sr", "window", "hop", "amp", "gpu", "mono", "no_silence_skip",
     "out_ext", "out_dir", "preserve_tree", "skip_existing", "trust_existing",
-    "parallel", "deployed", "loudness", "true_peak", "progress",
+    "parallel", "deployed", "loudness", "true_peak", "eq", "progress",
 )
 _CONFIG_BOOLS = ("mono", "no_silence_skip", "preserve_tree", "skip_existing",
                  "trust_existing", "deployed", "progress")
@@ -284,6 +288,8 @@ def _apply_config(args, cfg: dict, *, watch: bool = False) -> None:
         args.loudness = cfg["loudness"]
     if getattr(args, "true_peak", None) is None and "true_peak" in cfg:
         args.true_peak = cfg["true_peak"]
+    if getattr(args, "eq", None) is None and "eq" in cfg:
+        args.eq = cfg["eq"]
     if cfg.get("progress"):
         args.progress = True
 
@@ -870,7 +876,7 @@ def _content_report(a: dict, duration_s: float, offset: float = 0.0) -> dict:
             span = last_end - first_start
             if span >= 0.5 and span <= max(2.0 * speech_s, speech_s + 2.0):
                 crop = {"start": _floor_tenth(first_start + offset),
-                        "end": _ceil_tenth(last_end + offset)}
+                        "end": min(_ceil_tenth(last_end + offset), duration_s + offset)}
         if crop:
             warning = (f"mostly non-speech ({ratio * 100:.0f}% speech-like in {window}): "
                        "RE-USE is a speech enhancer and may silence music, rain or noise; "
@@ -892,6 +898,8 @@ def _content_report(a: dict, duration_s: float, offset: float = 0.0) -> dict:
         if noisy_intro or noisy_outro:
             crop_start = _floor_tenth(start + offset) if start is not None else None
             crop_end = _ceil_tenth(end + offset) if (whole and end is not None) else None
+            if crop_end is not None:
+                crop_end = min(crop_end, duration_s + offset)
             if (speech_span >= CONTENT_EDGE_MIN_S and crop_start is not None
                     and (crop_end is None or crop_end > crop_start + 0.5)):
                 crop = {"start": crop_start, "end": crop_end}
@@ -1219,6 +1227,61 @@ def _resolve_loudness(args) -> tuple[float | None, float | None]:
     elif true_peak is not None:
         raise ValueError("--true-peak requires --loudness TARGET")
     return loudness, true_peak
+
+
+# 5-band post-process EQ (same frequencies and presets as the web console)
+EQ_FREQS = [80, 320, 1280, 5120, 12800]
+EQ_PRESETS = {
+    "flat": [0, 0, 0, 0, 0],
+    "voice": [-1, 2, 4, 2, -1],
+    "music": [2, 1, 0, 1, 2],
+    "bass": [6, 4, 0, 0, 0],
+    "treble": [0, 0, 0, 3, 5],
+    "deess": [0, 0, -1, -3, -2],
+}
+
+
+def _resolve_eq(args) -> list[float] | None:
+    """Parse --eq PRESET and/or --eq-bands 80:2,320:1,... (dB, ±12)."""
+    preset = getattr(args, "eq", None)
+    raw = getattr(args, "eq_bands", None)
+    if preset is None and raw is None:
+        return None
+    if preset == "flat" and raw is None:
+        return None
+    gains = list(EQ_PRESETS.get(preset or "flat", EQ_PRESETS["flat"]))
+    if raw:
+        for part in str(raw).split(","):
+            f, _, g = part.partition(":")
+            try:
+                freq, db = float(f), float(g)
+            except ValueError:
+                raise ValueError(f"--eq-bands expects FREQ:DB pairs, got {part!r}") from None
+            if not math.isfinite(freq) or not 20 <= freq <= 20000:
+                raise ValueError("--eq-bands frequency must be 20-20000 Hz")
+            if not math.isfinite(db) or not -12 <= db <= 12:
+                raise ValueError("--eq-bands gain must be -12 to +12 dB")
+            idx = min(range(len(EQ_FREQS)), key=lambda i: abs(math.log(EQ_FREQS[i] / freq)))
+            gains[idx] = db
+    return gains
+
+
+def _apply_eq(path: Path, gains: list[float]) -> None:
+    """Apply the 5-band local post-process EQ in place (picture copied for MP4)."""
+    filters = [f"lowshelf=f={EQ_FREQS[0]}:g={gains[0]:g}"]
+    for i in range(1, len(EQ_FREQS) - 1):
+        filters.append(f"equalizer=f={EQ_FREQS[i]}:t=q:w=1:g={gains[i]:g}")
+    filters.append(f"highshelf=f={EQ_FREQS[-1]}:g={gains[-1]:g}")
+    tmp = path.with_name(f".reuse-eq-{os.getpid()}{path.suffix}")
+    try:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-af", ",".join(filters),
+               "-c:v", "copy", str(tmp)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            raise RuntimeError(f"ffmpeg EQ failed: {r.stderr.strip()[-300:]}")
+        os.replace(tmp, path)
+    finally:
+        _unlink(tmp)
 
 
 def _loudness_summary(reports: list[dict], target: float | None,
@@ -2166,8 +2229,18 @@ def _previous_outputs(files: list[Path], inputs: list[str]) -> tuple[list[Path],
     def from_an_output_folder(f: Path) -> bool:
         parent = f.resolve().parent
         while parent not in roots:  # the input root itself is never "an output folder"
-            if (parent / MANIFEST).exists():
-                return True
+            mp = parent / MANIFEST
+            if mp.exists():
+                # a failed run's manifest must not hide inputs from a retry
+                try:
+                    man = json.loads(mp.read_text())
+                    if not (isinstance(man, dict) and isinstance(man.get("files"), dict)):
+                        return True
+                    entries = [e for e in man["files"].values() if isinstance(e, dict)]
+                    if not entries or any(e.get("status") != "failed" for e in entries):
+                        return True
+                except (OSError, ValueError):
+                    return True
             if parent == parent.parent:
                 break
             parent = parent.parent
@@ -2762,10 +2835,112 @@ def _explain(e: Exception) -> str:
     return f"error: {type(e).__name__}: {str(e)[:300]}"
 
 
+class _ConsoleSync:
+    """Best-effort publish of CLI job progress to the local `reuse web` console.
+
+    The CLI owns the GPU run; the console is only a live mirror. If no console
+    is running (or it is busy), every call is a silent no-op - never blocks or
+    fails the enhance. Jobs appear in the console's live activity log and
+    Results library, and their result is downloadable there too.
+    """
+    URL = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765")
+
+    def __init__(self, filename: str, gpu: str = "L40S", out_fmt: str = "flac"):
+        self.id = uuid.uuid4().hex[:12]
+        self.filename = filename
+        self.gpu = gpu
+        self.fmt = out_fmt
+        self.t0 = time.time()
+        self.log: list[str] = []
+        self._last = ""
+        self._last_post = 0.0
+        self.online = bool(self.send("submitted", progress=0.0))
+
+    def announce(self) -> None:
+        if self.online:
+            print(f"console: {self.URL.rstrip('/')}/?job={self.id}  "
+                  f"(reuse status {self.id} · reuse wait {self.id})", file=sys.stderr)
+
+    def send(self, stage: str, **fields) -> bool:
+        now = time.time()
+        if stage == "running" and now - self._last_post < 0.8:
+            return False
+        self._last_post = now
+        payload = {"job": self.id, "stage": stage, "filename": self.filename,
+                   "gpu": self.gpu, "fmt": self.fmt,
+                   "elapsed": round(now - self.t0, 1),
+                   "log": self.log[-100:], **fields}
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                self.URL.rstrip("/") + "/cli/sync",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=2):
+                return True
+        except Exception:
+            return False
+
+    def line(self, text: str, *, stage: str = "running", **fields) -> None:
+        text = text.strip()
+        if not text or text == self._last:
+            return
+        self._last = text
+        self.log = (self.log + [text])[-300:]
+        if "█" in text or "░" in text:
+            m = re.search(r"(\d{1,3}(?:\.\d)?)%", text)
+            if m:
+                fields["progress"] = min(1.0, float(m.group(1)) / 100)
+        self.send(stage, **fields)
+
+
+def _open_in_default_app(path: Path) -> None:
+    """Open a file or folder in the user's default app (best-effort, never fatal)."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", str(path)], check=False)
+        elif sys.platform.startswith("win"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        else:
+            subprocess.run(["xdg-open", str(path)], check=False)
+    except Exception:
+        pass
+
+
+def _quiet_deprecated_generator_warning() -> None:
+    """Quiet Modal >=1.5's generational deprecation notice on every enhance run.
+
+    It is emitted server-side through `modal._traceback.print_server_warning`,
+    which uses its own warning registry and therefore ignores `filterwarnings`.
+    Filtering just this one known-harmless notice keeps CLI and console logs
+    readable (and keeps it from crowding out real errors in the job log tail).
+    """
+    try:
+        from importlib import import_module
+        mt = import_module("modal._traceback")
+        gu = import_module("modal._utils.grpc_utils")
+    except Exception:
+        return
+    # Both the protobuf warnings path and the gRPC metadata path import this
+    # helper by value, so patch the bound reference in each module.
+    for mod in (mt, gu):
+        orig = getattr(mod, "print_server_warning", None)
+        if orig is None or getattr(orig, "_reuse_quiet", False):
+            continue
+
+        def _quiet(message, _orig=orig):
+            if "Generator Functions are deprecated" not in str(message):
+                _orig(message)
+
+        _quiet._reuse_quiet = True
+        mod.print_server_warning = _quiet
+
+
 def _require_modal() -> bool:
     """A missing dependency or a broken app import should read as a fix, not a traceback."""
     try:
         import modal_app  # noqa: F401
+        _quiet_deprecated_generator_warning()
         return True
     except Exception as e:
         missing = getattr(e, "name", "") or ""
@@ -2866,6 +3041,8 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     cancelled = False
     held: list[bool] = []  # only flush the manifest while (or after) holding the lock
     t0 = time.time()
+    sync = _ConsoleSync(f"{len(files)} file(s)", getattr(args, "gpu", "L40S"), ext)
+    sync.announce()
 
     def make_pool(**opts):
         if deployed:
@@ -2920,6 +3097,9 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
                     print(f"\n  warning: {f.name}: {loudness_report.get('loudness_warning')}",
                           file=sys.stderr)
         try:
+            eq_g = getattr(args, "eq_gains", None)
+            if eq_g:
+                _apply_eq(out_of(f), eq_g)
             man.done(f, out_size=out_of(f).stat().st_size, **extra)
         except OSError:
             man.done(f, **extra)
@@ -2986,6 +3166,7 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         with state_lock:
             sys.stderr.write(f"\r  {tag} {_bar(frac, 16)} {frac * 100:5.1f}%  {extra}   ")
             sys.stderr.flush()
+            sync.send("running", progress=frac, extra=extra.strip())
 
     def preflight() -> list[Path]:
         """Probe once, locally: a bad crop or an impossible path never costs a container."""
@@ -3632,6 +3813,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
             print("failed files:", file=sys.stderr)
             for path, err in failed_paths.items():
                 print(f"  {_failure_label(path)}: {err[:160]}", file=sys.stderr)
+        if cancelled:
+            sync.send("cancelled", progress=1.0)
+        elif rc == 0:
+            sync.send("done", progress=1.0, result_path=str(out_dir),
+                      size=sum(int(f.get("out_size") or 0) for f in man.man.get("files", {}).values()))
+        else:
+            sync.send("error", message=error or "batch failed", progress=1.0)
         return rc
 
     try:
@@ -3763,6 +3951,14 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         msg = _explain(e)
         print(f"\n{msg}", file=sys.stderr)
         return summary(1, msg)
+    if getattr(args, "open", False) and not failed_paths:
+        try:
+            if batch:
+                _open_in_default_app(out_dir)
+            elif len(paths) == 2:
+                _open_in_default_app(Path(paths[1]).expanduser())
+        except Exception:
+            pass
     return summary(0 if not failed_paths else 1)
 
 
@@ -3854,6 +4050,8 @@ def cmd_enhance(args) -> int:
     # validate locally: a bad config must not cost a GPU startup first
     try:
         args.loudness, args.true_peak = _resolve_loudness(args)
+        eq_gains = _resolve_eq(args)
+        args.eq_gains = eq_gains
     except ValueError as e:
         return bad(str(e))
     if args.sr is not None and args.sr != 0 and not 8000 <= args.sr <= 48000:
@@ -3921,10 +4119,19 @@ def cmd_enhance(args) -> int:
         collected = _collect(local_inputs) if local_inputs else []
         root = out_dir.resolve()
         local_files = [f for f in collected if not f.resolve().is_relative_to(root)]
-        if collected and not local_files and not yt_plan:
+        if collected and not local_files and not yt_plan and not getattr(args, "force", False):
             return bad(f"all {len(collected)} input file(s) are inside the output folder {out_dir} "
-                       "- pick an --out-dir outside it")
+                       "- pick an --out-dir outside it, or pass --force to enhance in place "
+                       "(outputs are <stem>.enhanced.<ext>, so the source is not overwritten)")
         local_files, previous = _previous_outputs(local_files, local_inputs)
+        min_dur = getattr(args, "min_duration", None)
+        limit = getattr(args, "limit", None)
+        if min_dur is not None and min_dur > 0:
+            local_files = [f for f in local_files if (_audio_duration(f) or 0) >= min_dur]
+            yt_plan = [it for it in yt_plan if (it.get("duration") or 0) >= min_dur]
+        if limit is not None and limit >= 0:
+            local_files = local_files[:limit]
+            yt_plan = yt_plan[:limit]
         if previous:
             print(f"skipping {len(previous)} previous output(s) (*.enhanced.* or in an output folder)",
                   file=sys.stderr)
@@ -4180,6 +4387,12 @@ def cmd_enhance(args) -> int:
         print(f"error: {src} not found", file=sys.stderr)
         return 2
     dst = Path(dst_arg)
+    if getattr(args, "name", None):
+        stem = str(args.name).strip()
+        if not stem or "/" in stem or "\\" in stem or stem in (".", ".."):
+            print("error: --name must be a plain filename stem", file=sys.stderr)
+            return 2
+        dst = dst.with_name(stem + dst.suffix)
     dry_run = bool(getattr(args, "dry_run", False))
     if not dry_run:
         try:
@@ -4272,6 +4485,8 @@ def cmd_enhance(args) -> int:
     # one file is idempotent: a crashed container may be retried (never batches)
     retry = _retry_policy()
     t0 = time.time()
+    sync = _ConsoleSync(src.name, args.gpu, want)
+    sync.announce()
     live = sys.stderr.isatty() or args.progress
     deployed = _deployed_mode(args)
     if deployed:
@@ -4286,6 +4501,7 @@ def cmd_enhance(args) -> int:
         else:
             sys.stderr.write(f"  {msg}\u2026\n")
         sys.stderr.flush()
+        sync.line(msg)
 
     tmp_dir = tempfile.TemporaryDirectory(prefix="reuse_")  # cleaned when this returns
     tmp = Path(tmp_dir.name) / f"enhanced.{want}"
@@ -4304,12 +4520,15 @@ def cmd_enhance(args) -> int:
             stage = ev.get("stage")
             if stage == "enhancing":
                 done, dur = ev.get("processed") or 0.0, ev.get("duration") or 0.0
-                if not live:
-                    continue  # the stream stays machine-readable without a bar
                 frac = ev.get("progress")
                 if frac is None:
                     frac = done / dur if dur else 0.0
                 frac = max(0.0, min(1.0, frac))
+                sync.send("running", progress=frac,
+                          elapsed=round(time.time() - t0, 1),
+                          sample_rate=ev.get("sample_rate", 0))
+                if not live:
+                    continue  # the stream stays machine-readable without a bar
                 el = time.time() - t0
                 eta = f"eta {_fmt_s(el / frac - el)}" if frac > 0.03 else ""
                 rate = f"{ev.get('sample_rate', 0) / 1000:g} kHz"
@@ -4416,21 +4635,26 @@ def cmd_enhance(args) -> int:
         else:
             call_ephemeral()
     except KeyboardInterrupt:
+        sync.send("cancelled")
         print("\ncancelled", file=sys.stderr)
         return 130
     except Exception as e:
+        sync.send("error", message=_explain(e))
         print(file=sys.stderr)
         print(_explain(e), file=sys.stderr)
         return 1
 
     if "error" in upload:
+        sync.send("error", message=str(upload["error"]))
         print(f"error: cannot read {src}: {upload['error']}", file=sys.stderr)
         return 1
     print(file=sys.stderr)
     if err:
+        sync.send("error", message=err)
         print(f"error: {err}", file=sys.stderr)
         return 1
     if not part.exists() or part.stat().st_size == 0:
+        sync.send("error", message="the job returned no audio")
         print("error: the job returned no audio", file=sys.stderr)
         return 1
     local = None
@@ -4456,6 +4680,8 @@ def cmd_enhance(args) -> int:
                 return 1
         os.replace(local, dst)
         local = None
+        if eq_gains:
+            _apply_eq(dst, eq_gains)
     except KeyboardInterrupt:
         print("\ncancelled", file=sys.stderr)
         return 130
@@ -4490,10 +4716,186 @@ def cmd_enhance(args) -> int:
                       f"{loud_report['true_peak_target']:g} dBTP)")
     if loud_report and loud_report.get("loudness_ok") is False:
         print(f"warning: loudness: {loud_report.get('loudness_warning')}", file=sys.stderr)
+    sync.send("done", progress=1.0, result_path=str(dst),
+              size=dst.stat().st_size, duration=round(dur, 1),
+              sample_rate=info.sample_rate, channels=info.channels)
     return 0
 
 
 WATCH_PARTIAL_SUFFIXES = {".part", ".tmp", ".download", ".crdownload", ".partial"}
+
+
+def cmd_transcript(args) -> int:
+    """Search a YouTube video's auto-subtitles for a phrase and print timestamps."""
+    import xml.etree.ElementTree as ET
+
+    url = str(args.url)
+    if not yt.available():
+        print(f"error: {yt.INSTALL_HINT}", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="reuse_subs_") as d:
+        cmd = [*yt.command(), "--no-playlist", "--skip-download", "--write-auto-subs",
+               "--sub-langs", "en.*", "--sub-format", "vtt", *yt.cookies_args(),
+               "-o", str(Path(d) / "%(id)s"), url]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+        subs = list(Path(d).glob("*.vtt"))
+        if r.returncode != 0 or not subs:
+            print(f"error: no subtitles available for that video: {r.stderr[-300:]}", file=sys.stderr)
+            return 1
+        text = subs[0].read_text(errors="replace")
+        query = " ".join(str(args.query or "").strip().lower().split())
+        hits = []
+        for block in re.split(r"\n\s*\n", text):
+            lines = [ln for ln in block.strip().splitlines() if ln.strip()]
+            if not lines:
+                continue
+            m = re.search(r"(\d{2}):(\d{2}):(\d{2})\.(\d{3})", lines[0])
+            if not m:
+                continue
+            ts = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + int(m[4]) / 1000
+            body = " ".join(ln for ln in lines[1:] if "-->" not in ln).lower()
+            body = re.sub(r"<[^>]+>", "", body)
+            if not query or query in body:
+                hits.append((ts, body[:160]))
+        hits.sort()
+        if getattr(args, "json", False):
+            print(json.dumps([{"start_s": round(t, 2), "text": s} for t, s in hits[:30]]))
+        else:
+            for t, s in hits[:30]:
+                print(f"{t:7.2f} s  {s}")
+            if not hits:
+                print("no matching timestamps")
+        return 0 if hits else 1
+
+
+def cmd_init(args) -> int:
+    """One-command setup for agents and new machines (non-destructive)."""
+    import importlib.util
+
+    print("RE-USE setup")
+    if importlib.util.find_spec("yt_dlp") is None and not shutil.which("yt-dlp"):
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "yt-dlp"], check=False)
+        print("yt-dlp: " + ("installed" if r.returncode == 0 else "could not install - run `pip install yt-dlp`"))
+    else:
+        print("yt-dlp: ok")
+    npx = shutil.which("npx")
+    if npx:
+        r = subprocess.run([npx, "--yes", "skills", "add", "Timmy6942025/reuse-server", "-g", "-y"],
+                           check=False, capture_output=True, text=True, timeout=180)
+        print("skills: " + ("installed globally in ~/.agents/skills" if r.returncode == 0
+                            else "install failed - run `npx skills add Timmy6942025/reuse-server -g`"))
+    else:
+        print("skills: npx not found - read skills/reuse/SKILL.md from the repo")
+    if not _run_modal_cli("token", "info", timeout=30).returncode == 0:
+        print("Modal: not signed in - run `modal setup` (needed once for GPU jobs)")
+    else:
+        print("Modal: signed in")
+    return cmd_doctor(args)
+
+
+def _console_job(base: str, job: str) -> tuple[dict | None, int]:
+    """Fetch one job from the local console; (state, error_code)."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{base}/jobs/{urllib.parse.quote(job)}", timeout=5) as r:
+            return json.loads(r.read().decode()), 0
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, 1
+        return None, 3
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return None, 3
+
+
+def _job_eta(st: dict) -> str:
+    """Human remaining-time estimate from elapsed and progress (0-1)."""
+    prog = float(st.get("progress") or 0.0)
+    el = float(st.get("elapsed") or 0.0)
+    if 0.03 < prog < 0.99 and el > 0:
+        rem = max(0.0, el / prog - el)
+        return _fmt_s(rem)
+    return "?"
+
+
+def cmd_status(args) -> int:
+    """One-shot status/ETA for a console or CLI job (does not wait)."""
+    base = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765").rstrip("/")
+    job = str(args.job)
+    st, code = _console_job(base, job)
+    if st is None:
+        print(f"error: {'job ' + job + ' not found' if code == 1 else 'cannot reach the console at ' + base + ' - start it with `reuse web`'}",
+              file=sys.stderr)
+        return code
+    stage = st.get("stage") or "unknown"
+    prog = float(st.get("progress") or 0.0)
+    out = {"job": job, "stage": stage, "progress": prog,
+           "elapsed": st.get("elapsed") or 0, "eta": _job_eta(st),
+           "filename": st.get("filename") or "", "gpu": st.get("gpu") or "",
+           "message": st.get("message") or "",
+           "result_url": f"{base}/jobs/{job}/result" if stage == "done" else ""}
+    if getattr(args, "json", False):
+        print(json.dumps(out))
+    else:
+        tail = (st.get("log") or [])[-1:]
+        desc = f"{round(prog * 100)}%" if stage == "running" else stage
+        eta = f" · about {out['eta']} left" if stage == "running" else ""
+        print(f"{job}: {desc}{eta} · {_fmt_s(float(out['elapsed']))} elapsed"
+              + (f" · {tail[0].strip()[:100]}" if tail else ""))
+        if out["result_url"]:
+            print(f"result: {out['result_url']}")
+        if out["message"]:
+            print(out["message"], file=sys.stderr)
+    return 0 if stage in ("done", "error", "cancelled", "unknown") else 0
+
+
+def cmd_wait(args) -> int:
+    """Wait for a job in the local web console and print its final result."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    base = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765").rstrip("/")
+    job = str(args.job)
+    deadline = time.time() + max(1.0, float(getattr(args, "timeout", 14400) or 14400))
+    last = ""
+    try:
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/jobs/{urllib.parse.quote(job)}", timeout=5) as r:
+                    st = json.loads(r.read().decode())
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    print(f"error: job {job} not found in the console at {base}", file=sys.stderr)
+                    return 1
+                print(f"error: console returned HTTP {e.code}", file=sys.stderr)
+                return 3
+            except (urllib.error.URLError, TimeoutError, ValueError):
+                print(f"error: cannot reach the local console at {base} - start it with `reuse web`",
+                      file=sys.stderr)
+                return 3
+            stage = st.get("stage") or "unknown"
+            line = f"{stage} · {round(100 * float(st.get('progress') or 0))}%" if stage == "running" else stage
+            if line != last:
+                print(line, file=sys.stderr)
+                last = line
+            if stage in ("done", "error", "cancelled", "unknown"):
+                if getattr(args, "json", False):
+                    print(json.dumps({"job": job, **st}))
+                else:
+                    if stage == "done":
+                        print(f"result: {base}/jobs/{job}/result "
+                              f"({st.get('duration') or '?'} s, {st.get('size') or '?'} bytes)")
+                    else:
+                        print(st.get("message") or stage, file=sys.stderr)
+                return 0 if stage == "done" else 1
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        return 130
+    print("error: timed out waiting for the job", file=sys.stderr)
+    return 1
 WATCH_MEDIA_EXT = AUDIO_EXT
 
 
@@ -4937,7 +5339,7 @@ _reuse_complete() {
         if [[ "${cur}" == -* ]]; then
             COMPREPLY=( $(compgen -W "--version -h --help" -- "${cur}") )
         else
-            COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup completion" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "enhance analyze calibrate update doctor deploy web watch quick-action youtube-setup wait status init transcript completion" -- "${cur}") )
         fi
         return 0
     fi
@@ -4946,13 +5348,14 @@ _reuse_complete() {
         enhance)
             case "${prev}" in
                 --preset) COMPREPLY=( $(compgen -W "quality fast" -- "${cur}") ); return 0 ;;
+                --eq) COMPREPLY=( $(compgen -W "flat voice music bass treble deess" -- "${cur}") ); return 0 ;;
                 --amp) COMPREPLY=( $(compgen -W "bf16 none" -- "${cur}") ); return 0 ;;
                 --out-ext) COMPREPLY=( $(compgen -W "flac wav mp3 m4a mp4" -- "${cur}") ); return 0 ;;
                 --gpu) COMPREPLY=( $(compgen -W "L40S H100" -- "${cur}") ); return 0 ;;
                 --out-dir) COMPREPLY=( $(compgen -d -- "${cur}") ); return 0 ;;
             esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--preset --sr --window --hop --amp --gpu --mono --no-silence-skip --force --out-dir --out-ext --preserve-tree --skip-existing --trust-existing --parallel --dry-run --start --end --json --progress --deployed --loudness --true-peak -h --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--preset --sr --window --hop --amp --gpu --mono --no-silence-skip --force --eq --eq-bands --limit --min-duration --name --open --out-dir --out-ext --preserve-tree --skip-existing --trust-existing --parallel --dry-run --start --end --json --progress --deployed --loudness --true-peak -h --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -4999,6 +5402,18 @@ _reuse_complete() {
             ;;
         completion)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+            ;;
+        wait)
+            COMPREPLY=( $(compgen -W "--timeout --json -h --help" -- "${cur}") )
+            ;;
+        status)
+            COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") )
+            ;;
+        init)
+            COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+            ;;
+        transcript)
+            COMPREPLY=( $(compgen -W "--query --json -h --help" -- "${cur}") )
             ;;
     esac
 }
@@ -5118,6 +5533,10 @@ complete -c reuse -n "__fish_use_subcommand" -a web -d "serve the local web cons
 complete -c reuse -n "__fish_use_subcommand" -a watch -d "watch a folder and enhance new files"
 complete -c reuse -n "__fish_use_subcommand" -a quick-action -d "install or remove the macOS Finder Quick Action"
 complete -c reuse -n "__fish_use_subcommand" -a youtube-setup -d "build the native YouTube downloader (blood-yt) for bot-check fallback"
+complete -c reuse -n "__fish_use_subcommand" -a wait -d "wait for a console job and print its result"
+complete -c reuse -n "__fish_use_subcommand" -a status -d "one-shot status and ETA for a job"
+complete -c reuse -n "__fish_use_subcommand" -a init -d "one-command setup"
+complete -c reuse -n "__fish_use_subcommand" -a transcript -d "search YouTube auto-subtitles for a phrase"
 complete -c reuse -n "__fish_use_subcommand" -a completion -d "print a shell completion script"
 
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preset -xa "quality fast" -d "preset"
@@ -5129,6 +5548,12 @@ complete -c reuse -n "__fish_seen_subcommand_from enhance" -l gpu -xa "L40S H100
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l mono -d "mix down to mono"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l no-silence-skip -d "disable silence skipping"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l force -d "overwrite existing output"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l eq -xa "flat voice music bass treble deess" -d "local post-process EQ preset"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l eq-bands -x -d "custom EQ FREQ:DB bands"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l limit -x -d "enhance at most the first N inputs"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l min-duration -x -d "skip inputs shorter than S seconds"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l name -x -d "single-file output stem"
+complete -c reuse -n "__fish_seen_subcommand_from enhance" -l open -d "open the finished output in the default app"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l out-dir -r -F -d "batch output folder"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l out-ext -xa "flac wav mp3 m4a mp4" -d "batch output format"
 complete -c reuse -n "__fish_seen_subcommand_from enhance" -l preserve-tree -d "mirror input folders"
@@ -5218,6 +5643,19 @@ def main(argv=None) -> int:
     e.add_argument("--no-silence-skip", action="store_true")
     e.add_argument("--force", action="store_true",
                    help="INPUT OUTPUT: overwrite the output if it already exists")
+    e.add_argument("--eq", choices=list(EQ_PRESETS), default=None,
+                    help="local post-process EQ preset (flat, voice, music, bass, treble, deess)")
+    e.add_argument("--eq-bands", default=None, metavar="FREQ:DB,...",
+                    help="custom EQ bands in Hz and dB (±12), e.g. 80:4,320:2,5120:-3")
+    e.add_argument("--limit", type=int, default=None, metavar="N",
+                    help="batch / playlist mode: enhance at most the first N inputs")
+    e.add_argument("--min-duration", type=float, default=None, metavar="S",
+                    help="batch / playlist mode: skip inputs shorter than S seconds")
+    e.add_argument("--name", default=None, metavar="STEM",
+                    help="single-file mode: output filename stem (default: input stem)")
+    e.add_argument("--open", action="store_true",
+                    help="open the finished output (or the output folder for a batch) "
+                         "in the default app when done")
     e.add_argument("--out-dir", help="batch mode: enhance every input into this folder")
     e.add_argument("--out-ext", choices=["flac", "wav", "mp3", "m4a", "mp4"], default=None,
                    help="batch output format (default flac, lossless; mp4 keeps a video's picture)")
@@ -5344,6 +5782,26 @@ def main(argv=None) -> int:
                     help="rebuild even if blood-yt is already installed")
     ys.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     ys.set_defaults(func=cmd_youtube_setup)
+
+    stp = sub.add_parser("status", help="one-shot status and ETA for a console or CLI job (does not wait)")
+    stp.add_argument("job", help="job id from the console")
+    stp.add_argument("--json", action="store_true")
+    stp.set_defaults(func=cmd_status)
+
+    wt = sub.add_parser("wait", help="wait for a job in the local web console and print its result")
+    wt.add_argument("job", help="job id from the console")
+    wt.add_argument("--timeout", type=float, default=14400, metavar="S")
+    wt.add_argument("--json", action="store_true")
+    wt.set_defaults(func=cmd_wait)
+
+    ini = sub.add_parser("init", help="one-command setup (yt-dlp, global skills, Modal sign-in check, doctor)")
+    ini.set_defaults(func=cmd_init)
+
+    tr = sub.add_parser("transcript", help="search a YouTube video's auto-subtitles for a phrase and its timestamps")
+    tr.add_argument("url", help="YouTube link or video id")
+    tr.add_argument("--query", default="", help="phrase to find (empty = first timestamps)")
+    tr.add_argument("--json", action="store_true")
+    tr.set_defaults(func=cmd_transcript)
 
     comp = sub.add_parser("completion", help="print a shell completion script (bash, zsh or fish)")
     comp.add_argument("shell", choices=["bash", "zsh", "fish"],

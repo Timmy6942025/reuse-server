@@ -387,7 +387,7 @@ container per group, `[i/N]` progress, manifest, `--out-dir`, `--skip-existing`,
 video title (`<title>.enhanced.<ext>`, falling back to the video id),
 de-duplicated with `-1`/`-2` when titles collide. Audio is downloaded by
 default; `--out-ext mp4` downloads the video and keeps the picture. Playlists
-and channels resolve first (up to 200 entries, with a note when truncated);
+and channels resolve first (up to 300 entries, with a note when truncated);
 local files and links can mix in one batch. Downloads go to a temp folder that
 is cleaned up on exit, failure or Ctrl-C.
 

@@ -480,8 +480,15 @@
   .drop-formats { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; margin-top: 8px; }
   .formats { font-family: var(--mono); font-size: 10px; letter-spacing: .06em; color: var(--muted); }
 
-  .drop-more { display: flex; justify-content: center; margin-top: -8px; }
+  .drop-more { display: flex; justify-content: center; margin-top: -8px;
+    max-height: 28px; opacity: 1; overflow: hidden;
+    transition: max-height var(--dur-3) var(--ease-out), opacity var(--dur-2) var(--ease),
+      margin var(--dur-3) var(--ease-out);
+  }
+  .drop-more.yt-open { max-height: 0; opacity: 0; margin-top: 0; pointer-events: none; }
   .fileslot.show + .drop-more { margin-top: 0; }
+  .cli-job-bar { font-family: var(--mono); font-size: 9.5px; text-align: center; color: var(--amber);
+    margin-top: 8px; min-height: 12px; }
   .linkish {
     all: unset; cursor: pointer;
     font-size: 10.5px; letter-spacing: .01em; color: var(--muted);
@@ -494,11 +501,13 @@
 
   /* youtube input: the link under the drop zone expands into one paste box */
   .yt-wrap {
-    display: grid; grid-template-rows: 0fr; margin-block: -8px;
-    transition: grid-template-rows var(--dur-3) var(--ease-out), margin var(--dur-3) var(--ease-out);
+    display: grid; grid-template-rows: 0fr; margin-block: 0;
+    transition: grid-template-rows var(--dur-3) var(--ease-out);
   }
-  .yt-wrap[data-open="true"] { grid-template-rows: 1fr; margin-block: 0; }
-  .yt-inner { overflow: hidden; min-height: 0; }
+  .yt-wrap[data-open="true"] { grid-template-rows: 1fr; }
+  /* small padding keeps the input's top border and focus ring from being
+     clipped by the collapsing overflow */
+  .yt-inner { overflow: hidden; min-height: 0; padding: 2px; margin: -2px; }
   .yt-panel {
     display: grid; gap: 8px;
     opacity: 0; transform: translateY(-4px);
@@ -522,13 +531,20 @@
   .yt-row input::placeholder { color: var(--faint); opacity: 1; }
   .yt-row input:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; border-color: var(--amber); }
   .yt-row input[aria-invalid="true"] { border-color: var(--red); animation: shake var(--dur-3) var(--ease); }
+  .yt-login-hint { display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+    margin: 6px 2px 0; font-family: var(--mono); font-size: 9.5px; color: var(--amber); }
+  .yt-login-hint[hidden], .yt-login-hint select[hidden] { display: none; }
+  .yt-login-hint .linkish { font-size: 9.5px; }
+  .yt-login-hint select { font: inherit; color: var(--text-2); background: transparent;
+    border: 0; border-bottom: 1px dotted var(--control-line); border-radius: 0;
+    padding: 1px 12px 1px 2px; cursor: pointer; max-width: 150px; }
   .yt-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .yt-choice .btn { min-width: 0; min-height: 34px; padding: 0 10px; font-size: 10.5px; box-sizing: border-box; }
   .yt-panel[data-stage="input"] .yt-choice,
   .yt-panel[data-stage="choice"] .yt-row { opacity: 0; pointer-events: none; transform: translateY(4px) scale(.99); }
   .yt-panel[data-stage="list"] .yt-box { display: none; }
   @media (prefers-reduced-motion: reduce) {
-    .yt-wrap, .yt-panel, .yt-box, .yt-row, .yt-choice, .yt-row input { transition: none; }
+    .yt-wrap, .yt-panel, .yt-box, .yt-row, .yt-choice, .yt-row input, .drop-more { transition: none; }
     .yt-panel, .yt-panel[data-stage="input"] .yt-choice, .yt-panel[data-stage="choice"] .yt-row { transform: none; }
   }
   .yt-status { font-family: var(--mono); font-size: 9.5px; letter-spacing: .02em; color: var(--muted); }
@@ -820,6 +836,9 @@
     transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
   }
   .field input { padding-right: 10px; }
+  .autosave-opt { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px;
+    font-size: 11px; color: var(--text-2); cursor: pointer; }
+  .autosave-opt input { width: auto; accent-color: var(--accent); }
   .field input::placeholder { color: var(--faint); opacity: 1; }
   .field input[type="number"]::-webkit-inner-spin-button,
   .field input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
@@ -1412,6 +1431,17 @@
   .confirm p { margin: 10px 0 16px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
   .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .confirm .btn { min-height: 36px; padding: 0 14px; font-size: 11px; }
+  .eq-dlg { max-width: 420px; }
+  .eq-row { margin: 12px 0 14px; font-size: 11px; color: var(--muted); }
+  .eq-row label { display: flex; align-items: center; gap: 10px; }
+  .eq-row select { flex: 1; min-height: 32px; font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--control-line); border-radius: var(--radius-sm); padding: 4px 8px; }
+  .eq-bands { display: grid; gap: 8px; margin-bottom: 12px; }
+  .eq-band { display: grid; grid-template-columns: 42px 1fr 62px; align-items: center; gap: 10px;
+    font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .eq-band input[type="range"] { width: 100%; accent-color: var(--amber); }
+  .eq-band .eq-val { text-align: right; color: var(--text-2); }
+  .eq-note { margin: 0 0 12px; font-size: 10.5px; color: var(--amber); }
   .keys-dlg { max-width: 420px; }
   .keys-list { list-style: none; margin: 12px 0 16px; padding: 0; display: grid; gap: 8px; }
   .keys-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; font-size: 12px; color: var(--text-2); }
@@ -1671,7 +1701,7 @@
           </svg>
         </span>
         <span class="drop-lead">Drop audio <b>here</b></span>
-        <span class="drop-sub">or click to browse · max 512 MB</span>
+        <span class="drop-sub">or click to browse · max 1.0 GB</span>
         <span class="drop-formats" aria-hidden="true">
           <span class="formats">wav · mp3 · m4a · flac · ogg · mp4</span>
         </span>
@@ -1694,12 +1724,18 @@
       <div class="drop-more">
         <button class="linkish" id="ytToggle" type="button" aria-expanded="false" aria-controls="ytPanel">or upload from YouTube</button>
       </div>
+      <div class="cli-job-bar" id="cliJobBar" role="status" aria-live="polite" hidden></div>
       <div class="yt-wrap" id="ytWrap" data-open="false" inert aria-hidden="true">
         <div class="yt-inner">
           <div class="yt-panel" id="ytPanel" role="region" aria-label="YouTube input" aria-busy="false" data-stage="input">
             <div class="yt-box">
               <div class="yt-row" id="ytInputRow">
                 <input id="ytUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video, playlist or channel link" aria-label="YouTube link" aria-describedby="ytStatus">
+              </div>
+              <div class="yt-login-hint" id="ytLoginHint" hidden>
+                <span>Sign in to YouTube</span>
+                <button class="linkish" id="ytCookiesBtn" type="button">load cookies.txt</button>
+                <input type="file" id="ytCookiesFile" accept=".txt,text/plain" hidden>
               </div>
               <div class="yt-choice" id="ytChoice" role="group" aria-label="YouTube output" inert aria-hidden="true">
                 <button class="btn" id="ytVideo" type="button" data-q="video">Video · MP4</button>
@@ -1765,6 +1801,9 @@
               <option value="m4a" data-base="M4A · AAC">M4A · AAC</option>
               <option value="mp4" id="optMp4" data-base="MP4 · video" disabled>MP4 · video</option>
             </select>
+            <label class="autosave-opt" id="autoSaveWrap" hidden>
+              <input type="checkbox" id="autoSave"> Save next to input
+            </label>
 
           </div>
           <div class="field wide">
@@ -1923,6 +1962,7 @@
               <span id="copyLabel" aria-live="polite">Copy</span>
             </button>
             <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip every stored result" aria-label="Download all stored results as zip">All</button>
+            <button class="btn ghost" id="eqBtn" type="button" aria-disabled="true" title="Post-process EQ" aria-label="Open equalizer">EQ</button>
             <a class="btn ghost" id="download" aria-disabled="true" aria-label="Download" download>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
               Download
@@ -2013,18 +2053,81 @@
   </div>
 </dialog>
 
+<dialog class="confirm eq-dlg" id="eqDlg" aria-labelledby="eqTitle">
+  <span class="micro" id="eqTitle">Equalizer (post-process)</span>
+  <div class="eq-row">
+    <label>Preset
+      <select id="eqPreset">
+        <option value="flat">Flat</option>
+        <option value="voice">Voice (presence)</option>
+        <option value="music">Music (gentle)</option>
+        <option value="bass">Bass boost</option>
+        <option value="treble">Treble boost</option>
+        <option value="deess">De-ess</option>
+      </select>
+    </label>
+  </div>
+  <div class="eq-bands" id="eqBands"></div>
+  <p class="eq-note" id="eqNote" hidden>EQ outputs an audio-only WAV; the video stream is not included.</p>
+  <div class="confirm-actions">
+    <button class="btn ghost" id="eqReset" type="button">Reset</button>
+    <button class="btn ghost" id="eqCancel" type="button">Cancel</button>
+    <button class="btn" id="eqApply" type="button">Apply</button>
+  </div>
+</dialog>
+
 <div class="toast" id="toast" role="alert"></div>
 <audio id="audio" preload="metadata"></audio>
 
-<script type="module">
-  // third-party OSS FFT (fft.js, MIT) via jsDelivr; the app degrades gracefully without it
-  import FFT from 'https://cdn.jsdelivr.net/npm/fft.js@4.0.4/+esm';
-  window.FFT = FFT;
-  window.dispatchEvent(new Event('fft-ready'));
-</script>
 <script>
 (() => {
   const $ = (s) => document.querySelector(s);
+  // Local radix-2 FFT: no CDN round-trip, so spectra and content-edge detection
+  // work offline too. Compatible subset of the fft.js API used below.
+  class LocalFFT {
+    constructor(size) {
+      if (size < 2 || (size & (size - 1))) throw new Error('FFT size must be a power of 2');
+      this.size = size;
+      this._cos = new Float64Array(size / 2);
+      this._sin = new Float64Array(size / 2);
+      for (let i = 0; i < size / 2; i++) {
+        this._cos[i] = Math.cos(-2 * Math.PI * i / size);
+        this._sin[i] = Math.sin(-2 * Math.PI * i / size);
+      }
+      const bits = Math.round(Math.log2(size));
+      this._rev = new Uint32Array(size);
+      for (let i = 0; i < size; i++) {
+        let r = 0;
+        for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b);
+        this._rev[i] = r;
+      }
+    }
+    createComplexArray() { return new Float64Array(2 * this.size); }
+    realTransform(dest, real) {
+      const n = this.size;
+      for (let i = 0; i < n; i++) {
+        const j = this._rev[i];
+        dest[2 * j] = real[i] || 0;
+        dest[2 * j + 1] = 0;
+      }
+      for (let len = 2; len <= n; len <<= 1) {
+        const half = len >> 1, step = n / len;
+        for (let i = 0; i < n; i += len) {
+          for (let k = 0; k < half; k++) {
+            const wr = this._cos[k * step], wi = this._sin[k * step];
+            const a = 2 * (i + k), b = 2 * (i + k + half);
+            const br = dest[b], bi = dest[b + 1];
+            const tr = br * wr - bi * wi, ti = br * wi + bi * wr;
+            dest[b] = dest[a] - tr; dest[b + 1] = dest[a + 1] - ti;
+            dest[a] += tr; dest[a + 1] += ti;
+          }
+        }
+      }
+      return dest;
+    }
+  }
+  window.FFT = window.FFT || LocalFFT;
+  setTimeout(() => window.dispatchEvent(new Event('fft-ready')), 0);
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
   const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* private mode */ } };
@@ -2034,6 +2137,7 @@
   const outfmtSel = $('#outfmt'), winIn = $('#window'), hopIn = $('#hop'), endpointIn = $('#endpoint');
   const ampSel = $('#amp'), chanSel = $('#chan');
   const cropStartIn = $('#cropStart'), cropEndIn = $('#cropEnd'), advBadges = $('#advBadges');
+  let saveDirHandle = null;  // File System Access handle for "Save next to input"
   const tabIn = $('#tabIn'), tabOut = $('#tabOut'), scope = $('#scope'), wave = $('#wave');
   const play = $('#play'), clock = $('#clock'), scrub = $('#scrub');
   const stats = $('#stats'), receipt = $('#receipt'), download = $('#download'), downloadAllBtn = $('#downloadAll');
@@ -2078,7 +2182,7 @@
   const GPU_RTF = { L40S: 0.033, H100: 0.036 };
   const GPU_PRICE = { L40S: 1.99, H100: 4.29 };   // $/h, Modal Dec 2026
   const STARTUP_S = 16;                          // fitted cold start of `modal run`
-  const FIXED_FILE_S = 2.5;                       // measured per-file decode/encode overhead (60 s stereo runs)
+  const FIXED_FILE_S = 1.2;                       // batch_cost.FIXED_FILE_S: per-file decode/encode overhead (30 s file ~1.5 s total)
   const LOSSY_TAIL_S = 5.5;                      // streaming mp3/m4a encoder tail after the GPU pass (616 s stereo measured 5.8 s)
   const RATE_SCALE = { 16000: 0.34, 24000: 0.53, 32000: 0.73, 48000: 1.0, 0: 1.0 };  // batch_cost.RTF_48K ratios
   const BYTES_PER_SEC = 12000;                   // estimate only, while duration is unknown
@@ -2381,6 +2485,10 @@
   // Browser-side decoding is only for the waveform/spectrogram: cap it so a
   // multi-hour file (which the backend handles fine) cannot OOM the tab.
   const DECODE_CAP = 96 * 1048576;
+  // Oversized compressed files fetch/decode only a bounded prefix: the server
+  // supports Range (206), so a 150 MB YouTube download never has to land in the
+  // tab just to draw a preview.
+  const PREFIX_BYTES = 24 * 1048576;
   const tooBig = (bytes) => bytes > DECODE_CAP;
   const WAV_PREVIEW_S = 120;  // long WAVs decode a bounded prefix for the preview
   // The spectrogram decodes the file again at full rate in its own pass so long
@@ -2470,9 +2578,20 @@
   async function decodeAudio(source, opts = {}) {
     const cap = opts.cap || DECODE_CAP;
     let blob = source;
+    let prefixOnly = false;
     if (typeof source === 'string') {
-      try { blob = await (await fetch(source)).blob(); }
-      catch { return { ok: false, reason: 'error', message: 'could not read the file' }; }
+      try {
+        const r = await fetch(source, { headers: { Range: `bytes=0-${PREFIX_BYTES - 1}` } });
+        if (!r.ok && r.status !== 206) throw new Error('bad status');
+        const cr = /\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
+        const total = cr ? Number(cr[1]) : 0;
+        if (r.status === 206 && total > DECODE_CAP) {
+          blob = await r.blob();
+          prefixOnly = true;
+        } else {
+          blob = await (await fetch(source)).blob();
+        }
+      } catch { return { ok: false, reason: 'error', message: 'could not read the file' }; }
     }
     if (!blob || typeof blob.arrayBuffer !== 'function') {
       return { ok: false, reason: 'error', message: 'no file to decode' };
@@ -2509,10 +2628,22 @@
         // comes from the audio element's metadata; channels are assumed stereo
         // until the decode tells us otherwise.
         let duration = 0;
-        try { duration = await probeDuration(blob); } catch { duration = 0; }
-        if (duration > 0) {
+        if (!prefixOnly) {
+          try { duration = await probeDuration(blob); } catch { duration = 0; }
+        }
+        if (prefixOnly) {
+          rate = 16000;  // the decode loop can still step down to 8 kHz
+          partial = true;
+        } else if (duration > 0) {
           rate = previewRateFor(duration, 2, cap);
-          if (!rate) return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+          if (!rate) {
+            const pre = typeof source === 'string' ? null
+              : (source && typeof source.slice === 'function' ? source.slice(0, PREFIX_BYTES) : null);
+            if (!pre) return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
+            blob = pre;
+            rate = 16000;
+            partial = true;
+          }
         } else if (blob.size > cap) {
           return { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' };
         }
@@ -2525,7 +2656,11 @@
       for (let attempt = 0; ; attempt++) {
         ac = previewContext(rate);
         try { data = await ac.decodeAudioData(buf); }
-        catch { return { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' }; }
+        catch {
+          return partial
+            ? { ok: false, reason: 'too-big', message: 'file is too large to preview in the browser' }
+            : { ok: false, reason: 'unsupported', message: 'this format cannot be decoded in the browser' };
+        }
         finally { ac.close().catch(() => {}); ac = null; }
         if (data.length * data.numberOfChannels * 4 <= cap) break;
         if (wav || attempt >= 3) {
@@ -2539,7 +2674,7 @@
         buf = await blob.arrayBuffer();  // decodeAudioData detaches the previous buffer
       }
       return { ok: true, data, fullDuration: fullDuration || data.duration,
-               previewSeconds: partial ? previewSeconds : data.duration, partial };
+               previewSeconds: partial ? (previewSeconds || data.duration) : data.duration, partial };
     } catch (err) {
       return { ok: false, reason: 'error', message: (err && err.message) || 'could not decode this file' };
     } finally { if (ac) ac.close().catch(() => {}); }
@@ -2702,9 +2837,10 @@
   let pickSeq = 0, runGen = 0;
   async function pick(f) {
     if (!f) return;
-    if (f.size > 512 * 1048576) {
-      recordError('preview', 'preview', f.name, 'File is larger than 512 MB.');
-      return toast('File is larger than 512 MB.');
+    if (f.size > maxFileBytes) {
+      const msg = `File is larger than ${fmtBytes(maxFileBytes)}.`;
+      recordError('preview', 'preview', f.name, msg);
+      return toast(msg);
     }
     if (busy) {  // don't yank the file out of a running job: queue it
       const item = { id: qid(), file: f, status: 'queued', progress: 0 };
@@ -2771,7 +2907,7 @@
       const msg = (info && info.message) || 'could not decode this file';
       if (reason === 'too-big' || reason === 'unsupported') {
         fspecs.textContent = `${fmtBytes(f.size)} · preview skipped (${reason === 'too-big' ? 'large file' : 'format not supported'})`;
-        recordError('preview', 'preview', f.name, `preview skipped: ${msg}`);
+        if (reason !== 'too-big') recordError('preview', 'preview', f.name, `preview skipped: ${msg}`);
       } else {
         fspecs.textContent = `${fmtBytes(f.size)} · no preview`;
         recordError('preview', 'preview', f.name, msg);
@@ -2803,12 +2939,164 @@
     outURL = null;
   }
 
+  /* ---------- post-process EQ ---------- */
+  const EQ_FREQS = [80, 320, 1280, 5120, 12800];
+  const EQ_GAINS = [0, 0, 0, 0, 0];
+  const EQ_PRESETS = {
+    flat: [0, 0, 0, 0, 0],
+    voice: [-1, 2, 4, 2, -1],
+    music: [2, 1, 0, 1, 2],
+    bass: [6, 4, 0, 0, 0],
+    treble: [0, 0, 0, 3, 5],
+    deess: [0, 0, -1, -3, -2],
+  };
+  let preEqBlob = null;  // original enhanced result: EQ always rebuilds from it, never stacks
+  function refreshEqLabels() {
+    $('#eqBands').querySelectorAll('.eq-band').forEach((row, i) => {
+      const val = row.querySelector('.eq-val');
+      if (val) val.textContent = `${EQ_GAINS[i] > 0 ? '+' : ''}${EQ_GAINS[i].toFixed(1)} dB`;
+    });
+  }
+  function buildEqBands() {
+    const box = $('#eqBands');
+    if (!box) return;
+    box.innerHTML = '';
+    EQ_FREQS.forEach((f, i) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'eq-band';
+      const lab = document.createElement('label');
+      lab.textContent = f >= 1000 ? `${f / 1000}k` : `${f} Hz`;
+      const sl = document.createElement('input');
+      sl.type = 'range'; sl.min = '-12'; sl.max = '12'; sl.step = '0.5'; sl.value = EQ_GAINS[i];
+      sl.dataset.i = i;
+      sl.setAttribute('aria-label', `EQ ${f} Hz gain in dB`);
+      sl.addEventListener('input', () => { EQ_GAINS[i] = Number(sl.value); refreshEqLabels(); });
+      const val = document.createElement('span');
+      val.className = 'eq-val';
+      wrap.appendChild(lab); wrap.appendChild(sl); wrap.appendChild(val);
+      box.appendChild(wrap);
+    });
+    refreshEqLabels();
+  }
+  function applyEqPreset(name) {
+    const g = EQ_PRESETS[name] || EQ_PRESETS.flat;
+    g.forEach((v, i) => { EQ_GAINS[i] = v; });
+    const inputs = $('#eqBands').querySelectorAll('input');
+    inputs.forEach((sl, i) => { sl.value = EQ_GAINS[i]; });
+    refreshEqLabels();
+  }
+  function openEq() {
+    if (!outURL) return;
+    buildEqBands();
+    $('#eqPreset').value = $('#eqPreset').value || 'flat';
+    applyEqPreset($('#eqPreset').value);
+    const note = $('#eqNote');
+    if (note) {
+      note.hidden = !download.download.toLowerCase().endsWith('.mp4');
+    }
+    $('#eqDlg').showModal();
+  }
+  function encodeWav(buffer) {
+    const numCh = buffer.numberOfChannels;
+    const sampleRate = buffer.sampleRate;
+    const length = buffer.length * numCh * 2;
+    const ab = new ArrayBuffer(44 + length);
+    const view = new DataView(ab);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + length, true); writeStr(8, 'WAVE');
+    writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+    view.setUint16(22, numCh, true); view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * numCh * 2, true); view.setUint16(32, numCh * 2, true);
+    view.setUint16(34, 16, true); writeStr(36, 'data'); view.setUint32(40, length, true);
+    let off = 44;
+    for (let i = 0; i < buffer.length; i++) {
+      for (let c = 0; c < numCh; c++) {
+        const v = Math.max(-1, Math.min(1, buffer.getChannelData(c)[i]));
+        view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7FFF, true);
+        off += 2;
+      }
+    }
+    return new Blob([ab], { type: 'audio/wav' });
+  }
+  async function applyEq() {
+    if (!outURL) return;
+    const btn = $('#eqApply');
+    const wasLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Applying…';
+    try {
+      const srcBlob = preEqBlob || await (await fetch(outURL)).blob();
+      const buf = await srcBlob.arrayBuffer();
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const audioBuf = await ac.decodeAudioData(buf.slice(0));
+      ac.close();
+      const off = new OfflineAudioContext(audioBuf.numberOfChannels, audioBuf.length, audioBuf.sampleRate);
+      const src = off.createBufferSource();
+      src.buffer = audioBuf;
+      let node = src;
+      EQ_FREQS.forEach((freq, i) => {
+        const filt = off.createBiquadFilter();
+        filt.type = i === 0 ? 'lowshelf' : (i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking');
+        filt.frequency.value = freq;
+        filt.gain.value = EQ_GAINS[i];
+        filt.Q.value = 1.0;
+        node.connect(filt);
+        node = filt;
+      });
+      node.connect(off.destination);
+      src.start();
+      const rendered = await off.startRendering();
+      const wav = encodeWav(rendered);
+      await finishEq(wav);
+    } catch (err) {
+      toast((err && err.message) || 'EQ failed');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = wasLabel;
+    }
+  }
+  async function finishEq(wav) {
+    releaseOutURL();
+    outURL = URL.createObjectURL(wav);
+    const mine = outURL;
+    outPeaks = null; outInfo = {};
+    const info = await decode(wav);
+    if (outURL !== mine) return;
+    if (info && info.ok !== false) {
+      outPeaks = info;
+      outInfo = { rate: info.rate, ch: info.ch, duration: info.duration,
+                  previewSeconds: info.previewSeconds, partial: info.partial };
+    }
+    download.href = outURL;
+    download.download = download.download.replace(/\.[^.]+$/, '.eq.wav');
+    if ($('#autoSave').checked && saveDirHandle) {
+      try {
+        const fh = await saveDirHandle.getFileHandle(download.download, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(wav);
+        await writable.close();
+        toast(`Saved ${download.download}`);
+      } catch (err) {
+        recordError('enhance', 'save', download.download,
+                    `could not save to folder: ${(err && err.message) || err}`);
+      }
+    }
+    $('#eqBtn').setAttribute('aria-disabled', 'false');
+    tabOut.disabled = false;
+    active = 'out';
+    renderMonitor();
+    markDoneTitle();
+    $('#eqDlg').close();
+  }
+
   function resetResult() {
     releaseOutURL();
+    preEqBlob = null;
     outPeaks = null; outInfo = {};
     tabOut.disabled = true;
     download.removeAttribute('href');
     download.setAttribute('aria-disabled', 'true');
+    $('#eqBtn').setAttribute('aria-disabled', 'true');
     download.setAttribute('aria-label', 'Download');
     receipt.textContent = 'no job yet · drop a file to begin';
     receiptText = '';
@@ -2825,7 +3113,7 @@
   }
 
   const QUEUE_KEY = 'reuseQueue';
-  const YT_DL_CONCURRENCY = 3;  // bounded yt-dlp downloads: a 120-item playlist must not fire 120 at once
+  const YT_DL_CONCURRENCY = 3;  // server also bounds this via REUSE_YT_DOWNLOAD_CONCURRENCY
   const RESULT_PREFETCH_MAX = 12;  // larger batches keep results on the server and fetch lazily
   let ytActive = 0;
   let queueAutoStart = false;  // Enhance was pressed while downloads were still pending
@@ -3734,9 +4022,16 @@
     });
   }
 
+  let maxFileBytes = 1024 * 1048576;
   function applyStoreLimits(st) {
     if (st && typeof st.batch_bytes === 'number' && st.batch_bytes >= 0) {
       batchGroupBytes = st.batch_bytes;
+    }
+    if (st && typeof st.max_file === 'number' && st.max_file > 0) {
+      maxFileBytes = st.max_file;
+      const sub = document.querySelector('.drop-sub');
+      if (sub) sub.textContent = sub.textContent.replace(/max [\d.]+ (?:MB|GB)/,
+        `max ${fmtBytes(maxFileBytes)}`);
     }
   }
 
@@ -4233,6 +4528,7 @@
 
   /* ---------- youtube input: resolve a link, pick entries, download into the queue ---------- */
   let ytQuality = 'audio';
+  const ytCookieChoice = () => null;  // no browser cookies: avoids OS keychain prompts
   let ytResolved = null;   // the playlist listing on screen
   let ytBusy = false;
   let ytStage = 'input';   // input -> choice -> list
@@ -4365,6 +4661,8 @@
     wrap.dataset.open = String(open);
     wrap.inert = !open;
     wrap.setAttribute('aria-hidden', String(!open));
+    const more = $('.drop-more');
+    if (more) more.classList.toggle('yt-open', open);
     $('#ytToggle').setAttribute('aria-expanded', String(open));
     if (open) {
       setYtStage('input');
@@ -4477,16 +4775,18 @@
     ytStatus('resolving…');
     try {
       const r = await fetchWithRetry('/youtube/resolve', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, cookies_from_browser: ytCookieChoice() }),
       }, { tries: 3, baseMs: 500 });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
         const err = new Error(d.hint ? `${d.detail} - ${d.hint}` : (d.detail || `HTTP ${r.status}`));
+        if (d.needs_login) $('#ytLoginHint').hidden = false;
         err.needsSetup = !!d.needs_setup;
         err.setupAvailable = d.setup_available !== false;
         throw err;
       }
       const view = await r.json();
+      $('#ytLoginHint').hidden = true;
       if (gen !== ytGen) return;
       if (view.kind === 'video') {
         const e = view.entries[0];
@@ -4590,7 +4890,8 @@
       if (!st || ['unknown', 'error', 'cancelled'].includes(st.stage)) {
         const r = await fetchWithRetry('/youtube/download', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: q.yt.url, quality: q.yt.quality, title: q.yt.title }),
+          body: JSON.stringify({ url: q.yt.url, quality: q.yt.quality, title: q.yt.title,
+                                 cookies_from_browser: ytCookieChoice() }),
         }, { tries: 4, baseMs: 500, onRetry: (n) => { q._note = `retrying (${n})…`; renderQueue(); } });
         q._note = '';
         if (!r.ok) {
@@ -4638,7 +4939,7 @@
       if (queue.length === 1 && !file && !busy) {  // a lone video still previews its waveform
         try {
           const f = await materializeQueueFile(q);
-          if (f && queue.includes(q) && queue.length === 1 && f.size <= 512 * 1048576) await pick(f);
+          if (f && queue.includes(q) && queue.length === 1 && f.size <= maxFileBytes) await pick(f);
         } catch { /* preview is optional */ }
         if (!queue.includes(q)) return;
       }
@@ -4653,6 +4954,7 @@
       if (!queue.includes(q)) return;
       q.status = 'error';
       q.error = errText(err, 'the download failed');
+      if (/sign in|age-restricted|private|cookies/i.test(q.error)) $('#ytLoginHint').hidden = false;
       q._errLogged = true;
       recordError('download', 'download', qName(q), q.error);
       if (err.needsSetup) {
@@ -5304,7 +5606,53 @@
       entries.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
       runs = entries;
       renderRuns();
+      // ?job=<id> deep link: open that exact result on load
+      const linked = new URLSearchParams(location.search).get('job');
+      if (linked && !window.__openedLinkedJob) {
+        const hit = runs.find((x) => x.id === linked);
+        if (hit) {
+          window.__openedLinkedJob = true;
+          if ((hit.state || {}).stage === 'done' || (hit.state || {}).stage === 'error') {
+            openRun(hit);
+          } else {
+            watchCliJob(linked);
+          }
+        }
+      }
     } catch { /* keep what we have */ }
+  }
+
+  let cliJobTimer = null;
+  function stopCliJob() {
+    if (cliJobTimer) clearTimeout(cliJobTimer);
+    cliJobTimer = null;
+    const bar = $('#cliJobBar');
+    if (bar) bar.hidden = true;
+  }
+  async function watchCliJob(jobId) {
+    // A CLI/agent job that syncs into the console has no finished result yet:
+    // show its live progress until it lands in Results.
+    const bar = $('#cliJobBar');
+    if (!bar) return;
+    bar.hidden = false;
+    const tick = async () => {
+      try {
+        const r = await fetch(`/jobs/${encodeURIComponent(jobId)}`);
+        if (!r.ok) throw new Error(String(r.status));
+        const st = await r.json();
+        const stage = st.stage || 'unknown';
+        const prog = Math.round(100 * (st.progress || 0));
+        const tail = (st.log || []).slice(-1)[0];
+        bar.textContent = `CLI job ${jobId} · ${stage}${stage === 'running' ? ` ${prog}%` : ''}${tail ? ` · ${tail.slice(0, 80)}` : ''}`;
+        if (['done', 'error', 'cancelled', 'unknown'].includes(stage)) {
+          stopCliJob();
+          toast(`CLI job ${jobId} ${stage}`);
+          return;
+        }
+      } catch { /* keep polling */ }
+      cliJobTimer = setTimeout(tick, 2000);
+    };
+    tick();
   }
 
   async function trackJob(job, apiBase, gen) {
@@ -5313,7 +5661,9 @@
     for (;;) {
       await new Promise((r) => setTimeout(r, 400));
       if (gen != null && gen !== runGen) return null;  // superseded: stop quietly
-      if (Date.now() - t0 > 35 * 60 * 1000) throw new Error('job timed out');  // server timeout is 30 min
+      // Server deadline scales with the audio (30 min floor, 4 h cap): do not
+      // abandon a large video while the backend is still enhancing it.
+      if (Date.now() - t0 > 245 * 60 * 1000) throw new Error('job timed out');
       const jr = await fetch(`${apiBase}/jobs/${job}`);
       if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
       state = await jr.json();
@@ -5346,6 +5696,7 @@
     releaseOutURL();
     outPeaks = null; outInfo = {};  // never show the previous result's waveform for this one
     outURL = URL.createObjectURL(blob);
+    preEqBlob = blob;  // EQ always starts from the original enhanced output
     const mine = outURL;
     // batch results are only kept while their run is still in the 8-run history
     if (!String(job).includes(':') || runs.some((x) => x.id === job)) idbPut(`out:${job}`, blob);
@@ -5355,7 +5706,20 @@
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
     download.setAttribute('aria-label', `Download ${download.download}`);
     download.setAttribute('aria-disabled', 'false');
+    $('#eqBtn').setAttribute('aria-disabled', 'false');
     bump(download);
+    if ($('#autoSave').checked && saveDirHandle) {
+      try {
+        const fh = await saveDirHandle.getFileHandle(download.download, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        toast(`Saved ${download.download}`);
+      } catch (err) {
+        recordError('enhance', 'save', download.download,
+                    `could not save to folder: ${(err && err.message) || err}`);
+      }
+    }
     const cost = costOf(state.gpu, state.elapsed || 0);
     const rtf = ((state.elapsed || 0) / Math.max(state.duration || 1, 1)).toFixed(2);
     const rows = [
@@ -5454,6 +5818,39 @@
         copyReceipt.classList.remove('copied');
       }, 1600);
     } catch { toast('Clipboard not available.'); }
+  });
+  $('#eqBtn').addEventListener('click', openEq);
+  $('#eqCancel').addEventListener('click', () => $('#eqDlg').close());
+  $('#eqPreset').addEventListener('change', (e) => applyEqPreset(e.target.value));
+  $('#eqApply').addEventListener('click', () => { applyEq().catch((e) => toast(e.message || 'EQ failed')); });
+  $('#eqReset').addEventListener('click', () => {
+    $('#eqPreset').value = 'flat';
+    applyEqPreset('flat');
+  });
+  $('#ytCookiesBtn').addEventListener('click', () => $('#ytCookiesFile').click());
+  $('#ytCookiesFile').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    try {
+      const r = await fetch('/youtube/cookies', { method: 'POST', body: await f.text() });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      $('#ytLoginHint').hidden = true;
+      toast('YouTube login loaded from cookies.txt');
+    } catch (err) {
+      toast(err.message || 'could not load cookies.txt');
+    } finally {
+      e.target.value = '';
+    }
+  });
+  $('#autoSave').addEventListener('change', async (e) => {
+    if (!e.target.checked) return;
+    try {
+      saveDirHandle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'reuse-save-dir' });
+      toast(`Enhanced files will be saved to ${saveDirHandle.name}`);
+    } catch {
+      e.target.checked = false;  // user cancelled the folder picker
+    }
   });
 
   /* ---------- keyboard ---------- */
@@ -5801,6 +6198,7 @@
     if (themeMeta) themeMeta.setAttribute('content', dark ? '#0b0b0c' : '#faf9f6');
   };
   syncThemeBtn();
+  if (typeof window.showDirectoryPicker === 'function') $('#autoSaveWrap').hidden = false;
   let themeAnimTimer = null;
   themeBtn.addEventListener('click', () => {
     const root = document.documentElement;
