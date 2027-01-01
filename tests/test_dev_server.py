@@ -554,6 +554,7 @@ def test_store_clear_keeps_live_work(http_server):
     assert ds.FILES.get("live") == b"y" * 10
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pty and signals")
 def test_serving_line_is_a_clickable_terminal_link():
     import os
     import pty
@@ -590,6 +591,7 @@ def test_serving_line_is_a_clickable_terminal_link():
     assert "\x1b[4m" in text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="send_signal(SIGINT) is not supported on Windows")
 def test_ctrl_c_shuts_down_without_a_traceback():
     import signal as _signal
     import socket as _socket
