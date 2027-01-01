@@ -351,6 +351,27 @@ def test_download_retries_once_on_media_403(fake_ytdlp, tmp_path):
     assert len(fake_ytdlp.calls()) == 2
 
 
+def test_download_recovers_media_403_after_progress(fake_ytdlp, tmp_path):
+    """A big file can outlive YouTube's signed URL: 403 after progress is recovered."""
+    fake_ytdlp.configure(download=[
+        {"progress": [10.0, 60.0], "error_after_progress":
+         "unable to download video data: HTTP Error 403: Forbidden"},
+        {"progress": [60.0, 100.0]},
+    ])
+    path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "out", "audio")
+    assert path.is_file()
+
+
+def test_ytdlp_download_uses_an_isolated_cache_and_resumable_flags(fake_ytdlp, tmp_path):
+    """Stale cached player signatures and non-resumable retries cause 403 on big files."""
+    yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "out", "audio")
+    cmd = fake_ytdlp.calls()[0]
+    assert "--continue" in cmd
+    assert "--cache-dir" in cmd
+    assert cmd[cmd.index("--retries") + 1] == "5"
+    assert cmd[cmd.index("--fragment-retries") + 1] == "10"
+
+
 def test_download_does_not_retry_webpage_403(fake_ytdlp, tmp_path):
     """A 403 fetching the watch page itself is a refusal, not a throttled stream."""
     fake_ytdlp.configure(download=[
@@ -483,10 +504,10 @@ def test_resolve_returns_all_120_playlist_entries(fake_ytdlp):
     assert "--flat-playlist" in args and args[-1] == "https://www.youtube.com/playlist?list=PL120"
 
 
-def test_summarize_truncates_above_200_entries():
-    entries = [{"id": f"v{i}", "title": f"Part {i}"} for i in range(201)]
-    view = yt.summarize({"_type": "playlist", "id": "PL201", "title": "Huge", "entries": entries})
-    assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
+def test_summarize_truncates_above_300_entries():
+    entries = [{"id": f"v{i}", "title": f"Part {i}"} for i in range(301)]
+    view = yt.summarize({"_type": "playlist", "id": "PL301", "title": "Huge", "entries": entries})
+    assert view["count"] == 301 and len(view["entries"]) == 300 and view["truncated"] is True
 
 
 _FAKE_BLOOD = r"""
@@ -629,10 +650,10 @@ def test_blood_listing_view_synthesizes_a_video_entry_and_truncates():
     view = yt._blood_listing_view({"ok": True, "kind": "video", "id": "abc", "title": "T",
                                    "duration": 5, "channel": "C", "entries": []}, "u")
     assert view["count"] == 1 and view["entries"][0]["id"] == "abc"
-    entries = [{"id": f"v{i:010d}", "title": f"Part {i}", "duration": i} for i in range(201)]
+    entries = [{"id": f"v{i:010d}", "title": f"Part {i}", "duration": i} for i in range(301)]
     view = yt._blood_listing_view({"ok": True, "kind": "playlist", "id": "PL", "title": "Big",
                                    "entries": entries}, "u")
-    assert view["count"] == 201 and len(view["entries"]) == 200 and view["truncated"] is True
+    assert view["count"] == 301 and len(view["entries"]) == 300 and view["truncated"] is True
     with pytest.raises(yt.YouTubeError, match="no playable"):
         yt._blood_listing_view({"ok": True, "kind": "playlist", "id": "PL", "entries": []}, "u")
 

@@ -400,8 +400,15 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             if report:
                 report("cropping", start=round(n0 / sr, 2), end=round(n1 / sr, 2))
         if video_end is not None and n1 / sr > video_end + mp4_tol:
-            raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
-                             f"video ({video_end:.2f} s)")
+            # A suggested crop can round slightly past the video duration; clamp
+            # it instead of failing the whole job (the tolerance above already
+            # covers encoder frame padding).
+            clamped = min(n, int(round((video_end + mp4_tol) * sr)))
+            if clamped > n0 and (n1 - clamped) * (1.0 / sr) <= mp4_tol + 0.25:
+                n1 = clamped
+            else:
+                raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
+                                 f"video ({video_end:.2f} s)")
         n_region = n1 - n0
         use_context = hop <= 0
         if window <= 0:
@@ -548,8 +555,11 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                    "-map", "0:V:0", "-map", "1:a:0"]
             if tags:
                 cmd += ["-map_metadata", "0"]  # keep the clip's own title/artist/...
+            # No -shortest: with -c:v copy it can drop trailing video packets
+            # when the audio track ends a moment before the last video frame.
+            # The enhanced track is already cropped to n_region, so lengths match.
             r = subprocess.run([*cmd, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                                "-shortest", mp4], capture_output=True, text=True, timeout=1800)
+                                mp4], capture_output=True, text=True, timeout=1800)
             if r.returncode != 0:
                 raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
         elif tags:
@@ -849,8 +859,15 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             if n1 - n0 < 1:
                 raise ValueError(f"empty crop: {start:.2f}-{end or n / sr:.2f} s of {n / sr:.2f} s")
         if video_end is not None and n1 / sr > video_end + mp4_tol:
-            raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
-                             f"video ({video_end:.2f} s)")
+            # A suggested crop can round slightly past the video duration; clamp
+            # it instead of failing the whole job (the tolerance above already
+            # covers encoder frame padding).
+            clamped = min(n, int(round((video_end + mp4_tol) * sr)))
+            if clamped > n0 and (n1 - clamped) * (1.0 / sr) <= mp4_tol + 0.25:
+                n1 = clamped
+            else:
+                raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
+                                 f"video ({video_end:.2f} s)")
         tags = _source_tags(src)
         can_stream = out_fmt in ("flac", "wav", "mp3", "m4a") and nch == nch_in and not tags
         if not can_stream:
