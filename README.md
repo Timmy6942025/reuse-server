@@ -7,8 +7,8 @@ at 8-48 kHz, for files of any length. This project runs the model on Modal GPUs
 with NVIDIA's fused `mamba_ssm` selective-scan kernel, keeps stereo stereo, and
 gives you a CLI, a local web console and an HTTP API.
 
-> **Local-only: never deploy.** reuse-server runs on your own machine. `reuse
-> web` binds `127.0.0.1` only; GPU work runs ephemerally through `modal run`
+> **Local-only: never deploy.** reuse-server is never meant to be deployed and
+> runs on your own machine. `reuse web` binds `127.0.0.1` only; GPU work runs ephemerally through `modal run`
 > (`reuse enhance`) and stops when the command exits. `reuse deploy` is disabled
 > and refuses unless `REUSE_ALLOW_DEPLOY=1` is set explicitly; `modal deploy` is
 > blocked the same way, and `reuse deploy --stop` only stops an existing
@@ -277,14 +277,18 @@ unknown keys warn.
 ## Web console
 
 `reuse web` serves the local console on `http://127.0.0.1:8765` (loopback only,
-no token): drag-and-drop upload, waveform and spectrogram scope, A/B
-input/output playback, live job and batch progress, a Results drawer, an EQ
-dialog (5 bands, presets, Reset/Apply), "Save next to input" auto-save, and a
-YouTube panel with playlist picker and cookies.txt login. CLI and agent jobs
-mirror into the console live (`POST /cli/sync`) and print a deep link
-`http://127.0.0.1:8765/?job=<id>`; finished jobs land in the Results drawer
-(24 h TTL). The browser preview decodes at a reduced rate to stay under a
-96 MB PCM cap (down to 8 kHz), and the estimate recomputes when the audio metadata loads, so it uses the real duration.
+no token): drag-and-drop upload (with a page-wide drop overlay), waveform and
+spectrogram scope, A/B input/output playback that keeps its position and
+play state across switches, live job and batch progress with per-file activity
+logs, a queue where each finished batch file opens its own matched input/output
+in Monitor (plus a `‹ n / m ›` file switcher), a Results drawer, an EQ dialog
+with live playback preview and 5 bands/presets, "Save next to input"
+auto-save, and a YouTube panel with a playlist picker (Up/Down to move, Enter
+to toggle, Shift+Up/Down to extend the selection) and cookies.txt login. CLI
+and agent jobs mirror into the console live (`POST /cli/sync`) and print a deep
+link `http://127.0.0.1:8765/?job=<id>`; finished jobs land in the Results
+drawer (24 h TTL). The browser preview decodes at a reduced rate to stay under
+a 96 MB PCM cap (down to 8 kHz), and the estimate recomputes when the audio metadata loads, so it uses the real duration.
 
 - **Results**: `GET /results` lists past jobs and batches; `DELETE
   /results/{id}` removes one. Finished results expire after

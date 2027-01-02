@@ -372,12 +372,15 @@ _KEYS = {
     "Enter": (13, "\r", "Enter"),
     " ": (32, " ", "Space"),
     "Escape": (27, "", "Escape"),
+    "ArrowDown": (40, "", "ArrowDown"),
+    "ArrowUp": (38, "", "ArrowUp"),
 }
 
 
-def press_key(cdp: CDP, key: str) -> None:
+def press_key(cdp: CDP, key: str, modifiers: int = 0) -> None:
     vk, text, code = _KEYS[key]
-    params = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+    params = {"key": key, "code": code, "windowsVirtualKeyCode": vk,
+              "nativeVirtualKeyCode": vk, "modifiers": modifiers}
     cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": text, **params})
     cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **params})
 
@@ -772,6 +775,63 @@ def test_youtube_playlist_select_entries_add_to_queue_and_batch_ingest(console):
     console.wait("document.querySelector('#receipt').textContent.includes('2 enhanced')", timeout=10)
 
 
+def test_youtube_playlist_keyboard_navigation_toggles_and_shift_selects(console):
+    SHIFT = 8  # CDP Input.dispatchKeyEvent modifier bit
+    states = "[...document.querySelectorAll('#ytList input[type=checkbox]')].map(b => b.checked)"
+    console.yt_open()
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'")
+    console.wait("document.querySelectorAll('#ytList input[type=checkbox]').length === 3")
+
+    # the first row receives focus, so arrows work without clicking
+    assert console.eval("document.activeElement.dataset.i") == "0"
+    # plain arrows move the cursor without changing the selection
+    press_key(console.cdp, "ArrowDown")
+    assert console.eval("document.activeElement.dataset.i") == "1"
+    assert console.eval("document.querySelector('#ytCount').textContent") == "3 of 3 selected · 6:00"
+    # Enter toggles the focused row
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytCount').textContent === '2 of 3 selected · 4:00'")
+    assert console.eval(states) == [True, False, True]
+    assert console.eval("document.querySelector('#ytQueue').textContent") == "Add 2 to queue"
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelectorAll('#ytList input:checked').length === 3")
+
+    # ArrowUp at the top clamps; Enter toggles rows without moving
+    press_key(console.cdp, "ArrowUp")
+    assert console.eval("document.activeElement.dataset.i") == "0"
+    press_key(console.cdp, "ArrowDown")
+    press_key(console.cdp, "ArrowDown")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytCount').textContent === '2 of 3 selected · 3:00'")
+    assert console.eval(states) == [True, True, False]
+    press_key(console.cdp, "ArrowUp")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytCount').textContent === '1 of 3 selected · 1:00'")
+    assert console.eval(states) == [True, False, False]
+
+    # Shift+Down extends the range from the cursor; Shift+Up shrinks it back
+    press_key(console.cdp, "ArrowDown", SHIFT)
+    assert console.eval("document.activeElement.dataset.i") == "2"
+    assert console.eval(states) == [True, True, True]
+    assert console.eval("document.querySelector('#ytCount').textContent") == "3 of 3 selected · 6:00"
+    press_key(console.cdp, "ArrowUp", SHIFT)
+    assert console.eval("document.activeElement.dataset.i") == "1"
+    assert console.eval(states) == [True, True, False]
+    press_key(console.cdp, "ArrowUp", SHIFT)
+    assert console.eval("document.activeElement.dataset.i") == "0"
+    assert console.eval(states) == [True, True, False]
+
+    # plain arrow resets the range anchor; Enter toggles only the focused row
+    press_key(console.cdp, "ArrowDown")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytCount').textContent === '1 of 3 selected · 1:00'")
+    assert console.eval(states) == [True, False, False]
+
+
 def test_youtube_bot_check_offers_native_setup_and_builds_it(console):
     console.yt_open()
     console.fill("#ytUrl", "https://www.youtube.com/watch?v=botcheck")
@@ -926,7 +986,7 @@ def test_pause_survives_reload_and_resume_continues(console):
     console.start()
     console.wait("document.querySelector('#queuePause').hidden === false")
     console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
-                 "document.querySelectorAll('#queueList .q-item.running').length !== 3) return false; "
+                 "document.querySelectorAll('#queueList .q-item.running').length !== 1) return false; "
                  "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
     console.wait("document.querySelector('#queuePause').textContent === 'resume'")
     console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
@@ -962,7 +1022,7 @@ def test_pause_with_one_left_resumes_single_job_and_zip_includes_it(console):
     console.start()
     console.wait("document.querySelector('#queuePause').hidden === false")
     console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
-                 "document.querySelectorAll('#queueList .q-item.running').length !== 2) return false; "
+                 "document.querySelectorAll('#queueList .q-item.running').length !== 1) return false; "
                  "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
     console.wait("document.querySelector('#queuePause').textContent === 'resume'")
     console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
@@ -1010,7 +1070,7 @@ def test_pause_reload_single_resume_downloads_and_zips(console):
     console.start()
     console.wait("document.querySelector('#queuePause').hidden === false")
     console.wait("(() => { if (document.querySelectorAll('#queueList .q-item.done').length !== 1 || "
-                 "document.querySelectorAll('#queueList .q-item.running').length !== 2) return false; "
+                 "document.querySelectorAll('#queueList .q-item.running').length !== 1) return false; "
                  "document.querySelector('#queuePause').click(); return true; })()", timeout=15)
     console.wait("document.querySelector('#queuePause').textContent === 'resume'")
     console.wait("document.querySelector('#queuePausedTag').textContent === 'paused'", timeout=15)
@@ -1267,7 +1327,7 @@ def test_queue_row_focus_falls_back_and_survives_batch_poll(console):
     assert console.eval("document.activeElement.getAttribute('aria-label')") == "Remove focus-c.wav from queue"
     console.start()
     console.wait("document.querySelector('#batchStrip').hidden === false")
-    console.wait("document.querySelectorAll('#queueList .q-item.running').length === 3", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.queued').length === 3", timeout=10)
     assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
     console.wait("document.querySelectorAll('#queueList .q-item.done').length >= 1", timeout=20)
     assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
@@ -2037,6 +2097,38 @@ def test_batch_history_runs_reopen_results_and_zip_all(fast_console):
     assert sorted(names) == ["hist-1.enhanced.wav", "hist-2.enhanced.wav", "hist-3.enhanced.wav"], names
 
 
+def test_history_batch_result_hydrates_file_switcher_after_reload(fast_console):
+    console = fast_console
+    files = [console.wav(f"hyd-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=30)
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=20)
+    console.reload()
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=15)
+    console.eval("""(() => {
+      const b = [...document.querySelectorAll('#runList .run-open')]
+        .find((el) => el.querySelector('.run-name').textContent === 'hyd-1.wav');
+      b.click();
+    })()""")
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-1.enhanced')",
+                 timeout=20)
+    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '1 / 3'", timeout=10)
+    console.click("#fileNext")
+    console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=15)
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-2.enhanced')",
+                 timeout=20)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=15)
+    src_out = console.eval("document.querySelector('#audio').src")
+    console.click("#tabIn")
+    console.wait("document.querySelector('#audio').src !== " + json.dumps(src_out), timeout=15)
+    assert console.eval("document.querySelector('#scope').classList.contains('has')") is True
+
+
 def test_clear_during_running_batch_cancels_server_batch(console):
     files = [console.wav(f"clr-{i}.wav") for i in range(1, 4)]
     console.upload(*files)
@@ -2262,7 +2354,12 @@ def test_history_run_without_stored_result_says_so(fast_console):
     console.reload()
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
-    run_id = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).find(r => r.filename === 'gone-1.wav').id")
+    gone = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).find(r => r.filename === 'gone-1.wav')")
+    run_id = gone["id"]
+    # the server still holds the batch result after reload, so remove it too:
+    # this test exercises the fully missing-result path
+    console.eval(f"fetch('/batch/{gone['batchId']}', {{ method: 'DELETE' }}).then(r => r.text())")
+    time.sleep(0.1)
     console.eval(f"""new Promise((resolve) => {{
       const rq = indexedDB.open('reuse', 1);
       rq.onsuccess = () => {{
@@ -2686,6 +2783,41 @@ def test_two_small_files_still_estimate_one_container(fast_console):
     assert "one container" in est, est
 
 
+def test_running_batch_keeps_estimate_and_streams_activity_logs(slow_console):
+    console = slow_console
+    files = [console.wav(f"live-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2", timeout=30)
+    console.wait("document.querySelector('#queueSummary') !== null", timeout=10)
+    console.wait("document.querySelector('#estimate').textContent.includes('2 files')", timeout=10)
+    console.start()
+    console.wait("document.querySelector('#batchStrip').hidden === false", timeout=30)
+    console.wait("document.querySelectorAll('#telemetry li').length >= 2", timeout=20)
+    console.wait("[...document.querySelectorAll('#telemetry li')].some(e => e.textContent.includes('enhancing'))",
+                 timeout=20)
+    lines = console.eval("[...document.querySelectorAll('#telemetry li')].map(e => e.textContent)")
+    assert any("batch of 2 files" in line for line in lines), lines
+    assert any("enhancing" in line for line in lines), lines
+
+    # the batch estimate stays on screen while the run is in flight
+    est = console.eval("document.querySelector('#estimate').textContent")
+    assert "2 files" in est and "s total" in est and "pick a file to estimate" not in est, est
+    summary = console.eval("document.querySelector('#queueSummary').textContent")
+    assert summary.startswith("2 files · ") and summary.endswith("· one container · L40S"), summary
+    # GPU choice estimates also stay populated for the batch
+    gpu_vals = console.eval("[...document.querySelectorAll('#gpuList .gpu-opt span:last-child')].map(e => e.textContent)")
+    assert all(v != "–" for v in gpu_vals), gpu_vals
+
+    # milestone progress lines stream into the activity log
+    console.wait("document.querySelectorAll('#telemetry li').length >= 4", timeout=20)
+    lines = console.eval("[...document.querySelectorAll('#telemetry li')].map(e => e.textContent)")
+    assert any(re.search(r"\b(?:10|20|30|40|50|60|70|80|90)%", line) or "· done ·" in line for line in lines), lines
+    # elapsed time in the strip ticks locally even before the server updates it
+    console.wait("!(/^0 s elapsed/).test(document.querySelector('#batchMeta').textContent)", timeout=20)
+    console.click("#run")
+    console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=30)
+
+
 def test_large_youtube_playlist_keeps_sources_and_results_on_server(fast_console):
     n = 30
     console = fast_console
@@ -2953,6 +3085,189 @@ def test_deep_link_opens_specific_server_job(console):
     wait_for(cdp, "document.querySelector('#download').getAttribute('aria-disabled') === 'false'",
              timeout=20)
     assert "deep-link" in cdp.eval("document.querySelector('#download').getAttribute('download')")
+
+
+def test_batch_switching_files_pairs_input_output_and_ab_audio(console):
+    files = [console.wav(f"ab-{i}.wav", seconds=0.4 + i * 0.2) for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
+    console.wait("document.querySelectorAll('#queueList .q-open').length === 3", timeout=10)
+    console.wait("document.querySelector('#filePos').textContent === '3 / 3'", timeout=15)
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('ab-3.enhanced')",
+                 timeout=15)
+    console.wait("document.querySelector('#tabOut').classList.contains('on')", timeout=15)
+    console.wait("document.querySelector('#scopeSourceName').textContent === 'ab-3.wav'", timeout=15)
+    console.wait("document.querySelector('#audio').src !== ''", timeout=15)
+
+    console.click('#queueList .q-open[data-batch="0"]')
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('ab-1.enhanced')",
+                 timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '1 / 3'", timeout=10)
+    console.wait("document.querySelector('#scopeSourceName').textContent === 'ab-1.wav'", timeout=15)
+    assert console.eval("document.querySelector('#scope').classList.contains('has')") is True
+    assert console.eval("document.querySelector('#tabIn').disabled") is False
+    assert console.eval("document.querySelector('#tabOut').disabled") is False
+
+    # Enhanced -> Input changes the actual audio source and keeps the scope alive
+    src_out = console.eval("document.querySelector('#audio').src")
+    console.click("#tabIn")
+    console.wait("document.querySelector('#audio').src !== " + json.dumps(src_out), timeout=10)
+    console.wait("document.querySelector('#scope').classList.contains('has')", timeout=10)
+    assert console.eval("document.querySelector('#scopeEmpty') && "
+                        "getComputedStyle(document.querySelector('#scopeEmpty')).visibility") == "hidden"
+    console.wait("document.querySelector('#scopeSourceName').textContent === 'ab-1.wav'", timeout=10)
+    src_in = console.eval("document.querySelector('#audio').src")
+    console.click("#tabOut")
+    console.wait("document.querySelector('#audio').src === " + json.dumps(src_out), timeout=10)
+    assert src_in != src_out
+
+    # switching the selected file while viewing Input loads the new paired input,
+    # then switching to Enhanced loads that same file's output
+    console.click("#tabIn")
+    console.wait("document.querySelector('#audio').src === " + json.dumps(src_in), timeout=10)
+    console.click('#queueList .q-open[data-batch="1"]')
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('ab-2.enhanced')",
+                 timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=10)
+    console.wait("document.querySelector('#scopeSourceName').textContent === 'ab-2.wav'", timeout=15)
+    console.wait("document.querySelector('#audio').src !== " + json.dumps(src_in), timeout=10)
+    assert console.eval("document.querySelector('#tabIn').classList.contains('on')") is True
+    src_in2 = console.eval("document.querySelector('#audio').src")
+    console.click("#tabOut")
+    console.wait("document.querySelector('#audio').src !== " + json.dumps(src_in2), timeout=10)
+    assert console.eval("document.querySelector('#audio').src") != src_in2
+
+
+def test_ab_switch_preserves_playback_position_and_state(console):
+    console.upload(console.wav("abplay.wav", seconds=2.0))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.eval("""(() => {
+      const a = document.querySelector('#audio');
+      a.muted = true;  // muted media is allowed to autoplay in headless Chrome
+      a.currentTime = 0.4;
+      a.play().catch(() => {});
+    })()""")
+    console.wait("document.querySelector('#audio').paused === false", timeout=10)
+    console.wait("document.querySelector('#audio').currentTime > 0.45", timeout=10)
+    before = console.eval("({src: document.querySelector('#audio').src, t: document.querySelector('#audio').currentTime})")
+    console.click("#tabIn")
+    console.wait("document.querySelector('#audio').src !== " + json.dumps(before["src"]), timeout=10)
+    console.wait("document.querySelector('#audio').paused === false", timeout=10)
+    console.wait(f"document.querySelector('#audio').currentTime > {max(0.2, before['t'] - 0.15)}", timeout=10)
+    after_in = console.eval("({src: document.querySelector('#audio').src, t: document.querySelector('#audio').currentTime})")
+    assert after_in["src"] != before["src"]
+    assert after_in["t"] >= before["t"] - 0.15, (before, after_in)
+    console.click("#tabOut")
+    console.wait("document.querySelector('#audio').src === " + json.dumps(before["src"]), timeout=10)
+    console.wait("document.querySelector('#audio').paused === false", timeout=10)
+
+
+def test_enhance_runs_loaded_file_after_queue_clear(console):
+    console.upload(console.wav("react.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.click("#queueClear")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0")
+    console.wait("document.querySelector('#fileslot').classList.contains('show') === true")
+    console.start()
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=20)
+    assert console.eval("document.querySelector('#receipt').textContent.includes('output')") is True
+
+
+def test_queue_hides_dropzone_and_keeps_workspace_controls_available(console):
+    files = [console.wav(f"ws-{i}.wav") for i in range(1, 3)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2")
+    assert console.eval("getComputedStyle(document.querySelector('#drop')).display") == "none"
+    assert console.eval("document.querySelector('#addFiles').hidden") is False
+    assert console.eval("document.querySelector('#paramsSec').hidden") is False
+    assert console.eval("document.querySelector('#ytToggle').textContent") == "add from YouTube"
+    assert console.eval("document.querySelector('#scopeEmpty .empty-title').textContent") != "Nothing uploaded"
+    assert "2 file" in console.eval("document.querySelector('#receipt').textContent")
+    console.click("#ytToggle")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'true'")
+    assert console.eval("document.querySelector('#ytClose').hidden") is False
+    console.click("#ytClose")
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'false'")
+    assert console.eval("document.activeElement && document.activeElement.id") == "ytToggle"
+
+
+def test_youtube_playlist_add_closes_panel_and_shows_workspace(console):
+    console.yt_open()
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'")
+    console.wait("document.querySelectorAll('#ytList input[type=checkbox]').length === 3")
+    console.click("#ytQueue")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=10)
+    console.wait("document.querySelector('#ytWrap').dataset.open === 'false'", timeout=5)
+    assert console.eval("getComputedStyle(document.querySelector('#drop')).display") == "none"
+    assert console.eval("document.querySelector('#paramsSec').hidden") is False
+    assert console.eval("document.querySelector('#addFiles').hidden") is False
+    assert console.eval("document.querySelector('#ytToggle').getAttribute('aria-expanded')") == "false"
+
+
+def test_eq_dialog_updates_live_filters_and_cancel_restores(console):
+    console.upload(console.wav("eq-live.wav", seconds=1.5))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    ok = console.eval("""(() => {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC || !AC.prototype.createBiquadFilter) return false;
+      window.__eqFilters = [];
+      const orig = AC.prototype.createBiquadFilter;
+      AC.prototype.createBiquadFilter = function () {
+        const f = orig.call(this);
+        window.__eqFilters.push(f);
+        return f;
+      };
+      return true;
+    })()""")
+    assert ok
+    console.click("#eqBtn")
+    console.wait("document.querySelector('#eqDlg').open === true")
+    console.wait("window.__eqFilters.length === 5", timeout=10)
+    assert console.eval("window.__eqFilters.every(f => Math.abs(f.gain.value) < 0.01)") is True
+    console.eval("""(() => {
+      const p = document.querySelector('#eqPreset');
+      p.value = 'bass';
+      p.dispatchEvent(new Event('change'));
+    })()""")
+    console.wait("window.__eqFilters.some(f => Math.abs(f.gain.value) > 0.1)", timeout=10)
+    assert console.eval("document.querySelector('#eqPlay').textContent") in ("Play", "Pause")
+    console.click("#eqCancel")
+    console.wait("document.querySelector('#eqDlg').open === false")
+    console.wait("window.__eqFilters.every(f => Math.abs(f.gain.value) < 0.01)", timeout=10)
+    # Apply preserves the base name (no .eq.eq.wav) and applies offline
+    console.click("#eqBtn")
+    console.wait("document.querySelector('#eqDlg').open === true")
+    console.eval("""(() => {
+      const p = document.querySelector('#eqPreset');
+      p.value = 'bass';
+      p.dispatchEvent(new Event('change'));
+    })()""")
+    console.click("#eqApply")
+    console.wait("document.querySelector('#download').getAttribute('download').endsWith('.eq.wav')", timeout=20)
+    first = console.eval("document.querySelector('#download').getAttribute('download')")
+    assert ".eq.eq." not in first
+    console.click("#eqBtn")
+    console.wait("document.querySelector('#eqDlg').open === true")
+    console.eval("""(() => {
+      const p = document.querySelector('#eqPreset');
+      p.value = 'treble';
+      p.dispatchEvent(new Event('change'));
+    })()""")
+    console.click("#eqApply")
+    console.wait("document.querySelector('#download').getAttribute('download').endsWith('.eq.wav')", timeout=20)
+    console.wait("document.querySelector('#eqDlg').open === false", timeout=10)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == first
 
 
 def test_default_sample_rate_is_auto(console):

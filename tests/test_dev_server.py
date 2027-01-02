@@ -2295,7 +2295,8 @@ const stageEl = __fakeEl();
 const receipt = __fakeEl(), copyReceipt = __fakeEl();
 let receiptText = '';
 const audio = { duration: 0, pause(){}, removeAttribute(){}, load(){} };
-let inInfo = {};
+let inInfo = {}, inPeaks = null, inURL = null, active = 'in';
+const slot = __fakeEl(), fname = __fakeEl(), fspecs = __fakeEl();
 const outfmtSel = { value: 'flac', options: [] };
 const gpuSel = { value: 'L40S' };
 const srSel = { value: '48000' };
@@ -2333,6 +2334,15 @@ const __deferred = () => { let resolve, reject; const promise = new Promise((res
 const __realSetTimeout = globalThis.setTimeout;
 const setTimeout = (fn, ms, ...args) => __realSetTimeout(fn, Math.min(Number(ms) || 0, 2), ...args);
 const clearTimeout = globalThis.clearTimeout;
+const syncWorkspaceUI = () => {};
+const updateSessionMeta = () => {};
+const updateEmptyStates = () => {};
+const renderReceiptPlaceholder = () => {};
+const updateEqPlayLabel = () => {};
+const loadInputPreview = async () => true;
+const releaseInURL = () => {};
+const applyLiveEq = () => {};
+const downloadableRuns = () => runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url)));
 if (!URL.createObjectURL) URL.createObjectURL = () => 'blob:fake';
 if (!URL.revokeObjectURL) URL.revokeObjectURL = () => {};
 '''
@@ -2368,6 +2378,7 @@ let otherTabBusy = null;
 let batch = null, activeRunId = null, lastApiBase = '';
 let drives = 0;
 let driveQueue = () => { drives++; };
+let showBatchResult = async () => true;
 let __stage = 'running';
 let __batchFetches = 0;
 let fetch = async (url, opts = {}) => {
@@ -2782,6 +2793,19 @@ const lsGet = () => '', lsSet = () => {};
 const navigator = { userAgent: '' };
 let renderQueue = () => {}, saveQueue = () => {}, updateEstimate = () => {};
 const qid = () => 'q' + Math.random().toString(36).slice(2, 8);
+let selectGen = 0, selectAbort = null, pickSeq = 0, activeRunId = null;
+let inPeaks = null, inInfo = {}, active = 'in', inURL = null;
+const slot = __fakeEl('fileslot'), fname = __fakeEl(), fspecs = __fakeEl();
+const releaseInURL = () => {};
+const releaseOutURL = () => {};
+const resetResult = () => {};
+const updateFileNav = () => {};
+const syncWorkspaceUI = () => {};
+const updateEmptyStates = () => {};
+const renderReceiptPlaceholder = () => {};
+const updateSessionMeta = () => {};
+const applyLiveEq = () => {};
+const loadInputPreview = async () => true;
 const recordError = () => {};
 const errText = (err, fallback) => (err && err.name === 'TypeError')
   ? 'Could not reach the server - is it still running?'
@@ -2914,7 +2938,7 @@ process.stdout.write(JSON.stringify(out));
                              "focus": "ytVideo", "status": "", "invalid": "false"}, out
     assert out["arrowRight"] == "ytAudio" and out["arrowLeft"] == "ytVideo", out
     assert out["audio"]["stage"] == "input" and out["audio"]["value"] == "", out
-    assert out["audio"]["focus"] == "ytUrl", out
+    assert out["audio"]["focus"] == "ytToggle", out
     assert "added" in out["audio"]["status"] and "audio only" in out["audio"]["status"], out
     assert out["audio"]["queue"] == [{"title": "Song", "quality": "audio"}], out
     assert out["audio"]["downloads"] == [{"title": "Song", "quality": "audio"}], out
@@ -2976,14 +3000,14 @@ process.stdout.write(JSON.stringify(out));
     assert out["list"]["stage"] == "list" and out["list"]["listHidden"] is False, out
     assert out["list"]["rowInert"] is True and out["list"]["choiceInert"] is True, out
     assert "Mix" in out["list"]["status"] and "2 entries" in out["list"]["status"], out
-    assert out["list"]["focus"] == "ytQueue" and out["list"]["boxes"] == 2, out
+    assert out["list"]["focus"] == "cb0" and out["list"]["boxes"] == 2, out
     assert out["list"]["count"] == "2 of 2 selected · 3:00", out
     assert out["list"]["queueText"] == "Add 2 to queue" and out["list"]["queueDisabled"] is False, out
     assert out["partial"] == {"count": "1 of 2 selected · 1:00", "queueText": "Add 1 to queue",
                               "all": False}, out
     assert out["added"]["stage"] == "input" and out["added"]["listHidden"] is True, out
     assert out["added"]["status"] == "added <b>1</b> from <b>Mix</b> to the queue", out
-    assert out["added"]["value"] == "" and out["added"]["focus"] == "ytUrl", out
+    assert out["added"]["value"] == "" and out["added"]["focus"] == "ytToggle", out
     assert out["added"]["queue"] == [{"title": "One", "quality": "video"}], out
     assert out["added"]["downloads"] == out["added"]["queue"], out
     assert out["reopened"] == {"stage": "list", "listHidden": False}, out
@@ -4076,7 +4100,13 @@ const protectedRuns = new Set();
 let busy = false, runGen = 0;
 let runAbort = new AbortController();
 let lastApiBase = '';
-let file = null;
+let file = null, inPeaks = null, inInfo = {};
+const slot = { classList: { add() {}, remove() {} } };
+const fname = { textContent: '', title: '' }, fspecs = { textContent: '' };
+const syncWorkspaceUI = () => {};
+const updateFileNav = () => {};
+const releaseInURL = () => {};
+const loadInputPreview = async () => true;
 const endpointIn = { value: '' };
 let pick = async (f) => { file = f; return true; };
 let serverError = async (res) => 'HTTP ' + res.status;
@@ -4848,10 +4878,10 @@ process.stdout.write(JSON.stringify({
 def test_history_toggle_uses_hamburger_icon():
     html = (ds.ROOT / "index.html").read_text(encoding="utf-8")
     assert 'class="brand-mark" id="historyToggle"' in html
-    assert 'aria-label="Previous runs"' in html
+    assert 'aria-label="Runs and results"' in html
     assert 'aria-expanded="false"' in html
     assert 'aria-controls="drawerHistory"' in html
-    assert 'title="Previous runs"' in html
+    assert 'title="Runs and results"' in html
     assert '<path d="M4 7h16M4 12h16M4 17h16"/>' in html
     assert 'M4 12a8 8 0 0 1 13.7-5.6L20 8.7' not in html
 

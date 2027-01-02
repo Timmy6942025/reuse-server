@@ -329,33 +329,65 @@ local-console only), `GET /store`, `POST /store/clear`,
 ## Console UI
 
 The console is one page (`web/index.html`, no build step) served unchanged by
-`reuse web` and the deployed endpoint. It loads Google Fonts for its
-typography and the MIT-licensed `fft.js` module from jsDelivr for the
-spectrogram; without the FFT module the page still works and the spectrogram
-shows a network hint. It keeps light/dark themes, keyboard shortcuts and ARIA
-live regions, and uses a shared motion system (`--dur-*` / `--ease-*` tokens)
-for micro-interactions, panel/dialog/drawer entrances, queue row
+`reuse web` and the deployed endpoint. Google Fonts supply the typography; a
+bundled local radix-2 FFT implements the spectrogram, so the page also works
+offline. It keeps light/dark themes, keyboard shortcuts and ARIA live regions,
+and uses a shared motion system (`--dur-*` / `--ease-*` tokens) for
+micro-interactions, panel/dialog/drawer entrances, queue row
 enter/exit/reorder, progress shimmer and the A/B scope crossfade.
 `prefers-reduced-motion: reduce` turns off all motion (including the
 `::details-content` expand/collapse transition) while preserving the static
 state cues (color, text, icons).
 
+**Workspace and batch file switching.** The large drop target is only shown
+on an empty session; once a file or queue exists it collapses to a compact
+"add files · add from YouTube" row, and dropping files anywhere on the page
+shows a drop overlay. Parameters become available for queued YouTube items
+too. Completed batch rows become buttons that open that file's own input and
+enhanced output as a matched pair in Monitor (receipt, Download, EQ and A/B
+all follow the selected file); the Monitor header also has a `‹ n / m ›` file
+switcher. Activity logs stream per-file enhancement progress, completion and
+errors. The queue shows real per-file states (queued, running, done, error)
+and the pause action waits for the file that was running when it was pressed.
+
+**Playback and EQ.** Switching Input/Enhanced while playing keeps the source
+position and playback state, so the A/B comparison is audible immediately.
+The EQ dialog has a Play/Pause control and a live Web Audio preview chain:
+moving a fader or choosing a preset changes the sound while it plays. Apply
+renders the result offline at the source sample rate (preserving playback
+position), always rebuilding from the original enhanced output so repeated
+applies do not stack or rename to `.eq.eq.wav`; Cancel (or Escape) restores
+the committed gains.
+
+**YouTube playlists.** The resolved playlist list focuses the first row so
+Up/Down move the cursor, Enter toggles the focused entry, and Shift+Up/Down
+extends the checked range from the anchor (walking back shrinks it again),
+like a browser history multi-select. The panel has visible Back/Close
+controls at every stage and collapses after adding to the queue.
+
 The topbar **Errors** button opens a persisted error-history panel (local
 storage `reuseErrors`, newest first, last 200 kept) with timestamps, the
 failure kind/action/item and message; **Copy all** copies the list as
 `[YYYY-MM-DD HH:MM:SS] kind[/action] · item: message` lines and **Clear**
-empties it. Failures from downloads, previews, batches and YouTube resolves
-are recorded there instead of only flashing a toast. Long WAV previews decode
-a bounded prefix (up to 120 s) for the waveform/spectrogram; large compressed
-files decode at a reduced sample rate (down to 8 kHz) to keep the waveform PCM
-under a 96 MB cap, while the spectrogram uses its own full-rate decode (capped
-at 384 MB) so long files keep the full 0-24 kHz axis, stereo waveforms label
-the left/right lanes L and R, and files the browser cannot preview show a non-error
-`preview skipped` state while still recording the reason in the error history.
-The cost estimate recomputes when the audio metadata loads, using the real
-duration instead of the compressed-size guess. Playlist downloads run at most
-3 at a time, stay in the queue across reloads, and **Enhance** waits for pending
-downloads before starting the batch.
+empties it. Failures from downloads, previews, batches, EQ and YouTube resolves
+are recorded there instead of only flashing a toast; the panel and the runs
+drawer close each other, and success messages no longer reuse the error
+heading. Long WAV previews decode a bounded prefix (up to 120 s) for the
+waveform/spectrogram; large compressed files decode at a reduced sample rate
+(down to 8 kHz) to keep the waveform PCM under a 96 MB cap, while the
+spectrogram uses its own full-rate decode (capped at 384 MB) so long files
+keep the full 0-24 kHz axis (up to the decoded Nyquist), stereo waveforms
+label the left/right lanes L and R, and files the browser cannot preview show
+a clear preview-unavailable state while still recording the reason in the
+error history. The cost estimate recomputes when the audio metadata loads, using the real duration instead of the compressed-size guess. Playlist
+downloads run at most 3 at a time and stay in the queue across reloads.
+**Enhance** waits for pending downloads before starting the batch, and also
+runs a loaded preview after its queue row was cleared. A server history entry
+opens its output even when the original input is no longer stored (Input is
+then disabled instead of showing stale audio); batch history entries include
+their batch id/index so their source can be re-fetched while it remains on
+the server. The monitor **All** action zips stored runs (deduplicated names);
+the batch strip's **Download all (this batch)** zips the current batch.
 
 ## Cost and verification
 
