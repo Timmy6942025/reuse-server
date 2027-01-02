@@ -77,6 +77,9 @@ jobs:
           }
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$bin\ffmpeg.exe" -version | Select-Object -First 1
+      - name: Install Chrome (Linux e2e)
+        if: matrix.suite == 'console-e2e' && runner.os == 'Linux'
+        uses: browser-actions/setup-chrome@v1
       - name: Run unit tests
         if: matrix.suite == 'unit'
         run: pytest tests/ -q --ignore=tests/test_console_e2e.py

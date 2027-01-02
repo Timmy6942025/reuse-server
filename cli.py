@@ -249,6 +249,10 @@ def _load_config() -> dict:
                 raise ValueError(f"config {path}: 'true_peak' must be between "
                                  f"{TRUE_PEAK_RANGE[0]:g} and {TRUE_PEAK_RANGE[1]:g} dBTP")
             cfg[key] = float(value)
+        elif key == "eq":
+            if not isinstance(value, str) or value not in EQ_PRESETS:
+                raise ValueError(f"config {path}: 'eq' must be one of {', '.join(EQ_PRESETS)}")
+            cfg[key] = value
     return cfg
 
 
@@ -290,6 +294,8 @@ def _apply_config(args, cfg: dict, *, watch: bool = False) -> None:
         args.true_peak = cfg["true_peak"]
     if getattr(args, "eq", None) is None and "eq" in cfg:
         args.eq = cfg["eq"]
+    if getattr(args, "out_dir", None) is None and "out_dir" in cfg:
+        args.out_dir = str(Path(cfg["out_dir"]).expanduser())
     if cfg.get("progress"):
         args.progress = True
 
@@ -1626,7 +1632,14 @@ def cmd_update(args) -> int:
             print("uvx installs resolve main on each run; for anything else:")
             print("  pip install --upgrade git+https://github.com/Timmy6942025/reuse-server")
         return 2 if args.check else 0
-    return _update_checkout(root, check=args.check, as_json=args.json)
+    try:
+        return _update_checkout(root, check=args.check, as_json=args.json)
+    except (OSError, subprocess.SubprocessError) as e:
+        if args.json:
+            print(json.dumps({"status": "error", "updated": False, "error": str(e)[:300]},
+                             sort_keys=True))
+        print(f"error: git failed: {e}", file=sys.stderr)
+        return 2 if args.check else 1
 
 
 def _refresh_skills(root: Path, old: str, new: str) -> None:
@@ -1845,6 +1858,7 @@ def _settings_hash(cfg: dict, args, ext: str) -> str:
                           "amp": args.amp, "mono": bool(args.mono), "start": args.start,
                           "end": args.end, "ext": ext, "pipeline": _pipeline_version(),
                           "silence": not args.no_silence_skip,
+                           "eq": getattr(args, "eq_gains", None),
                           "loudness": getattr(args, "loudness", None),
                           "true_peak": getattr(args, "true_peak", None)}, sort_keys=True)
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
@@ -1854,7 +1868,7 @@ def _load_manifest(out_dir: Path, *, keep_bad: bool = True) -> dict:
     """The batch manifest; {} when missing, and a copy kept when unreadable."""
     path = out_dir / MANIFEST
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return {"version": 1, "files": {}}
     except OSError as e:
@@ -2843,7 +2857,9 @@ class _ConsoleSync:
     fails the enhance. Jobs appear in the console's live activity log and
     Results library, and their result is downloadable there too.
     """
-    URL = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765")
+    @property
+    def URL(self) -> str:
+        return os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765")
 
     def __init__(self, filename: str, gpu: str = "L40S", out_fmt: str = "flac"):
         self.id = uuid.uuid4().hex[:12]
@@ -3816,8 +3832,17 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
         if cancelled:
             sync.send("cancelled", progress=1.0)
         elif rc == 0:
-            sync.send("done", progress=1.0, result_path=str(out_dir),
-                      size=sum(int(f.get("out_size") or 0) for f in man.man.get("files", {}).values()))
+            first_out = ""
+            for ent in man.man.get("files", {}).values():
+                if isinstance(ent, dict) and ent.get("status") == "done" and ent.get("output"):
+                    cand = out_dir / ent["output"]
+                    if cand.is_file():
+                        first_out = str(cand)
+                        break
+            total_size = sum(int(f.get("out_size") or 0) for f in man.man.get("files", {}).values())
+            sync.send("done", progress=1.0, result_path=first_out or None,
+                      size=Path(first_out).stat().st_size if first_out else total_size,
+                      batch_size=total_size)
         else:
             sync.send("error", message=error or "batch failed", progress=1.0)
         return rc
@@ -4081,7 +4106,7 @@ def cmd_enhance(args) -> int:
                     and not Path(local_inputs[0]).exists()):
                 return bad("two paths mean INPUT OUTPUT for local files; YouTube links run as a "
                            "batch - pass --out-dir DIR (outputs are named by the video title)")
-            if not yt.available():
+            if not yt.ready():
                 try:
                     yt.command()
                 except yt.YouTubeError as e:
@@ -4131,7 +4156,7 @@ def cmd_enhance(args) -> int:
             yt_plan = [it for it in yt_plan if (it.get("duration") or 0) >= min_dur]
         if limit is not None and limit >= 0:
             local_files = local_files[:limit]
-            yt_plan = yt_plan[:limit]
+            yt_plan = yt_plan[:max(0, limit - len(local_files))]
         if previous:
             print(f"skipping {len(previous)} previous output(s) (*.enhanced.* or in an output folder)",
                   file=sys.stderr)
@@ -4378,102 +4403,86 @@ def cmd_enhance(args) -> int:
                                                error="cancelled", youtube=yt_sources)))
             return 130
 
+    def single_fail(msg: str, code: int = 2) -> int:
+        print(msg, file=sys.stderr)
+        if getattr(args, "json", False):
+            clean = msg[len("error: "):] if msg.startswith("error: ") else msg
+            print(json.dumps({"error": clean}))
+        return code
+
     if len(paths) != 2:
-        print("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)",
-              file=sys.stderr)
-        return 2
+        return single_fail("error: reuse enhance INPUT OUTPUT  - or a folder/several files (--out-dir DIR)", 2)
     src, dst_arg = Path(paths[0]), paths[1]
     if not src.is_file():
-        print(f"error: {src} not found", file=sys.stderr)
-        return 2
+        return single_fail(f"error: {src} not found", 2)
     dst = Path(dst_arg)
     if getattr(args, "name", None):
         stem = str(args.name).strip()
         if not stem or "/" in stem or "\\" in stem or stem in (".", ".."):
-            print("error: --name must be a plain filename stem", file=sys.stderr)
-            return 2
+            return single_fail("error: --name must be a plain filename stem", 2)
         dst = dst.with_name(stem + dst.suffix)
     dry_run = bool(getattr(args, "dry_run", False))
     if not dry_run:
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)  # never spend a GPU run on a bad path
         except OSError as e:
-            print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
-            return 2
+            return single_fail(f"error: cannot write to {dst.parent}: {e}", 2)
     if _too_long(dst):
-        print(f"error: output path is too long ({len(os.fsencode(dst))} bytes)", file=sys.stderr)
-        return 2
+        return single_fail(f"error: output path is too long ({len(os.fsencode(dst))} bytes)", 2)
     blocked = _output_blocked(dst)
     if blocked:
-        print(f"error: {blocked}", file=sys.stderr)
-        return 2
+        return single_fail(f"error: {blocked}", 2)
     if not dry_run:
         try:
             with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".reuse-write-", delete=True):
                 pass
         except OSError as e:
-            print(f"error: cannot write to {dst.parent}: {e}", file=sys.stderr)
-            return 2
+            return single_fail(f"error: cannot write to {dst.parent}: {e}", 2)
     from reuse_core.audio import probe
     try:
         info = probe(src)
         dur = info.duration_s
     except Exception as e:
-        print(f"error: cannot read {src}: {_short_err(e)}", file=sys.stderr)
-        return 2
+        return single_fail(f"error: cannot read {src}: {_short_err(e)}", 2)
     ext = Path(dst_arg).suffix.lower().lstrip(".") or "flac"
     want = ext if ext in ("wav", "flac", "mp3", "m4a", "mp4") else "flac"
     if not _ffmpeg_can_write(ext):
-        print(f"error: unsupported output format .{ext} - ffmpeg cannot write it "
-              "(use .flac, .wav, .mp3, .m4a or .mp4)", file=sys.stderr)
-        return 2
+        return single_fail(f"error: unsupported output format .{ext} - ffmpeg cannot write it "
+              "(use .flac, .wav, .mp3, .m4a or .mp4)", 2)
     if args.loudness is not None:
         loud_ext = "aac" if ext == "mp4" else ext
         codec = _LOUDNESS_CODECS.get(loud_ext)
         if codec is None:
-            print(f"error: --loudness does not support .{ext} output - use .flac, .wav, "
-                  ".mp3, .m4a, .mp4, .ogg or .opus", file=sys.stderr)
-            return 2
+            return single_fail(f"error: --loudness does not support .{ext} output - use .flac, .wav, "
+                  ".mp3, .m4a, .mp4, .ogg or .opus", 2)
         encoders = _ffmpeg_encoders()
         if encoders is not None and codec[-1] not in encoders:
-            print(f"error: --loudness needs the {codec[-1]} encoder for .{ext} output, "
-                  "which this ffmpeg does not have", file=sys.stderr)
-            return 2
+            return single_fail(f"error: --loudness needs the {codec[-1]} encoder for .{ext} output, "
+                  "which this ffmpeg does not have", 2)
     ch_err = _channel_error(want, info.channels, args.mono)
     if ch_err:
-        print(f"error: {ch_err}", file=sys.stderr)
-        return 2
+        return single_fail(f"error: {ch_err}", 2)
     if src.suffix.lower() in _VIDEO_CONTAINERS:
         dur = _audio_duration(src) or dur  # crop the audio track, not the picture
     if args.start >= dur or (args.end > 0 and args.end <= args.start):
-        print(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", file=sys.stderr)
-        return 2
+        return single_fail(f"error: invalid crop {args.start:g}-{args.end or dur:g} s of {dur:g} s", 2)
     eff = max(0.0, min(args.end or dur, dur) - args.start)
     if cfg["window"] <= 0 and cfg["hop"] > 0:
         w, _ = window_hop(0, cfg["hop"], eff)
         if cfg["hop"] > w:
-            print(f"error: hop ({cfg['hop']:g} s) must not exceed the automatic window "
-                  f"({w:g} s)", file=sys.stderr)
-            return 2
+            return single_fail(f"error: hop ({cfg['hop']:g} s) must not exceed the automatic window "
+                  f"({w:g} s)", 2)
     if want == "mp4" and not _has_video(src):
-        print("error: MP4 output needs a video input - this file has no video stream",
-              file=sys.stderr)
-        return 2
+        return single_fail("error: MP4 output needs a video input - this file has no video stream", 2)
     if dst.exists():
         if dst.resolve() == src.resolve():
-            print(f"error: refusing to overwrite the input file {src} - pass a different output",
-                  file=sys.stderr)
-            return 2
+            return single_fail(f"error: refusing to overwrite the input file {src} - pass a different output", 2)
         if dst.is_dir():
-            print(f"error: {dst} is a folder - pass a file name, or --out-dir for a batch",
-                  file=sys.stderr)
-            return 2
+            return single_fail(f"error: {dst} is a folder - pass a file name, or --out-dir for a batch", 2)
         if not force:
             hint = ("  (two paths mean INPUT OUTPUT; use --out-dir for a batch)"
                     if dst.suffix.lower() in AUDIO_EXT else "")
-            print(f"error: {dst} already exists - pass --force to overwrite it.{hint}",
-                  file=sys.stderr)
-            return 2
+            return single_fail(f"error: {dst} already exists - pass --force to overwrite it.{hint}", 2)
     if dry_run:
         args.out_ext = ext
         return _estimate([src], cfg, args, durations={src: eff})
@@ -4558,8 +4567,7 @@ def cmd_enhance(args) -> int:
         with open(src, "rb"):
             pass
     except OSError as e:
-        print(f"error: cannot read {src}: {e}", file=sys.stderr)
-        return 1
+        return single_fail(f"error: cannot read {src}: {e}", 1)
 
     # Transcode the upload payload (WAV -> FLAC) while Modal sets up the app:
     # the local ffmpeg pass is ~0.5-0.8 s and `app.run()` is ~3 s of network
@@ -4646,17 +4654,14 @@ def cmd_enhance(args) -> int:
 
     if "error" in upload:
         sync.send("error", message=str(upload["error"]))
-        print(f"error: cannot read {src}: {upload['error']}", file=sys.stderr)
-        return 1
+        return single_fail(f"error: cannot read {src}: {upload['error']}", 1)
     print(file=sys.stderr)
     if err:
         sync.send("error", message=err)
-        print(f"error: {err}", file=sys.stderr)
-        return 1
+        return single_fail(f"error: {err}", 1)
     if not part.exists() or part.stat().st_size == 0:
         sync.send("error", message="the job returned no audio")
-        print("error: the job returned no audio", file=sys.stderr)
-        return 1
+        return single_fail("error: the job returned no audio", 1)
     local = None
     loud_report = None
     try:
@@ -4668,16 +4673,14 @@ def cmd_enhance(args) -> int:
             r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(tmp), str(local)],
                                capture_output=True, text=True)
             if r.returncode != 0:
-                print(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", file=sys.stderr)
-                return 1
+                return single_fail(f"error: ffmpeg could not write {dst}: {r.stderr[-300:]}", 1)
         if args.loudness is not None:
             try:
                 loud_report = _normalize_loudness(local, ext, args.loudness, args.true_peak,
                                                   input_path=src, start=args.start,
                                                   duration=eff)
             except Exception as e:
-                print(f"error: loudness processing failed: {e}", file=sys.stderr)
-                return 1
+                return single_fail(f"error: loudness processing failed: {e}", 1)
         os.replace(local, dst)
         local = None
         if eq_gains:
@@ -4686,8 +4689,7 @@ def cmd_enhance(args) -> int:
         print("\ncancelled", file=sys.stderr)
         return 130
     except OSError as e:
-        print(f"error: cannot write {dst}: {e}", file=sys.stderr)
-        return 1
+        return single_fail(f"error: cannot write {dst}: {e}", 1)
     finally:
         _unlink(local)
     wall = time.time() - t0
@@ -4727,20 +4729,34 @@ WATCH_PARTIAL_SUFFIXES = {".part", ".tmp", ".download", ".crdownload", ".partial
 
 def cmd_transcript(args) -> int:
     """Search a YouTube video's auto-subtitles for a phrase and print timestamps."""
-    import xml.etree.ElementTree as ET
-
-    url = str(args.url)
-    if not yt.available():
+    url_raw = str(args.url)
+    try:
+        url = yt.normalize(url_raw)
+    except yt.YouTubeError:
+        url = url_raw  # non-YouTube URL: still pass it safely after --
+    if not yt.ready():
         print(f"error: {yt.INSTALL_HINT}", file=sys.stderr)
+        return 2
+    try:
+        cookie_args = yt.cookies_args()
+    except yt.YouTubeError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory(prefix="reuse_subs_") as d:
         cmd = [*yt.command(), "--no-playlist", "--skip-download", "--write-auto-subs",
-               "--sub-langs", "en.*", "--sub-format", "vtt", *yt.cookies_args(),
-               "-o", str(Path(d) / "%(id)s"), url]
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+               "--sub-langs", "en.*", "--sub-format", "vtt", *cookie_args,
+               "-o", str(Path(d) / "%(id)s"), "--", url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"error: could not fetch subtitles: {e}", file=sys.stderr)
+            return 1
         subs = list(Path(d).glob("*.vtt"))
         if r.returncode != 0 or not subs:
-            print(f"error: no subtitles available for that video: {r.stderr[-300:]}", file=sys.stderr)
+            hint = (" (YouTube may require a signed-in session or the native downloader: "
+                    f"{yt.SETUP_HINT})" if yt._is_bot_check(r.stderr) or "sign in" in r.stderr.lower() else "")
+            print(f"error: no subtitles available for that video: {r.stderr[-300:]}{hint}",
+                  file=sys.stderr)
             return 1
         text = subs[0].read_text(errors="replace")
         query = " ".join(str(args.query or "").strip().lower().split())
@@ -4774,22 +4790,32 @@ def cmd_init(args) -> int:
 
     print("RE-USE setup")
     if importlib.util.find_spec("yt_dlp") is None and not shutil.which("yt-dlp"):
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "yt-dlp"], check=False)
-        print("yt-dlp: " + ("installed" if r.returncode == 0 else "could not install - run `pip install yt-dlp`"))
+        try:
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "yt-dlp"], check=False)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        print("yt-dlp: " + ("installed" if ok else "could not install - run `pip install yt-dlp`"))
     else:
         print("yt-dlp: ok")
     npx = shutil.which("npx")
     if npx:
-        r = subprocess.run([npx, "--yes", "skills", "add", "Timmy6942025/reuse-server", "-g", "-y"],
-                           check=False, capture_output=True, text=True, timeout=180)
-        print("skills: " + ("installed globally in ~/.agents/skills" if r.returncode == 0
+        try:
+            r = subprocess.run([npx, "--yes", "skills", "add", "Timmy6942025/reuse-server", "-g", "-y"],
+                               check=False, capture_output=True, text=True, timeout=180)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        print("skills: " + ("installed globally in ~/.agents/skills" if ok
                             else "install failed - run `npx skills add Timmy6942025/reuse-server -g`"))
     else:
         print("skills: npx not found - read skills/reuse/SKILL.md from the repo")
-    if not _run_modal_cli("token", "info", timeout=30).returncode == 0:
-        print("Modal: not signed in - run `modal setup` (needed once for GPU jobs)")
-    else:
-        print("Modal: signed in")
+    try:
+        signed_in = _run_modal_cli("token", "info", timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        signed_in = False
+    print("Modal: signed in" if signed_in
+          else "Modal: not signed in - run `modal setup` (needed once for GPU jobs)")
     return cmd_doctor(args)
 
 
@@ -4801,7 +4827,12 @@ def _console_job(base: str, job: str) -> tuple[dict | None, int]:
 
     try:
         with urllib.request.urlopen(f"{base}/jobs/{urllib.parse.quote(job)}", timeout=5) as r:
-            return json.loads(r.read().decode()), 0
+            st = json.loads(r.read().decode())
+            if not isinstance(st, dict):
+                return None, 3
+            if st.get("stage") == "unknown":
+                return None, 1
+            return st, 0
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None, 1
@@ -4822,12 +4853,15 @@ def _job_eta(st: dict) -> str:
 
 def cmd_status(args) -> int:
     """One-shot status/ETA for a console or CLI job (does not wait)."""
+    import urllib.parse
+
     base = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765").rstrip("/")
     job = str(args.job)
     st, code = _console_job(base, job)
     if st is None:
-        print(f"error: {'job ' + job + ' not found' if code == 1 else 'cannot reach the console at ' + base + ' - start it with `reuse web`'}",
-              file=sys.stderr)
+        msg = (f"job {job} not found" if code == 1
+               else f"cannot reach the console at {base} - start it with `reuse web`")
+        print(f"error: {msg}", file=sys.stderr)
         return code
     stage = st.get("stage") or "unknown"
     prog = float(st.get("progress") or 0.0)
@@ -4835,7 +4869,8 @@ def cmd_status(args) -> int:
            "elapsed": st.get("elapsed") or 0, "eta": _job_eta(st),
            "filename": st.get("filename") or "", "gpu": st.get("gpu") or "",
            "message": st.get("message") or "",
-           "result_url": f"{base}/jobs/{job}/result" if stage == "done" else ""}
+           "result_url": (f"{base}/jobs/{urllib.parse.quote(job)}/result"
+                          if stage == "done" else "")}
     if getattr(args, "json", False):
         print(json.dumps(out))
     else:
@@ -4848,7 +4883,7 @@ def cmd_status(args) -> int:
             print(f"result: {out['result_url']}")
         if out["message"]:
             print(out["message"], file=sys.stderr)
-    return 0 if stage in ("done", "error", "cancelled", "unknown") else 0
+    return 1 if stage in ("error", "cancelled", "unknown") else 0
 
 
 def cmd_wait(args) -> int:
@@ -4859,13 +4894,21 @@ def cmd_wait(args) -> int:
 
     base = os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765").rstrip("/")
     job = str(args.job)
-    deadline = time.time() + max(1.0, float(getattr(args, "timeout", 14400) or 14400))
+    t_raw = getattr(args, "timeout", 14400)
+    t_val = 14400.0 if t_raw is None else float(t_raw)
+    if not math.isfinite(t_val) or t_val < 0:
+        print("error: --timeout must be a finite number of seconds >= 0", file=sys.stderr)
+        return 2
+    deadline = time.time() + t_val
     last = ""
     try:
         while time.time() < deadline:
             try:
                 with urllib.request.urlopen(f"{base}/jobs/{urllib.parse.quote(job)}", timeout=5) as r:
                     st = json.loads(r.read().decode())
+                if not isinstance(st, dict):
+                    print("error: console returned an unexpected job response", file=sys.stderr)
+                    return 3
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     print(f"error: job {job} not found in the console at {base}", file=sys.stderr)
@@ -4882,12 +4925,23 @@ def cmd_wait(args) -> int:
                 print(line, file=sys.stderr)
                 last = line
             if stage in ("done", "error", "cancelled", "unknown"):
+                gpu = st.get("gpu") or "L40S"
+                elapsed = float(st.get("elapsed") or 0.0)
+                out = {"job": job,
+                       "result_url": (f"{base}/jobs/{urllib.parse.quote(job)}/result"
+                                      if stage == "done" else ""),
+                       "result_path": st.get("output_path") or "",
+                       "wall_s": elapsed, "cost_usd": round(price_seconds(elapsed, gpu), 4),
+                       **st}
                 if getattr(args, "json", False):
-                    print(json.dumps({"job": job, **st}))
+                    print(json.dumps(out))
                 else:
                     if stage == "done":
-                        print(f"result: {base}/jobs/{job}/result "
-                              f"({st.get('duration') or '?'} s, {st.get('size') or '?'} bytes)")
+                        path = out["result_path"]
+                        print(f"result: {path or out['result_url']} "
+                              f"({st.get('duration') or '?'} s audio, "
+                              f"{st.get('size') or '?'} bytes, {elapsed:.1f} s, "
+                              f"~${out['cost_usd']:.3f})")
                     else:
                         print(st.get("message") or stage, file=sys.stderr)
                 return 0 if stage == "done" else 1
@@ -4896,6 +4950,8 @@ def cmd_wait(args) -> int:
         return 130
     print("error: timed out waiting for the job", file=sys.stderr)
     return 1
+
+
 WATCH_MEDIA_EXT = AUDIO_EXT
 
 
@@ -4990,6 +5046,8 @@ def _watch_enhance_args(args, wave: list[Path], out_dir: Path) -> argparse.Names
         deployed=bool(getattr(args, "deployed", False)),
         loudness=getattr(args, "loudness", None),
         true_peak=getattr(args, "true_peak", None),
+        eq=getattr(args, "eq", None),
+        eq_bands=getattr(args, "eq_bands", None),
         _parser=None,
     )
 
@@ -5139,6 +5197,8 @@ def _quick_action_script(command: str | None = None) -> str:
     return f"""#!/bin/bash
 # Enhance the files selected in Finder with reuse.
 set -u
+# Finder/Automator run with PATH=/usr/bin:/bin:/usr/sbin:/sbin: add brew dirs
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH
 reuse_enhance() {{
   {cmd} enhance "$@"
 }}
@@ -5434,6 +5494,10 @@ _reuse() {
         'watch:watch a folder and enhance new files'
         'quick-action:install or remove the macOS Finder Quick Action'
         'youtube-setup:build the native YouTube downloader (blood-yt) for bot-check fallback'
+        'wait:wait for a console job and print its result'
+        'status:one-shot status and ETA for a job'
+        'init:one-command setup'
+        'transcript:search YouTube auto-subtitles for a phrase'
         'completion:print a shell completion script'
     )
     if (( CURRENT == 2 )); then
@@ -5456,6 +5520,12 @@ _reuse() {
                 '--mono[mix down to mono]' \
                 '--no-silence-skip[disable silence skipping]' \
                 '--force[overwrite existing output]' \
+                '--eq[post-process EQ preset]:preset:(flat voice music bass treble deess)' \
+                '--eq-bands[custom EQ FREQ:DB bands]:bands:' \
+                '--limit[enhance at most the first N inputs]:N:' \
+                '--min-duration[skip inputs shorter than S seconds]:S:' \
+                '--name[single-file output stem]:stem:' \
+                '--open[open the finished output in the default app]' \
                 '--out-dir[batch output folder]:folder:_files -/' \
                 '--out-ext[batch output format]:format:(flac wav mp3 m4a mp4)' \
                 '--preserve-tree[mirror input folders]' \
@@ -5514,6 +5584,18 @@ _reuse() {
             ;;
         completion)
             _values 'shell' bash zsh fish
+            ;;
+        wait)
+            _arguments '--timeout[wait limit in seconds]:S:' '--json[machine-readable output]'
+            ;;
+        status)
+            _arguments '--json[machine-readable output]'
+            ;;
+        init)
+            _arguments '-h[show help]' '--help[show help]'
+            ;;
+        transcript)
+            _arguments '--query[phrase to find]:query:' '--json[machine-readable output]'
             ;;
     esac
 }
@@ -5605,6 +5687,11 @@ complete -c reuse -n "__fish_seen_subcommand_from web" -l passthrough -r -F -d "
 complete -c reuse -n "__fish_seen_subcommand_from quick-action" -a "install uninstall" -d "action"
 complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l force -d "rebuild even if installed"
 complete -c reuse -n "__fish_seen_subcommand_from youtube-setup" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from status" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from wait" -l timeout -x -d "wait limit in seconds"
+complete -c reuse -n "__fish_seen_subcommand_from wait" -l json -d "machine-readable output"
+complete -c reuse -n "__fish_seen_subcommand_from transcript" -l query -x -d "phrase to find"
+complete -c reuse -n "__fish_seen_subcommand_from transcript" -l json -d "machine-readable output"
 complete -c reuse -n "__fish_seen_subcommand_from completion" -a "bash zsh fish" -d "shell"
 '''
 
@@ -5730,7 +5817,16 @@ def main(argv=None) -> int:
     dp.set_defaults(func=cmd_deploy)
 
     w = sub.add_parser("web", help="serve the local web console (needs a checkout)")
-    w.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765)")
+    def _port(text: str) -> int:
+        try:
+            p = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError("port must be an integer") from None
+        if not 1 <= p <= 65535:
+            raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+        return p
+
+    w.add_argument("--port", type=_port, default=8765, help="port on 127.0.0.1 (default 8765)")
     w.add_argument("--stub", action="store_true", help="fake backend: no GPU, echoes the input")
     w.add_argument("--passthrough", help="file every finished job returns (handy with --stub)")
     w.set_defaults(func=cmd_web)

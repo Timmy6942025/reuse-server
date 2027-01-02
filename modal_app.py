@@ -88,6 +88,7 @@ DEFAULT_CALLBACK_RETRY_S = 0.5
 DEFAULT_UPLOAD_TIMEOUT_S = 300.0
 DEFAULT_REQUEST_TIMEOUT_S = 300.0
 CALLBACK_CLAIM_TTL_S = 60.0
+CALLBACK_MAX_TRIES = 5  # stop retrying a dead callback URL after this
 
 _STORE_LOCK = threading.RLock()
 
@@ -641,6 +642,10 @@ def _claim_callback(store, key: str, rec: dict, now: float) -> dict | None:
     try:
         if claim and now - float(claim) < CALLBACK_CLAIM_TTL_S:
             return None
+        if now < float(rec.get("callback_next_try") or 0):
+            return None
+        if int(rec.get("callback_tries") or 0) >= CALLBACK_MAX_TRIES:
+            return None
     except (TypeError, ValueError):
         pass
     claimed = {**rec, "callback_claim": now, "callback_at": round(now)}
@@ -658,14 +663,27 @@ def _finish_callback(store, key: str, result: dict, now: float) -> None:
             cur = store.get(key)
             if not isinstance(cur, dict):
                 return
-            upd = {**cur, "callback_ok": bool(result.get("ok")),
-                   "callback_sent": bool(result.get("ok")),
+            ok = bool(result.get("ok"))
+            try:
+                prev_tries = int(cur.get("callback_tries") or 0)
+            except (TypeError, ValueError):
+                prev_tries = 0
+            upd = {**cur, "callback_ok": ok,
+                   "callback_sent": ok,
                    "callback_status": result.get("status", 0),
                    "callback_error": result.get("error", ""),
                    "callback_attempts": result.get("attempts", 0)}
             upd.pop("callback_claim", None)
-            if result.get("ok"):
+            if ok:
                 upd["callback_at"] = round(now)
+                upd["callback_tries"] = 0
+                upd.pop("callback_next_try", None)
+            else:
+                tries = prev_tries + 1
+                upd["callback_tries"] = tries
+                base = _callback_retry_s()
+                upd["callback_next_try"] = (0 if base <= 0
+                                            else round(now + min(300.0, base * (2 ** (tries - 1)))))
             _write_record(store, key, upd)
     except Exception:
         pass
@@ -1490,23 +1508,36 @@ def _run_web_batch(enh_factory, batch_id: str, process=None, root: str | None = 
                             cf["status"] = "running"
                     cur["index"] = _i
                     cur["elapsed"] = round(time.time() - t0, 1)
-                    if not _write_record(batches, batch_id, cur):
+                    if not _write_record(batches, batch_id, cur) and \
+                            _is_deleted(batches, batch_id):
                         cancel_event.set()
                         raise RuntimeError("cancelled")
 
             try:
                 if not src.is_file():
                     raise FileNotFoundError(f"input missing: {src.name}")
-                audio = src.read_bytes()
-                process(enh_factory(params.get("amp") or "bf16"), audio, suffix,
-                        _sr_param(params),
-                        float(params.get("window") or 0.0), float(params.get("hop") or 0.0),
-                        str(params.get("silence_skip", "true")).lower() != "false",
-                        report, ext,
-                        mono=str(params.get("mono")).lower() == "true",
-                        start=float(params.get("start") or 0.0),
-                        end=float(params.get("end") or 0.0),
-                        out_path=str(dst), cancel=cancel_event)
+                if process is process_audio:
+                    # decode straight from the staged file: no whole-file copy in RAM
+                    process(enh_factory(params.get("amp") or "bf16"), None, suffix,
+                            _sr_param(params),
+                            float(params.get("window") or 0.0), float(params.get("hop") or 0.0),
+                            str(params.get("silence_skip", "true")).lower() != "false",
+                            report, ext,
+                            mono=str(params.get("mono")).lower() == "true",
+                            start=float(params.get("start") or 0.0),
+                            end=float(params.get("end") or 0.0),
+                            out_path=str(dst), cancel=cancel_event, audio_path=str(src))
+                else:
+                    audio = src.read_bytes()
+                    process(enh_factory(params.get("amp") or "bf16"), audio, suffix,
+                            _sr_param(params),
+                            float(params.get("window") or 0.0), float(params.get("hop") or 0.0),
+                            str(params.get("silence_skip", "true")).lower() != "false",
+                            report, ext,
+                            mono=str(params.get("mono")).lower() == "true",
+                            start=float(params.get("start") or 0.0),
+                            end=float(params.get("end") or 0.0),
+                            out_path=str(dst), cancel=cancel_event)
                 size = dst.stat().st_size if dst.is_file() else 0
                 if not size:
                     raise RuntimeError("encoder returned no output")
@@ -1794,15 +1825,7 @@ def _run_job(enh, job_id: str, audio: bytes, suffix: str, sr: int, window: float
         process_audio(enh, audio, suffix, sr, window, hop,
                       silence_skip, report, ext, mono=mono, start=start, end=end,
                       out_path=target)
-        for attempt in range(3):
-            try:
-                results.commit()
-                break
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(1)
-                results.reload()  # another container committed first
+        _volume_commit()
         report("done", size=os.path.getsize(target), fmt=ext)
         _maybe_callback_job(job_id)
     except Exception as e:  # surface real errors to the UI
@@ -2294,6 +2317,13 @@ def _web_api(token: str | None = None, index_path: str | None = None):
             if not st or st.get("stage") in ("done", "error", "cancelled"):
                 return {"cancelled": False}
             jobs["cancel:" + job_id] = {"updated_at": round(time.time())}
+            if st.get("stage") == "submitted":
+                # the container may never start: settle the record now instead
+                # of leaving it "submitted" until the 4 h deadline
+                upd = {**st, "stage": "cancelled", "finished": round(time.time()),
+                       "message": "cancelled", "updated_at": round(time.time())}
+                if not _is_deleted(jobs, job_id):
+                    _write_record(jobs, job_id, upd)
         return {"cancelled": True}
 
     @api.get("/jobs/{job_id}")
@@ -2313,8 +2343,11 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                         cur = jobs.get(job_id)
                     except Exception:
                         cur = None
-                    if cur is not None:
+                    if (cur is not None and cur.get("stage") not in ("done", "error", "cancelled")
+                            and time.time() > float(cur.get("deadline") or "inf")):
                         _write_record(jobs, job_id, {**st, "updated_at": round(time.time())})
+                    elif cur is not None:
+                        st = cur
         if st.get("stage") in ("done", "error", "cancelled"):
             _maybe_callback_job(job_id)
             with _STORE_LOCK:
@@ -2723,8 +2756,12 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                         cur = batches.get(batch_id)
                     except Exception:
                         cur = None
-                    if cur is not None:
+                    if (cur is not None and cur.get("stage") not in TERMINAL
+                            and cur.get("deadline")
+                            and time.time() > float(cur["deadline"])):
                         _write_record(batches, batch_id, rec)
+                    elif cur is not None:
+                        rec = cur
         if rec.get("stage") in ("done", "error", "cancelled"):
             _maybe_callback_batch(batch_id)
             with _STORE_LOCK:
@@ -2857,6 +2894,19 @@ def _web_api(token: str | None = None, index_path: str | None = None):
                     batches.pop(k, None)
                     try:
                         target = _batch_dir(k)
+                        if target is not None:
+                            shutil.rmtree(target, ignore_errors=True)
+                    except OSError:
+                        pass
+            for k, v in list(ingests.items()):
+                if not isinstance(v, dict) or _is_meta_key(k):
+                    continue
+                if v.get("stage") in TERMINAL:
+                    freed += int(v.get("size") or 0)
+                    ingests["deleted:" + str(k)] = {"updated_at": now}
+                    ingests.pop(k, None)
+                    try:
+                        target = _yt_dir(str(k))
                         if target is not None:
                             shutil.rmtree(target, ignore_errors=True)
                     except OSError:

@@ -241,23 +241,14 @@ path that falls back to ephemeral `modal run` when nothing is deployed.
    batches. Download failures also appear in `failed_files` keyed by the video
    URL and count in `failed`.
 
-   **Faster startup (optional, disabled by default):** reuse-server is
-   local-only and never meant to be deployed. `reuse deploy` refuses unless
-   `REUSE_ALLOW_DEPLOY=1` is set explicitly; do not deploy. `reuse deploy --stop`
-   stops an existing deployment. If a deployment already exists, `reuse deploy`
-   deploys `modal_app.py` once (prints the app id/URL) and `reuse deploy --web
-   --token TOKEN` (or `REUSE_WEB_TOKEN=... reuse deploy --web`) also enables the
-   deployed web console; plain `reuse deploy` without a token leaves the web
-   endpoint disabled (`503`). Then `reuse enhance ... --deployed` (or
-   `REUSE_DEPLOYED=1`) runs on the deployed app so Modal's GPU memory snapshot
-   applies: measured restored startup is 1.8-3.9 s call -> first event (first
-   hit 10.5 s while creating the snapshot) versus 8.8 s call -> first event /
-   12.4 s process -> first event ephemeral. If the app is not deployed or
-   unreachable, the run prints one note and falls back to the ephemeral
-   `modal run` path. Modal snapshots are per worker type, so the first few
-   calls of a fresh deployment may each create one (10-17 s); later calls on a
-   warm worker type restore in 1.8-3.9 s. A deployed app also bills up to 10 s
-   scaledown idle after its last call.
+   **Faster startup (read-only note; never deploy):** reuse-server is
+local-only and never meant to be deployed - never run `reuse deploy` or
+`modal deploy` and never set `REUSE_ALLOW_DEPLOY=1`. If (and only if) a
+deployment already exists, `reuse enhance ... --deployed` (or
+`REUSE_DEPLOYED=1`) uses it so Modal's GPU memory snapshot applies; when
+nothing is deployed it prints one note and falls back to the ephemeral
+`modal run` path. `reuse deploy --stop` is allowed and stops an existing
+deployment.
 
 4. **Verify** the result: `ffprobe out.wav` should show the same sample rate
    and channel count as the input and a matching duration (cropped length when
@@ -418,7 +409,7 @@ YouTube downloads/ingest records and their `/results/yt/{id}` staging dirs).
 Ops hardening is configurable: per-token/IP rate limiting
 (`REUSE_RATE_LIMIT_RPM` default 120, `REUSE_RATE_LIMIT_BURST` default 40;
 `X-Forwarded-For` is ignored unless `REUSE_TRUSTED_PROXY_HOPS` is set), upload
-caps (`REUSE_MAX_FILE_MB` default 8192, `REUSE_MAX_TOTAL_MB` default 262144,
+caps for the local `reuse web` console (`REUSE_MAX_FILE_MB` default 8192, `REUSE_MAX_TOTAL_MB` default 262144; the deployed console uses 512 / 1024,
 `REUSE_MAX_STORE_MB` default 1024, `REUSE_MAX_BATCH_FILES` default 500,
 enforced atomically within a container for uploads, batch ingests and YouTube
 downloads; Modal Dicts have no compare-and-set and the lock is per-container,
@@ -617,9 +608,10 @@ console", or similar, do this - the console is local-only on 127.0.0.1:
    - Or run `reuse enhance ...` from the CLI while the console is up: the job
      syncs live into the same console (`/cli/sync`), prints its own deep link
      `console: http://127.0.0.1:8765/?job=<id>`, and the same live bar shows it.
-4. **After it started**: the deep link lands on the exact run; finished runs
-   open the result, running ones show the live bar. Mid-run "how much
-   longer?" -> `reuse status <id>`.
+4. **After it started**: the deep link lands on the exact run (local console
+   merges server jobs into the Results drawer, so CLI/agent jobs work too);
+   finished runs open the result, running ones show the live bar. Mid-run
+   "how much longer?" -> `reuse status <id>`.
    In the console, tick **Save next to input** once (pick the input folder) and
    enhanced files are written straight into that folder automatically - no
    manual Download step. From the CLI, the equivalent is
@@ -639,10 +631,11 @@ console", or similar, do this - the console is local-only on 127.0.0.1:
   has the same Crop (s) start/end inputs and uses them automatically.
 - Always confirm a YouTube match before spending GPU money: show title,
   channel, duration, thumbnail and link, then wait for "yes".
-- For age-restricted/private videos, tell the user to sign in to YouTube in
-  the browser they are using RE-USE in and pick that browser in the console's
-  console detects it from the browser automatically (or set
-  `REUSE_YT_COOKIES_FROM_BROWSER`). No cookie export or devtools needed.
+- For age-restricted/private videos, the console shows a one-line
+  "Sign in to YouTube" hint with a "load cookies.txt" link: the user exports a
+  Netscape cookies.txt once from a browser extension and picks it there (no
+  OS keychain prompt). For CLI runs use `REUSE_YT_COOKIES=/path/to/cookies.txt`
+  or `REUSE_YT_COOKIES_FROM_BROWSER=chrome|safari|firefox|edge`.
 - For huge files, the console now streams uploads to disk (8 GB default cap,
   raise with `REUSE_MAX_FILE_MB`); just run it, no special steps.
 - Report back with output path, duration, sample rate, and cost.
@@ -672,9 +665,14 @@ console", or similar, do this - the console is local-only on 127.0.0.1:
   globally (`~/.agents/skills`), checks Modal sign-in and runs `reuse doctor`.
   If something fails, check `reuse doctor` before asking the user: not signed
   in -> `modal setup`; missing yt-dlp -> `pip install yt-dlp`; bot-check ->
-  `reuse youtube-setup` (needs a checkout); age-restricted -> sign into YouTube in the browser
-  in their browser - the console detects it automatically.
+  `reuse youtube-setup` (needs a checkout); age-restricted -> load a
+  cookies.txt in the console (or set `REUSE_YT_COOKIES`).
+- **Wait/status**: `reuse wait <job> --timeout S --json`, `reuse status <job> --json` and `reuse transcript <url> --query TEXT --json` give structured output; `--timeout` is the wait limit in seconds.
 - **Delivery**: `--name STEM` names the single-file output, `--out-dir` picks
   the folder, `--open` opens the finished file (or batch folder) in the
   default app. For "send it to me", report the absolute path and offer to
   open it.
+
+
+Default rate is auto (`--sr 0` in CLI, "Auto · content" in the web console): each
+file is processed at its own content rate, not forced to 48 kHz.

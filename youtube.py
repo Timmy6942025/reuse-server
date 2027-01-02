@@ -51,7 +51,14 @@ BLOOD_ENV = "REUSE_BLOOD_YT"      # path to the blood-yt binary
 BLOOD_TOOLCHAIN_ENV = "REUSE_BLOOD"  # path to the blood compiler
 BLOOD_TOOLCHAIN_VERSION = "v0.0.27"
 BLOOD_INSTALL_URL = "https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh"
-BLOOD_TIMEOUT_S = 3600
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(30.0, float(os.environ.get(name) or default))
+    except ValueError:
+        return default
+
+
+BLOOD_TIMEOUT_S = _env_float("REUSE_BLOOD_TIMEOUT_S", 1800.0)
 COOKIES_ENV = "REUSE_YT_COOKIES"  # path to a Netscape cookies.txt
 COOKIES_CACHE = Path.home() / ".cache" / "reuse" / "cookies.txt"  # uploaded from the console
 COOKIES_FROM_BROWSER_ENV = "REUSE_YT_COOKIES_FROM_BROWSER"  # chrome | safari | firefox | edge
@@ -134,7 +141,9 @@ def ready() -> bool:
 
 
 def setup_available() -> bool:
-    """Whether this checkout can build blood-yt (the blood/yt sources are present)."""
+    """Whether this machine can build blood-yt (sources present + supported OS)."""
+    if os.name == "nt" or sys.platform.startswith("win"):
+        return False  # blood/yt has no Windows target
     return (blood_repo() / "package.blood").is_file()
 
 
@@ -266,6 +275,10 @@ def setup_blood(force: bool = False, log=None) -> dict:
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         if out:
             note(out[-1000:])
+        if r.returncode != 0:
+            return {"ok": False, "path": "", "already": False,
+                    "error": f"blood pkg fetch failed (exit {r.returncode})",
+                    "log": "\n".join(logs)[-4000:]}
         note("building blood-yt ...")
         r = subprocess.run(_toolchain_cmd(toolchain, ["build", "-o", str(tmp)]), cwd=str(repo),
                            capture_output=True, text=True, errors="replace", timeout=600,
@@ -332,10 +345,10 @@ def cookies_args(browser: str | None = None) -> list[str]:
         except OSError:
             raise YouTubeError(f"{COOKIES_ENV} is not a readable file: {p}", "error") from None
         return ["--cookies", str(p)]
-    if COOKIES_CACHE.is_file() and COOKIES_CACHE.stat().st_size > 0:
-        return ["--cookies", str(COOKIES_CACHE)]
     if env_browser:
         return ["--cookies-from-browser", env_browser]
+    if COOKIES_CACHE.is_file() and COOKIES_CACHE.stat().st_size > 0:
+        return ["--cookies", str(COOKIES_CACHE)]
     return []
 
 
@@ -524,6 +537,9 @@ def _cookie_error(text: str) -> bool:
     low = (text or "").lower()
     return ("cookies database" in low or "cookie database" in low
             or "failed to decrypt" in low or "cannot decrypt" in low
+            or "may not be formatted correctly" in low
+            or "does not look like a netscape" in low
+            or "# netscape http cookie file" in low and "cookie" in low
             or "cookies" in low and ("keyring" in low or "keychain" in low))
 
 
@@ -533,11 +549,13 @@ def _ytdlp_resolve(url: str, deadline: float, cookies_from_browser: str | None =
     args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
             "--no-warnings", "--no-progress", *cookie_args, url]
     last_timeout: YouTubeError | None = None
-    for attempt in range(2):
+    transient_tries = 0
+    cookie_note = ""
+    while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if attempt == 0:
+        if transient_tries == 0:
             per_attempt = min(remaining, max(0.1, (remaining - RETRY_BACKOFF_S) / 2))
         else:
             per_attempt = remaining
@@ -546,7 +564,8 @@ def _ytdlp_resolve(url: str, deadline: float, cookies_from_browser: str | None =
                                timeout=per_attempt)
         except subprocess.TimeoutExpired:
             last_timeout = YouTubeError("YouTube took too long to answer - try again", "timeout")
-            if attempt == 0 and deadline - time.monotonic() > RETRY_BACKOFF_S:
+            if transient_tries == 0 and deadline - time.monotonic() > RETRY_BACKOFF_S:
+                transient_tries += 1
                 time.sleep(RETRY_BACKOFF_S)
                 continue
             raise last_timeout from None
@@ -562,18 +581,21 @@ def _ytdlp_resolve(url: str, deadline: float, cookies_from_browser: str | None =
                 raise YouTubeError("yt-dlp returned an unexpected shape", "error")
             return summarize(data, url)
         text = r.stderr or r.stdout or ""
-        if attempt == 0 and cookie_args and _cookie_error(text):
-            # unreadable browser cookies (missing DB or keychain denial) must
-            # never block public videos: retry with no cookies at all.
+        if cookie_args and _cookie_error(text):
+            # unreadable cookies must never block public videos: drop them and
+            # retry once (this does not consume the transient retry budget).
             cookie_args = []
+            cookie_note = " (stored cookies could not be read and were ignored)"
             args = [*command(), "--flat-playlist", "--dump-single-json", "--skip-download",
                     "--no-warnings", "--no-progress", url]
             continue
-        if attempt == 0 and _is_transient(text) and deadline - time.monotonic() > RETRY_BACKOFF_S:
+        if transient_tries == 0 and _is_transient(text) and deadline - time.monotonic() > RETRY_BACKOFF_S:
+            transient_tries += 1
             time.sleep(RETRY_BACKOFF_S)
             continue
         reason = "bot_check" if _is_bot_check(text) else ""
-        raise YouTubeError(failure_message(text), "error", reason=reason)
+        msg = failure_message(text) + cookie_note
+        raise YouTubeError(msg, "error", reason=reason)
     raise last_timeout or YouTubeError("YouTube took too long to answer - try again", "timeout")
 
 
@@ -760,7 +782,7 @@ def _blood_list(url: str, timeout: int = 120) -> dict:
         r = subprocess.run(args, capture_output=True, text=True, errors="replace",
                            timeout=max(1.0, float(timeout)), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        raise YouTubeError("YouTube took too long to answer - try again", "timeout") from None
+        raise _BloodFallback("blood-yt timed out listing - try yt-dlp") from None
     except OSError as e:
         raise _BloodFallback(f"blood-yt could not run: {e}") from None
     data = _json_summary(r.stdout or "")
@@ -795,7 +817,7 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
-        raise YouTubeError("the download timed out", "timeout") from None
+        raise _BloodFallback("blood-yt timed out downloading - try yt-dlp") from None
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -830,7 +852,7 @@ def _blood_download(url: str, dest: Path, quality: str, on_progress, register) -
 
 def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
              register=None, info: dict | None = None,
-             cookies_from_browser: str | None = None) -> Path:
+             cookies_from_browser: str | None = None, cancelled=None) -> Path:
     """Fetch one video into `dest` (its own folder) and return the media file.
 
     Audio: the best audio stream kept native (m4a from yt-dlp and blood-yt; no
@@ -843,6 +865,12 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
     url = normalize(url)
     blood_err = ""
     tried_blood = False
+
+    def stopped() -> bool:
+        return bool(cancelled is not None and cancelled())
+
+    if stopped():
+        raise YouTubeError("cancelled", "error")
     if backend() == "blood":
         tried_blood = True
         try:
@@ -851,22 +879,31 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
                 info["backend"] = "blood"
             return path
         except _BloodFallback as e:
+            if stopped():
+                raise YouTubeError("cancelled", "error") from None
             blood_err = str(e)  # missing binary, a non-zero exit or a failed row: yt-dlp is the backstop
+    if stopped():
+        raise YouTubeError("cancelled", "error")
     try:
         path = _ytdlp_download(url, dest, quality, on_progress, register,
-                               cookies_from_browser=cookies_from_browser)
+                               cookies_from_browser=cookies_from_browser,
+                               cancelled=cancelled)
         if info is not None:
             info["backend"] = "yt-dlp"
         return path
     except YouTubeError as e:
         if (e.kind == "missing" or e.reason == "bot_check") and not tried_blood \
                 and blood_command() is not None:
+            if stopped():
+                raise YouTubeError("cancelled", "error") from None
             try:
                 path = _blood_download(url, dest, quality, on_progress, register)
                 if info is not None:
                     info["backend"] = "blood"
                 return path
             except _BloodFallback as be:
+                if stopped():
+                    raise YouTubeError("cancelled", "error") from None
                 blood_err = str(be)
         if e.kind == "missing" and blood_err:
             raise YouTubeError(failure_message(blood_err), "error") from None
@@ -874,7 +911,7 @@ def download(url: str, dest: Path, quality: str = "audio", on_progress=None,
 
 
 def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register,
-                    cookies_from_browser: str | None = None) -> Path:
+                    cookies_from_browser: str | None = None, cancelled=None) -> Path:
     """yt-dlp: the default downloader (maintained, Unlicense, handles format churn)."""
     dest = Path(dest)
     cookie_args = cookies_args(cookies_from_browser)
@@ -895,7 +932,10 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register,
                 out += ["-f", f"bestaudio[ext={AUDIO_FORMAT}]/bestaudio/best"]
             return out
         cmd = build_cmd()
-        for attempt in range(2):
+        transient_tries = 0
+        while True:
+            if cancelled is not None and cancelled():
+                raise YouTubeError("cancelled", "error")
             try:
                 proc = subprocess.Popen([*cmd, url], stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True,
@@ -921,20 +961,22 @@ def _ytdlp_download(url: str, dest: Path, quality: str, on_progress, register,
             finally:
                 if proc.poll() is None:
                     proc.kill()
+            if cancelled is not None and cancelled():
+                raise YouTubeError("cancelled", "error")
             if rc == 0:
                 break
             text = "\n".join(log)
             low = ANSI_RE.sub("", text).lower()
             media_403 = any(m in low for m in _MEDIA_403)
-            if attempt == 0 and cookie_args and _cookie_error(text):
-                # unreadable browser cookies (missing DB / keychain denial) must
-                # not block the download: retry without cookies.
+            if cookie_args and _cookie_error(text):
+                # unreadable cookies must not block the download: drop and retry
                 cookie_args = []
                 cmd = build_cmd()
                 continue
-            if attempt == 0 and (media_403 or (not saw_progress and _is_transient(text))):
+            if transient_tries == 0 and (media_403 or (not saw_progress and _is_transient(text))):
                 # A fresh yt-dlp process re-extracts a fresh signed URL and
                 # --continue resumes the .part file instead of restarting.
+                transient_tries += 1
                 time.sleep(RETRY_BACKOFF_S)
                 continue
             reason = "bot_check" if _is_bot_check(text) else ""

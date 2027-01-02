@@ -533,7 +533,7 @@
   .yt-row input[aria-invalid="true"] { border-color: var(--red); animation: shake var(--dur-3) var(--ease); }
   .yt-login-hint { display: flex; align-items: center; justify-content: flex-end; gap: 8px;
     margin: 6px 2px 0; font-family: var(--mono); font-size: 9.5px; color: var(--amber); }
-  .yt-login-hint[hidden], .yt-login-hint select[hidden] { display: none; }
+  .yt-login-hint[hidden] { display: none; }
   .yt-login-hint .linkish { font-size: 9.5px; }
   .yt-login-hint select { font: inherit; color: var(--text-2); background: transparent;
     border: 0; border-bottom: 1px dotted var(--control-line); border-radius: 0;
@@ -1431,16 +1431,23 @@
   .confirm p { margin: 10px 0 16px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
   .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .confirm .btn { min-height: 36px; padding: 0 14px; font-size: 11px; }
-  .eq-dlg { max-width: 420px; }
-  .eq-row { margin: 12px 0 14px; font-size: 11px; color: var(--muted); }
-  .eq-row label { display: flex; align-items: center; gap: 10px; }
-  .eq-row select { flex: 1; min-height: 32px; font: inherit; color: var(--text); background: var(--panel);
-    border: 1px solid var(--control-line); border-radius: var(--radius-sm); padding: 4px 8px; }
-  .eq-bands { display: grid; gap: 8px; margin-bottom: 12px; }
-  .eq-band { display: grid; grid-template-columns: 42px 1fr 62px; align-items: center; gap: 10px;
-    font-family: var(--mono); font-size: 10px; color: var(--muted); }
-  .eq-band input[type="range"] { width: 100%; accent-color: var(--amber); }
-  .eq-band .eq-val { text-align: right; color: var(--text-2); }
+  .eq-dlg { max-width: 440px; padding: 18px 20px 16px; }
+  .eq-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
+  .eq-sub { margin: 4px 0 0; font-family: var(--mono); font-size: 9.5px; color: var(--muted); }
+  .eq-preset-wrap { display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--muted); }
+  .eq-preset-wrap select { min-height: 30px; font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--control-line); border-radius: var(--radius-sm); padding: 4px 8px; cursor: pointer; }
+  .eq-bands { display: grid; grid-template-columns: 26px repeat(5, 1fr); gap: 6px;
+    margin: 16px 0 14px; padding: 12px 10px 10px 6px;
+    background: var(--panel); border: 1px solid var(--control-line); border-radius: var(--radius-sm); }
+  .eq-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end;
+    height: 146px; padding: 4px 4px 22px 0; font-family: var(--mono); font-size: 8.5px; color: var(--faint); }
+  .eq-channel { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .eq-val { font-family: var(--mono); font-size: 9px; color: var(--text-2); min-width: 46px; text-align: center; }
+  .eq-fader { writing-mode: vertical-lr; direction: rtl; appearance: auto;
+    width: 22px; height: 146px; margin: 0; accent-color: var(--amber); cursor: ns-resize; }
+  .eq-fader:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 3px; }
+  .eq-hz { font-family: var(--mono); font-size: 9px; color: var(--muted); }
   .eq-note { margin: 0 0 12px; font-size: 10.5px; color: var(--amber); }
   .keys-dlg { max-width: 420px; }
   .keys-list { list-style: none; margin: 12px 0 16px; padding: 0; display: grid; gap: 8px; }
@@ -1768,8 +1775,8 @@
           <div class="field">
             <label for="sr">Rate</label>
             <select id="sr" aria-describedby="srHint">
-              <option value="48000" selected>48 kHz</option>
-              <option value="0">Auto · content</option>
+              <option value="48000">48 kHz</option>
+              <option value="0" selected>Auto · content</option>
               <option value="32000">32 kHz</option>
               <option value="24000">24 kHz</option>
               <option value="16000">16 kHz</option>
@@ -2054,13 +2061,16 @@
 </dialog>
 
 <dialog class="confirm eq-dlg" id="eqDlg" aria-labelledby="eqTitle">
-  <span class="micro" id="eqTitle">Equalizer (post-process)</span>
-  <div class="eq-row">
-    <label>Preset
+  <div class="eq-head">
+    <div>
+      <span class="micro" id="eqTitle">Equalizer</span>
+      <p class="eq-sub">Post-process · 5 bands</p>
+    </div>
+    <label class="eq-preset-wrap">Preset
       <select id="eqPreset">
         <option value="flat">Flat</option>
-        <option value="voice">Voice (presence)</option>
-        <option value="music">Music (gentle)</option>
+        <option value="voice">Voice</option>
+        <option value="music">Music</option>
         <option value="bass">Bass boost</option>
         <option value="treble">Treble boost</option>
         <option value="deess">De-ess</option>
@@ -2072,7 +2082,7 @@
   <div class="confirm-actions">
     <button class="btn ghost" id="eqReset" type="button">Reset</button>
     <button class="btn ghost" id="eqCancel" type="button">Cancel</button>
-    <button class="btn" id="eqApply" type="button">Apply</button>
+    <button class="btn" id="eqApply" type="button">Apply EQ</button>
   </div>
 </dialog>
 
@@ -2951,8 +2961,9 @@
     deess: [0, 0, -1, -3, -2],
   };
   let preEqBlob = null;  // original enhanced result: EQ always rebuilds from it, never stacks
+  let eqDirty = false;   // hand-tuned faders survive Cancel / reopen
   function refreshEqLabels() {
-    $('#eqBands').querySelectorAll('.eq-band').forEach((row, i) => {
+    $('#eqBands').querySelectorAll('.eq-channel').forEach((row, i) => {
       const val = row.querySelector('.eq-val');
       if (val) val.textContent = `${EQ_GAINS[i] > 0 ? '+' : ''}${EQ_GAINS[i].toFixed(1)} dB`;
     });
@@ -2961,20 +2972,26 @@
     const box = $('#eqBands');
     if (!box) return;
     box.innerHTML = '';
+    const axis = document.createElement('div');
+    axis.className = 'eq-axis';
+    axis.innerHTML = '<span>+12</span><span>0</span><span>-12</span>';
+    box.appendChild(axis);
     EQ_FREQS.forEach((f, i) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'eq-band';
-      const lab = document.createElement('label');
-      lab.textContent = f >= 1000 ? `${f / 1000}k` : `${f} Hz`;
-      const sl = document.createElement('input');
-      sl.type = 'range'; sl.min = '-12'; sl.max = '12'; sl.step = '0.5'; sl.value = EQ_GAINS[i];
-      sl.dataset.i = i;
-      sl.setAttribute('aria-label', `EQ ${f} Hz gain in dB`);
-      sl.addEventListener('input', () => { EQ_GAINS[i] = Number(sl.value); refreshEqLabels(); });
+      const ch = document.createElement('div');
+      ch.className = 'eq-channel';
       const val = document.createElement('span');
       val.className = 'eq-val';
-      wrap.appendChild(lab); wrap.appendChild(sl); wrap.appendChild(val);
-      box.appendChild(wrap);
+      const sl = document.createElement('input');
+      sl.type = 'range'; sl.className = 'eq-fader';
+      sl.min = '-12'; sl.max = '12'; sl.step = '0.5'; sl.value = EQ_GAINS[i];
+      sl.dataset.i = i;
+      sl.setAttribute('aria-label', `EQ ${f} Hz gain in dB`);
+      sl.addEventListener('input', () => { EQ_GAINS[i] = Number(sl.value); eqDirty = true; refreshEqLabels(); });
+      const hz = document.createElement('span');
+      hz.className = 'eq-hz';
+      hz.textContent = f >= 1000 ? `${(f / 1000).toFixed(1)}k` : `${f}`;
+      ch.appendChild(val); ch.appendChild(sl); ch.appendChild(hz);
+      box.appendChild(ch);
     });
     refreshEqLabels();
   }
@@ -2988,11 +3005,17 @@
   function openEq() {
     if (!outURL) return;
     buildEqBands();
-    $('#eqPreset').value = $('#eqPreset').value || 'flat';
-    applyEqPreset($('#eqPreset').value);
+    if (!eqDirty) {
+      $('#eqPreset').value = $('#eqPreset').value || 'flat';
+      applyEqPreset($('#eqPreset').value);
+    }
     const note = $('#eqNote');
     if (note) {
-      note.hidden = !download.download.toLowerCase().endsWith('.mp4');
+      const big = preEqBlob && preEqBlob.size > 250 * 1048576;
+      note.textContent = big
+        ? 'EQ is for files under 250 MB; use --eq on the CLI for larger files.'
+        : 'EQ outputs an audio-only WAV; the video stream is not included.';
+      note.hidden = !big && !download.download.toLowerCase().endsWith('.mp4');
     }
     $('#eqDlg').showModal();
   }
@@ -3026,6 +3049,9 @@
     btn.textContent = 'Applying…';
     try {
       const srcBlob = preEqBlob || await (await fetch(outURL)).blob();
+      if (srcBlob.size > 250 * 1048576) {
+        throw new Error('EQ is for files under 250 MB; use --eq on the CLI for larger files');
+      }
       const buf = await srcBlob.arrayBuffer();
       const ac = new (window.AudioContext || window.webkitAudioContext)();
       const audioBuf = await ac.decodeAudioData(buf.slice(0));
@@ -3092,6 +3118,8 @@
   function resetResult() {
     releaseOutURL();
     preEqBlob = null;
+    EQ_GAINS.fill(0);
+    eqDirty = false;
     outPeaks = null; outInfo = {};
     tabOut.disabled = true;
     download.removeAttribute('href');
@@ -3575,7 +3603,7 @@
     if (busy || starting) return;
     const j = i + dir;
     if (j < 0 || j >= queue.length) return;
-    if (queue[i].status !== 'queued' || queue[j].status === 'running') return;
+    if (queue[i].status !== 'queued' || queue[j].status !== 'queued') return;  // never jump over running/done rows
     [queue[i], queue[j]] = [queue[j], queue[i]];
     renderQueue();
     saveQueue();
@@ -4050,6 +4078,18 @@
     applyStoreLimits(st);
     const need = items.reduce((s, q) => s + (q.file ? q.file.size : (q.size || 0)), 0);
     if (!(st.max > 0) || st.bytes + need <= st.max * 0.95) return true;
+    // Never wipe the user's finished results without asking.
+    const ok = await confirmDialog('Server storage is nearly full',
+      `The server holds ${fmtBytes(st.bytes)} of ${fmtBytes(st.max)} of results and this batch `
+      + `needs ${fmtBytes(need)}. Clear finished results to make room?`,
+      'Clear finished results');
+    if (!ok) {
+      const msg = `Not enough server storage for this batch (${fmtBytes(st.bytes)} used of `
+        + `${fmtBytes(st.max)}). Clear finished results or split the batch.`;
+      recordError('batch', 'batch', '', msg);
+      toast(msg);
+      return false;
+    }
     await fetch(`${base}/store/clear`, { method: 'POST' }).catch(() => {});
     const after = await fetch(`${base}/store`).then((x) => x.json()).catch(() => null);
     if (after) applyStoreLimits(after);
@@ -4075,11 +4115,15 @@
     const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
     const base = batchBase(endpoint);
     const crop = cropInfo();
-    if (!crop.ok) {
-      items.forEach((q) => { q.status = 'error'; q.error = 'crop outside the file'; q._errLogged = true; });
-      recordError('batch', 'batch', '', 'crop outside the file');
+    const cropBad = !crop.ok || (crop.cs > 0 && items.some((q) => q.dur && crop.cs >= q.dur - 0.05));
+    if (cropBad) {
+      const msg = 'crop outside the file';
+      items.forEach((q) => { q.status = 'error'; q.error = msg; q._errLogged = true; });
+      recordError('batch', 'batch', '', msg);
       renderQueue();
+      saveQueue();
       starting = false;
+      toast('Crop start is past the end of one of the files.');
       return;
     }
     let handedOff = false;
@@ -4171,8 +4215,13 @@
           { method: 'POST', body: q.file, signal: runAbort.signal });
         r = await put();
         if (r.status === 507) {  // free the server's finished results, then try once more
-          await fetch(`${batch.apiBase}/store/clear`, { method: 'POST' }).catch(() => {});
-          r = await put();
+          const ok = await confirmDialog('Server storage is full',
+            `The server is out of space for ${qName(q)}. Clear finished results and retry the upload?`,
+            'Clear & retry');
+          if (ok) {
+            await fetch(`${batch.apiBase}/store/clear`, { method: 'POST' }).catch(() => {});
+            r = await put();
+          }
         }
         if (r.ok) q._src = { apiBase: batch.apiBase, id: batch.id, index: i };
       }
@@ -4272,7 +4321,7 @@
       if (eta && eta > 3) bits.push(eta < 90 ? `≈${Math.round(eta)} s left` : `≈${Math.round(eta / 60)} min left`);
       bits.push(`${audio.toFixed(0)} s audio`, `$${costOf(st.gpu, elapsed).toFixed(2)} so far`);
       setBatchMeta(bits.join(' · '), frac * 100);
-      const running = st.files[b.index || 0];
+      const running = st.files[st.index ?? st.files.findIndex((f) => f.status === 'running')] || null;
       if (running) {
         setJobProgress((running.progress || 0) * 100);
         setText(stageEl, 'enhancing');
@@ -4335,7 +4384,9 @@
   async function finishBatch(st) {
     const b = batch;
     if (!b) return;
-    while (b.fetching.size) await new Promise((r) => setTimeout(r, 100));
+    // one stalled result fetch must not freeze the batch forever
+    const fetchDeadline = Date.now() + 20000;
+    while (b.fetching.size && Date.now() < fetchDeadline) await new Promise((r) => setTimeout(r, 100));
     if (batch !== b || b.stopped) return;  // stopped or cleared while results were arriving
     releaseBatchRuns(b);
     for (const q of b.items) {
@@ -4353,6 +4404,32 @@
     const elapsed = st.elapsed || batchElapsed();
     const cost = costOf(st.gpu, elapsed);
     const through = audio > 0 && elapsed > 0 ? `${(audio / elapsed).toFixed(1)}× realtime` : '';
+    // "Save next to input" writes every finished batch file, not just the last
+    if ($('#autoSave').checked && saveDirHandle) {
+      const used = new Set();
+      let saved = 0;
+      for (const [itemId, res] of b.results) {
+        const q = b.items.find((x) => x.id === itemId) || {};
+        const base = (q.name || (q.file && q.file.name) || 'audio').replace(/\.[^.]+$/, '');
+        const ext = res.fmt || outfmtSel.value;
+        let name = `${base}.enhanced.${ext}`, n = 1;
+        while (used.has(name.toLowerCase())) name = `${base}.enhanced-${n++}.${ext}`;
+        used.add(name.toLowerCase());
+        try {
+          const blob = await resultBlob(res, b.apiBase);
+          if (!blob) continue;  // result already expired on the server
+          const fh = await saveDirHandle.getFileHandle(name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(blob);
+          await w.close();
+          saved++;
+        } catch (err) {
+          recordError('enhance', 'save', name,
+                      `could not save to folder: ${(err && err.message) || err}`);
+        }
+      }
+      if (saved) toast(`Saved ${saved} file(s) to ${saveDirHandle.name}`);
+    }
     const lastIndex = [...b.items.keys()].filter((i) => b.results.has(b.items[i].id)).pop();
     if (lastIndex != null) await showBatchResult(lastIndex);  // the newest result drives the A/B scope
     if (batch !== b || b.stopped) return;  // stopped while the result was decoding
@@ -5171,13 +5248,25 @@
   }
 
   function confirmCost(estSec, cost) {
+    return confirmDialog('Confirm run',
+      `≈ ${Math.ceil(estSec)} s on ${gpuSel.value} · about $${cost.toFixed(2)}. Start it?`);
+  }
+
+  function confirmDialog(title, text, okLabel = 'Continue') {
     return new Promise((resolve) => {
       const dlg = $('#confirmDlg');
-      $('#confirmText').textContent =
-        `≈ ${Math.ceil(estSec)} s on ${gpuSel.value} · about $${cost.toFixed(2)}. Start it?`;
-      $('#confirmOk').onclick = () => { dlg.returnValue = 'ok'; dlg.close(); };
+      const okBtn = $('#confirmOk');
+      const hadLabel = okBtn.dataset.defaultLabel || okBtn.textContent;
+      okBtn.dataset.defaultLabel = hadLabel;
+      okBtn.textContent = okLabel;
+      $('#confirmTitle').textContent = title;
+      $('#confirmText').textContent = text;
+      okBtn.onclick = () => { dlg.returnValue = 'ok'; dlg.close(); };
       $('#confirmCancel').onclick = () => dlg.close();
-      dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
+      dlg.addEventListener('close', () => {
+        okBtn.textContent = hadLabel;
+        resolve(dlg.returnValue === 'ok');
+      }, { once: true });
       dlg.returnValue = '';
       dlg.showModal();
     });
@@ -5573,6 +5662,7 @@
   let activeRunId = null;
   const deletedRuns = new Set();  // ids removed here: the merge must not resurrect them
   let serverHistory = false;      // deployed console: runs live on the server (/results)
+  let hasServerResults = false;   // local `reuse web` also exposes /results (CLI-synced jobs)
   let serverTtlHours = 24;
 
   function serverRunEntry(x) {
@@ -5586,6 +5676,7 @@
       : { stage: status };
     return {
       id: x.id, job: kind === 'job' ? x.id : null, kind, apiBase: '', endpoint: '/enhance',
+      source: x.source || '',
       filename: x.filename || first.name || (kind === 'batch' ? `batch ${x.id}` : x.id),
       savedAt: (x.created || x.finished || 0) * 1000 || Date.now(),
       state, server: true, files, size: x.size || 0,
@@ -5594,7 +5685,7 @@
   }
 
   async function refreshServerRuns() {
-    if (!serverHistory) return;
+    if (!serverHistory && !hasServerResults) return;
     try {
       const r = await fetch('/results');
       if (!r.ok) return;
@@ -5604,7 +5695,21 @@
       for (const j of (data.jobs || [])) entries.push(serverRunEntry(j));
       for (const b of (data.batches || [])) entries.push(serverRunEntry(b));
       entries.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
-      runs = entries;
+      if (serverHistory) {
+        runs = entries;
+      } else {
+        // local console: merge CLI/agent-synced jobs only, never replace this
+        // browser's own history entries (which hold the IndexedDB blobs).
+        const linked = new URLSearchParams(location.search).get('job');
+        const byId = new Map(runs.map((x) => [x.id, x]));
+        for (const e of entries) {
+          if (deletedRuns.has(e.id)) continue;
+          if (e.source === 'cli' || (linked && e.id === linked)) {
+            if (!byId.has(e.id)) byId.set(e.id, e);
+          }
+        }
+        runs = [...byId.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 30);
+      }
       renderRuns();
       // ?job=<id> deep link: open that exact result on load
       const linked = new URLSearchParams(location.search).get('job');
@@ -5617,6 +5722,9 @@
           } else {
             watchCliJob(linked);
           }
+        } else if (!window.__watchLinkedJob) {
+          window.__watchLinkedJob = true;
+          watchCliJob(linked);  // job may not have synced yet: poll until it lands
         }
       }
     } catch { /* keep what we have */ }
@@ -5635,9 +5743,12 @@
     const bar = $('#cliJobBar');
     if (!bar) return;
     bar.hidden = false;
+    let misses = 0;
     const tick = async () => {
       try {
         const r = await fetch(`/jobs/${encodeURIComponent(jobId)}`);
+        if (!r.ok) throw new Error(String(r.status));
+        misses = 0;
         if (!r.ok) throw new Error(String(r.status));
         const st = await r.json();
         const stage = st.stage || 'unknown';
@@ -5646,10 +5757,22 @@
         bar.textContent = `CLI job ${jobId} · ${stage}${stage === 'running' ? ` ${prog}%` : ''}${tail ? ` · ${tail.slice(0, 80)}` : ''}`;
         if (['done', 'error', 'cancelled', 'unknown'].includes(stage)) {
           stopCliJob();
-          toast(`CLI job ${jobId} ${stage}`);
+          await refreshServerRuns();
+          if (stage === 'done' && new URLSearchParams(location.search).get('job') === jobId) {
+            const hit = runs.find((x) => x.id === jobId);
+            if (hit) openRun(hit);
+          } else {
+            toast(`CLI job ${jobId} ${stage}`);
+          }
           return;
         }
-      } catch { /* keep polling */ }
+      } catch {
+        if (++misses >= 5) {
+          stopCliJob();
+          toast(`Job ${jobId} is no longer on the server`);
+          return;
+        }
+      }
       cliJobTimer = setTimeout(tick, 2000);
     };
     tick();
@@ -5658,24 +5781,46 @@
   async function trackJob(job, apiBase, gen) {
     let state = {};
     const t0 = Date.now();
+    let misses = 0;
     for (;;) {
       await new Promise((r) => setTimeout(r, 400));
       if (gen != null && gen !== runGen) return null;  // superseded: stop quietly
       // Server deadline scales with the audio (30 min floor, 4 h cap): do not
       // abandon a large video while the backend is still enhancing it.
       if (Date.now() - t0 > 245 * 60 * 1000) throw new Error('job timed out');
-      const jr = await fetch(`${apiBase}/jobs/${job}`);
-      if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
-      state = await jr.json();
+      try {
+        const jr = await fetch(`${apiBase}/jobs/${job}`);
+        if (!jr.ok) throw new Error(`job status HTTP ${jr.status}`);
+        state = await jr.json();
+        misses = 0;
+      } catch (err) {
+        if (++misses > 8) throw err;  // transient poll failures must not kill a live job
+        await new Promise((r) => setTimeout(r, Math.min(4000, misses * 500)));
+        continue;
+      }
       if (gen != null && gen !== runGen) return null;
       applyJob(state);
-      if (state.stage === 'done' || state.stage === 'error' || state.stage === 'unknown') break;
+      if (state.stage === 'done' || state.stage === 'error' || state.stage === 'cancelled'
+          || state.stage === 'unknown') break;
     }
+    if (state.stage === 'cancelled') throw new Error('cancelled');
     if (state.stage === 'error') throw new Error(state.message || 'job failed on the server');
     if (state.stage !== 'done') throw new Error('job ended unexpectedly');
-    const rr = await fetch(`${apiBase}/jobs/${job}/result`, { signal: runAbort.signal });
-    if (!rr.ok) throw new Error(await serverError(rr));
-    return { state, blob: await rr.blob() };
+    // The result can be hundreds of MB: one failed/stalled fetch must not make
+    // the finished job disappear until the user reloads.
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const rr = await fetch(`${apiBase}/jobs/${job}/result`, { signal: runAbort.signal });
+        if (!rr.ok) throw new Error(await serverError(rr));
+        return { state, blob: await rr.blob() };
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+    throw lastErr || new Error('could not fetch the finished result');
   }
 
   function markDoneTitle() {
@@ -5821,9 +5966,10 @@
   });
   $('#eqBtn').addEventListener('click', openEq);
   $('#eqCancel').addEventListener('click', () => $('#eqDlg').close());
-  $('#eqPreset').addEventListener('change', (e) => applyEqPreset(e.target.value));
+  $('#eqPreset').addEventListener('change', (e) => { eqDirty = false; applyEqPreset(e.target.value); });
   $('#eqApply').addEventListener('click', () => { applyEq().catch((e) => toast(e.message || 'EQ failed')); });
   $('#eqReset').addEventListener('click', () => {
+    eqDirty = false;
     $('#eqPreset').value = 'flat';
     applyEqPreset('flat');
   });
@@ -5860,10 +6006,11 @@
   document.addEventListener('keydown', (e) => {
     if (document.querySelector('dialog[open]')) return;
     if ($('#drawerHistory').classList.contains('open')) return;
+    // Cmd/Ctrl+Enter works regardless of which control has focus
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runBtn.click(); return; }
     const t = e.target;
     if (t instanceof Element && t.closest('input, select, textarea, button, a, summary, [contenteditable]')) return;
     if (e.code === 'Space' && !e.repeat) { e.preventDefault(); play.click(); }
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runBtn.click();
     if ((e.key || '').toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat && outURL)
       switchTab(active === 'in' ? 'out' : 'in');
   });
@@ -6098,8 +6245,8 @@
       return;
     }
     const canvas = $('#spec');
-    const fullDuration = inInfo.duration || (active === 'out' ? outInfo.duration : 0) || audio.duration || 0;
     const meta = active === 'out' ? outInfo : inInfo;
+    const fullDuration = (meta && meta.duration) || audio.duration || 0;
     const duration = meta && meta.partial && meta.previewSeconds ? meta.previewSeconds : fullDuration;
     canvas.setAttribute('aria-label', `Spectrogram of ${active === 'out' ? 'enhanced' : 'input'} audio, ${fmtClock(duration)}${meta && meta.partial ? ` (preview of ${fmtClock(fullDuration)})` : ''}`);
     // never leave the previous file's spectrogram on screen while this one computes
@@ -6416,7 +6563,7 @@
     savedRunsFocus = hadFocus ? i : -1;
     runs = runs.filter((x) => x.id !== id);
     dropBatchResult(id);
-    if (serverHistory) {
+    if (serverHistory || hasServerResults) {
       fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
     }
     if (activeRunId === id) {
@@ -6609,7 +6756,7 @@
     drawerToggle.setAttribute('aria-expanded', 'true');
     scrim.hidden = false;
     requestAnimationFrame(() => scrim.classList.add('show'));
-    if (serverHistory) refreshServerRuns();
+    if (hasServerResults) refreshServerRuns();
     renderRuns();
     $('#newRun').focus();
   }
@@ -6657,6 +6804,19 @@
 
   document.querySelector('.rack-body').addEventListener('scroll', updateRackFade, { passive: true });
 
+  /* ---------- aria-disabled controls leave the tab order ---------- */
+  (() => {
+    const sync = (el) => {
+      if (!(el instanceof HTMLElement)) return;
+      if (el.getAttribute('aria-disabled') === 'true') el.setAttribute('tabindex', '-1');
+      else if (el.getAttribute('tabindex') === '-1') el.removeAttribute('tabindex');
+    };
+    document.querySelectorAll('[aria-disabled]').forEach(sync);
+    new MutationObserver((muts) => {
+      for (const m of muts) sync(m.target);
+    }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['aria-disabled'] });
+  })();
+
   /* ---------- init ---------- */
   loadSettings();
   loadErrors();
@@ -6679,6 +6839,14 @@
       await migrateRuns();
       renderRuns();
     }
+    try {
+      const rr = await fetch('/results');
+      if (rr.ok) {
+        const d = await rr.json().catch(() => null);
+        hasServerResults = !!(d && Array.isArray(d.jobs) && Array.isArray(d.batches));
+      }
+    } catch { /* older/deployed backend without /results */ }
+    if (hasServerResults) await refreshServerRuns();
     if (qDemo || busy || file) return;  // the user already did something
     if (await restoreQueue()) return;  // a queued batch was waiting
     if (serverHistory) return;

@@ -1127,6 +1127,7 @@ def test_enhance_youtube_missing_ytdlp_gives_install_hint(tmp_path, monkeypatch,
         raise yt.YouTubeError(f"yt-dlp is not installed - {yt.INSTALL_HINT}", "missing")
 
     monkeypatch.setattr(yt, "command", missing)
+    monkeypatch.setattr(yt, "blood_command", lambda: None)  # no backend at all
     rc = cli.main(["enhance", "https://youtu.be/dQw4w9WgXcQ", "--out-dir", str(out), "--json"])
     captured = capsys.readouterr()
     assert rc == 2
@@ -1580,3 +1581,114 @@ def test_quiet_deprecated_generator_warning(monkeypatch):
 
     assert tb_seen == ["<modal-server>:0: ServerWarning: something important"]
     assert gu_seen == ["<modal-server>:0: ServerWarning: something important"]
+
+
+# ---------------------------------------------------------------- EQ / agent-mode CLI
+def test_resolve_eq_presets_and_custom_bands():
+    a = types.SimpleNamespace(eq="voice", eq_bands=None)
+    assert cli._resolve_eq(a) == [-1, 2, 4, 2, -1]
+    assert cli._resolve_eq(types.SimpleNamespace(eq=None, eq_bands=None)) is None
+    assert cli._resolve_eq(types.SimpleNamespace(eq="flat", eq_bands=None)) is None
+    gains = cli._resolve_eq(types.SimpleNamespace(eq="flat", eq_bands="80:4,5120:-3"))
+    assert gains[0] == 4 and gains[3] == -3
+    for bad in ("80:99", "abc", "1:2"):
+        import pytest as _pytest
+        with _pytest.raises(ValueError):
+            cli._resolve_eq(types.SimpleNamespace(eq=None, eq_bands=bad))
+
+
+def test_eq_config_and_settings_hash(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('eq = "voice"\n')
+    monkeypatch.setenv("REUSE_CONFIG", str(cfg))
+    loaded = cli._load_config()
+    assert loaded["eq"] == "voice"
+    cfg = {"sr": 0, "window": 0.0, "hop": 0.0}
+    a = types.SimpleNamespace(eq_gains=[-1, 2, 4, 2, -1], amp="bf16", mono=False,
+                              start=0.0, end=0.0, no_silence_skip=False,
+                              loudness=None, true_peak=None)
+    b = types.SimpleNamespace(**{**vars(a), "eq_gains": None})
+    assert cli._settings_hash(cfg, b, "flac") != cli._settings_hash(cfg, a, "flac")
+
+
+def test_apply_eq_changes_audio_without_losing_duration(tmp_path):
+    import wave
+    src = tmp_path / "in.wav"
+    with wave.open(str(src), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+        w.writeframes(b"\x00\x40" * 8000)
+    before = src.read_bytes()
+    cli._apply_eq(src, [6, 4, 0, 0, 0])
+    after = src.read_bytes()
+    import wave
+    assert after != before
+    with wave.open(str(src), "rb") as w:
+        assert w.getnframes() == 8000
+
+
+def test_manifest_non_utf8_recovers_as_bad(tmp_path, capsys):
+    (tmp_path / cli.MANIFEST).write_bytes(b"\xff\xfe bad bytes")
+    man = cli._load_manifest(tmp_path)
+    assert man == {"version": 1, "files": {}}
+    assert (tmp_path / (cli.MANIFEST + ".bad")).is_file()
+
+
+def test_web_port_range_is_validated(capsys):
+    import pytest as _pytest
+    with _pytest.raises(SystemExit):
+        cli.main(["web", "--port", "70000"])
+    with _pytest.raises(SystemExit):
+        cli.main(["web", "--port", "0"])
+
+
+def test_status_exit_codes_and_wait_fields(monkeypatch, capsys):
+    for stage, want in (("done", 0), ("running", 0), ("error", 1), ("cancelled", 1),
+                        ("unknown", 1)):
+        monkeypatch.setattr(cli, "_console_job", lambda base, job, s=stage: ({"stage": s}, 0))
+        assert cli.main(["status", "abc"]) == want
+        capsys.readouterr()
+    monkeypatch.setattr(cli, "_console_job", lambda base, job: (None, 3))
+    assert cli.main(["status", "abc"]) == 3
+
+    def fake_urlopen(req, timeout=5):
+        st = {"stage": "done", "elapsed": 60.0, "gpu": "L40S", "size": 123,
+              "output_path": "/tmp/out.flac", "duration": 10.0}
+        return contextlib.nullcontext(types.SimpleNamespace(read=lambda: json.dumps(st).encode()))
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert cli.main(["wait", "abc", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["result_path"] == "/tmp/out.flac"
+    assert data["wall_s"] == 60.0 and data["cost_usd"] > 0
+
+
+def test_console_sync_announces_and_sends(monkeypatch, capsys):
+    posts = []
+
+    def fake_urlopen(req, timeout=2):
+        posts.append(json.loads(req.data))
+        return contextlib.nullcontext(types.SimpleNamespace(__enter__=lambda s: None))
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    s = cli._ConsoleSync("a.wav")
+    s.announce()
+    assert s.online and posts[0]["stage"] == "submitted"
+    assert f"/?job={s.id}" in capsys.readouterr().err
+    assert s.send("running", progress=0.5) is False  # throttled inside 0.8s
+    s._last_post = 0.0
+    assert s.send("running", progress=0.5) is True
+    assert posts[-1]["progress"] == 0.5
+
+
+def test_single_file_json_error_emits_json(tmp_path, capsys):
+    missing = tmp_path / "nope.wav"
+    rc = cli.main(["enhance", str(missing), str(tmp_path / "out.flac"), "--json"])
+    assert rc == 2
+    data = json.loads(capsys.readouterr().out)
+    assert "not found" in data["error"]
+
+
+def test_status_unknown_stage_exits_1(monkeypatch):
+    monkeypatch.setattr(cli, "_console_job", lambda b, j: ({"stage": "unknown"}, 0))
+    assert cli.main(["status", "nope"]) == 1

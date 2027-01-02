@@ -319,10 +319,11 @@ def _copy_tags(src: str, dst: str) -> None:
             pass
 
 
-def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: float,
+def process_audio(enh, audio: bytes | None, suffix: str, sr: int, window: float, hop: float,
                   silence_skip: bool, report=None, out_fmt: str = "flac",
                   mono: bool = False, start: float = 0.0, end: float = 0.0,
-                  out_path: str | None = None, cancel=None):
+                  out_path: str | None = None, cancel=None,
+                  audio_path: str | None = None):
     """Compressed audio in, enhanced audio out (shared by the CLI and web paths).
 
     sr <= 0 picks the rate from the content (reuse_core.audio.recommend_sr). window/hop <= 0 select
@@ -347,7 +348,13 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
     d = tempfile.mkdtemp(prefix="reuse_")
     try:
         src = os.path.join(d, "input" + suffix)
-        Path(src).write_bytes(audio)
+        if audio_path:
+            import shutil as _shutil
+            _shutil.copyfile(audio_path, src)  # never buffer a huge file in RAM
+        elif audio is not None:
+            Path(src).write_bytes(audio)
+        else:
+            raise ValueError("no audio input")
         info = probe(src)
         nch_in = 1 if mono else info.channels
         max_ch = _FORMAT_LIMITS.get(out_fmt, (0, 0))[0]
@@ -356,12 +363,14 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
                              f"use --mono or {hint}")
         video_end = None
+        video_unknown = False
         mp4_tol = 0.1
         if out_fmt == "mp4":
             # two cheap ffprobes, so an audio-only "mp4" never pays for a GPU pass
             if not _has_video(src):
                 raise ValueError("MP4 output needs a video input - this file has no video stream")
             off, vstart, vdur = _video_timing(src)
+            video_unknown = not vdur
             if vdur:
                 video_end = max(0.0, vstart + vdur - off)
                 mp4_tol = _mp4_end_tolerance(info.codec, info.sample_rate)
@@ -550,7 +559,7 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
                 trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
             # no crop: the enhanced track starts at audio time 0, which sits at
             # container time `off`; keep it there so the picture stays in sync
-            delay = ["-itsoffset", f"{off:.3f}"] if off > 0 and not trim else []
+            delay = ["-itsoffset", f"{off:.3f}"] if off and not trim else []
             cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, *delay, "-i", dst,
                    "-map", "0:V:0", "-map", "1:a:0"]
             if tags:
@@ -558,7 +567,8 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             # No -shortest: with -c:v copy it can drop trailing video packets
             # when the audio track ends a moment before the last video frame.
             # The enhanced track is already cropped to n_region, so lengths match.
-            r = subprocess.run([*cmd, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            cap = ["-shortest"] if video_unknown else []  # unknown video length: cap to picture
+            r = subprocess.run([*cmd, *cap, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                                 mp4], capture_output=True, text=True, timeout=1800)
             if r.returncode != 0:
                 raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
@@ -566,6 +576,18 @@ def process_audio(enh, audio: bytes, suffix: str, sr: int, window: float, hop: f
             _copy_tags(src, dst)
         return final if out_path else Path(final).read_bytes()
     finally:
+        # release every memmap before removing the temp dir (Windows cannot
+        # unlink a mapped file, and ignore_errors would leak the whole dir)
+        if "inp" in locals():
+            del inp
+        if "out" in locals():
+            del out
+        if "multi" in locals():
+            del multi
+        if "one" in locals():
+            del one
+        if "raw_in" in locals():
+            del raw_in
         import shutil
         shutil.rmtree(d, ignore_errors=True)
 
@@ -952,33 +974,39 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
         dst = out_path or os.path.join(d, f"out.{out_fmt}")
-        encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink,
-                                 out_rate=out_rate, expected_out_frames=expected_out_frames)
-        overshoot = [False]
+        encoder = None
+        try:
+            encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink,
+                                     out_rate=out_rate, expected_out_frames=expected_out_frames)
+            overshoot = [False]
 
-        if use_context:
-            H = windows[0].keep_end - windows[0].keep_start if windows else 0
-            F = int(round(crossfade_s * sr))
-            if len(windows) > 1 and H > 0:
-                F = min(F, H)
-            if len(windows) == 1:
-                F = 0
-            hann_full = None
-            unity = context_weights_unity(windows, n_region, F)
-        else:
-            W = windows[0].end - windows[0].start if windows else 0
-            if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
-                hann_full = np.ones(W, dtype=np.float32)
+            if use_context:
+                H = windows[0].keep_end - windows[0].keep_start if windows else 0
+                F = int(round(crossfade_s * sr))
+                if len(windows) > 1 and H > 0:
+                    F = min(F, H)
+                if len(windows) == 1:
+                    F = 0
+                hann_full = None
+                unity = context_weights_unity(windows, n_region, F)
             else:
-                hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
-            unity = False
-        wsum = None
-        wsum_path = None
-        if not unity:
-            fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
-            os.close(fd)
-            wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
+                W = windows[0].end - windows[0].start if windows else 0
+                if len(windows) == 1 and windows[0].start <= 0 and windows[0].end >= n_region:
+                    hann_full = np.ones(W, dtype=np.float32)
+                else:
+                    hann_full = np.hanning(W).astype(np.float32) if W > 1 else np.ones(1, dtype=np.float32)
+                unity = False
+            wsum = None
+            wsum_path = None
+            if not unity:
+                fd, wsum_path = tempfile.mkstemp(prefix="reuse_wsum_", suffix=".raw")
+                os.close(fd)
+                wsum = np.memmap(wsum_path, dtype=np.float32, mode="w+", shape=n_region)
 
+        except BaseException:
+            if encoder is not None:
+                encoder.abort()
+            raise
         def finalize(s0, s1):
             for b0 in range(s0, s1, _STREAM_BLK):
                 b1 = min(s1, b0 + _STREAM_BLK)

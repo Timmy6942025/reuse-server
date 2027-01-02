@@ -307,14 +307,12 @@ class MambaBlock(nn.Module):
         cw = fw.conv1d.weight.view(fw.d_inner, fw.d_conv)
         cb = fw.conv1d.bias
         xw = fw.x_proj.weight
-        # pos-major u/z ([B, L, 256]) so scan_proj's per-position loads are
-        # coalesced across the 32 dims of a warp
-        pm_kw = {"pos_major": True} if getattr(fused, "has_mamba_pre_pm", False) else {}
+        # fwd_dt requires dim-major ([B, 256, L]) conv_out/z; pos-major is only
+        # valid for _mamba_scan_proj, which consumes its own transposed layout.
         if flip_x:
-            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L, True, src_len,
-                                                 **pm_kw)
+            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L, True, src_len)
         else:
-            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L, **pm_kw)
+            conv_out, z, x_dbl = fused.mamba_pre(x, w_in, cw, cb, xw, B, L)
         A, Dv, dt_bias, dt_w = fused.scan_params(fw)
         return scan.fwd_dt(
             conv_out, x_dbl[:, :4], dt_w, A,

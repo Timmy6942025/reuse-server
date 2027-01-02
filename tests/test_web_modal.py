@@ -541,7 +541,7 @@ def test_youtube_status_resolve_and_download_lifecycle(ma, monkeypatch):
 
     monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cancelled=None):
         class P:
             def poll(self):
                 return 0
@@ -1523,7 +1523,7 @@ def test_yt_fetch_enforces_size_caps(ma, monkeypatch):
 
     monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cancelled=None):
         path = Path(dest) / "clip.wav"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x" * 10000)
@@ -1561,7 +1561,7 @@ def test_concurrent_yt_fetches_respect_store_cap(ma, monkeypatch):
     monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
     barrier = threading.Barrier(2)
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cancelled=None):
         barrier.wait(5)
         path = Path(dest) / "clip.wav"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1954,7 +1954,7 @@ def test_yt_progress_does_not_resurrect_deleted_ingest(ma, monkeypatch):
 
     monkeypatch.setattr(ma, "yt_fetch", FakeYtFetch())
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cancelled=None):
         ma.ingests["deleted:" + ingest_id] = {"updated_at": round(time.time())}
         ma.ingests.pop(ingest_id, None)
         on_progress(0.5)

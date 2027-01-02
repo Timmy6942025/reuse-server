@@ -31,7 +31,7 @@ def probe(path: str | Path) -> AudioInfo:
         ["ffprobe", "-v", "error", "-show_entries",
          "stream=sample_rate,channels,codec_name:format=duration",
          "-of", "json", str(path)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=30,
     ).stdout
     d = json.loads(out)
     st = next((s for s in d["streams"] if "sample_rate" in s), None)
@@ -70,7 +70,10 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
         # envelope is computed from the memmap in the same frame-wise order.
         cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0",
                "-f", "f32le", *ac, "-ar", str(target_sr), "-y", str(dst_raw)]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"ffmpeg decode timed out for {src}") from None
         if r.returncode != 0:
             raise RuntimeError(f"ffmpeg decode failed for {src}")
         n_frames = os.path.getsize(dst_raw) // (dec_ch * 4)
@@ -114,8 +117,12 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
                          channels=channels), env, n_frames
     cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0",
            "-f", "f32le", *ac, "-ar", str(target_sr), "-"]
+    import threading as _threading
     with open(dst_raw, "wb") as fout, subprocess.Popen(
             cmd, stdout=subprocess.PIPE) as proc:
+        watchdog = _threading.Timer(1800.0, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
         assert proc.stdout is not None
         while True:
             raw = proc.stdout.read(block_frames * dec_ch * 4)
@@ -156,6 +163,7 @@ def decode_to_raw(src: str, dst_raw: str | Path, target_sr: int, channels: int =
                     env_sq.append(acc_sq / env_frames)
                     acc_sq, acc_frames = 0.0, 0
             n_frames += len(arr)
+    watchdog.cancel()
     if proc.returncode not in (0, None):
         raise RuntimeError(f"ffmpeg decode failed for {src}")
     if acc_frames > 0:
@@ -383,7 +391,10 @@ def analyze(path: str | Path, max_seconds: float = 120.0, start: float = 0.0,
     seek = ["-ss", f"{start:g}"] if start > 0 else []
     cmd = ["ffmpeg", "-v", "error", *seek, "-t", str(max_seconds), "-i", str(path),
            "-map", "0:a:0", "-f", "f32le", "-ac", str(info.channels), "-ar", str(sr), "-"]
-    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    try:
+        raw = subprocess.run(cmd, capture_output=True, check=True, timeout=300).stdout
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ffmpeg analyze timed out for {path}") from None
     # mean mixdown, same convention as decode_to_raw (ffmpeg's -ac 1 is power-normalized)
     x = np.frombuffer(raw, dtype=np.float32).reshape(-1, info.channels).mean(axis=1) \
         if info.channels > 1 else np.frombuffer(raw, dtype=np.float32)
@@ -483,7 +494,10 @@ def encode_from_raw(raw_path: str | Path, dst: str, sample_rate: int, channels: 
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-f", "f32le", "-ac", str(channels), "-ar", str(sample_rate),
            "-i", str(raw_path), *resamp, *filt, "-c:a", _codec_for(dst), str(dst)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ffmpeg encode timed out for {dst}") from None
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg encode failed: {r.stderr[-500:]}")
 

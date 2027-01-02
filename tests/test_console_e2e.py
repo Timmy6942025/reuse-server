@@ -1727,6 +1727,7 @@ def test_failed_youtube_download_retries_from_queue(fast_console):
     console.wait("document.querySelector('#ytAudio').disabled === false", timeout=30)
     console.click("#ytAudio")
     console.wait("document.querySelectorAll('#queueList .q-item').length === 1", timeout=30)
+    console.cdp.call("Page.bringToFront")
     console.wait("document.querySelectorAll('#queueList .q-item.error').length === 1", timeout=30)
     console.wait("document.querySelector('#errCount').textContent === '1'", timeout=30)
     assert "simulated transient download failure" in console.eval(
@@ -2927,3 +2928,32 @@ def test_eq_modal_presets_apply_and_download_is_eq_wav(console):
     console.wait("document.querySelector('#download').getAttribute('download').includes('.eq.wav')",
                  timeout=20)
     assert console.eval("JSON.parse(localStorage.getItem('reuseErrors') || '[]').length") == 0
+
+
+def test_deep_link_opens_specific_server_job(console):
+    # Simulates an agent/CLI job synced to the local console, then opening
+    # http://127.0.0.1:8765/?job=<id> in the user's browser.
+    import json as _json
+    import urllib.request as _url
+
+    src = console.wav("deep-link.wav")
+    req = _url.Request(f"{console.base}/enhance?filename=deep-link.wav&sr=0",
+                       data=src.read_bytes(), method="POST")
+    with _url.urlopen(req, timeout=15) as r:
+        job = _json.loads(r.read())["job"]
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        with _url.urlopen(f"{console.base}/jobs/{job}", timeout=5) as r:
+            st = _json.loads(r.read())
+        if st["stage"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert st["stage"] == "done", st
+    cdp = open_page(console.browser, console.base + f"/?job={job}")
+    wait_for(cdp, "document.querySelector('#download').getAttribute('aria-disabled') === 'false'",
+             timeout=20)
+    assert "deep-link" in cdp.eval("document.querySelector('#download').getAttribute('download')")
+
+
+def test_default_sample_rate_is_auto(console):
+    assert console.eval("document.querySelector('#sr').value") == "0"

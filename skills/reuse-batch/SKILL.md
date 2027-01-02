@@ -467,10 +467,10 @@ it; older CLIs refuse `fmt=mp4` with 400 and run video one at a time).
 
 YouTube input: "or upload from YouTube" expands a single paste box for a
 video, playlist/series or channel link; Enter splits it into Video · MP4 and
-Audio only buttons. Audio only hands off WAV (m4a from the Blood backend);
+Audio only buttons. Audio only hands off native m4a (no WAV transcode) from both yt-dlp and Blood;
 yt-dlp video downloads are remuxed to MP4, while the Blood backend's video
 download can be mp4, webm or mkv depending on the selected codecs;
-playlists/channels resolve through yt-dlp with select-all/per-item checkboxes;
+playlists/channels resolve through the shared youtube.py adapter (yt-dlp, or blood-yt first page when configured/bot-checked) with select-all/per-item checkboxes;
 downloads are server-side (`POST /youtube/resolve`, `POST /youtube/download`,
 `GET/DELETE /youtube/download/{id}`, `POST /batch/{id}/ingest`,
 `GET /youtube/status`) and join the same batch. The CLI takes the same links
@@ -565,3 +565,13 @@ trailers or agent names); the CI `guardrails` job runs both, and
 - Never lower quality to save money silently. If you suggest 32 kHz or m4a,
   say what is lost (nothing audible for band-limited speech, a small loss for
   AAC) and let the user decide.
+
+### Enhance flags worth knowing in batches
+
+- `--eq PRESET` / `--eq-bands FREQ:DB,...` - local post-process EQ after the GPU pass
+- `--limit N` - enhance at most the first N inputs (playlist/batch curation)
+- `--min-duration S` - skip inputs shorter than S seconds
+- `--name STEM` - single-file output filename stem
+- `--open` - open the finished output (or batch folder) in the default app
+- `reuse status <job>` / `reuse wait <job> --timeout S --json` - poll or wait for a console job
+- `reuse transcript <url> --query TEXT --json` - find a phrase's timestamps in YouTube auto-subs

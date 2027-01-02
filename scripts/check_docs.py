@@ -40,6 +40,12 @@ TRACKED_FLAGS = [
     "--deployed",
     "--loudness",
     "--true-peak",
+    "--eq",
+    "--eq-bands",
+    "--limit",
+    "--min-duration",
+    "--name",
+    "--open",
 ]
 TRACKED_SUBCOMMANDS = [
     "enhance",
@@ -52,6 +58,10 @@ TRACKED_SUBCOMMANDS = [
     "watch",
     "quick-action",
     "youtube-setup",
+    "status",
+    "wait",
+    "init",
+    "transcript",
     "completion",
 ]
 SUBCOMMAND_DOCS = {
@@ -65,6 +75,10 @@ SUBCOMMAND_DOCS = {
     "watch": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
     "quick-action": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
     "youtube-setup": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
+    "status": ["README.md", "skills/reuse/SKILL.md"],
+    "wait": ["README.md", "skills/reuse/SKILL.md"],
+    "init": ["README.md", "skills/reuse/SKILL.md"],
+    "transcript": ["README.md", "skills/reuse/SKILL.md"],
     "completion": ["README.md", "skills/reuse/SKILL.md", "skills/reuse-batch/SKILL.md"],
 }
 FORMAT_TOKENS = ("flac", "wav", "mp3", "m4a", "mp4", "ogg", "opus", "aac", "alac", "aiff")

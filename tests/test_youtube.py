@@ -815,7 +815,8 @@ def test_setup_blood_reports_missing_sources_and_build_failures(tmp_path, monkey
     monkeypatch.setattr(yt, "blood_repo", lambda: repo)
     monkeypatch.setattr(yt, "find_blood_toolchain", lambda: str(toolchain))
     res = yt.setup_blood()
-    assert res["ok"] is False and "blood build failed" in res["error"]
+    # the fake toolchain fails at `pkg fetch`; that must be reported, not the build
+    assert res["ok"] is False and "pkg fetch failed" in res["error"]
     assert "boom" in res["log"]
 
 
@@ -1078,3 +1079,50 @@ def test_ytdlp_exec_failure_falls_back_to_blood(fake_ytdlp, fake_blood, tmp_path
     assert view["count"] == 2
     path = yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "d", "audio")
     assert path.name == "clip [dQw4w9WgXcQ].m4a"
+
+
+def test_blood_timeout_falls_back_to_ytdlp(fake_ytdlp, fake_blood, monkeypatch):
+    import subprocess as _sp
+
+    real_run = _sp.run
+
+    def slow(cmd, *a, **kw):
+        if "blood-yt-fake.py" in " ".join(map(str, cmd)):
+            raise _sp.TimeoutExpired(cmd[0], 1)
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(_sp, "run", slow)
+    fake_ytdlp.configure(resolve=[{"_type": "video", "id": "dQw4w9WgXcQ", "title": "Fallback"}])
+    view = yt.resolve("https://youtu.be/dQw4w9WgXcQ")
+    assert view["kind"] == "video" and view["count"] == 1
+
+
+def test_cancelled_download_does_not_fall_back_to_ytdlp(fake_ytdlp, fake_blood, tmp_path):
+    """Cancelling a blood-yt attempt must not start a fresh yt-dlp download."""
+    state = {"cancelled": False}
+
+    def register(proc):
+        state["cancelled"] = True
+
+    def fake_blood_download(url, dest, quality, on_progress, register):
+        register(None)
+        if state["cancelled"]:
+            raise yt._BloodFallback("blood-yt terminated")
+        return tmp_path / "x.m4a"
+
+    monkeypatch = None
+    # patch the module function via direct assignment restored in finally
+    orig = yt._blood_download
+    orig_backend = yt.backend
+    yt._blood_download = fake_blood_download
+    yt.backend = lambda: "blood"
+    try:
+        with pytest.raises(yt.YouTubeError) as e:
+            yt.download("https://youtu.be/dQw4w9WgXcQ", tmp_path / "out", "audio",
+                        register=lambda p: state.__setitem__("cancelled", True),
+                        cancelled=lambda: state["cancelled"])
+        assert "cancelled" in str(e.value).lower()
+        assert fake_ytdlp.calls() == []
+    finally:
+        yt._blood_download = orig
+        yt.backend = orig_backend

@@ -34,5 +34,8 @@ Issues = "https://github.com/Timmy6942025/reuse-server/issues"
 reuse = "cli:main"
 
 [tool.setuptools]
-packages = ["reuse_core"]
+packages = ["reuse_core", "web"]
 py-modules = ["batch_cost", "cli", "modal_app", "pipeline", "server_cuda", "youtube"]
+
+[tool.setuptools.package-data]
+web = ["dev_server.py", "index.html", "youtube.py"]

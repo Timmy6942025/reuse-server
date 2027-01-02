@@ -792,9 +792,9 @@ def test_sr_arg_keeps_auto_rate_zero():
     assert ds._sr_arg({"sr": 0}) == "0"
     assert ds._sr_arg({"sr": "0"}) == "0"
     assert ds._sr_arg({"sr": "44100"}) == "44100"
-    assert ds._sr_arg({"sr": None}) == "48000"
-    assert ds._sr_arg({"sr": ""}) == "48000"
-    assert ds._sr_arg({}) == "48000"
+    assert ds._sr_arg({"sr": None}) == "0"
+    assert ds._sr_arg({"sr": ""}) == "0"
+    assert ds._sr_arg({}) == "0"
 
 
 def test_modal_batch_auto_rate_is_passed_through(monkeypatch):
@@ -803,7 +803,7 @@ def test_modal_batch_auto_rate_is_passed_through(monkeypatch):
         (out_dir / "0001.enhanced.flac").write_bytes(b"OK")
 
     seen = _fake_batch(monkeypatch, writes)
-    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "48000")):
+    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "0")):
         _make_batch(["a.wav"], [b"A"], gpu="L40S", **params)
         ds._run_modal_batch("b1")
         cmd = seen["cmd"]
@@ -836,7 +836,7 @@ def test_modal_job_auto_rate_is_passed_through(monkeypatch):
 
     monkeypatch.setattr(ds.subprocess, "Popen", FakeProc)
     monkeypatch.setattr(ds, "_probe", lambda p: (0.0, 0, 0))
-    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "48000")):
+    for params, want in (({"sr": 0}, "0"), ({"sr": "0"}, "0"), ({}, "0")):
         ds.JOBS["j1"] = {"stage": "submitted"}
         ds._run_modal_job("j1", b"audio", ".wav", params)
         cmd = seen["cmd"]
@@ -2778,7 +2778,6 @@ let ytInfo = { available: true, hint: '', mp4: true, version: '' };
 let mp4Batch = false;
 let queue = [], busy = false, queueDone = false, batch = null, file = null;
 const outfmtSel = { value: 'flac' };
-const ytCookiesSel = { value: '', options: [], addEventListener() {} };
 const lsGet = () => '', lsSet = () => {};
 const navigator = { userAgent: '' };
 let renderQueue = () => {}, saveQueue = () => {}, updateEstimate = () => {};
@@ -4287,7 +4286,7 @@ def test_batch_ingest_enforces_caps_dev_server(http_server, tmp_path, monkeypatc
 
 
 def test_youtube_download_reports_probed_channels_in_the_ingest_view(monkeypatch, tmp_path):
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None, cancelled=None):
         p = Path(dest) / "clip.m4a"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x" * 100)
@@ -4327,7 +4326,7 @@ def test_batch_ingest_carries_channels_into_the_batch_view(http_server, tmp_path
 
 
 def test_youtube_download_enforces_caps_dev_server(monkeypatch, tmp_path):
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None, cancelled=None):
         p = Path(dest) / "clip.wav"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x" * 10000)
@@ -5485,7 +5484,7 @@ def test_youtube_download_kills_the_process_when_the_record_is_gone(monkeypatch,
 
     proc = FakeProc()
 
-    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None):
+    def fake_download(url, dest, quality="audio", on_progress=None, register=None, info=None, cookies_from_browser=None, cancelled=None):
         with ds.LOCK:
             ds.INGESTS.pop("i1", None)
         register(proc)
@@ -5643,3 +5642,132 @@ def test_cancelled_batch_reports_cancelled_message(http_server):
     results = json.loads(_request(f"{http_server}/results")[1])
     entry = next(b for b in results["batches"] if b["id"] == batch)
     assert entry["error"] == "cancelled"
+
+
+def test_cli_sync_copies_result_and_never_deletes_the_users_file(http_server, tmp_path):
+    folder = tmp_path / "Desktop"
+    folder.mkdir()
+    src = folder / "out.flac"
+    src.write_bytes(b"USER OUTPUT" * 100)
+    body = json.dumps({"job": "clijob1", "stage": "done", "filename": "a.wav",
+                       "result_path": str(src), "size": src.stat().st_size}).encode()
+    code, raw, _ = _request(f"{http_server}/cli/sync", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200, raw
+    with ds.LOCK:
+        assert "clijob1" in ds.JOB_FILES
+        copy = ds.JOB_FILES["clijob1"]
+        assert copy != src and copy.read_bytes() == src.read_bytes()
+    # fetching the result from the console works
+    code, data, _ = _request(f"{http_server}/jobs/clijob1/result")
+    assert code == 200 and data == src.read_bytes()
+    # clearing/deleting the job must not touch the user's original folder or file
+    code, raw, _ = _request(f"{http_server}/results/clijob1", "DELETE")
+    assert code == 200, raw
+    assert src.is_file() and src.read_bytes() == b"USER OUTPUT" * 100
+    assert folder.is_dir()
+
+
+def test_cli_sync_marks_source_and_can_be_merged_into_history(http_server):
+    body = json.dumps({"job": "clijob2", "stage": "done", "filename": "batch.wav",
+                       "size": 1234}).encode()
+    code, raw, _ = _request(f"{http_server}/cli/sync", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200, raw
+    code, raw, _ = _request(f"{http_server}/results")
+    assert code == 200
+    jobs = json.loads(raw)["jobs"]
+    hit = next(j for j in jobs if j["id"] == "clijob2")
+    assert hit["source"] == "cli" and hit["status"] == "done"
+
+
+def test_origin_same_host_different_port_is_refused(http_server):
+    port = http_server.rsplit(":", 1)[1]
+    assert _request(http_server + "/store", headers={
+        "Origin": f"http://127.0.0.1:{int(port) + 1}"})[0] == 403
+    assert _request(http_server + "/store", headers={
+        "Origin": f"http://127.0.0.1:{port}"})[0] == 200
+
+
+def test_cli_sync_ignores_bad_field_types(http_server):
+    body = json.dumps({"job": "badsync", "stage": "done", "size": "not-a-number",
+                       "created": "yesterday", "progress": "nope"}).encode()
+    code, raw, _ = _request(f"{http_server}/cli/sync", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200, raw
+    with ds.LOCK:
+        st = ds.JOBS["badsync"]
+    assert st["source"] == "cli" and "size" not in st and "progress" not in st
+    assert isinstance(st["created"], (int, float))
+
+
+def test_youtube_cookie_upload_validates_and_can_be_cleared(http_server, tmp_path, monkeypatch):
+    monkeypatch.setattr(ds.yt, "COOKIES_CACHE", tmp_path / "cookies.txt")
+    bad = b"not\ta\tcookie\tfile\n"
+    code, raw, _ = _request(f"{http_server}/youtube/cookies", "POST", b"hello world",
+                            headers={"Content-Type": "text/plain"})
+    text = raw.decode() if isinstance(raw, bytes) else raw
+    assert code == 400 and "cookies.txt" in text
+    good = (b"# Netscape HTTP Cookie File\n.google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+            b".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tdef\n")
+    code, raw, _ = _request(f"{http_server}/youtube/cookies", "POST", good,
+                            headers={"Content-Type": "text/plain"})
+    assert code == 200, raw
+    assert (tmp_path / "cookies.txt").read_text() == good.decode()
+    code, raw, _ = _request(f"{http_server}/youtube/cookies", "DELETE")
+    assert code == 200 and not (tmp_path / "cookies.txt").exists()
+
+
+def test_youtube_unsafe_cookie_browser_is_rejected(http_server, monkeypatch):
+    seen = {}
+
+    def fake_resolve(url, timeout=120, cookies_from_browser=None):
+        seen["browser"] = cookies_from_browser
+        return {"kind": "video", "id": "x", "url": url, "title": "t", "duration": 1.0,
+                "channel": "", "thumbnail": "", "entries": [], "count": 1, "truncated": False}
+
+    monkeypatch.setattr(ds.yt, "resolve", fake_resolve)
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ",
+                       "cookies_from_browser": "chrome; rm -rf /"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200 and seen["browser"] is None
+    body = json.dumps({"url": "https://youtu.be/dQw4w9WgXcQ",
+                       "cookies_from_browser": "chrome"}).encode()
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST", body,
+                            headers={"Content-Type": "application/json"})
+    assert code == 200 and seen["browser"] == "chrome"
+
+
+def test_body_rejects_oversized_control_requests(http_server):
+    big = b"x" * (5 * 1048576)
+    code, raw, _ = _request(f"{http_server}/youtube/resolve", "POST", big,
+                            headers={"Content-Type": "application/json"})
+    assert code == 413
+
+
+def test_sigterm_shuts_down_without_orphans():
+    import signal as _signal
+    import socket as _socket
+
+    with _socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    p = subprocess.Popen([sys.executable, str(ds.ROOT / "dev_server.py"), "--port", str(port)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline and p.poll() is None:
+            try:
+                with _socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        p.send_signal(_signal.SIGTERM)
+        out, err = p.communicate(timeout=15)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.communicate()
+    assert p.returncode == 0, (p.returncode, out, err)
+    assert "stopped" in out and "Traceback" not in err
