@@ -751,8 +751,15 @@ def _result_job_view(job_id: str, rec: dict) -> dict:
     url = f"/jobs/{job_id}/result" if stage == "done" else ""
     return {
         "id": job_id, "kind": "job", "status": stage,
+        "source": rec.get("source", ""),
         "created": created, "finished": finished,
         "filename": name, "fmt": ext, "size": size,
+        "elapsed": float(rec.get("elapsed") or 0),
+        "gpu": rec.get("gpu", ""),
+        "duration": float(rec.get("duration") or 0),
+        "audio": float(rec.get("duration") or 0),
+        "channels": int(rec.get("channels") or 0),
+        "sample_rate": int(rec.get("sample_rate") or 0),
         "files": [{"name": name, "size": size, "status": stage, "fmt": ext, "url": url}],
         "download_url": url,
         "error": rec.get("message", "") if stage in ("error", "cancelled") else "",
@@ -772,17 +779,24 @@ def _result_batch_view(batch_id: str, rec: dict) -> dict:
         url = f"/batch/{batch_id}/file/{i}/result" if status == "done" else ""
         files.append({"index": i, "name": f.get("name", ""), "size": size,
                       "status": status, "fmt": f.get("fmt") or fmt,
+                      "duration": float(f.get("duration") or 0),
+                      "channels": int(f.get("channels") or 0),
                       "url": url, "error": f.get("error", "")})
     first = next((f["url"] for f in files if f["url"]), "")
     error = rec.get("message", "") if stage in ("error", "cancelled") else ""
     if stage == "error" and not error:
         error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    audio = round(sum(float(f.get("duration") or 0) for f in (rec.get("files") or [])), 2)
     return {
         "id": batch_id, "kind": "batch", "status": stage,
+        "source": rec.get("source", ""),
         "created": rec.get("created") or 0,
         "finished": rec.get("finished") or rec.get("updated_at") or 0,
         "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
         "fmt": fmt, "size": total, "files": files,
+        "elapsed": float(rec.get("elapsed") or 0),
+        "gpu": rec.get("gpu", ""),
+        "duration": audio, "audio": audio,
         "download_url": first, "error": error,
         "done": sum(1 for f in files if f["status"] == "done"),
         "failed": sum(1 for f in files if f["status"] == "error"),

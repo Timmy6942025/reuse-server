@@ -535,6 +535,12 @@ def _result_job_view(job_id: str, st: dict) -> dict:
         "source": st.get("source", ""),
         "created": created, "finished": finished,
         "filename": name, "fmt": fmt, "size": size,
+        "elapsed": float(st.get("elapsed") or 0),
+        "gpu": st.get("gpu", ""),
+        "duration": float(st.get("duration") or 0),
+        "audio": float(st.get("duration") or 0),
+        "channels": int(st.get("channels") or 0),
+        "sample_rate": int(st.get("sample_rate") or 0),
         "files": [{"name": name, "size": size, "status": stage, "fmt": fmt, "url": url}],
         "download_url": url,
         "error": st.get("message", "") if stage in ("error", "cancelled") else "",
@@ -554,17 +560,24 @@ def _result_batch_view(batch_id: str, b: dict) -> dict:
         url = f"/batch/{batch_id}/file/{i}/result" if status == "done" else ""
         files.append({"index": i, "name": f.get("name", ""), "size": size,
                       "status": status, "fmt": f.get("fmt") or fmt,
+                      "duration": float(f.get("duration") or 0),
+                      "channels": int(f.get("channels") or 0),
                       "url": url, "error": f.get("error", "")})
     first = next((f["url"] for f in files if f["url"]), "")
     error = b.get("message", "") if stage in ("error", "cancelled") else ""
     if stage == "error" and not error:
         error = next((f["error"] for f in files if f.get("error")), "") or "batch failed"
+    audio = round(sum(float(f.get("duration") or 0) for f in (b.get("files") or [])), 2)
     return {
         "id": batch_id, "kind": "batch", "status": stage,
+        "source": b.get("source", ""),
         "created": b.get("created") or 0,
         "finished": b.get("finished") or b.get("updated_at") or 0,
         "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
         "fmt": fmt, "size": total, "files": files,
+        "elapsed": float(b.get("elapsed") or 0),
+        "gpu": b.get("gpu", ""),
+        "duration": audio, "audio": audio,
         "download_url": first, "error": error,
         "done": sum(1 for f in files if f["status"] == "done"),
         "failed": sum(1 for f in files if f["status"] == "error"),
@@ -2514,6 +2527,12 @@ class Handler(BaseHTTPRequestHandler):
         if self._rate_limited():
             return
         path = self.path.split("?")[0]
+        if path in ("/history", "/runs"):
+            self.send_response(302)
+            self.send_header("Location", "/?runs=1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path in ("/", "/index.html"):
             data = (ROOT / "index.html").read_bytes()
             self.send_response(200)

@@ -162,14 +162,19 @@
   .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .brand-mark {
     all: unset; cursor: pointer;
-    width: 30px; height: 30px; flex: none;
-    display: grid; place-items: center;
+    height: 30px; flex: none; padding: 0 8px;
+    display: inline-flex; align-items: center; gap: 6px;
     color: var(--amber);
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
     transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
   }
+  .brand-mark-label {
+    font-family: var(--mono); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .brand-mark:hover .brand-mark-label { color: var(--text-2); }
   @media (hover: hover) { .brand-mark:hover { border-color: var(--faint); background: var(--raise); transform: translateY(-1px); } }
   .brand-mark:active { transform: scale(.96); }
   .brand-mark[aria-expanded="true"] { border-color: var(--amber); color: var(--amber-hi); }
@@ -347,6 +352,7 @@
     transition: opacity var(--dur-1) var(--ease), color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
   }
   @media (hover: hover) { .run-item:hover .run-del { opacity: 1; } }
+  @media (hover: none) { .run-del { opacity: .65; } }
   .run-del:focus-visible { opacity: 1; }
   @media (hover: hover) { .run-del:hover { color: var(--red); background: var(--bg-2); transform: scale(1.08); } }
   .run-del:active { transform: scale(.96); }
@@ -675,9 +681,6 @@
     list-style: none; margin: 0; padding: 0;
     display: grid; gap: 1px; max-height: 220px; overflow: auto; scrollbar-width: thin;
   }
-  #queuePanel { order: 1; }
-  #paramsSec { order: 2; }
-  #advSec { order: 3; }
   .q-item {
     display: flex; align-items: center; gap: 7px;
     font-family: var(--mono); font-size: 9.5px; letter-spacing: .01em;
@@ -737,7 +740,9 @@
     flex: none; font-family: var(--mono); font-size: 8px; letter-spacing: .06em; line-height: 12px;
     color: var(--amber); border: 1px solid var(--amber-border); border-radius: 3px; padding: 0 3px;
   }
-  .q-state { flex: none; font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); font-variant-numeric: tabular-nums; transition: color var(--dur-1) var(--ease); }
+  .q-state, .q-status { flex: none; font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); font-variant-numeric: tabular-nums; transition: color var(--dur-1) var(--ease); }
+  .q-item.running .q-status { color: var(--amber); }
+  .q-item.done .q-status { color: var(--muted); }
   .q-size { flex: none; font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .queue-hint, .batch-hint { font-family: var(--mono); font-size: 9px; letter-spacing: .01em; color: var(--faint); }
   .queue-hint { margin: 5px 0 0; }
@@ -857,7 +862,8 @@
     .yt-check { padding-block: 8px; }
     .yt-item label { padding: 8px 4px; }
     .yt-check input, .yt-item input { width: 16px; height: 16px; }
-    .theme-toggle, .brand-mark, .icon-btn { width: 40px; height: 40px; }
+    .theme-toggle, .icon-btn { width: 40px; height: 40px; }
+    .brand-mark { height: 40px; padding: 0 10px; }
     details.adv summary, .link-more summary, .linkish { padding-block: 8px; }
   }
   @media (max-width: 420px) { .fields { grid-template-columns: 1fr; } }
@@ -1161,6 +1167,10 @@
     background: var(--panel);
   }
   .scope-top-label { display: inline-flex; align-items: center; gap: 7px; color: var(--text-2); min-width: 0; }
+  .scope-source { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+  .scope-source #scopeSourceName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scope-kind { color: var(--amber); font-weight: 500; white-space: nowrap; }
+  .scope-kind:empty { display: none; }
   #scopeLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 420px) { .scope-top > span:nth-child(2) { display: none; } }
   .led {
@@ -1177,7 +1187,7 @@
       var(--bg-2);
     transition: background-color var(--dur-2) var(--ease);
   }
-  .scope:not(.has) { cursor: pointer; }
+  .scope.idle { cursor: pointer; }
   #wave { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   #spec { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
   .scope.swap #wave, .scope.swap #spec { animation: scope-swap var(--dur-2) var(--ease-out) both; }
@@ -1647,6 +1657,7 @@
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M4 7h16M4 12h16M4 17h16"/>
       </svg>
+      <span class="brand-mark-label">Runs</span>
     </button>
     <h1 class="brand-name">RE<i>·</i>USE</h1>
     <span class="brand-tag">Enhancement console</span>
@@ -1820,6 +1831,26 @@
         </div>
       </div>
 
+      <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
+        <div class="sec-label"><span>Queue <b id="queueCount"></b> <span class="q-paused-tag" id="queuePausedTag" role="status" aria-live="polite" hidden></span></span>
+          <span class="queue-tools">
+            <button class="linkish" id="queuePause" type="button" aria-pressed="false" hidden>pause</button>
+            <button class="linkish" id="queueClear" type="button">clear</button>
+          </span>
+        </div>
+        <div class="batch-strip" id="batchStrip" hidden>
+          <div class="batch-head"><b id="batchTitle">Batch</b><span id="batchMeta"></span></div>
+          <span class="batch-bar" id="batchBar" role="progressbar" aria-label="Batch progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></span>
+          <div class="batch-actions">
+            <button class="btn ghost" id="batchDownload" type="button" aria-disabled="true">Download all (this batch)</button>
+            <button class="btn ghost" id="batchRetry" type="button" hidden></button>
+            <span class="batch-hint" id="batchHint" hidden>results stay on the server · download when you need them</span>
+          </div>
+        </div>
+        <ol class="queue-list" id="queueList"></ol>
+        <p class="queue-hint" id="queueHint" hidden>YouTube sources stay on the server · the browser fetches one only when you preview or run it alone</p>
+      </section>
+
       <section class="rack-sec" id="paramsSec" aria-label="Parameters" hidden>
         <div class="sec-label"><span>Parameters</span></div>
         <div class="fields">
@@ -1871,26 +1902,6 @@
 
           </div>
         </div>
-      </section>
-
-      <section class="rack-sec queue-panel" id="queuePanel" aria-label="Queue" hidden>
-        <div class="sec-label"><span>Queue <b id="queueCount"></b> <span class="q-paused-tag" id="queuePausedTag" role="status" aria-live="polite" hidden></span></span>
-          <span class="queue-tools">
-            <button class="linkish" id="queuePause" type="button" aria-pressed="false" hidden>pause</button>
-            <button class="linkish" id="queueClear" type="button">clear</button>
-          </span>
-        </div>
-        <div class="batch-strip" id="batchStrip" hidden>
-          <div class="batch-head"><b id="batchTitle">Batch</b><span id="batchMeta"></span></div>
-          <span class="batch-bar" id="batchBar" role="progressbar" aria-label="Batch progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></span>
-          <div class="batch-actions">
-            <button class="btn ghost" id="batchDownload" type="button" aria-disabled="true">Download all (this batch)</button>
-            <button class="btn ghost" id="batchRetry" type="button" hidden></button>
-            <span class="batch-hint" id="batchHint" hidden>results stay on the server · download when you need them</span>
-          </div>
-        </div>
-        <ol class="queue-list" id="queueList"></ol>
-        <p class="queue-hint" id="queueHint" hidden>YouTube sources stay on the server · the browser fetches one only when you preview or run it alone</p>
       </section>
 
       <details class="adv" id="advSec" hidden>
@@ -1974,7 +1985,7 @@
       <div class="scope-frame">
         <div class="scope-top">
           <span class="scope-top-label"><i class="led" aria-hidden="true"></i><span id="scopeLabel">Waveform</span></span>
-          <span id="scopeSourceName">Input / enhanced</span>
+          <span class="scope-source"><span id="scopeSourceName">Input / enhanced</span><b class="scope-kind" id="scopeKind"></b></span>
           <div class="seg mini" role="group" aria-label="Scope mode">
             <button id="modeWave" type="button" aria-pressed="true">Wave</button>
             <button id="modeSpec" type="button" aria-pressed="false">Spec</button>
@@ -2024,7 +2035,7 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
               <span id="copyLabel" aria-live="polite">Copy</span>
             </button>
-            <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip every stored result" aria-label="Download all stored results as zip">All</button>
+            <button class="btn ghost" id="downloadAll" aria-disabled="true" type="button" title="Zip all stored runs" aria-label="Download all stored results as zip">Zip all</button>
             <button class="btn ghost" id="eqBtn" type="button" aria-disabled="true" title="Post-process EQ" aria-label="Open equalizer">EQ</button>
             <a class="btn ghost" id="download" aria-disabled="true" aria-label="Download" download>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0 5-5m-5 5-5-5"/><path d="M4 20h16"/></svg>
@@ -2072,7 +2083,7 @@
     <span class="micro">Monitor A/B</span>
     <div class="seg" role="tablist" aria-label="Monitor source">
       <button id="tabIn" class="on" role="tab" aria-selected="true" aria-controls="scope" aria-keyshortcuts="A"><span class="ab-key" aria-hidden="true">A</span>Input</button>
-      <button id="tabOut" role="tab" aria-selected="false" aria-controls="scope" aria-keyshortcuts="A" disabled><span class="ab-key" aria-hidden="true">B</span>Enhanced</button>
+      <button id="tabOut" role="tab" aria-selected="false" aria-controls="scope" aria-keyshortcuts="B" disabled><span class="ab-key" aria-hidden="true">B</span>Enhanced</button>
     </div>
   </div>
 </section>
@@ -2105,7 +2116,7 @@
   <ul class="keys-list">
     <li><span>Enhance or stop the run</span><kbd>⌘/Ctrl + Enter</kbd></li>
     <li><span>Play or pause (outside a control)</span><kbd>Space</kbd></li>
-    <li><span>Switch Input / Enhanced (outside a control)</span><kbd>A</kbd></li>
+    <li><span>Switch Input / Enhanced (outside a control)</span><kbd>A / B</kbd></li>
     <li><span>Close the runs drawer or YouTube panel</span><kbd>Esc</kbd></li>
     <li><span>Move between controls</span><kbd>Tab / Shift+Tab</kbd></li>
     <li><span>Choose a GPU or A/B tab</span><kbd>Arrow keys</kbd></li>
@@ -2121,7 +2132,7 @@
   <div class="eq-head">
     <div>
       <span class="micro" id="eqTitle">Equalizer</span>
-      <p class="eq-sub">Post-process · 5 bands</p>
+      <p class="eq-sub">Post-process · 5 bands · live preview while playing</p>
     </div>
     <label class="eq-preset-wrap">Preset
       <select id="eqPreset">
@@ -2264,6 +2275,7 @@
   let file = null, inURL = null, outURL = null, inPeaks = null, outPeaks = null;
   let queue = [];  // [{file, status: 'queued' | 'running' | 'done' | 'error'}]
   let active = 'in', started = 0, tick = null, busy = false, starting = false;
+  let busySeq = 0, appendNextPick = false;
   let stubBackend = false, stubNoticeShown = false;
 
   const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2330,6 +2342,8 @@
   const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB`
     : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`;
   const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
+  const stripMediaExt = (s) => String(s || '').replace(
+    /\.(wav|wave|mp3|m4a|mp4|m4v|mov|flac|ogg|opus|webm|mkv|avi|mpe?g|aac|aiff?)$/i, '');
 
   function notice(msg) {
     toastEl.innerHTML = `<b>Heads up.</b> ${esc(msg)}`;
@@ -2850,8 +2864,10 @@
       parts.push(`<span>amp <b id="statAmp">${ampSel.value === 'bf16' ? 'bf16' : 'fp32'}</b></span>`);
       const srcName = src.info && src.info.name;
       setText($('#scopeSourceName'), srcName || (active === 'out' ? 'Enhanced' : 'Input'));
+      setText($('#scopeKind'), active === 'out' ? 'Enhanced' : 'Input');
     } else {
       setText($('#scopeSourceName'), 'Input / enhanced');
+      setText($('#scopeKind'), '');
     }
     const sig = parts.join('');
     if (stats._sig !== sig) { stats._sig = sig; stats.innerHTML = sig; }
@@ -2999,7 +3015,7 @@
       inInfo = { rate: info.rate, ch: info.ch, duration: info.duration, edge: info.edge,
                  previewSeconds: info.previewSeconds, partial: info.partial, name: f.name };
       const q = queue.find((x) => x.file === f);
-      if (q) { q.ch = info.ch; q.dur = info.duration; }
+      if (q) { q.ch = info.ch; q.dur = info.duration; q.rate = info.rate; }
       const preview = info.partial ? ` · preview ${Math.round(info.previewSeconds)} s` : '';
       fspecs.textContent = `${info.duration.toFixed(1)} s · ${Math.round(info.rate / 1000)} kHz · ${info.ch} ch${preview}`;
       drawWave($('#filewave'), info, WAVE_FILE);
@@ -3024,6 +3040,7 @@
 
   async function pick(f) {
     if (!f) return;
+    cancelSelection();
     if (f.size > maxFileBytes) {
       const msg = `File is larger than ${fmtBytes(maxFileBytes)}.`;
       recordError('preview', 'preview', f.name, msg);
@@ -3196,6 +3213,8 @@
   }
   function openEq() {
     if (!outURL) return;
+    active = 'out';  // EQ always targets and auditions the enhanced output
+    renderMonitor();
     eqAppliedGains.forEach((v, i) => { EQ_GAINS[i] = v; });
     $('#eqPreset').value = eqPresetFor(EQ_GAINS);
     eqDirty = false;
@@ -3204,20 +3223,30 @@
     const note = $('#eqNote');
     if (note) {
       const big = preEqBlob && preEqBlob.size > 250 * 1048576;
-      note.textContent = big
-        ? 'EQ is for files under 250 MB; use --eq on the CLI for larger files.'
-        : 'EQ outputs an audio-only WAV; the video stream is not included. Play it here to audition - the sliders change the sound live.';
-      note.hidden = !big && !download.download.toLowerCase().endsWith('.mp4');
-      if (!note.hidden) note.textContent = 'EQ outputs an audio-only WAV; the video stream is not included.';
+      const mp4 = download.download.toLowerCase().endsWith('.mp4');
+      if (big) {
+        note.textContent = 'EQ is for files under 250 MB; use --eq on the CLI for larger files.';
+        note.hidden = false;
+      } else if (mp4) {
+        note.textContent = 'EQ outputs an audio-only WAV; the video stream is not included.';
+        note.hidden = false;
+      } else {
+        note.hidden = true;
+      }
     }
     eqSession++;
     $('#eqDlg').showModal();
     updateEqPlayLabel();
     applyLiveEq();
   }
-  function closeEq(commit) {
+  function closeEq(commit, gains = null) {
     if (commit) {
-      eqAppliedGains = EQ_GAINS.slice();
+      const applied = (gains || EQ_GAINS).slice();
+      eqAppliedGains = applied;
+      applied.forEach((v, i) => { EQ_GAINS[i] = v; });
+      const inputs = $('#eqBands').querySelectorAll('input');
+      inputs.forEach((sl, i) => { sl.value = EQ_GAINS[i]; });
+      refreshEqLabels();
     } else {
       eqAppliedGains.forEach((v, i) => { EQ_GAINS[i] = v; });
       const inputs = $('#eqBands').querySelectorAll('input');
@@ -3276,6 +3305,11 @@
       : null;
     btn.disabled = true;
     btn.textContent = 'Applying…';
+    const locked = [...$('#eqBands').querySelectorAll('input')];
+    const presetEl = $('#eqPreset'), resetEl = $('#eqReset');
+    locked.forEach((el) => { el.disabled = true; });
+    if (presetEl) presetEl.disabled = true;
+    if (resetEl) resetEl.disabled = true;
     try {
       const srcBlob = srcPre || await (await fetch(srcOut)).blob();
       if (srcBlob.size > 250 * 1048576) {
@@ -3318,6 +3352,9 @@
     } finally {
       btn.disabled = false;
       btn.textContent = wasLabel;
+      locked.forEach((el) => { el.disabled = false; });
+      if (presetEl) presetEl.disabled = false;
+      if (resetEl) resetEl.disabled = false;
     }
   }
   async function finishEq(wav, gains, ctx) {
@@ -3330,13 +3367,20 @@
     eqAppliedGains = gains.slice();
     outSourceRate = await eqTargetSampleRate(wav);
     if (outURL !== mine) return;
-    const base = (download.download || 'result').replace(/(?:\.eq)?\.[^.]+$/, '');
+    const base = stripMediaExt(download.download || 'result').replace(/\.eq$/i, '');
     download.href = mine;
     download.download = `${base}.eq.wav`;
     download.setAttribute('aria-label', `Download ${download.download}`);
     download.setAttribute('aria-disabled', 'false');
     $('#eqBtn').setAttribute('aria-disabled', 'false');
-    closeEq(true);
+    closeEq(true, gains);
+    const grid = receipt.querySelector('.receipt-grid');
+    if (grid) {
+      const prev = [...grid.querySelectorAll('.receipt-eq')];
+      prev.forEach((el) => el.remove());
+      grid.insertAdjacentHTML('beforeend', `<span class="receipt-eq">eq</span><b class="receipt-eq">applied · ${fmtBytes(wav.size)} wav</b>`);
+      receiptText = `${receiptText}\neq: applied · ${fmtBytes(wav.size)} wav`;
+    }
     active = 'out';
     renderMonitor();
     syncClock();
@@ -3368,6 +3412,7 @@
   }
 
   function resetResult() {
+    cancelSelection();
     if ($('#eqDlg') && $('#eqDlg').open) closeEq(false);
     releaseOutURL();
     pendingAudioKeep = null;
@@ -3411,6 +3456,30 @@
   const qid = () => Math.random().toString(36).slice(2, 10);
   let batch = null;        // {id, apiBase, gen, items, results: Map(i -> {blob, fmt, url}), fetching, started}
   let selectGen = 0, selectAbort = null, selectedResultQid = null;
+  function cancelSelection() {
+    selectGen++;
+    if (selectAbort) {
+      try { selectAbort.abort(); } catch { /* already aborted */ }
+      selectAbort = null;
+    }
+  }
+  function detachFinishedQueue() {
+    if (busy || queueHasWork()) return false;
+    cancelSelection();
+    for (const r of (batch ? batch.results.values() : [])) if (r.url) URL.revokeObjectURL(r.url);
+    releaseBatchRuns(batch);
+    dropQueueItems(queue);
+    queue = [];
+    batch = null;
+    queueDone = false;
+    queuePaused = false;
+    queueAutoStart = false;
+    pendingDrive = false;
+    selectedResultQid = null;
+    lsDel(QUEUE_KEY);
+    renderQueue();
+    return true;
+  }
   let queueDone = false;   // the visible queue is a finished batch: it must not restore on load
   const protectedRuns = new Set();  // a batch in flight keeps its results past the 8-run cap
   let mp4Batch = false;    // this server's CLI can write --out-ext mp4: video items can batch
@@ -3581,6 +3650,7 @@
       }
     }
     if (skipped.length) dropQueueItems(skipped);
+    if (savedPaused) rows.forEach((r) => { r._pausedBatch = true; });
     queue = rows;
     queuePaused = savedPaused;
     renderQueue();
@@ -3593,7 +3663,7 @@
     return ok || !!pendingRun;
   }
 
-  const rowResult = (q) => (batch ? batch.results.get(q.id) : null);
+  const rowResult = (q) => q._result || (batch ? batch.results.get(q.id) : null);
 
   function setJobProgress(pct) {
     const p = Math.max(0, Math.min(100, Number(pct) || 0));
@@ -3618,8 +3688,9 @@
 
   function outName(q, r) {
     // folder picks keep their folder: the same shape as the CLI's named results
-    const rel = q.file ? (q.file.webkitRelativePath || q.file.name || qName(q)) : `${qName(q)}.${r.fmt}`;
-    return `${rel.replace(/\.[^.]+$/, '')}.enhanced.${r.fmt}`;
+    const rel = q.file ? (q.file.webkitRelativePath || q.file.name || qName(q))
+      : (q.name || qName(q));
+    return `${stripMediaExt(rel)}.enhanced.${r.fmt}`;
   }
 
   function reduceMotion() {
@@ -3757,11 +3828,13 @@
     const qDone = queue.filter((q) => q.status === 'done').length;
     const qRun = queue.filter((q) => q.status === 'running').length;
     const qWait = queue.filter((q) => q.status === 'queued').length;
-    const qBad = queue.filter((q) => q.status === 'error' || q.status === 'cancelled').length;
+    const qFail = queue.filter((q) => q.status === 'error').length;
+    const qCancel = queue.filter((q) => q.status === 'cancelled').length;
     let qText = queue.length ? `${qDone}/${queue.length} done` : '';
     if (qRun) qText += ` · ${qRun} running`;
     if (qWait && !qRun) qText += ` · ${qWait} queued`;
-    if (qBad) qText += ` · ${qBad} failed`;
+    if (qFail) qText += ` · ${qFail} failed`;
+    if (qCancel) qText += ` · ${qCancel} cancelled`;
     setText($('#queueCount'), qText);
     const list = $('#queueList');
     const rows = queue.map((q, i) => {
@@ -3783,7 +3856,9 @@
         : '';
       const err = q.status === 'error' && q.error ? `<span class="q-err" title="${esc(q.error)}">${esc(q.error)}</span>` : '';
       const ytTag = q.yt ? `<span class="q-yt" title="${esc(q.yt.url)}">YT</span>` : '';
-      const state = q.yt && q.status !== 'error' ? `<span class="q-state">${esc(qState(q))}</span>` : '';
+      const state = q.status === 'error' ? ''
+        : (q.yt ? `<span class="q-state">${esc(qState(q))}</span>`
+          : `<span class="q-status">${esc(qState(q) || q.status)}</span>`);
       const ytSize = q.yt && q.yt.size > 0
         ? `<span class="q-size" title="downloaded on the server · the browser fetches it only when needed">${esc(fmtBytes(q.yt.size))} · ${esc(q.yt.ext || (qIsVideo(q) ? 'mp4' : 'wav'))}</span>`
         : '';
@@ -3823,7 +3898,6 @@
         .find((el) => el.getAttribute('aria-label') === focusLabel && !el.disabled && !el.closest('.q-leave')
           && (!focusQid || (el.closest('.q-item') && el.closest('.q-item').dataset.qid === focusQid)));
       if (match) match.focus();
-      else if (!$('#queuePanel').hidden) $('#queueClear').focus();
       else $('#run').focus();
     }
     renderPause();
@@ -3874,13 +3948,25 @@
       const hadFocus = document.activeElement === b;
       dropQueueItems([queue[i]]);
       queue.splice(i, 1);
-      if (!queue.length) queueAutoStart = false;
+      if (!queue.length) {
+        queueAutoStart = false;
+        if (batch) {
+          cancelSelection();
+          for (const r of batch.results.values()) if (r.url) URL.revokeObjectURL(r.url);
+          releaseBatchRuns(batch);
+          batch = null;
+          queueDone = false;
+          queuePaused = false;
+          selectedResultQid = null;
+        }
+      }
       renderQueue();
       saveQueue();
       pumpDownloads();
       if (hadFocus) {
         const btns = [...$('#queueList').querySelectorAll('.q-x')].filter((el) => !el.closest('.q-leave'));
-        (btns[Math.min(i, btns.length - 1)] || $('#queueClear')).focus();
+        const next = btns[Math.min(i, btns.length - 1)];
+        if (next) next.focus(); else $('#run').focus();
       }
     }
   });
@@ -3911,6 +3997,10 @@
     btn.setAttribute('aria-label', queuePaused ? 'Resume the queue' : 'Pause the queue after the current file');
     tag.hidden = !queuePaused;
     tag.textContent = queuePaused ? (busy ? 'pausing…' : 'paused') : '';
+    if (!busy) {
+      const playIcon = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
+      runBtn.innerHTML = queuePaused ? `${playIcon} Resume` : `${playIcon} Enhance`;
+    }
   }
 
   function pauseQueue() {
@@ -3933,7 +4023,7 @@
   function resumeQueue() {
     if (!queuePaused) return;
     queuePaused = false;
-    if (batch) { batch.paused = false; batch.pauseSent = false; batch.summary = ''; }
+    if (batch) { batch.paused = false; batch.pauseSent = false; batch.summary = ''; batch.metaText = null; batch.metaPct = 0; }
     renderQueue();
     saveQueue();
     driveQueue();
@@ -4028,7 +4118,7 @@
     downloadAllBtn.title = 'Zip stored runs';
   }
 
-  async function enqueue(files) {
+  async function enqueue(files, opts = {}) {
     if (!files.length) {
       recordError('queue', 'add', '', 'No audio files in that selection.');
       return toast('No audio files in that selection.');
@@ -4052,10 +4142,13 @@
     files = accepted;
     const items = files.map((f) => ({ id: qid(), file: f, status: 'queued', progress: 0 }));
     items.forEach((q) => idbPut(`q:${q.id}`, q.file));
-    if (busy || starting) {  // adding while a batch runs or starts appends instead of clobbering it
+    const liveQueue = queue.length > 0 && !queueDone;
+    const appendMode = busy || starting || (opts.append && liveQueue);
+    if (appendMode) {  // adding while work exists appends instead of clobbering it
       queue = queue.concat(items);
       renderQueue();
       saveQueue();
+      if (!busy) driveQueue();
       return;
     }
     for (const r of (batch ? batch.results.values() : [])) if (r.url) URL.revokeObjectURL(r.url);
@@ -4078,6 +4171,9 @@
     && (q.status === 'resolving' || q.status === 'downloading'));  // a lazy queued row is not pending
   function queueHasWork() {
     return queue.some((q) => ['queued', 'running', 'resolving', 'downloading'].includes(q.status));
+  }
+  function hasLiveQueueWork() {
+    return busy || starting || queueHasWork();
   }
 
   function pumpDownloads() {
@@ -4227,10 +4323,11 @@
         const res2 = await trackJob(job, apiBase, gen);
         if (!res2) { finishQueueItem('error'); return; }  // superseded (cleared): close it out
         const { state, blob } = res2;
-        if (file !== f) return;
+        if (file !== f) { finishQueueItem('error', 'the selected file changed while the job was running'); return; }
         await applyResult(job, state, blob, f.name);
         const item = queue.find((q) => q.status === 'running');
-        if (item) {  // a single job resumed from a paused batch still joins the batch download
+        if (item) item._result = { blob, fmt: state.fmt || outfmtSel.value };
+        if (item && (batch || item._pausedBatch)) {  // a single job resumed from a paused batch still joins the batch download
           if (!batch) {  // after a paused reload the batch container is gone: rebuild it for the zip
             batch = { id: null, apiBase, gen, items: queue.slice(), results: new Map(),
                       fetching: new Set(), started: Date.now(), summary: '' };
@@ -4253,7 +4350,7 @@
         setBusy(false);
         starting = false;
         handedOff = true;
-        driveQueue();
+        if (!queuePaused) driveQueue();
       }
     } finally {
       if (!handedOff) starting = false;
@@ -4285,7 +4382,10 @@
     const ready = failed.filter((q) => !downloads.includes(q));
     downloads.forEach((q) => { q.status = 'resolving'; q.progress = 0; q.error = ''; q._errLogged = false; q._note = ''; q._dlDone = false; });
     ready.forEach((q) => { q.status = 'queued'; q.progress = 0; q.error = ''; q._errLogged = false; });
-    if (batch) batch.summary = '';  // earlier results stay downloadable
+    if (batch) {
+      batch.summary = ''; batch.stopped = false; batch.paused = false; batch.pauseSent = false;
+      batch.tripped = false; batch.metaText = null; batch.metaPct = 0;
+    }  // earlier results stay downloadable
     queueDone = false;
     renderQueue();
     saveQueue();
@@ -4421,20 +4521,31 @@
     if (!items.length || busy || starting || otherTabBusy) return;
     if (batchUnsupported) { startNext(); return; }
     starting = true;  // single-flight guard set before the first await
-    // a batch of video items keeps the picture: MP4 output for the whole run
-    const fmt = items.every(qIsVideo) ? 'mp4' : outfmtSel.value;
-    if (fmt === 'mp4' && !mp4Batch) {  // the batch CLI cannot re-mux video: keep the per-file path
-      notice('MP4 output runs one file at a time - choose FLAC, WAV, MP3 or M4A to batch.');
-      starting = false;
-      startNext();
-      return;
-    }
-    const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
-    const base = batchBase(endpoint);
-    const crop = cropInfo();
+    const startGen = ++runGen;
+    const startAbort = new AbortController();
+    runAbort = startAbort;
+    const stale = () => startGen !== runGen || startAbort.signal.aborted;
     let handedOff = false;
+    let failed = false;
     try {
-      for (const q of items) if (!q.dur && q.file) q.dur = await probeDuration(q.file);  // metadata only
+      // a batch of video items keeps the picture: MP4 output for the whole run
+      const fmt = items.every(qIsVideo) ? 'mp4' : outfmtSel.value;
+      if (fmt === 'mp4' && !mp4Batch) {  // the batch CLI cannot re-mux video: keep the per-file path
+        notice('MP4 output runs one file at a time - choose FLAC, WAV, MP3 or M4A to batch.');
+        starting = false;
+        startNext();
+        return;
+      }
+      const endpoint = (endpointIn.value.trim() || '/enhance').replace(/[?#].*$/, '').replace(/\/+$/, '') || '/enhance';
+      const base = batchBase(endpoint);
+      const crop = cropInfo();
+      for (const q of items) {
+        if (!q.dur && q.file) {
+          if (stale()) return;
+          q.dur = await probeDuration(q.file);  // metadata only
+          if (stale()) return;
+        }
+      }
       updateEstimate();
       const cropBad = (crop.cs > 0 || crop.ce > 0) && items.some((q) => q.dur && (
         (crop.cs > 0 && crop.cs >= q.dur - 0.05) ||
@@ -4449,21 +4560,21 @@
         toast('Crop range is outside one of the files.');
         return;
       }
-      if (!(await preflightStore(base, items))) return;
+      if (!(await preflightStore(base, items)) || stale()) return;
       const plan = batchEstimatePlan(items);
       const est = plan.seconds;
       const cost = costOf(gpuSel.value, est);
-      if (cost >= 0.25 && !(await confirmCost(est, cost))) return;  // once for the batch, never per file
+      if (cost >= 0.25 && (!(await confirmCost(est, cost)) || stale())) return;  // once for the batch, never per file
 
       const qs = new URLSearchParams({ sr: srSel.value, window: winIn.value || '0', hop: hopIn.value || '0',
         fmt, gpu: gpuSel.value, amp: ampSel.value, mono: chanSel.value === 'mono',
         start: crop.cs, end: crop.ce });
       items.forEach((q) => qs.append('filename', qFileName(q)));
-      const gen = ++runGen;
+      const gen = startGen;
       // a retry keeps the results the earlier run already delivered
       const kept = batch ? batch.results : new Map();
       batch = { id: null, apiBase: base, gen, items, results: kept, fetching: new Set(),
-                started: Date.now(), summary: '', selectedIndex: null, activeIndex: -1 };
+                started: Date.now(), summary: '', selectedIndex: null, activeIndex: -1, abort: startAbort };
       const b = batch;
       queueDone = false;
       items.forEach((q) => {
@@ -4474,29 +4585,32 @@
       resetResult();
       setBusy(true, 'batch');
       starting = false;
-      runAbort = new AbortController();
       activeRunId = null;
       document.title = document.title.replace(/^✓ done · /, '');
       renderQueue();
       logLine(`batch of <b>${items.length}</b> files · ${plan.containers === 1 ? 'one container' : plan.containers + ' containers'}`);
       let fallback = false;
       try {
-        const res = await fetch(`${base}/batch?${qs}`, { method: 'POST', signal: runAbort.signal });
+        const res = await fetch(`${base}/batch?${qs}`, { method: 'POST', signal: startAbort.signal });
         if (res.status === 404 || res.status === 405) throw new Error('__no_batch__');
         if (!res.ok) throw new Error(await serverError(res));
-        batch.id = (await res.json()).batch;
+        if (batch !== b || stale()) return;
+        b.id = (await res.json()).batch;
         tabAnnounceBusy('batch');
-        logLine(`batch <b>${esc(batch.id.slice(0, 6))}</b> created · staging ${items.length} file${items.length === 1 ? '' : 's'}`);
+        logLine(`batch <b>${esc(b.id.slice(0, 6))}</b> created · staging ${items.length} file${items.length === 1 ? '' : 's'}`);
         saveQueue();
-        await uploadBatch(items);
-        const started = await fetch(`${base}/batch/${batch.id}/start`, { method: 'POST', signal: runAbort.signal });
+        await uploadBatch(items, startAbort.signal);
+        if (batch !== b || stale()) return;
+        const started = await fetch(`${base}/batch/${b.id}/start`, { method: 'POST', signal: startAbort.signal });
         if (!started.ok) throw new Error(await serverError(started));
-        const st = await fetchBatch(base, batch.id);
+        if (batch !== b || stale()) return;
+        const st = await fetchBatch(base, b.id, startAbort.signal);
         if (!st || !Array.isArray(st.files)) throw new Error('the batch is gone from the server');
+        if (batch !== b || stale()) return;
         await pollBatch(st);
       } catch (err) {
         fallback = err && err.message === '__no_batch__';
-        if (!fallback) await failBatch(err, b);
+        if (!fallback) { failed = true; await failBatch(err, b); }
       } finally {
         setBusy(false);
         if (fallback) {  // an endpoint without the batch API: fall back to one job per file
@@ -4510,15 +4624,15 @@
         } else {
           renderBatchStrip();
           handedOff = true;
-          driveQueue();  // a mixed queue may still hold items this batch could not take
+          if (!failed && !stale()) driveQueue();  // a mixed queue may still hold items this batch could not take
         }
       }
     } finally {
-      if (!handedOff) starting = false;
+      if (!handedOff && startGen === runGen) starting = false;
     }
   }
 
-  async function uploadBatch(items) {
+  async function uploadBatch(items, signal = runAbort.signal) {
     const total = items.reduce((s, q) => s + (q.file ? q.file.size : (q.size || 0)), 0) || 1;
     let sent = 0;
     setBatchMeta(`staging 0/${items.length} · 0 B of ${fmtBytes(total)}`, 0);
@@ -4529,7 +4643,7 @@
         // already downloaded server-side: hand the staged file to the batch slot
         r = await fetch(`${batch.apiBase}/batch/${batch.id}/ingest?index=${i}`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ingest: q.yt.ingest }), signal: runAbort.signal });
+          body: JSON.stringify({ ingest: q.yt.ingest }), signal });
         if (r.status === 404 || r.status === 409) r = null;  // gone: upload the copy we hold
         else if (r.ok) q._src = { apiBase: batch.apiBase, id: batch.id, index: i };
       }
@@ -4537,7 +4651,7 @@
         if (!q.file) await materializeQueueFile(q).catch(() => null);
         if (!q.file) throw new Error(`the download for ${qName(q)} is gone - retry it`);
         const put = () => fetch(`${batch.apiBase}/batch/${batch.id}/upload?index=${i}`,
-          { method: 'POST', body: q.file, signal: runAbort.signal });
+          { method: 'POST', body: q.file, signal });
         r = await put();
         if (r.status === 507) {  // free the server's finished results, then try once more
           const ok = await confirmDialog('Server storage is full',
@@ -4560,6 +4674,7 @@
   async function pollBatch(st0) {
     const mine = batch;
     if (!mine) return;
+    const sig = mine.abort ? mine.abort.signal : runAbort.signal;
     let st = st0;
     for (;;) {
       if (batch !== mine || mine.gen !== runGen) return;  // stopped or superseded
@@ -4568,7 +4683,7 @@
       if (['done', 'error', 'cancelled'].includes(st.stage)) return finishBatch(st);
       await new Promise((r) => setTimeout(r, 500));
       if (batch !== mine || mine.gen !== runGen) return;  // stopped or superseded
-      st = await fetchBatch(mine.apiBase, mine.id, runAbort.signal);
+      st = await fetchBatch(mine.apiBase, mine.id, sig);
       if (batch !== mine) return;  // a newer batch replaced this poll while fetching
       if (!st) throw new Error('the batch is gone from the server (restart it?)');
     }
@@ -4708,7 +4823,7 @@
         b.tripped = true;
         fetch(`${b.apiBase}/batch/${b.id}/cancel`, { method: 'POST' }).catch(() => {});
         b.summary = 'paused after 3 failures';
-        notice(`Paused after 3 files failed in a row (${st.files.find((f) => f.error)?.error || 'see the rows'}). Fix the cause, then Retry failed.`);
+        notice(`Stopped after 3 files failed in a row (${st.files.find((f) => f.error)?.error || 'see the rows'}). Fix the cause, then Retry failed.`);
       }
     }
   }
@@ -4809,7 +4924,10 @@
       if (saved) toast(`Saved ${saved} file(s) to ${saveDirHandle.name}`, true);
     }
     const lastIndex = [...b.items.keys()].filter((i) => b.results.has(b.items[i].id)).pop();
-    if (lastIndex != null) await showBatchResult(lastIndex);  // the newest result drives the A/B scope
+    const keepSel = b.selectedIndex != null && b.items[b.selectedIndex]
+      && b.items[b.selectedIndex].status === 'done' && b.results.has(b.items[b.selectedIndex].id);
+    if (lastIndex != null && !keepSel) await showBatchResult(lastIndex);  // default to newest unless the user picked one
+    else { updateFileNav(); renderQueue(); }
     if (batch !== b || b.stopped) return;  // stopped while the result was decoding
     if (stopped && b.paused) {
       // paused after the current file: finished results stay, the rest go back to the queue
@@ -4870,6 +4988,10 @@
   }
 
   async function selectBatchFile(index, opts = {}) {
+    if (busy && !(batch && batch.id)) {
+      notice('Wait for the current job to finish before opening another result.');
+      return false;
+    }
     const b = batch;
     if (!b || !b.items || !b.items[index]) return false;
     const q = b.items[index];
@@ -4888,7 +5010,8 @@
         if (resp.ok) {
           const blob = await resp.blob();
           if (gen !== selectGen) return false;
-          inFile = new File([blob], qName(q), { type: resp.headers.get('Content-Type') || blob.type || '' });
+          const srcName = q.name || `${safeName(qName(q))}${q.yt && q.yt.ext ? `.${q.yt.ext}` : (q.file ? '' : '.wav')}`;
+          inFile = new File([blob], srcName, { type: resp.headers.get('Content-Type') || blob.type || '' });
           q.file = inFile;
           q.size = blob.size;
           q._src = q._src || { apiBase: b.apiBase, id: b.id, index };
@@ -4937,7 +5060,7 @@
       elapsed: (run && run.state && run.state.elapsed) || 0,
       gpu: (run && run.state && run.state.gpu) || gpuSel.value };
     const preferActive = opts.preferOut ? 'out' : (inFile && active === 'in' ? 'in' : 'out');
-    await applyResult(runId, state, outBlob, inFile ? inFile.name : qName(q), {
+    await applyResult(runId, { ...state, sample_rate: state.sample_rate || r.sample_rate || q.rate || 0 }, outBlob, inFile ? inFile.name : qName(q), {
       active: preferActive, selGen: gen, batchIndex: index,
     });
     if (gen !== selectGen) return false;
@@ -4948,42 +5071,50 @@
   }
   async function showBatchResult(i) { return selectBatchFile(i, { preferOut: true }); }
 
-  async function hydrateBatchView(e) {
-    if (!e || e.batchId == null || e.index == null || queue.length || busy) return;
+  async function hydrateBatchView(e, fallbackFiles = null) {
+    if (!e || e.batchId == null || e.index == null || busy || queueHasWork()) return;
+    if (queue.length && !detachFinishedQueue()) return;
     const api = e.apiBase || '';
     let st = null;
     try {
       const r = await fetch(`${api}/batch/${e.batchId}`);
-      if (!r.ok) return;
-      st = await r.json();
-    } catch { return; }
-    if (!st || !Array.isArray(st.files) || st.files.length < 2) return;
-    const items = st.files.map((f, i) => ({
+      if (r.ok) st = await r.json();
+    } catch { /* fall back to the /results metadata */ }
+    const files = (st && Array.isArray(st.files)) ? st.files
+      : (Array.isArray(fallbackFiles) ? fallbackFiles : null);
+    if (!files || files.length < 2) return;
+    const items = files.map((f, i) => ({
       id: `${e.batchId}:${i}`, name: f.name || `file ${i + 1}`,
       status: f.status === 'done' ? 'done' : (f.status === 'error' ? 'error' : (f.status === 'cancelled' ? 'cancelled' : 'queued')),
       progress: Math.round((f.progress || 0) * 100), dur: f.duration || 0,
-      outFmt: f.fmt, outSize: f.out_size,
+      outFmt: f.fmt, outSize: f.out_size != null ? f.out_size : f.size,
     }));
     const results = new Map();
-    st.files.forEach((f, i) => {
-      if (f.status === 'done') {
-        results.set(items[i].id, { fmt: f.fmt, size: f.out_size || 0, batchId: e.batchId,
-          index: i, apiBase: api, duration: f.duration || 0 });
+    files.forEach((f, i) => {
+      const fmt = f.fmt || (files === fallbackFiles ? f.fmt : '');
+      if (f.status === 'done' || f.out_size || f.size) {
+        results.set(items[i].id, { fmt, size: f.out_size != null ? f.out_size : (f.size || 0),
+          batchId: e.batchId, index: i, apiBase: api, duration: f.duration || 0 });
       }
     });
-    const cur = items[e.index];
+    const cur = items[e.index] || items[0];
+    const curIndex = cur ? items.indexOf(cur) : -1;
     if (cur) {
       if (preEqBlob) results.set(cur.id, { ...(results.get(cur.id) || {}), blob: preEqBlob });
       if (file) cur.file = file;
     }
     batch = { id: e.batchId, apiBase: api, gen: runGen, items, results, fetching: new Set(),
-              started: Date.now(), summary: '', selectedIndex: e.index, activeIndex: -1 };
+              started: Date.now(), summary: '', selectedIndex: curIndex, activeIndex: -1 };
     selectedResultQid = cur ? cur.id : null;
     updateFileNav();
     renderQueue();
   }
 
   async function selectQueueResult(qid) {
+    if (busy) {
+      notice('Wait for the current job to finish before opening another result.');
+      return false;
+    }
     const q = queue.find((x) => x.id === qid);
     const b = batch;
     const r = b && b.results.get(qid);
@@ -5002,7 +5133,8 @@
         if (resp.ok) {
           const blob = await resp.blob();
           if (gen !== selectGen) return false;
-          inFile = new File([blob], qName(q), { type: resp.headers.get('Content-Type') || blob.type || '' });
+          const srcName = q.name || `${safeName(qName(q))}${q.yt && q.yt.ext ? `.${q.yt.ext}` : (q.file ? '' : '.wav')}`;
+          inFile = new File([blob], srcName, { type: resp.headers.get('Content-Type') || blob.type || '' });
           q.file = inFile; q.size = blob.size;
         }
       } catch (err) { if (err && err.name === 'AbortError') return false; }
@@ -5034,7 +5166,7 @@
       elapsed: (run && run.state && run.state.elapsed) || 0,
       gpu: (run && run.state && run.state.gpu) || gpuSel.value };
     const preferActive = inFile && active === 'in' ? 'in' : 'out';
-    await applyResult(runId, state, outBlob, inFile ? inFile.name : qName(q), {
+    await applyResult(runId, { ...state, sample_rate: state.sample_rate || r.sample_rate || q.rate || 0 }, outBlob, inFile ? inFile.name : qName(q), {
       active: preferActive, selGen: gen,
     });
     if (gen !== selectGen) return false;
@@ -5063,8 +5195,9 @@
     const b = batch;
     const items = b && b.items ? b.items : [];
     const ok = batchResultIndices(b);
-    const belongs = !!(b && (queue.some((q) => items.includes(q))
-      || (activeRunId != null && String(activeRunId).startsWith(String(b.id) + ':'))));
+    const belongs = !!(b && (activeRunId != null
+      ? (String(activeRunId) === String(b.id) || String(activeRunId).startsWith(String(b.id) + ':'))
+      : queue.some((q) => items.includes(q))));
     if (!b || items.length < 2 || !ok.length || !belongs) { nav.hidden = true; return; }
     nav.hidden = false;
     const pos = b.selectedIndex != null && items[b.selectedIndex] ? b.selectedIndex + 1 : 0;
@@ -5080,17 +5213,29 @@
     if (!err || err.name === 'AbortError') return;
     if (!b || batch !== b || b.stopped) return;  // cleared or superseded while failing
     const msg = errText(err, 'The batch failed. Is the server running? `reuse web --stub` for UI work.');
-    queue.forEach((q) => {
-      if (q.status === 'running') { q.status = 'error'; q.error = err.message || 'batch failed'; q._errLogged = true; }
+    if (b.id) fetch(`${b.apiBase}/batch/${b.id}/cancel`, { method: 'POST' }).catch(() => {});
+    const seen = new Set();
+    [...(b.items || []), ...queue].forEach((q) => {
+      if (!q || seen.has(q.id)) return;
+      seen.add(q.id);
+      if (['running', 'queued'].includes(q.status)) {
+        q.status = 'error';
+        q.error = err.message || msg;
+        q._errLogged = true;
+      }
     });
     recordError('batch', 'batch', b.id || '', msg);
     flashApiError();
     toast(msg);
     releaseBatchRuns(b);
     b.summary = 'stopped by an error';
-    queueDone = !queueHasWork() && !queue.some((q) => q.status === 'error');
+    b.stopped = true;
+    queueAutoStart = false;
+    queuePaused = false;
+    queueDone = false;  // keep failed rows for an explicit Retry failed
     saveQueue();
     renderQueue();
+    $('#batchMeta').textContent = 'stopped by an error';
   }
 
   async function reattachBatch(live, st) {
@@ -5331,6 +5476,12 @@
     const toggle = $('#ytToggle');
     toggle.setAttribute('aria-expanded', String(open));
     toggle.tabIndex = open ? -1 : 0;
+    const addFilesBtn = $('#addFiles');
+    if (addFilesBtn) {
+      addFilesBtn.tabIndex = open ? -1 : 0;
+      if (open) addFilesBtn.setAttribute('aria-hidden', 'true');
+      else addFilesBtn.removeAttribute('aria-hidden');
+    }
     if (open) {
       toggle.setAttribute('aria-hidden', 'true');
       setYtStage('input');
@@ -5496,7 +5647,7 @@
     $('#ytAll').checked = true;
     setYtStage('list');
     updateYtCount();
-    ytStatus(`<b>${esc(view.title)}</b> · ${view.count}${view.truncated ? '+' : ''} entries · pick what to enhance`);
+    ytStatus(`<b>${esc(view.title)}</b> · ${view.count}${view.truncated ? '+' : ''} entries · pick what to enhance · ↑↓ move · Enter toggle · Shift+↑↓ range`);
     if (ytBoxes().length) ytFocusRow(0); else $('#ytQueue').focus();
   }
 
@@ -5527,6 +5678,7 @@
         const e = view.entries[0];
         addYouTube([{ url: e.url, title: e.title, duration: e.duration, thumbnail: e.thumbnail }]);
         ytStatus(`added <b>${esc(e.title)}</b> · ${fmtDur(e.duration)} · ${ytQuality === 'video' ? 'video · MP4' : 'audio only'}`);
+        toast(`Added ${e.title} to the queue`, true);
         $('#ytUrl').value = '';
         ytOpen(false, { keepStatus: true });
         $('#ytToggle').focus();
@@ -5759,6 +5911,7 @@
     const title = ytResolved.title;
     addYouTube(chosen.map((e) => ({ url: e.url, title: e.title, duration: e.duration, thumbnail: e.thumbnail })));
     ytStatus(`added <b>${chosen.length}</b> from <b>${esc(title)}</b> to the queue`);
+    toast(`Added ${chosen.length} item${chosen.length === 1 ? '' : 's'} from ${title} to the queue`, true);
     ytResolved = null;
     $('#ytUrl').value = '';
     ytOpen(false, { keepStatus: true });
@@ -5772,11 +5925,15 @@
   });
   $('#ytClose').addEventListener('click', () => { ytOpen(false); $('#ytToggle').focus(); });
   $('#ytBack').addEventListener('click', () => {
-    if (ytStage === 'list') { ytResolved = null; ytStatus(''); }
+    ytGen++;  // cancel any resolve started from the choice/list stage
+    ytSetBusy(false);
+    ytResolved = null;
+    ytRangeBase = null;
+    ytStatus('');
     setYtStage('input');
     $('#ytUrl').focus();
   });
-  $('#addFiles').addEventListener('click', () => fileInput.click());
+  $('#addFiles').addEventListener('click', () => { appendNextPick = true; fileInput.click(); });
   $('#filePrev').addEventListener('click', () => stepBatchFile(-1));
   $('#fileNext').addEventListener('click', () => stepBatchFile(1));
   setYtStage('input');
@@ -5785,6 +5942,8 @@
     const hadFocus = slot.contains(document.activeElement) || $('#queuePanel').contains(document.activeElement);
     pickSeq++;
     runGen++;
+    cancelSelection();
+    starting = false;
     queuePaused = false;
     queueAutoStart = false;
     pendingDrive = false;
@@ -5831,7 +5990,14 @@
     if (hadFocus) fileInput.focus();
   }
   clearBtn.addEventListener('click', clearFile);
-  $('#queueClear').addEventListener('click', () => {
+  $('#queueClear').addEventListener('click', async () => {
+    if (busy || starting) {
+      const ok = await confirmDialog('Stop the batch and clear everything?',
+        'A run is in progress. Clearing the queue now stops the current batch and resets the session.',
+        'Stop and clear');
+      if (ok) clearFile();
+      return;
+    }
     const hadFocus = $('#queuePanel').contains(document.activeElement);
     dropQueueItems(queue.filter((q) => q.status !== 'running'));
     queue = queue.filter((q) => q.status === 'running');
@@ -5865,12 +6031,16 @@
     e.returnValue = '';
   });
 
-  drop.addEventListener('click', (e) => { if (e.target !== fileInput) { e.preventDefault(); fileInput.click(); } });
-  drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  drop.addEventListener('click', (e) => { if (e.target !== fileInput) { e.preventDefault(); appendNextPick = true; fileInput.click(); } });
+  drop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); appendNextPick = true; fileInput.click(); }
+  });
   fileInput.addEventListener('change', () => {
     const files = [...fileInput.files];
+    const append = appendNextPick;
+    appendNextPick = false;
     fileInput.value = '';
-    enqueue(files).catch((err) => {
+    enqueue(files, { append }).catch((err) => {
       const msg = errText(err, 'could not add those files');
       recordError('queue', 'add', '', msg);
       toast(msg);
@@ -5881,9 +6051,11 @@
     drop.classList.remove('drag');
     if (dropOverlay) dropOverlay.hidden = true;
   };
+  const dragHasFiles = (e) => !!(e.dataTransfer && e.dataTransfer.types
+    && [...e.dataTransfer.types].includes('Files'));
   ['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => {
+    if (!dragHasFiles(e)) return;  // let text/URL drops reach inputs normally
     e.preventDefault();
-    if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
     if (document.querySelector('dialog[open]') || drawer.classList.contains('open')) return;
     drop.classList.add('drag');
     if (dropOverlay && hasWorkspaceContent()) dropOverlay.hidden = false;
@@ -5893,23 +6065,26 @@
     endDrag();
   });
   document.addEventListener('drop', (e) => {
+    if (!dragHasFiles(e)) return;
     e.preventDefault();
     endDrag();
     if (document.querySelector('dialog[open]') || drawer.classList.contains('open')) return;
     const dt = e.dataTransfer;
     const files = dt ? [...dt.files] : [];
     if (files.length) {
-      enqueue(files).catch((err) => {
+      enqueue(files, { append: true }).catch((err) => {
         const msg = errText(err, 'could not add those files');
         recordError('queue', 'add', '', msg);
         toast(msg);
       });
-    } else if (dt && dt.items && dt.items.length && hasWorkspaceContent()) {
+    } else if (dt && dt.items && dt.items.length) {
       toast('Drop audio files, not folders - open the folder and select its files.');
     }
   });
-  // the idle scope is an affordance too: click it to browse
-  scope.addEventListener('click', () => { if (!file) fileInput.click(); });
+  // the idle scope is an affordance too: click it to browse (only when empty)
+  scope.addEventListener('click', () => {
+    if (!sourceInfo() && !hasWorkspaceContent()) fileInput.click();
+  });
 
   /* ---------- output size estimates ---------- */
   function updateOutSizes() {
@@ -5943,7 +6118,7 @@
   }
 
   function hasWorkspaceContent() {
-    return !!file || queue.length > 0 || !!(batch && batch.items && batch.items.length);
+    return !!file || !!outURL || !!inURL || queue.length > 0 || !!(batch && batch.items && batch.items.length);
   }
   function updateSessionMeta() {
     if (batch && batch.items && batch.items.length) {
@@ -6033,15 +6208,16 @@
     const mp4 = $('#optMp4');
     if (mp4) mp4.disabled = !anyVideo;
     if (!anyVideo && outfmtSel.value === 'mp4') outfmtSel.value = 'flac';
-    const multi = queue.length > 1 || !!(batch && batch.items && batch.items.length > 1);
+    const multi = busy || starting || queue.length > 1 || !!(batch && batch.items && batch.items.length > 1);
     const clearLabel = multi ? 'Clear session and queue' : 'Remove file';
     if (clearBtn) {
       clearBtn.title = clearLabel;
       clearBtn.setAttribute('aria-label', clearLabel);
     }
     const tapeTag = slot.querySelector('.tape-tag');
-    if (tapeTag) tapeTag.textContent = multi ? 'batch' : 'loaded';
+    if (tapeTag) tapeTag.textContent = (queue.length > 1 || !!(batch && batch.items && batch.items.length > 1)) ? 'batch' : 'loaded';
     stats.dataset.empty = has ? 'no preview yet — select a file' : 'no readout · drop a file';
+    scope.classList.toggle('idle', !has);
     updateSessionMeta();
     updateEmptyStates();
     updateRackFade();
@@ -6372,6 +6548,7 @@
   /* ---------- run ---------- */
   function setBusy(on, label) {
     busy = on;
+    if (on) busySeq++;
     if (on) tabAnnounceBusy(label || 'job');
     else tabAnnounceIdle();
     if (on) { apiState.classList.remove('err'); clearTimeout(apiErrTimer); }
@@ -6511,19 +6688,22 @@
       for (const b of (data.batches || [])) entries.push(serverRunEntry(b));
       entries.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
       if (serverHistory) {
-        runs = entries;
+        runs = entries.filter((e) => !deletedRuns.has(e.id));
       } else {
-        // local console: merge CLI/agent-synced jobs only, never replace this
-        // browser's own history entries (which hold the IndexedDB blobs).
+        // local console: keep this browser's own history entries (they hold the
+        // IndexedDB blobs) and merge CLI/agent-synced server jobs alongside
+        // them. Never let a long server list push local runs out of view.
         const linked = new URLSearchParams(location.search).get('job');
-        const byId = new Map(runs.map((x) => [x.id, x]));
-        for (const e of entries) {
-          if (deletedRuns.has(e.id)) continue;
-          if (e.source === 'cli' || (linked && e.id === linked)) {
-            if (!byId.has(e.id)) byId.set(e.id, e);
-          }
+        const local = runs.filter((x) => x && !x.server);
+        const byId = new Map(local.map((x) => [x.id, x]));
+        const localBatches = new Set(local.filter((x) => x.batchId != null).map((x) => String(x.batchId)));
+        const server = [];
+        for (const e of sortRuns(entries)) {
+          if (deletedRuns.has(e.id) || byId.has(e.id)) continue;
+          if (e.kind === 'batch' && localBatches.has(String(e.id))) continue;
+          if (e.source === 'cli' || (linked && e.id === linked)) server.push(e);
         }
-        runs = [...byId.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 30);
+        runs = sortRuns([...local, ...server.slice(0, 30)]);
       }
       renderRuns();
       // ?job=<id> deep link: open that exact result on load
@@ -6533,7 +6713,7 @@
         if (hit) {
           window.__openedLinkedJob = true;
           if ((hit.state || {}).stage === 'done' || (hit.state || {}).stage === 'error') {
-            openRun(hit);
+            Promise.resolve(openRun(hit)).catch(() => {});
           } else {
             watchCliJob(linked);
           }
@@ -6564,7 +6744,6 @@
         const r = await fetch(`/jobs/${encodeURIComponent(jobId)}`);
         if (!r.ok) throw new Error(String(r.status));
         misses = 0;
-        if (!r.ok) throw new Error(String(r.status));
         const st = await r.json();
         const stage = st.stage || 'unknown';
         const prog = Math.round(100 * (st.progress || 0));
@@ -6573,10 +6752,11 @@
         if (['done', 'error', 'cancelled', 'unknown'].includes(stage)) {
           stopCliJob();
           await refreshServerRuns();
-          if (stage === 'done' && new URLSearchParams(location.search).get('job') === jobId) {
+          if (stage === 'done' && new URLSearchParams(location.search).get('job') === jobId
+              && !window.__openedLinkedJob) {
             const hit = runs.find((x) => x.id === jobId);
-            if (hit) openRun(hit);
-          } else {
+            if (hit) { window.__openedLinkedJob = true; Promise.resolve(openRun(hit)).catch(() => {}); }
+          } else if (stage !== 'done' || new URLSearchParams(location.search).get('job') !== jobId) {
             if (stage === 'done') toast(`CLI job ${jobId} ${stage}`, true); else toast(`CLI job ${jobId} ${stage}`);
           }
           return;
@@ -6670,7 +6850,7 @@
     if (!batchRun || runs.some((x) => x.id === job)) idbPut(`out:${job}`, blob);
     if (runs.some((x) => x.id === job)) upsertRun({ id: job, state });  // never resurrect a deleted run
     const name = fileName || 'result';
-    const base = name.replace(/\.[^.]+$/, '');
+    const base = stripMediaExt(name);
     download.href = outURL;
     download.download = `${base}.enhanced.${state.fmt || outfmtSel.value}`;
     download.setAttribute('aria-label', `Download ${download.download}`);
@@ -6711,9 +6891,12 @@
       outPeaks = info;
       outInfo = { rate: info.rate, ch: info.ch, duration: info.duration,
                   previewSeconds: info.previewSeconds, partial: info.partial, name };
+    } else {
+      outInfo = { name, previewError: 'preview unavailable' };
     }
     tabOut.disabled = false;
     active = (opts.active === 'in' && inURL) ? 'in' : 'out';
+    syncWorkspaceUI();
     renderMonitor();
     syncClock();
     updateEstimate();
@@ -6730,6 +6913,7 @@
     try { runAbort.abort(); } catch { /* already aborted */ }
     runAbort = new AbortController();  // the next run or history open needs a live signal
     runGen++;  // the poll loop and any pending result stop here
+    cancelSelection();
     queuePaused = false;
     queueAutoStart = false;
     pendingDrive = false;
@@ -6739,6 +6923,14 @@
       releaseBatchRuns(batch);
     }
     cancelRemote();
+    if (activeRunId && !batch) {
+      const stoppedRun = runs.find((x) => x.id === activeRunId);
+      if (stoppedRun && !stoppedRun.state) {
+        stoppedRun.state = { stage: 'cancelled' };
+        saveRuns();
+        renderRuns();
+      }
+    }
     const pending = (q) => ['queued', 'resolving', 'downloading'].includes(q.status);
     dropQueueItems(queue.filter(pending));  // drop the rest of the batch and its downloads
     queue = queue.filter((q) => !pending(q));
@@ -6767,10 +6959,20 @@
     if (!queued.length) {
       if (!file) { fileInput.click(); return; }
       // a loaded preview with no queue row (after Clear, history open or a finished batch): run it
+      // in a fresh session; never mutate a previous batch's results or server id
+      cancelSelection();
+      for (const r of (batch ? batch.results.values() : [])) if (r.url) URL.revokeObjectURL(r.url);
+      releaseBatchRuns(batch);
+      dropQueueItems(queue);
+      queue = [];
+      batch = null;
+      queueDone = false;
+      queuePaused = false;
+      selectedResultQid = null;
+      lsDel(QUEUE_KEY);
       const item = { id: qid(), file, status: 'queued', progress: 0 };
       queue = [item];
       idbPut(`q:${item.id}`, file);
-      queueDone = false;
       renderQueue();
       saveQueue();
       starting = true;
@@ -6870,6 +7072,8 @@
     if (e.code === 'Space' && !e.repeat) { e.preventDefault(); play.click(); }
     if ((e.key || '').toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat && outURL)
       switchTab(active === 'in' ? 'out' : 'in');
+    if ((e.key || '').toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat && outURL)
+      switchTab('out');
   });
 
   /* ---------- spectrogram (fft.js) ---------- */
@@ -7403,31 +7607,38 @@
 
   function saveRuns() {
     if (serverHistory) return;  // server history is not mirrored into localStorage
-    // merge with what another tab may have written: never drop its runs
+    // merge with what another tab may have written: never drop its local runs
     let stored = [];
     try { stored = JSON.parse(lsGet(HISTORY_KEY) || '[]'); } catch { stored = []; }
     const byId = new Map();
-    for (const e of [...(Array.isArray(stored) ? stored : []), ...runs]) {
-      if (!e || !e.id || deletedRuns.has(e.id)) continue;
+    for (const e of [...(Array.isArray(stored) ? stored : []), ...runs.filter((x) => x && !x.server)]) {
+      if (!e || !e.id || e.server || deletedRuns.has(e.id)) continue;
       const prev = byId.get(e.id);
       byId.set(e.id, prev ? { ...prev, ...e } : e);
     }
-    runs = [...byId.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 8);
-    if (!lsSet(HISTORY_KEY, JSON.stringify(runs))) storageWarn();
+    const local = sortRuns([...byId.values()]).slice(0, 8);
+    if (!lsSet(HISTORY_KEY, JSON.stringify(local))) storageWarn();
+    const server = runs.filter((e) => e && e.server && !deletedRuns.has(e.id));
+    runs = sortRuns([...local, ...server]);
     if (activeRunId) lsSet(ACTIVE_KEY, activeRunId);
     else lsDel(ACTIVE_KEY);
   }
+  const sortRuns = (list) => list.slice().sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
 
   function upsertRun(entry) {
     const i = runs.findIndex((x) => x.id === entry.id);
     if (i >= 0) runs[i] = { ...runs[i], ...entry };
     else runs.unshift(entry);
     if (!serverHistory) {
-      for (const old of runs.splice(8)) {  // keep the 8 newest
+      // keep 8 local runs; synced CLI/server entries do not evict browser history
+      const locals = sortRuns(runs.filter((x) => x && !x.server));
+      const keep = new Set(locals.slice(0, 8).map((x) => x.id));
+      for (const old of locals.slice(8)) {
         // the batch in flight keeps its audio even past the cap: re-running costs GPU
         if (!protectedRuns.has(old.id)) dropRunFiles(old.id);
         if (old.id === activeRunId) activeRunId = null;
       }
+      runs = runs.filter((x) => x && (x.server || keep.has(x.id)));
     }
     saveRuns();
     renderRuns();
@@ -7444,13 +7655,27 @@
   }
   function deleteRun(id) {
     const i = runs.findIndex((x) => x.id === id);
+    const run = runs[i];
+    const batchId = run && run.batchId != null ? String(run.batchId) : null;
+    const sibling = batchId != null && runs.some((x) => x.id !== id && String(x.batchId) === batchId);
+    const serverId = batchId != null && String(id).includes(':') ? (sibling ? null : batchId) : id;
     deletedRuns.add(id);
+    serverRunsSeq++;  // a refresh already in flight must not resurrect this row
     const hadFocus = document.activeElement?.dataset?.del === id;
     savedRunsFocus = hadFocus ? i : -1;
     runs = runs.filter((x) => x.id !== id);
     dropBatchResult(id);
-    if (serverHistory || hasServerResults) {
-      fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    if (serverId && (serverHistory || hasServerResults)) {
+      fetch(`/results/${encodeURIComponent(serverId)}`, { method: 'DELETE' })
+        .then(async (r) => {
+          let d = {};
+          try { d = await r.json(); } catch { /* ignore */ }
+          if (!r.ok || (d && d.deleted === false)) throw new Error('delete failed');
+        })
+        .catch(() => {
+          deletedRuns.delete(id);
+          refreshServerRuns().catch(() => {});
+        });
     }
     if (activeRunId === id) {
       saveRuns();
@@ -7471,7 +7696,11 @@
 
   let savedRunsFocus = -1;
   function downloadableRuns() {
-    return runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url)));
+    return runs.filter((r) => {
+      if (!r.state) return false;
+      if (r.server) return (r.files || []).some((f) => f.url);
+      return r.state.stage === 'done' && !!r.state.fmt;
+    });
   }
 
   function renderRuns() {
@@ -7483,10 +7712,15 @@
     $('#runEmpty').hidden = runs.length > 0;
     setText($('#runCount'), runs.length ? `${runs.length} run${runs.length > 1 ? 's' : ''}` : '');
     const foot = $('#drawerFoot');
+    const serverCount = runs.filter((r) => r.server).length;
     if (foot) foot.textContent = serverHistory
       ? (serverTtlHours > 0 ? `stored on the server · expires after ${serverTtlHours} h`
         : 'stored on the server · kept until cleared')
-      : 'stays in this browser · up to 8 runs';
+      : serverCount
+        ? (serverTtlHours > 0
+          ? `this browser keeps 8 · synced CLI results expire after ${serverTtlHours} h`
+          : 'this browser keeps 8 · synced CLI results are kept until cleared')
+        : 'stays in this browser · up to 8 runs';
     const dayLabel = (ts) => {
       const d = new Date(ts || 0), now = new Date();
       const same = (a, b) => a.toDateString() === b.toDateString();
@@ -7506,7 +7740,8 @@
         ? `${e.files.length} file${e.files.length === 1 ? '' : 's'}` : '';
       const statusLabel = st.stage && st.stage !== 'done' && st.stage !== 'unknown' ? st.stage : '';
       const size = Number(e.size || st.size || 0);
-      const meta = [statusLabel, st.duration ? fmtClock(st.duration) : '', size > 0 ? fmtBytes(size) : '',
+      const origin = e.server ? (e.source === 'cli' ? 'CLI' : 'server') : '';
+      const meta = [origin, statusLabel, st.duration ? fmtClock(st.duration) : '', size > 0 ? fmtBytes(size) : '',
         cost, count, timeAgo(e.savedAt)].filter(Boolean).join(' · ');
       const cur = e.id === activeRunId;
       const dotCls = st.stage === 'done' ? ' done'
@@ -7521,11 +7756,17 @@
         </button>
       </li>`;
     }).join('');
-    downloadAllBtn.setAttribute('aria-disabled', String(downloadableRuns().length < 2));
+    downloadAllBtn.setAttribute('aria-disabled', String(downloadableRuns().length === 0));
     $('#runList').querySelectorAll('.run-open').forEach((el) =>
-      el.addEventListener('click', () => openRun(runs.find((x) => x.id === el.dataset.id))));
+      el.addEventListener('click', () => openRun(runs.find((x) => x.id === el.dataset.id), { user: true })));
     $('#runList').querySelectorAll('.run-del').forEach((el) =>
-      el.addEventListener('click', () => deleteRun(el.dataset.del)));
+      el.addEventListener('click', async () => {
+        const id = el.dataset.del;
+        const run = runs.find((x) => x.id === id);
+        const label = run && run.filename ? `"${run.filename}"` : 'this run';
+        if (!(await confirmDialog('Delete run?', `Delete ${label} and its stored audio? This cannot be undone.`, 'Delete run'))) return;
+        deleteRun(id);
+      }));
     if (savedRunsFocus >= 0) {
       const opens = $('#runList').querySelectorAll('.run-open');
       (opens[Math.min(savedRunsFocus, opens.length - 1)] || $('#newRun')).focus();
@@ -7535,32 +7776,58 @@
         .find((b) => focusRun.key === 'id' ? b.dataset.id === focusRun.val : b.dataset.del === focusRun.val);
       if (match) match.focus();
       else if ($('#drawerHistory').classList.contains('open')) $('#newRun').focus();
+    } else if ($('#drawerHistory').classList.contains('open')
+        && document.activeElement === $('#newRun') && runs.length) {
+      // a slow /results refresh populated the list after the drawer opened
+      const first = $('#runList .run-item.active .run-open') || $('#runList .run-open');
+      if (first) first.focus();
     }
   }
 
-  async function openServerRun(e) {
+  function markHistoryLoaded(name) {
+    setText(stageEl, 'done');
+    setText(elapsedEl, '0:00');
+    setJobProgress(0);
+    telemetry.innerHTML = '';
+    logLine(`loaded <b>${esc(name || 'result')}</b> from history`);
+  }
+
+  async function openServerRun(e, opts = {}) {
     if (busy) { notice('Finish or stop the current run before opening another.'); return; }
+    if (opts.user && queueHasWork()) {
+      notice('Finish or stop the current queue before opening a run from history.');
+      return;
+    }
+    detachFinishedQueue();
+    cancelSelection();
     closeDrawer();
     const files = (e.files || []).filter((f) => f.url);
     const url = e.download_url || (files[0] && files[0].url) || '';
     if (!url) return toast('That run has no finished result to open.');
+    const openedFile = files.find((f) => f.url === url) || files[0] || {};
+    const openedIndex = openedFile.index != null ? openedFile.index : 0;
+    const prevActive = activeRunId;
     const gen = ++runGen;
     activeRunId = e.id;
+    lastApiBase = '';
     renderRuns();
     setBusy(true, 'job');
+    const token = busySeq;
     let got = null;
     try {
       const r = await fetch(url, { signal: runAbort.signal });
       if (!r.ok) throw new Error(await serverError(r));
       got = { blob: await r.blob() };
     } catch (err) {
-      if (err && err.name === 'AbortError') return;
-      if (gen === runGen) toast('Could not open that run - it may have expired.');
-      setBusy(false);
+      if (!(err && err.name === 'AbortError') && gen === runGen) {
+        toast('Could not open that run - it may have expired.');
+        if (activeRunId === e.id) { activeRunId = prevActive; renderRuns(); }
+      }
       return;
+    } finally {
+      if (busySeq === token) setBusy(false);
     }
-    setBusy(false);
-    if (gen !== runGen) return;
+    if (gen !== runGen || !got) return;
     // fetch the matching input if one was synced/persisted; otherwise clear the old input
     // rather than comparing the server result against an unrelated local file
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
@@ -7576,14 +7843,25 @@
       syncWorkspaceUI();
     }
     const state = { ...(e.state || {}),
-      fmt: (files[0] && files[0].fmt) || (e.state && e.state.fmt) || 'flac', size: got.blob.size };
-    await applyResult(e.id, state, got.blob, e.filename || 'restored.wav', { active: 'out' });
+      fmt: openedFile.fmt || (e.state && e.state.fmt) || 'flac', size: got.blob.size };
+    await applyResult(e.id, state, got.blob,
+      openedFile.name || e.filename || 'restored.wav', { active: 'out' });
+    if (e.kind === 'batch') {
+      await hydrateBatchView({ batchId: e.id, index: openedIndex, apiBase: '' }, e.files || []);
+    }
+    markHistoryLoaded(openedFile.name || e.filename || 'result');
   }
 
-  async function openRun(e) {
+  async function openRun(e, opts = {}) {
     if (!e) return;
     if (busy) { notice('Finish or stop the current run before opening another.'); return; }
-    if (e.server) { await openServerRun(e); return; }
+    if (e.server) { await openServerRun(e, opts); return; }
+    if (opts.user && queueHasWork()) {
+      notice('Finish or stop the current queue before opening a run from history.');
+      return;
+    }
+    detachFinishedQueue();
+    cancelSelection();
     closeDrawer();
     const inBlob = await idbGet(`in:${e.id}`).catch(() => null);
     let inFile = inBlob ? new File([inBlob], e.filename || 'restored.wav') : null;
@@ -7628,6 +7906,11 @@
     if (outBlob && e.state) {
       await applyResult(e.job || e.id, e.state, outBlob, e.filename || 'restored.wav');
       hydrateBatchView(e).catch(() => {});
+      markHistoryLoaded(e.filename || 'result');
+      return;
+    }
+    if (e.state && ['error', 'cancelled'].includes(e.state.stage)) {
+      toast(e.state.stage === 'cancelled' ? 'That run was cancelled - no result was saved.' : 'That run failed - no result was saved.');
       return;
     }
     if (!e.job || e.apiBase == null) {
@@ -7642,6 +7925,7 @@
       if (!res2) return;
       await applyResult(e.job, res2.state, res2.blob, e.filename || 'restored.wav');
       await hydrateBatchView(e);
+      markHistoryLoaded(e.filename || 'result');
     } catch {
       if (gen === runGen) toast('Could not restore that run - the job may have expired.');
     } finally {
@@ -7675,7 +7959,8 @@
   let inertSiblings = [];
   function openDrawer() {
     if (!$('#errPanel').hidden) closeErrors();
-    inertSiblings = [...document.body.children].filter((el) => el !== drawer && el !== scrim && !['SCRIPT', 'STYLE', 'AUDIO'].includes(el.tagName));
+    inertSiblings = [...document.body.children].filter((el) => el !== drawer && el !== scrim
+      && !['SCRIPT', 'STYLE', 'AUDIO', 'DIALOG'].includes(el.tagName));
     inertSiblings.forEach((el) => { el.inert = true; });
     drawer.classList.add('open');
     drawer.inert = false;
@@ -7683,9 +7968,10 @@
     drawerToggle.setAttribute('aria-expanded', 'true');
     scrim.hidden = false;
     requestAnimationFrame(() => scrim.classList.add('show'));
-    if (hasServerResults) refreshServerRuns();
+    if (serverHistory || hasServerResults) refreshServerRuns();
     renderRuns();
-    $('#newRun').focus();
+    const target = $('#runList .run-item.active .run-open') || $('#runList .run-open') || $('#newRun');
+    if (target) target.focus();
   }
   function closeDrawer() {
     if (!drawer.classList.contains('open')) return;
@@ -7723,7 +8009,13 @@
       }
     }
   });
-  $('#newRun').addEventListener('click', () => {
+  $('#newRun').addEventListener('click', async () => {
+    if (busy) {
+      const ok = await confirmDialog('Cancel the current run?',
+        'A run is in progress. Starting a new run stops it and clears the current queue.',
+        'Stop and start over');
+      if (!ok) return;
+    }
     clearFile();
     closeDrawer();
     fileInput.focus();
@@ -7787,6 +8079,9 @@
     const e = runs.find((x) => x.id === restoreId);
     if (e && activeRunId === restoreId) openRun(e);
   })();
+  if (new URLSearchParams(location.search).has('runs')) {
+    setTimeout(() => { if (!$('#drawerHistory').classList.contains('open')) openDrawer(); }, 0);
+  }
   window.addEventListener('resize', () => { renderMonitor(); updateRackFade(); });
 })();
 </script>

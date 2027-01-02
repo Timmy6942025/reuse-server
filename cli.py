@@ -3057,7 +3057,13 @@ def _run_batch(files: list[Path], out_dir: Path, cfg: dict, args, names: dict | 
     cancelled = False
     held: list[bool] = []  # only flush the manifest while (or after) holding the lock
     t0 = time.time()
-    sync = _ConsoleSync(f"{len(files)} file(s)", getattr(args, "gpu", "L40S"), ext)
+    if len(files) == 1:
+        sync_name = files[0].name
+    elif files:
+        sync_name = f"{files[0].name} +{len(files) - 1} more"
+    else:
+        sync_name = "batch"
+    sync = _ConsoleSync(sync_name, getattr(args, "gpu", "L40S"), ext)
     sync.announce()
 
     def make_pool(**opts):

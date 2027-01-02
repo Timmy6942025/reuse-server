@@ -2275,6 +2275,7 @@ const storageWarn = () => {};
 const esc = (t) => String(t);
 const fmtBytes = (n) => String(n) + ' B';
 const fmtClock = (s) => String(s);
+const stripMediaExt = (s) => String(s || '').replace(/\.(wav|wave|mp3|m4a|mp4|m4v|mov|flac|ogg|opus|webm|mkv|avi|mpe?g|aac|aiff?)$/i, '');
 const toast = (m) => { __log.toasts.push(m); };
 const notice = (m) => { __log.notices.push(m); };
 const recordError = (...a) => { __log.errors.push(a); };
@@ -2290,6 +2291,7 @@ let runAbort = new AbortController();
 let lastApiBase = '', activeRunId = null, lastKey = '', stubNoticeShown = false;
 let runs = [];
 const downloadAllBtn = __fakeEl();
+const runBtn = __fakeEl();
 const apiState = __fakeEl();
 const stageEl = __fakeEl();
 const receipt = __fakeEl(), copyReceipt = __fakeEl();
@@ -2342,6 +2344,7 @@ const updateEqPlayLabel = () => {};
 const loadInputPreview = async () => true;
 const releaseInURL = () => {};
 const applyLiveEq = () => {};
+const markDoneTitle = () => {};
 const downloadableRuns = () => runs.filter((r) => r.state && (!r.server || (r.files || []).some((f) => f.url)));
 if (!URL.createObjectURL) URL.createObjectURL = () => 'blob:fake';
 if (!URL.revokeObjectURL) URL.revokeObjectURL = () => {};
@@ -2667,7 +2670,7 @@ process.stdout.write(JSON.stringify({ before, after }));
     assert b["errors"] == ["", "decode failed", ""], out
     assert b["itemsMatch"] == [True, True, True], out
     assert out["after"]["results"] == ["b"], out
-    assert out["after"]["outName"] == "b.wav.enhanced.flac", out
+    assert out["after"]["outName"] == "b.enhanced.flac", out
     assert out["after"]["busy"] is False and out["after"]["starting"] is False
 
 
@@ -2784,6 +2787,7 @@ function $(sel) {
 const document = { activeElement: null, querySelector(sel) { return $(sel); }, querySelectorAll() { return []; } };
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtBytes = (n) => String(n) + ' B';
+const stripMediaExt = (s) => String(s || '').replace(/\.(wav|wave|mp3|m4a|mp4|m4v|mov|flac|ogg|opus|webm|mkv|avi|mpe?g|aac|aiff?)$/i, '');
 const toast = () => {};
 let ytInfo = { available: true, hint: '', mp4: true, version: '' };
 let mp4Batch = false;
@@ -3493,7 +3497,7 @@ const pauseFallback = document.activeElement === runEl ? 'run' : null;
 process.stdout.write(JSON.stringify({ kept, fallback, pauseFallback, focused }));
 ''')
     assert out["kept"] is True, out
-    assert out["fallback"] == "queueClear", out
+    assert out["fallback"] == "run", out
     assert out["pauseFallback"] == "run", out
 
 
@@ -3591,7 +3595,8 @@ def test_console_markup_accessibility_and_shortcuts():
     assert 'id="keysDlg"' in html and 'id="keysHelp"' in html
     assert 'aria-keyshortcuts="Meta+Enter Control+Enter"' in html
     assert 'aria-keyshortcuts="Space"' in html
-    assert html.count('aria-keyshortcuts="A"') == 2
+    assert html.count('aria-keyshortcuts="A"') == 1
+    assert html.count('aria-keyshortcuts="B"') == 1
     assert 'id="newRun"' in html and 'New run' in html
     assert 'role="progressbar" aria-label="Batch progress"' in html
     assert 'id="toast" role="alert"' in html
@@ -3802,6 +3807,25 @@ def _wait_job(http, job, want=("done", "error", "cancelled"), timeout=5):
     raise AssertionError(f"job never reached {want}: {st}")
 
 
+def test_history_route_redirects_to_runs_view(http_server):
+    import http.client
+    import urllib.parse
+    u = urllib.parse.urlparse(http_server)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+    try:
+        conn.request("GET", "/history")
+        resp = conn.getresponse()
+        assert resp.status == 302
+        assert resp.getheader("Location") == "/?runs=1"
+        resp.read()
+        conn.request("GET", "/runs")
+        resp = conn.getresponse()
+        assert resp.status == 302 and resp.getheader("Location") == "/?runs=1"
+        resp.read()
+    finally:
+        conn.close()
+
+
 def test_results_library_lists_and_deletes_jobs_and_batches(http_server):
     payload = _wav_bytes(0.1)
     code, body, _ = _request(f"{http_server}/enhance?filename=clip.wav", "POST", payload)
@@ -3824,6 +3848,9 @@ def test_results_library_lists_and_deletes_jobs_and_batches(http_server):
     b = batches[batch]
     assert b["kind"] == "batch" and b["status"] == "done" and b["total"] == 2
     assert b["size"] == 2 * len(_wav_bytes(0.1))
+    assert {"elapsed", "gpu", "audio", "duration", "source"} <= set(jobs[job])
+    assert {"elapsed", "gpu", "audio", "duration", "source"} <= set(b)
+    assert {"duration", "channels"} <= set(b["files"][0])
     assert [f["url"] for f in b["files"]] == [
         f"/batch/{batch}/file/0/result", f"/batch/{batch}/file/1/result"]
     assert _request(f"{http_server}{jobs[job]['download_url']}")[0] == 200
@@ -4091,6 +4118,10 @@ const storageWarn = () => {};
 const esc = (t) => String(t);
 const fmtBytes = (n) => String(n) + ' B';
 const fmtClock = (s) => String(s);
+const stripMediaExt = (s) => String(s || '').replace(/\.(wav|wave|mp3|m4a|mp4|m4v|mov|flac|ogg|opus|webm|mkv|avi|mpe?g|aac|aiff?)$/i, '');
+const stageEl = __fakeEl(), elapsedEl = __fakeEl(), telemetry = __fakeEl();
+const setJobProgress = () => {};
+const logLine = () => {};
 const toast = (m) => { __log.toasts.push(m); };
 const notice = (m) => { __log.notices.push(m); };
 const setText = (el, t) => { el.textContent = t; };
@@ -4105,8 +4136,13 @@ const slot = { classList: { add() {}, remove() {} } };
 const fname = { textContent: '', title: '' }, fspecs = { textContent: '' };
 const syncWorkspaceUI = () => {};
 const updateFileNav = () => {};
+const hydrateBatchView = async () => {};
 const releaseInURL = () => {};
 const loadInputPreview = async () => true;
+const detachFinishedQueue = () => true;
+const cancelSelection = () => {};
+const queueHasWork = () => false;
+const busySeq = 0;
 const endpointIn = { value: '' };
 let pick = async (f) => { file = f; return true; };
 let serverError = async (res) => 'HTTP ' + res.status;
@@ -4204,7 +4240,7 @@ def test_console_history_drawer_wiring_in_markup():
     assert "await modalLinkStatus();" in html
     assert "await refreshServerRuns();" in html
     assert 'id="drawerFoot"' in html
-    assert "fetch(`/results/${encodeURIComponent(id)}`, { method: 'DELETE' })" in html
+    assert 'fetch(`/results/${encodeURIComponent(serverId)}`, { method: \'DELETE\' })' in html
 
 
 # ---------------------------------------------------------------- audit regressions

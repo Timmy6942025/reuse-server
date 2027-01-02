@@ -151,7 +151,12 @@ deployed console (the page sees `mode: "deployed"` from `GET /modal/status`),
 shows the server's jobs and batches with their status/size, opens a result
 from its download link and deletes through `DELETE /results/{id}`. The local
 dev server keeps the browser-local history (last 8 runs in `localStorage` +
-IndexedDB) unchanged.
+IndexedDB) and merges synced CLI/server runs alongside it (those are labelled
+`CLI` or `server` in the drawer and expire with `REUSE_RESULT_TTL_HOURS`).
+Opening `/history` (or `/?runs=1`) redirects/opens the local console with the
+runs drawer already open. Opening a server batch run hydrates the same
+`‹ n / m ›` file switcher as an in-session batch, so every file in that batch
+can be inspected, not just the first download link.
 
 ### Ops hardening
 
@@ -342,8 +347,13 @@ state cues (color, text, icons).
 **Workspace and batch file switching.** The large drop target is only shown
 on an empty session; once a file or queue exists it collapses to a compact
 "add files · add from YouTube" row, and dropping files anywhere on the page
-shows a drop overlay. Parameters become available for queued YouTube items
-too. Completed batch rows become buttons that open that file's own input and
+shows a drop overlay. Adding files or dropping them onto an active or paused
+queue appends to the queue instead of replacing it; a finished batch starts
+fresh. Parameters become available for queued YouTube items too. Clearing a
+queue while a batch is running asks first, and clearing stops the run rather
+than leaving it in flight invisibly. A single-file job keeps a real
+single-result layout (no fake "Batch" strip); its row still gets a download
+link from the saved result. Completed batch rows become buttons that open that file's own input and
 enhanced output as a matched pair in Monitor (receipt, Download, EQ and A/B
 all follow the selected file); the Monitor header also has a `‹ n / m ›` file
 switcher. Activity logs stream per-file enhancement progress, completion and

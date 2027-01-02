@@ -341,6 +341,7 @@ The local console (`reuse web` / `web/dev_server.py`, no token) serves:
 | `POST /youtube/cookies`, `DELETE /youtube/cookies` | load or clear the console cookies.txt |
 | `GET /store`, `POST /store/clear` | store usage / clear finished results |
 | `GET /results`, `DELETE /results/{id}` | results library (jobs + batches) / delete one |
+| `GET /history` (and `/runs`) | redirect to `/?runs=1`, opening the local console's Runs drawer |
 
 A deployed web function (`modal_app.py::web`) exposes the same API with token
 auth (`X-Reuse-Token`, `Authorization: Bearer`, `?token=` or the `reuse_token`

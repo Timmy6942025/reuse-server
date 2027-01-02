@@ -897,7 +897,7 @@ def test_failure_breaker_pauses_after_three_failures(console):
     console.wait("document.querySelectorAll('#queueList .q-item').length === 4")
     console.start()
     console.wait("document.querySelectorAll('#queueList .q-item.error').length === 3", timeout=20)
-    console.wait("document.querySelector('#toast').textContent.includes('Paused after 3 files failed in a row')",
+    console.wait("document.querySelector('#toast').textContent.includes('Stopped after 3 files failed in a row')",
                  timeout=10)
     console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
     assert console.eval("document.querySelectorAll('#queueList .q-item.done').length") == 0
@@ -1328,9 +1328,9 @@ def test_queue_row_focus_falls_back_and_survives_batch_poll(console):
     console.start()
     console.wait("document.querySelector('#batchStrip').hidden === false")
     console.wait("document.querySelectorAll('#queueList .q-item.queued').length === 3", timeout=10)
-    assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
+    assert console.eval("document.activeElement && document.activeElement.id") == "run"
     console.wait("document.querySelectorAll('#queueList .q-item.done').length >= 1", timeout=20)
-    assert console.eval("document.activeElement && document.activeElement.id") == "queueClear"
+    assert console.eval("document.activeElement && document.activeElement.id") == "run"
     console.click("#run")  # Stop
     console.wait("document.querySelector('#run').classList.contains('stop') === false", timeout=10)
 
@@ -3268,6 +3268,41 @@ def test_eq_dialog_updates_live_filters_and_cancel_restores(console):
     console.wait("document.querySelector('#download').getAttribute('download').endsWith('.eq.wav')", timeout=20)
     console.wait("document.querySelector('#eqDlg').open === false", timeout=10)
     assert console.eval("document.querySelector('#download').getAttribute('download')") == first
+
+
+def test_drop_appends_to_existing_queue(console):
+    console.upload(console.wav("keep.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.eval("""(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([1, 2, 3])], 'dropped.wav', { type: 'audio/wav' }));
+      document.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      return true;
+    })()""")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 2", timeout=10)
+    names = console.eval("[...document.querySelectorAll('#queueList .q-name')].map(e => e.textContent.trim())")
+    assert names == ["keep.wav", "dropped.wav"], names
+
+
+def test_history_open_detaches_finished_queue_and_hydrates_batch(console):
+    files = [console.wav(f"keep-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3")
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=20)
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=15)
+    console.eval("""(() => {
+      const b = [...document.querySelectorAll('#runList .run-open')]
+        .find((el) => el.querySelector('.run-name').textContent === 'keep-2.wav');
+      b.click();
+    })()""")
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('keep-2.enhanced')",
+                 timeout=20)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=15)
+    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=10)
 
 
 def test_default_sample_rate_is_auto(console):
