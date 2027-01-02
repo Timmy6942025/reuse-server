@@ -2861,6 +2861,21 @@ class _ConsoleSync:
     def URL(self) -> str:
         return os.environ.get("REUSE_CONSOLE_URL", "http://127.0.0.1:8765")
 
+    @staticmethod
+    def _enabled() -> bool:
+        """Do not mirror test/automation jobs into a developer's live console.
+
+        A normal CLI run in a terminal still syncs to `reuse web` on 8765.
+        Pytest runs (and any tool that opts out with REUSE_CONSOLE_SYNC=0) must
+        not pollute the user's Runs list with synthetic test filenames; an
+        explicit REUSE_CONSOLE_URL always opts back in for sync tests.
+        """
+        if os.environ.get("REUSE_CONSOLE_SYNC", "").strip().lower() in ("0", "false", "no", "off"):
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("REUSE_CONSOLE_URL"):
+            return False
+        return True
+
     def __init__(self, filename: str, gpu: str = "L40S", out_fmt: str = "flac"):
         self.id = uuid.uuid4().hex[:12]
         self.filename = filename
@@ -2870,6 +2885,7 @@ class _ConsoleSync:
         self.log: list[str] = []
         self._last = ""
         self._last_post = 0.0
+        self._enabled_flag = self._enabled()
         self.online = bool(self.send("submitted", progress=0.0))
 
     def announce(self) -> None:
@@ -2878,6 +2894,8 @@ class _ConsoleSync:
                   f"(reuse status {self.id} · reuse wait {self.id})", file=sys.stderr)
 
     def send(self, stage: str, **fields) -> bool:
+        if not getattr(self, "_enabled_flag", True):
+            return False
         now = time.time()
         if stage == "running" and now - self._last_post < 0.8:
             return False

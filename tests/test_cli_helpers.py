@@ -1670,6 +1670,7 @@ def test_console_sync_announces_and_sends(monkeypatch, capsys):
         posts.append(json.loads(req.data))
         return contextlib.nullcontext(types.SimpleNamespace(__enter__=lambda s: None))
     import urllib.request
+    monkeypatch.setenv("REUSE_CONSOLE_URL", "http://127.0.0.1:9876")
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     s = cli._ConsoleSync("a.wav")
     s.announce()
@@ -1679,6 +1680,17 @@ def test_console_sync_announces_and_sends(monkeypatch, capsys):
     s._last_post = 0.0
     assert s.send("running", progress=0.5) is True
     assert posts[-1]["progress"] == 0.5
+
+
+def test_console_sync_is_skipped_in_tests_and_can_be_disabled(monkeypatch):
+    monkeypatch.delenv("REUSE_CONSOLE_URL", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/x.py::test_x")
+    s = cli._ConsoleSync("a.wav")
+    assert s.online is False and s.send("done") is False
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("REUSE_CONSOLE_SYNC", "0")
+    s = cli._ConsoleSync("a.wav")
+    assert s.online is False and s.send("done") is False
 
 
 def test_single_file_json_error_emits_json(tmp_path, capsys):

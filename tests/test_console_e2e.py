@@ -670,6 +670,11 @@ def test_multi_file_upload_runs_batch_with_per_row_results(console):
     console.wait("document.querySelector('#batchMeta').textContent.includes('3 enhanced')", timeout=10)
     console.wait("document.querySelector('#batchDownload').getAttribute('aria-disabled') === 'false'", timeout=10)
     assert console.eval("document.querySelector('#run').classList.contains('stop')") is False
+    # the Activity panel settles on done/100% instead of freezing on the last poll
+    console.wait("document.querySelector('#stage').textContent === 'done'", timeout=10)
+    console.wait("document.querySelector('#meterPct').textContent === '100%'", timeout=10)
+    detail = console.eval("document.querySelector('#stageDetail').textContent")
+    assert "3 files" in detail and "3 enhanced" in detail, detail
 
 
 def test_reorder_queued_items_with_keyboard_and_persist_across_reload(console):
@@ -2070,17 +2075,25 @@ def test_batch_history_runs_reopen_results_and_zip_all(fast_console):
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=30)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=30)
     console.click("#historyToggle")
-    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=30)
+    # one batch = one row in the Runs drawer, not one row per file
+    console.wait("document.querySelectorAll('#runList .run-open').length === 1", timeout=30)
+    assert console.eval("document.querySelector('#runList .run-name').textContent") == "3 files · hist-1.wav"
+    console.click("#runList .run-open")
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=30)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '3 / 3'", timeout=15)
+    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=30)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == "hist-3.enhanced.wav"
+    receipt = console.eval("document.querySelector('#receipt').textContent")
+    assert "output" in receipt and "KB" in receipt and "3 enhanced" in receipt, receipt
+    # pick hist-1 from the restored queue list (it looks like the finished run)
     console.eval("""(() => {
-      const b = [...document.querySelectorAll('#runList .run-open')]
-        .find((el) => el.querySelector('.run-name').textContent === 'hist-1.wav');
+      const b = [...document.querySelectorAll('#queueList .q-open')]
+        .find((el) => el.textContent.trim() === 'hist-1.wav');
       b.click();
     })()""")
-    console.wait("document.querySelector('#tabOut').disabled === false", timeout=30)
-    console.wait("document.querySelector('#download').getAttribute('aria-disabled') === 'false'", timeout=30)
-    assert console.eval("document.querySelector('#download').getAttribute('download')") == "hist-1.enhanced.wav"
-    receipt = console.eval("document.querySelector('#receipt').textContent")
-    assert "output" in receipt and "KB" in receipt, receipt
+    console.wait("document.querySelector('#download').getAttribute('download') === 'hist-1.enhanced.wav'", timeout=30)
     console.eval("""(() => {
       window.__zipBlob = null;
       const orig = URL.createObjectURL.bind(URL);
@@ -2108,19 +2121,20 @@ def test_history_batch_result_hydrates_file_switcher_after_reload(fast_console):
     console.reload()
     console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
     console.click("#historyToggle")
-    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=15)
-    console.eval("""(() => {
-      const b = [...document.querySelectorAll('#runList .run-open')]
-        .find((el) => el.querySelector('.run-name').textContent === 'hyd-1.wav');
-      b.click();
-    })()""")
-    console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-1.enhanced')",
+    console.wait("document.querySelectorAll('#runList .run-open').length === 1", timeout=15)
+    console.click("#runList .run-open")
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-3.enhanced')",
                  timeout=20)
     console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
-    console.wait("document.querySelector('#filePos').textContent === '1 / 3'", timeout=10)
-    console.click("#fileNext")
+    console.wait("document.querySelector('#filePos').textContent === '3 / 3'", timeout=10)
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=15)
+    console.click("#filePrev")
     console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=15)
     console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-2.enhanced')",
+                 timeout=20)
+    console.click("#filePrev")
+    console.wait("document.querySelector('#filePos').textContent === '1 / 3'", timeout=15)
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('hyd-1.enhanced')",
                  timeout=20)
     console.wait("document.querySelector('#scope').classList.contains('has')", timeout=15)
     src_out = console.eval("document.querySelector('#audio').src")
@@ -2274,7 +2288,7 @@ def test_open_history_run_after_stop_restores_result(console):
     assert "Could not restore" not in console.eval("document.querySelector('#toast').textContent")
 
 
-def test_batch_finish_drops_evicted_run_blobs(fast_console):
+def test_batch_finish_keeps_one_history_row_and_all_its_blobs(fast_console):
     console = fast_console
     files = [console.wav(f"evict-{i:02d}.wav") for i in range(1, 11)]
     console.upload(*files)
@@ -2283,22 +2297,21 @@ def test_batch_finish_drops_evicted_run_blobs(fast_console):
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 10", timeout=30)
     console.wait("document.querySelectorAll('#queueList .q-dl').length === 10", timeout=30)
     console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=30)
-    console.wait("(() => { try { return JSON.parse(localStorage.getItem('reuseHistory')).length === 8; } "
+    console.wait("(() => { try { return JSON.parse(localStorage.getItem('reuseHistory')).length === 1; } "
                  "catch { return false; } })()", timeout=30)
-    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).map(r => r.id)")
-    assert len(runs) == 8
-    # blob writes and deletes for the finished batch are queued in IndexedDB
-    # transactions: poll (bounded) until the store settles instead of reading
-    # it while the last write is still in flight
+    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory'))")
+    assert len(runs) == 1 and runs[0]["kind"] == "batch"
+    batch_id = runs[0]["batchId"]
+    assert len(runs[0]["files"]) == 10
+    assert [f["index"] for f in runs[0]["files"]] == list(range(10))
     deadline = time.time() + 30
-    stale = None
     while True:
         keys = _idb_keys(console)
-        stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout") and k.split(":", 1)[1] not in runs]
-        if not stale or time.time() >= deadline:
+        outs = [k for k in keys if k.startswith(f"bout:{batch_id}:")]
+        if len(outs) == 10 or time.time() >= deadline:
             break
         time.sleep(0.1)
-    assert stale == [], stale
+    assert len(outs) == 10, outs
 
 
 def test_finished_batch_after_closed_tab_restores_results(console):
@@ -2354,29 +2367,27 @@ def test_history_run_without_stored_result_says_so(fast_console):
     console.reload()
     console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=10)
     console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=10)
-    gone = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).find(r => r.filename === 'gone-1.wav')")
+    gone = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).find(r => r.kind === 'batch')")
+    batch_id = gone["batchId"]
     run_id = gone["id"]
-    # the server still holds the batch result after reload, so remove it too:
+    # the server still holds the batch results after reload, so remove them too:
     # this test exercises the fully missing-result path
-    console.eval(f"fetch('/batch/{gone['batchId']}', {{ method: 'DELETE' }}).then(r => r.text())")
+    console.eval(f"fetch('/batch/{batch_id}', {{ method: 'DELETE' }}).then(r => r.text())")
     time.sleep(0.1)
     console.eval(f"""new Promise((resolve) => {{
       const rq = indexedDB.open('reuse', 1);
       rq.onsuccess = () => {{
         const tx = rq.result.transaction('files', 'readwrite');
+        for (let i = 0; i < 2; i++) tx.objectStore('files').delete('bout:' + {json.dumps(batch_id)} + ':' + i);
         tx.objectStore('files').delete('bout:' + {json.dumps(run_id)});
-        tx.objectStore('files').delete('out:' + {json.dumps(run_id)});
         tx.oncomplete = () => resolve(true);
       }};
     }})""")
     console.click("#historyToggle")
-    console.wait("document.querySelectorAll('#runList .run-open').length === 2", timeout=10)
-    console.eval("""(() => {
-      const b = [...document.querySelectorAll('#runList .run-open')]
-        .find((el) => el.querySelector('.run-name').textContent === 'gone-1.wav');
-      b.click();
-    })()""")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 1", timeout=10)
+    console.click("#runList .run-open")
     console.wait("document.querySelector('#toast').textContent.includes('no longer stored')", timeout=10)
+    assert console.eval("document.querySelectorAll('#queueList .q-item').length") == 2
 
 
 def test_queue_focus_stays_on_same_row_with_duplicate_names(console):
@@ -2812,6 +2823,10 @@ def test_running_batch_keeps_estimate_and_streams_activity_logs(slow_console):
     console.wait("document.querySelectorAll('#telemetry li').length >= 4", timeout=20)
     lines = console.eval("[...document.querySelectorAll('#telemetry li')].map(e => e.textContent)")
     assert any(re.search(r"\b(?:10|20|30|40|50|60|70|80|90)%", line) or "· done ·" in line for line in lines), lines
+    # the meter has a visible percent readout and a human detail line
+    assert re.match(r"^\d+%$", console.eval("document.querySelector('#meterPct').textContent"))
+    detail = console.eval("document.querySelector('#stageDetail').textContent")
+    assert "/2" in detail or "uploading" in detail or "starting" in detail, detail
     # elapsed time in the strip ticks locally even before the server updates it
     console.wait("!(/^0 s elapsed/).test(document.querySelector('#batchMeta').textContent)", timeout=20)
     console.click("#run")
@@ -2895,14 +2910,16 @@ def test_out_of_order_results_keep_history_and_blobs_in_index_order(fast_console
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 10", timeout=30)
     console.wait("document.querySelector('#receipt').textContent.includes('10 enhanced')", timeout=10)
     console.wait("document.querySelector('#batchMeta').textContent.includes('10 enhanced')", timeout=10)
-    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory')).map(r => ({id: r.id, savedAt: r.savedAt}))")
-    assert len(runs) == 8, runs
-    assert runs[0]["id"].endswith(":9"), runs  # highest index is the newest, whatever finished last
+    runs = console.eval("JSON.parse(localStorage.getItem('reuseHistory'))")
+    assert len(runs) == 1 and runs[0]["kind"] == "batch", runs
+    files_meta = runs[0]["files"]
+    assert [f["index"] for f in files_meta] == list(range(10)), files_meta
+    assert [f["name"] for f in files_meta] == [f"order-{i:02d}.wav" for i in range(1, 11)]
     keys = _idb_keys(console)
-    ids = {r["id"] for r in runs}
-    stale = [k for k in keys if k.split(":", 1)[0] in ("in", "out", "bout")
-             and k.split(":", 1)[1] not in ids]
-    assert stale == [], stale
+    bid = runs[0]["batchId"]
+    outs = sorted(k for k in keys if k.startswith(f"bout:{bid}:"))
+    assert len(outs) == 10, outs
+    assert not [k for k in keys if k.startswith(("in:", "out:")) and bid not in k]
 
 
 # ---------------------------------------------------------------- large playlist UX
@@ -3292,17 +3309,125 @@ def test_history_open_detaches_finished_queue_and_hydrates_batch(console):
     console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
     console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=20)
     console.click("#historyToggle")
-    console.wait("document.querySelectorAll('#runList .run-open').length === 3", timeout=15)
-    console.eval("""(() => {
-      const b = [...document.querySelectorAll('#runList .run-open')]
-        .find((el) => el.querySelector('.run-name').textContent === 'keep-2.wav');
-      b.click();
-    })()""")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 1", timeout=15)
+    console.click("#runList .run-open")
+    console.wait("document.querySelector('#download').getAttribute('download').startsWith('keep-3.enhanced')",
+                 timeout=20)
+    # opening a batch from history shows its files in the queue again
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=15)
+    console.wait("document.querySelector('#batchStrip').hidden === false", timeout=15)
+    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
+    console.wait("document.querySelector('#filePos').textContent === '3 / 3'", timeout=10)
+    console.click("#filePrev")
+    console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=10)
     console.wait("document.querySelector('#download').getAttribute('download').startsWith('keep-2.enhanced')",
                  timeout=20)
-    console.wait("document.querySelectorAll('#queueList .q-item').length === 0", timeout=15)
-    console.wait("document.querySelector('#fileNav').hidden === false", timeout=15)
-    console.wait("document.querySelector('#filePos').textContent === '2 / 3'", timeout=10)
+
+
+def test_youtube_playlist_scrolls_actions_into_view_and_gates_enhance(slow_console):
+    """After a playlist resolves, Add/Cancel must be visible without hunting;
+    Enhance stays disabled until the queued downloads finish."""
+    console = slow_console
+    console.yt_open()
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123&count=8")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'")
+    console.wait("document.querySelectorAll('#ytList input[type=checkbox]').length === 8")
+    # Add and Cancel are inside the Session box's visible scroll window
+    console.wait("""(() => {
+      const q = document.querySelector('#ytQueue').getBoundingClientRect();
+      const c = document.querySelector('#ytCancel').getBoundingClientRect();
+      const rb = document.querySelector('.rack-body').getBoundingClientRect();
+      return q.top >= rb.top - 1 && q.bottom <= rb.bottom + 1
+        && c.top >= rb.top - 1 && c.bottom <= rb.bottom + 1;
+    })()""", timeout=10)
+    console.click("#ytQueue")
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 8", timeout=10)
+    # downloads are still in flight: Enhance is disabled and explains why
+    console.wait("document.querySelector('#run').disabled === true", timeout=5)
+    assert console.eval("document.querySelector('#run').classList.contains('waiting')") is True
+    assert console.eval("document.querySelector('#runWait').hidden") is False
+    assert "download" in console.eval("document.querySelector('#runWait').textContent").lower()
+    assert console.eval("document.querySelector('#receipt').textContent").startswith("Downloading")
+    # the estimate counts every queued item immediately, not just ready ones
+    summary = console.eval("document.querySelector('#queueSummary').textContent")
+    assert summary.startswith("8 files · "), summary
+    # once all downloads are ready Enhance unlocks by itself
+    console.wait("[...document.querySelectorAll('#queueList .q-state')].length === 8 && "
+                 "[...document.querySelectorAll('#queueList .q-state')].every(e => e.textContent === 'queued')",
+                 timeout=30)
+    console.wait("document.querySelector('#run').disabled === false", timeout=10)
+    assert console.eval("document.querySelector('#runWait').hidden") is True
+    assert console.eval("document.querySelector('#run').classList.contains('waiting')") is False
+
+
+def test_save_folder_control_has_plain_human_wording(console):
+    assert console.eval("document.body.innerText.includes('Save next to input')") is False
+    text = console.eval("document.querySelector('#autoSaveWrap').textContent")
+    assert "Auto-save finished files" in text and "Choose folder" in text, text
+    assert "YouTube" in text and "batches" in text, text
+    # the checkbox is a checkbox, not a full-height field inheriting input styles
+    assert console.eval("document.querySelector('#autoSave').offsetHeight <= 20") is True
+
+
+def test_activity_shows_progress_percent_and_detail(console):
+    console.upload(console.wav("act-a.wav"))
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 1")
+    console.start()
+    console.wait("document.querySelector('#tabOut').disabled === false", timeout=20)
+    console.wait("document.querySelector('#meterPct').textContent === '100%'", timeout=10)
+    detail = console.eval("document.querySelector('#stageDetail').textContent")
+    assert "done" in detail or "audio" in detail, detail
+
+
+def test_youtube_selection_disables_enhance_until_cancelled(console):
+    console.yt_open()
+    console.fill("#ytUrl", "https://www.youtube.com/playlist?list=PL123")
+    press_key(console.cdp, "Enter")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'choice'")
+    console.wait("document.querySelector('#run').disabled === true", timeout=5)
+    assert "Add to queue" in console.eval("document.querySelector('#runWait').textContent")
+    console.click("#ytAudio")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'list'")
+    assert console.eval("document.querySelector('#run').disabled") is True
+    # Cancel returns to the paste box and unlocks Enhance again
+    console.click("#ytCancel")
+    console.wait("document.querySelector('#ytPanel').dataset.stage === 'input'")
+    console.wait("document.querySelector('#run').disabled === false", timeout=5)
+    assert console.eval("document.querySelector('#runWait').hidden") is True
+
+
+def test_history_migrates_old_per_file_batch_entries_on_reload(fast_console):
+    console = fast_console
+    files = [console.wav(f"mig-{i}.wav") for i in range(1, 4)]
+    console.upload(*files)
+    console.wait("document.querySelectorAll('#queueList .q-item').length === 3", timeout=30)
+    console.start()
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=30)
+    console.wait("document.querySelector('#receipt').textContent.includes('3 enhanced')", timeout=20)
+    console.eval("""(() => {
+      const cur = JSON.parse(localStorage.getItem('reuseHistory') || '[]');
+      const b = cur.find((r) => r.kind === 'batch');
+      const old = b.files.map((f) => ({
+        id: b.batchId + ':' + f.index, job: null, batchId: b.batchId, index: f.index,
+        apiBase: '', endpoint: '/enhance', filename: f.name, savedAt: (b.startedAt || b.savedAt) + f.index,
+        state: { stage: 'done', fmt: f.fmt, size: f.size, duration: f.duration,
+                 elapsed: b.state.elapsed, gpu: b.state.gpu },
+      }));
+      localStorage.setItem('reuseHistory', JSON.stringify(old));
+      localStorage.removeItem('reuseActive');
+      localStorage.removeItem('reuseQueue');
+    })()""")
+    console.reload()
+    console.wait("document.querySelector('#apiState').textContent === 'stub'", timeout=20)
+    console.click("#historyToggle")
+    console.wait("document.querySelectorAll('#runList .run-open').length === 1", timeout=15)
+    console.click("#runList .run-open")
+    console.wait("document.querySelectorAll('#queueList .q-item.done').length === 3", timeout=20)
+    console.wait("document.querySelector('#filePos').textContent === '3 / 3'", timeout=15)
+    assert console.eval("document.querySelector('#download').getAttribute('download')") == "mig-3.enhanced.wav"
 
 
 def test_default_sample_rate_is_auto(console):

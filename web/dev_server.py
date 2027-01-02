@@ -573,7 +573,9 @@ def _result_batch_view(batch_id: str, b: dict) -> dict:
         "source": b.get("source", ""),
         "created": b.get("created") or 0,
         "finished": b.get("finished") or b.get("updated_at") or 0,
-        "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
+        "filename": (files[0]["name"] if len(files) == 1 and files and files[0].get("name")
+                     else (f"{len(files)} files · {files[0]['name']}"
+                           if files and files[0].get("name") else f"batch {batch_id}")),
         "fmt": fmt, "size": total, "files": files,
         "elapsed": float(b.get("elapsed") or 0),
         "gpu": b.get("gpu", ""),
@@ -1728,7 +1730,9 @@ def _run_modal_batch(batch_id: str) -> None:
                      log=["$ " + " ".join(cmd[1:])])
         proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                env={**os.environ, "PYTHONUNBUFFERED": "1",
+                                     "REUSE_CONSOLE_SYNC": "0"})
+
         with LOCK:
             PROCS[batch_id] = proc
             cancelled_early = batch_id in CANCELED
@@ -2112,7 +2116,9 @@ def _run_modal_job(job_id: str, payload: bytes | Path, suffix: str, params: dict
                             "log": ["$ " + " ".join(cmd[1:])]}
         proc = subprocess.Popen(cmd, cwd=str(ROOT.parent), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                env={**os.environ, "PYTHONUNBUFFERED": "1",
+                                     "REUSE_CONSOLE_SYNC": "0"})
+
         with LOCK:
             PROCS[job_id] = proc
             cancelled = job_id in CANCELED

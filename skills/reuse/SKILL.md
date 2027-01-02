@@ -612,9 +612,9 @@ console", or similar, do this - the console is local-only on 127.0.0.1:
    merges server jobs into the Results drawer, so CLI/agent jobs work too);
    finished runs open the result, running ones show the live bar. Mid-run
    "how much longer?" -> `reuse status <id>`.
-   In the console, tick **Save next to input** once (pick the input folder) and
-   enhanced files are written straight into that folder automatically - no
-   manual Download step. From the CLI, the equivalent is
+   In the console, tick **Auto-save finished files** and choose a folder once;
+   enhanced files (single files, batches and YouTube downloads) are written
+   straight into that folder automatically - no manual Download step. From the CLI, the equivalent is
    `reuse enhance in.wav --out-dir <input folder> --force` (writes
    `<stem>.enhanced.<ext>` beside the source without overwriting it).
    Every CLI job prints a deep link like `http://127.0.0.1:8765/?job=<id>` (plus `reuse status <id>` / `reuse wait <id>`); open that URL in the user's browser to land on that exact job.

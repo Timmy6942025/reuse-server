@@ -154,9 +154,16 @@ dev server keeps the browser-local history (last 8 runs in `localStorage` +
 IndexedDB) and merges synced CLI/server runs alongside it (those are labelled
 `CLI` or `server` in the drawer and expire with `REUSE_RESULT_TTL_HOURS`).
 Opening `/history` (or `/?runs=1`) redirects/opens the local console with the
-runs drawer already open. Opening a server batch run hydrates the same
-`‹ n / m ›` file switcher as an in-session batch, so every file in that batch
-can be inspected, not just the first download link.
+runs drawer already open. A batch is one row in the Runs drawer (`3 files ·
+first.wav`), not one row per file; older consoles' per-file batch rows are
+grouped on load. Opening a batch row (local or server) restores the batch
+workspace - the queue rows for every file, the batch strip with Download all,
+and the same `‹ n / m ›` file switcher as an in-session batch - so each file's
+result can be inspected. The console keeps the browser's own batch outputs in
+IndexedDB (so an opened batch survives a server restart); CLI-synced entries
+remain separate server rows labelled `CLI` (CLI mirroring is skipped under
+pytest and when `REUSE_CONSOLE_SYNC=0`; the local web server spawns its own
+CLI runs with that flag so a browser batch is never recorded twice).
 
 ### Ops hardening
 
@@ -353,12 +360,18 @@ fresh. Parameters become available for queued YouTube items too. Clearing a
 queue while a batch is running asks first, and clearing stops the run rather
 than leaving it in flight invisibly. A single-file job keeps a real
 single-result layout (no fake "Batch" strip); its row still gets a download
-link from the saved result. Completed batch rows become buttons that open that file's own input and
-enhanced output as a matched pair in Monitor (receipt, Download, EQ and A/B
-all follow the selected file); the Monitor header also has a `‹ n / m ›` file
-switcher. Activity logs stream per-file enhancement progress, completion and
-errors. The queue shows real per-file states (queued, running, done, error)
-and the pause action waits for the file that was running when it was pressed.
+link from the saved result. **Auto-save finished files** lives below the
+parameters with a Choose folder control and a clear note that it covers
+single files, batches and YouTube downloads. Completed batch rows become
+buttons that open that file's own input and enhanced output as a matched pair
+in Monitor (receipt, Download, EQ and A/B all follow the selected file); the
+Monitor header also has a `‹ n / m ›` file switcher. The Activity panel shows
+a larger progress bar with a percent readout, a one-line detail of the
+current file/step and the timestamped log tail; batch runs drive the meter
+from overall batch progress (not just the current file) and keep the
+per-file percentages in the log. The queue shows real per-file states
+(queued, running, done, error) and the pause action waits for the file that
+was running when it was pressed.
 
 **Playback and EQ.** Switching Input/Enhanced while playing keeps the source
 position and playback state, so the A/B comparison is audible immediately.
@@ -373,7 +386,12 @@ the committed gains.
 Up/Down move the cursor, Enter toggles the focused entry, and Shift+Up/Down
 extends the checked range from the anchor (walking back shrinks it again),
 like a browser history multi-select. The panel has visible Back/Close
-controls at every stage and collapses after adding to the queue.
+controls at every stage and collapses after adding to the queue. When the
+list opens, the Session panel scrolls its Add / Cancel footer into view (the
+Run dock stays pinned below it). After Add, **Enhance is greyed out** with a
+"waiting for N YouTube downloads" note until every queued item has finished
+resolving/downloading; it unlocks automatically. The queue estimate counts
+all queued items (including ones still downloading), not only ready rows.
 
 The topbar **Errors** button opens a persisted error-history panel (local
 storage `reuseErrors`, newest first, last 200 kept) with timestamps, the
@@ -391,12 +409,12 @@ label the left/right lanes L and R, and files the browser cannot preview show
 a clear preview-unavailable state while still recording the reason in the
 error history. The cost estimate recomputes when the audio metadata loads, using the real duration instead of the compressed-size guess. Playlist
 downloads run at most 3 at a time and stay in the queue across reloads.
-**Enhance** waits for pending downloads before starting the batch, and also
-runs a loaded preview after its queue row was cleared. A server history entry
-opens its output even when the original input is no longer stored (Input is
-then disabled instead of showing stale audio); batch history entries include
-their batch id/index so their source can be re-fetched while it remains on
-the server. The monitor **All** action zips stored runs (deduplicated names);
+**Enhance** unlocks automatically when pending downloads finish, and also
+runs a loaded preview after its queue row was cleared. A history entry opens
+its output even when the original input is no longer stored (Input is then
+disabled instead of showing stale audio); batch history rows keep their files
+and batch id so the source/result can be re-fetched while it remains on the
+server or loaded from IndexedDB. The monitor **All** action zips stored runs (deduplicated names);
 the batch strip's **Download all (this batch)** zips the current batch.
 
 ## Cost and verification

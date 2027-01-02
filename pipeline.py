@@ -319,6 +319,37 @@ def _copy_tags(src: str, dst: str) -> None:
             pass
 
 
+def _mux_mp4_copy(src: str, audio_path: str, dst: str, *, off: float,
+                  n0: int, n_region: int, n_total: int, sr: int,
+                  video_unknown: bool, tags: dict) -> None:
+    """Put enhanced AAC audio (`audio_path`) under the source picture (copy).
+
+    The audio is already cropped to `n_region` and starts at time 0; the
+    picture is trimmed/offset only when the user cropped. Video is stream-copied
+    and audio is stream-copied too: encoding the AAC once in `process_audio` or
+    during the GPU pass in `process_audio_stream` avoids a slower second encode.
+    """
+    trim = []
+    if n0 > 0 or n0 + n_region < n_total:
+        # audio time starts at the stream's start_time, not container 0
+        trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
+    # no crop: the enhanced track starts at audio time 0, which sits at
+    # container time `off`; keep it there so the picture stays in sync
+    delay = ["-itsoffset", f"{off:.3f}"] if off and not trim else []
+    cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, *delay, "-i", audio_path,
+           "-map", "0:V:0", "-map", "1:a:0"]
+    if tags:
+        cmd += ["-map_metadata", "0"]  # keep the clip's own title/artist/...
+    # No -shortest: with -c:v copy it can drop trailing video packets
+    # when the audio track ends a moment before the last video frame.
+    # The enhanced track is already cropped to n_region, so lengths match.
+    cap = ["-shortest"] if video_unknown else []  # unknown video length: cap to picture
+    r = subprocess.run([*cmd, *cap, "-c:v", "copy", "-c:a", "copy", dst],
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
+
+
 def process_audio(enh, audio: bytes | None, suffix: str, sr: int, window: float, hop: float,
                   silence_skip: bool, report=None, out_fmt: str = "flac",
                   mono: bool = False, start: float = 0.0, end: float = 0.0,
@@ -541,39 +572,23 @@ def process_audio(enh, audio: bytes | None, suffix: str, sr: int, window: float,
         if report:
             report("encoding", channels=nch_in, sample_rate=out_rate)
         if out_fmt == "mp4":
-            dst = os.path.join(d, "out.flac")  # intermediate: the picture comes from src
+            # encode AAC once (m4a temp), then stream-copy picture + sound into MP4:
+            # encoding FLAC first and re-encoding AAC during the mux burned CPU
+            # on the GPU container for no quality gain.
+            audio_dst = os.path.join(d, "out.m4a")
             final = out_path or os.path.join(d, "out.mp4")
         else:
-            dst = final = out_path or os.path.join(d, f"out.{out_fmt}")
-        encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in, n_frames=n_region,
+            audio_dst = final = out_path or os.path.join(d, f"out.{out_fmt}")
+        encode_from_raw(raw_out, audio_dst, sample_rate=sr, channels=nch_in, n_frames=n_region,
                         out_sample_rate=out_rate,
                         expected_out_frames=int(round(n_region * out_rate / sr))
                         if out_rate != sr else None)
         tags = _source_tags(src)
         if out_fmt == "mp4":
-            # put the enhanced audio back into the video: copy the picture, replace the sound
-            mp4 = out_path or os.path.join(d, "out.mp4")
-            trim = []
-            if n0 > 0 or n1 < n:
-                # audio time starts at the stream's start_time, not container 0
-                trim = ["-ss", f"{off + n0 / sr:.3f}", "-t", f"{n_region / sr:.3f}"]
-            # no crop: the enhanced track starts at audio time 0, which sits at
-            # container time `off`; keep it there so the picture stays in sync
-            delay = ["-itsoffset", f"{off:.3f}"] if off and not trim else []
-            cmd = ["ffmpeg", "-y", "-v", "error", *trim, "-i", src, *delay, "-i", dst,
-                   "-map", "0:V:0", "-map", "1:a:0"]
-            if tags:
-                cmd += ["-map_metadata", "0"]  # keep the clip's own title/artist/...
-            # No -shortest: with -c:v copy it can drop trailing video packets
-            # when the audio track ends a moment before the last video frame.
-            # The enhanced track is already cropped to n_region, so lengths match.
-            cap = ["-shortest"] if video_unknown else []  # unknown video length: cap to picture
-            r = subprocess.run([*cmd, *cap, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                                mp4], capture_output=True, text=True, timeout=1800)
-            if r.returncode != 0:
-                raise RuntimeError(f"could not mux the video: {r.stderr[-300:]}")
+            _mux_mp4_copy(src, audio_dst, final, off=off, n0=n0, n_region=n_region,
+                          n_total=n, sr=sr, video_unknown=video_unknown, tags=tags)
         elif tags:
-            _copy_tags(src, dst)
+            _copy_tags(src, audio_dst)
         return final if out_path else Path(final).read_bytes()
     finally:
         # release every memmap before removing the temp dir (Windows cannot
@@ -812,13 +827,14 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
     Windowing matches process_audio: context-padded chunks by default
     (hop <= 0) and Hann overlap-add for an explicit hop.
 
-    Falls back to the non-streaming process_audio for formats/inputs that do
-    not stream (mp4, dual mono, tagged sources) and emits the
-    finished file's chunks with a known total. Resampled output (processing
-    rate != source rate) streams too: the encoder resamples and trims/pads to
-    the exact source duration. Pass `out_path` when the encoded file should
-    outlive the call (otherwise it lives in the temp directory and is removed
-    on return).
+    MP4 streams its AAC track during the GPU pass too, then stream-copies the
+    picture into the finished MP4 (chunks are emitted once the mux is done).
+    Falls back to the non-streaming process_audio for inputs that do not
+    stream (dual mono, tagged non-MP4 sources) and emits the finished file's
+    chunks with a known total. Resampled output (processing rate != source
+    rate) streams too: the encoder resamples and trims/pads to the exact
+    source duration. Pass `out_path` when the encoded file should outlive the
+    call (otherwise it lives in the temp directory and is removed on return).
     """
     import shutil
     import time
@@ -847,11 +863,14 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             raise ValueError(f"{out_fmt} supports at most {max_ch} channels - "
                              f"use --mono or {hint}")
         video_end = None
+        video_unknown = False
+        off = 0.0
         mp4_tol = 0.1
         if out_fmt == "mp4":
             if not _has_video(src):
                 raise ValueError("MP4 output needs a video input - this file has no video stream")
             off, vstart, vdur = _video_timing(src)
+            video_unknown = not vdur
             if vdur:
                 video_end = max(0.0, vstart + vdur - off)
                 mp4_tol = _mp4_end_tolerance(info.codec, info.sample_rate)
@@ -891,7 +910,12 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                 raise ValueError(f"the crop ends at {n1 / sr:.2f} s, past the end of the "
                                  f"video ({video_end:.2f} s)")
         tags = _source_tags(src)
-        can_stream = out_fmt in ("flac", "wav", "mp3", "m4a") and nch == nch_in and not tags
+        # mp4 can stream its AAC track too (encoded concurrently with the GPU
+        # pass), then mux the picture in one stream-copy pass; tags are carried
+        # by the mux. Other tagged formats keep the exact-tag fallback path.
+        can_stream = nch == nch_in and (
+            (out_fmt in ("flac", "wav", "mp3", "m4a") and not tags)
+            or out_fmt == "mp4")
         if not can_stream:
             # fall back to the existing encoder and stream the finished file;
             # process_audio emits the whole progress sequence itself
@@ -974,9 +998,14 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
             inp = raw_in[n0:n1] if nch_in == 1 else raw_in.reshape(n, nch_in)[n0:n1, 0]
             out = np.memmap(raw_out, dtype=np.float32, mode="w+", shape=n_region)
         dst = out_path or os.path.join(d, f"out.{out_fmt}")
+        audio_dst = os.path.join(d, "audio.m4a") if out_fmt == "mp4" else dst
+        stream_fmt = "m4a" if out_fmt == "mp4" else out_fmt
+        # mp4 chunks can only be emitted after the mux, so the encoder writes a
+        # temp m4a and its bytes are not sent through the live sink
+        enc_sink = (lambda item: None) if out_fmt == "mp4" else chunk_sink
         encoder = None
         try:
-            encoder = _StreamEncoder(dst, sr, nch_in, out_fmt, chunk_sink,
+            encoder = _StreamEncoder(audio_dst, sr, nch_in, stream_fmt, enc_sink,
                                      out_rate=out_rate, expected_out_frames=expected_out_frames)
             overshoot = [False]
 
@@ -1114,11 +1143,14 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                 report("encoding", channels=nch_in, sample_rate=out_rate)
             if overshoot[0]:
                 _limit_peak(raw_out, n_region, nch_in)
-                encode_from_raw(raw_out, dst, sample_rate=sr, channels=nch_in,
+                encode_from_raw(raw_out, audio_dst, sample_rate=sr, channels=nch_in,
                                 n_frames=n_region, out_sample_rate=out_rate,
                                 expected_out_frames=expected_out_frames)
                 if report:
                     report("restart")
+                if out_fmt == "mp4":
+                    _mux_mp4_copy(src, audio_dst, dst, off=off, n0=n0, n_region=n_region,
+                                  n_total=n, sr=sr, video_unknown=video_unknown, tags=tags)
                 with open(dst, "rb") as fh:
                     header = fh.read(STREAM_HEADER_PATCH)
                 chunks = _emit_file_chunks(dst, chunk_sink)
@@ -1126,7 +1158,14 @@ def process_audio_stream(enh, audio: bytes, suffix: str, sr: int, window: float,
                         "restarted": True, "size": os.path.getsize(dst),
                         "gpu_pass_s": round(gpu_pass_s, 3)}
             header = encoder.finish()
-            return {"path": dst, "header": header, "chunks": encoder.chunks,
+            chunks = encoder.chunks
+            if out_fmt == "mp4":
+                _mux_mp4_copy(src, audio_dst, dst, off=off, n0=n0, n_region=n_region,
+                              n_total=n, sr=sr, video_unknown=video_unknown, tags=tags)
+                with open(dst, "rb") as fh:
+                    header = fh.read(STREAM_HEADER_PATCH)
+                chunks = _emit_file_chunks(dst, chunk_sink)
+            return {"path": dst, "header": header, "chunks": chunks,
                     "restarted": False, "size": os.path.getsize(dst),
                     "gpu_pass_s": round(gpu_pass_s, 3)}
         except BaseException:

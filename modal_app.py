@@ -792,7 +792,9 @@ def _result_batch_view(batch_id: str, rec: dict) -> dict:
         "source": rec.get("source", ""),
         "created": rec.get("created") or 0,
         "finished": rec.get("finished") or rec.get("updated_at") or 0,
-        "filename": files[0]["name"] if len(files) == 1 else f"batch {batch_id}",
+        "filename": (files[0]["name"] if len(files) == 1 and files and files[0].get("name")
+                     else (f"{len(files)} files · {files[0]['name']}"
+                           if files and files[0].get("name") else f"batch {batch_id}")),
         "fmt": fmt, "size": total, "files": files,
         "elapsed": float(rec.get("elapsed") or 0),
         "gpu": rec.get("gpu", ""),
@@ -1043,12 +1045,18 @@ image = (
 )
 if (ROOT / "experiments/triton_scan/triton_scan.py").is_file():
     image = image.add_local_file(ROOT / "experiments/triton_scan/triton_scan.py", remote_path="/root/triton_scan.py")
-if (ROOT / "web/index.html").is_file():
-    image = image.add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
 if (ROOT / "youtube.py").is_file():
     image = image.add_local_file(ROOT / "youtube.py", remote_path="/root/youtube.py")
 if (ROOT / "web/youtube.py").is_file():
     image = image.add_local_file(ROOT / "web/youtube.py", remote_path="/root/web/youtube.py")
+# The UI bundle is only needed by the deployed web endpoint: keeping it out of
+# the GPU image means editing the console does not invalidate/rebuild the GPU
+# image on the next enhancement run. Include it after the optional youtube
+# sources so the web endpoint gets the full set.
+if (ROOT / "web/index.html").is_file():
+    web_image = image.add_local_file(ROOT / "web/index.html", remote_path="/root/web/index.html")
+else:
+    web_image = image
 
 
 
@@ -3100,7 +3108,7 @@ def _web_api(token: str | None = None, index_path: str | None = None):
     return api
 
 
-@app.function(image=image, timeout=600, volumes={"/results": results}, secrets=_web_secrets())
+@app.function(image=web_image, timeout=600, volumes={"/results": results}, secrets=_web_secrets())
 @modal.asgi_app()
 def web():
     return _web_api()

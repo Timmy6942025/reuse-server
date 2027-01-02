@@ -282,13 +282,17 @@ spectrogram scope, A/B input/output playback that keeps its position and
 play state across switches, live job and batch progress with per-file activity
 logs, a queue where each finished batch file opens its own matched input/output
 in Monitor (plus a `‹ n / m ›` file switcher), a Results drawer, an EQ dialog
-with live playback preview and 5 bands/presets, "Save next to input"
-auto-save, and a YouTube panel with a playlist picker (Up/Down to move, Enter
-to toggle, Shift+Up/Down to extend the selection) and cookies.txt login. CLI
+with live playback preview and 5 bands/presets, auto-save to a chosen folder
+(works for single files, batches and YouTube downloads), and a YouTube panel
+with a playlist picker (Up/Down to move, Enter to toggle, Shift+Up/Down to
+extend the selection) and cookies.txt login. CLI
 and agent jobs mirror into the console live (`POST /cli/sync`) and print a deep
 link `http://127.0.0.1:8765/?job=<id>`; finished jobs land in the Results
 drawer (24 h TTL). The browser preview decodes at a reduced rate to stay under
-a 96 MB PCM cap (down to 8 kHz), and the estimate recomputes when the audio metadata loads, so it uses the real duration.
+a 96 MB PCM cap (down to 8 kHz), and the estimate recomputes when the audio metadata loads, so it uses the real duration. A batch is one entry in the Runs
+drawer; opening it restores its queue rows, batch strip and file switcher.
+YouTube panel actions stay visible above the Run dock, and Enhance stays
+disabled while added YouTube items are still downloading.
 
 - **Results**: `GET /results` lists past jobs and batches; `DELETE
   /results/{id}` removes one. Finished results expire after

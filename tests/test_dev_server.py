@@ -727,6 +727,7 @@ def _fake_batch(monkeypatch, writes):
 
         def __init__(self, cmd, **kw):
             seen["cmd"] = cmd
+            seen["env"] = kw.get("env") or {}
             out_dir = Path(cmd[cmd.index("--out-dir") + 1])
             writes(cmd, out_dir)
             self.stdout = io.StringIO(
@@ -781,6 +782,7 @@ def test_modal_batch_runs_one_process_for_the_queue(monkeypatch):
         str(Path(batch_dir) / "in" / "0001.wav"), str(Path(batch_dir) / "in" / "0002.wav"),
         str(Path(batch_dir) / "in" / "0003.wav")]
     assert "--out-dir" in cmd and "--progress" in cmd and "--out-ext" in cmd
+    assert seen["env"].get("REUSE_CONSOLE_SYNC") == "0"  # the web owns its result row
     st = ds._batch_view(ds.BATCHES["b1"])
     assert st["stage"] == "done" and st["done"] == 3 and st["failed"] == 0
     assert b["files"][1]["out_path"].endswith("0002.enhanced.flac")
@@ -818,6 +820,7 @@ def test_modal_job_auto_rate_is_passed_through(monkeypatch):
 
         def __init__(self, cmd, **kw):
             seen["cmd"] = cmd
+            seen["env"] = kw.get("env") or {}
             i = cmd.index("enhance")
             Path(cmd[i + 2]).write_bytes(b"FLACDATA")
             self.stdout = io.StringIO("[1/1] 100%\n")
@@ -841,6 +844,7 @@ def test_modal_job_auto_rate_is_passed_through(monkeypatch):
         ds._run_modal_job("j1", b"audio", ".wav", params)
         cmd = seen["cmd"]
         assert cmd[cmd.index("--sr") + 1] == want
+        assert seen["env"].get("REUSE_CONSOLE_SYNC") == "0"  # no duplicate result row
 
 
 def test_modal_batch_progress_lines_update_per_file_state(monkeypatch):
@@ -2286,14 +2290,15 @@ const flashApiError = () => {};
 const logLine = (m) => { __log.logs.push(m); };
 const safeName = (t) => String(t || 'YouTube').replace(/[^a-zA-Z0-9._-]+/g, ' ').trim().slice(0, 80) || 'YouTube';
 let queue = [];
-let file = null, runGen = 0, busy = false, starting = false;
+let file = null, runGen = 0, busy = false, starting = false, previewBusy = false;
 let runAbort = new AbortController();
 let lastApiBase = '', activeRunId = null, lastKey = '', stubNoticeShown = false;
 let runs = [];
 const downloadAllBtn = __fakeEl();
 const runBtn = __fakeEl();
 const apiState = __fakeEl();
-const stageEl = __fakeEl();
+const stageEl = __fakeEl(), elapsedEl = __fakeEl();
+const meterPctEl = __fakeEl(), stageDetailEl = __fakeEl(), runWaitEl = __fakeEl();
 const receipt = __fakeEl(), copyReceipt = __fakeEl();
 let receiptText = '';
 const audio = { duration: 0, pause(){}, removeAttribute(){}, load(){} };
@@ -2320,6 +2325,7 @@ let tabAnnounceBusy = () => {};
 let pick = async (f) => { file = f; return true; };
 let serverError = async (res) => 'HTTP ' + res.status;
 let upsertRun = (r) => { __log.results.push(r); };
+let saveBatchRun = () => null;
 let applyResult = async (job, state, blob, name) => { __log.results.push({ job, state, blob, name }); };
 let trackJob = async (job, apiBase, gen) => {
   __log.jobs.push(job);
@@ -2773,6 +2779,7 @@ function __fakeEl(id) {
     addEventListener(type, fn) { (this.__on[type] = this.__on[type] || []).push(fn); },
     querySelector() { return __fakeEl(); },
     querySelectorAll() { return []; },
+    getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
     closest(sel) { return sel === 'button[data-q]' && this.dataset.q ? this : null; },
     focus() { document.activeElement = this; __log.focus.push(this.id); },
     click() { (this.__on.click || []).forEach((fn) => fn({ target: this, preventDefault(){} })); },
@@ -4107,6 +4114,7 @@ function __fakeEl() {
 function $(sel) { if (!__els.has(sel)) __els.set(sel, __fakeEl()); return __els.get(sel); }
 const document = { title: '', activeElement: null, querySelector(){ return __fakeEl(); }, querySelectorAll(){ return []; }, createElement(){ return __fakeEl(); } };
 const window = { addEventListener(){} };
+const location = { search: '' };
 const __store = new Map();
 const lsGet = (k) => __store.has(k) ? __store.get(k) : null;
 const lsSet = (k, v) => { __store.set(k, v); return true; };
@@ -4120,6 +4128,11 @@ const fmtBytes = (n) => String(n) + ' B';
 const fmtClock = (s) => String(s);
 const stripMediaExt = (s) => String(s || '').replace(/\.(wav|wave|mp3|m4a|mp4|m4v|mov|flac|ogg|opus|webm|mkv|avi|mpe?g|aac|aiff?)$/i, '');
 const stageEl = __fakeEl(), elapsedEl = __fakeEl(), telemetry = __fakeEl();
+const receipt = __fakeEl(), copyReceipt = __fakeEl();
+let receiptText = '';
+const qName = (q) => (q.yt ? q.yt.title : (q.file ? q.file.name : (q.name || 'audio')));
+const outfmtSel = { value: 'flac' };
+const gpuSel = { value: 'L40S' };
 const setJobProgress = () => {};
 const logLine = () => {};
 const toast = (m) => { __log.toasts.push(m); };
@@ -4232,6 +4245,66 @@ process.stdout.write(JSON.stringify({
     assert out["storedAfter"] == []
     assert out["foot"] == "stays in this browser · up to 8 runs"
     assert out["deletes"] == [] and out["resultsFetches"] == []
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_history_migrates_old_per_file_batch_rows_into_one():
+    out = _run_history_console(r'''
+const old = [
+  { id: 'b1:0', batchId: 'b1', index: 0, filename: 'one.wav', savedAt: 1000,
+    state: { stage: 'done', fmt: 'flac', size: 10, duration: 2, elapsed: 4, gpu: 'L40S' } },
+  { id: 'b1:1', batchId: 'b1', index: 1, filename: 'two.wav', savedAt: 1001,
+    state: { stage: 'done', fmt: 'flac', size: 20, duration: 3, elapsed: 4, gpu: 'L40S' } },
+  { id: 's1', job: 's1', filename: 'single.wav', savedAt: 1500,
+    state: { stage: 'done', fmt: 'flac' } },
+];
+const got = normalizeLocalRuns(old);
+process.stdout.write(JSON.stringify(got));
+''')
+    assert len(out) == 2
+    batch = [r for r in out if r.get("kind") == "batch"][0]
+    assert batch["id"] == "b1" and batch["batchId"] == "b1"
+    assert [f["name"] for f in batch["files"]] == ["one.wav", "two.wav"]
+    assert [f["index"] for f in batch["files"]] == [0, 1]
+    assert batch["state"]["size"] == 30 and batch["state"]["done"] == 2
+    assert batch["filename"] == "2 files · one.wav"
+    single = [r for r in out if r["id"] == "s1"][0]
+    assert single["filename"] == "single.wav"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_history_hides_old_duplicate_cli_job_for_a_browser_batch():
+    out = _run_history_console(r'''
+serverHistory = false;
+hasServerResults = true;
+runs = [{
+  id: 'b1', kind: 'batch', batchId: 'b1', filename: '3 files · one.wav',
+  files: [{ index: 0, name: 'one.wav', status: 'done', fmt: 'mp4', size: 10, duration: 1, stored: true },
+          { index: 1, name: 'two.wav', status: 'done', fmt: 'mp4', size: 20, duration: 1, stored: true },
+          { index: 2, name: 'three.wav', status: 'done', fmt: 'mp4', size: 30, duration: 1, stored: true }],
+  savedAt: 1330000, startedAt: 1000000,
+  state: { stage: 'done', fmt: 'mp4', size: 60, duration: 3, elapsed: 330, gpu: 'L40S' },
+}];
+__fetchHandler = async (url) => {
+  if (url === '/results') return { ok: true, status: 200, json: async () => ({
+    jobs: [
+      { id: 'dup', kind: 'job', status: 'done', source: 'cli', created: 1000, finished: 1330,
+        filename: '0001.mp4 +2 more', fmt: 'mp4', size: 10, elapsed: 330, gpu: 'L40S', audio: 3,
+        files: [{ name: '0001.mp4 +2 more', size: 10, status: 'done', fmt: 'mp4', url: '/jobs/dup/result' }] },
+      { id: 'cli2', kind: 'job', status: 'done', source: 'cli', created: 5000, finished: 5001,
+        filename: 'other.wav', fmt: 'flac', size: 5, elapsed: 1, gpu: 'L40S',
+        files: [{ name: 'other.wav', size: 5, status: 'done', fmt: 'flac', url: '/jobs/cli2/result' }] },
+    ],
+    batches: [{ id: 'b1', kind: 'batch', status: 'done', created: 1000, finished: 1330,
+                filename: 'batch b1', fmt: 'mp4', size: 60, files: [], elapsed: 330, gpu: 'L40S' }],
+    ttl_hours: 24 }) };
+  return { ok: true, status: 200, json: async () => ({}), blob: async () => new Blob(['x']) };
+};
+await refreshServerRuns();
+process.stdout.write(JSON.stringify({ ids: runs.map((r) => r.id), kinds: runs.map((r) => r.kind) }));
+''')
+    assert out["ids"] == ["cli2", "b1"], out
+    assert out["kinds"] == ["job", "batch"], out
 
 
 def test_console_history_drawer_wiring_in_markup():

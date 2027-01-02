@@ -258,9 +258,13 @@ pass is still running (`process_audio_stream`); the client patches the final
 FLAC/WAV header (total samples, MD5, RIFF sizes) from the `done` event. An
 overshoot (> 1.0) aborts the encoder, finishes the pass, applies `_limit_peak`
 and re-encodes with a `restart` event; mp3/m4a output streams the same way
-(the lossy encoder consumes finalized blocks while the GPU pass continues),
-while mp4, dual mono and tagged sources fall back to the existing encoder and
-stream the finished file.
+(the lossy encoder consumes finalized blocks while the GPU pass continues).
+MP4 streams its AAC track during the GPU pass too and stream-copies the
+picture in after the pass (no FLAC intermediate or second AAC encode); dual
+mono and tagged non-MP4 sources still fall back to the existing encoder and
+stream the finished file. The GPU image no longer bundles `web/index.html`
+(only the deployed web endpoint image does), so editing the console does not
+invalidate and rebuild the GPU image on the next run.
 `stream=False` defaults and the `_accepts_stream` probe keep older deployed
 apps and clients working. The old 93.3 s / RTF 0.151 headline (616 s, L40S
 SM89, pre-kernel stock path) predates the patched scan, fused

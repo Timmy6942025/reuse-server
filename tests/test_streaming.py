@@ -363,18 +363,56 @@ def _make_video(path: Path, seconds: float = 1.0) -> Path:
     return path
 
 
-def test_streaming_mp4_output_falls_back_and_matches(tmp_path):
+def test_streaming_mp4_streams_aac_during_pass_and_matches(tmp_path):
     src = _make_video(tmp_path / "clip.mp4")
     res, chunks = compare(tmp_path, "mp4", data=src.read_bytes(), suffix=".mp4",
                           out_fmt="mp4", window=0.5, hop=0.25)
     assert res["restarted"] is False
-    assert res["gpu_pass_s"] is None
+    # AAC encodes concurrently with the GPU pass, then the picture is stream-copied
+    assert res["gpu_pass_s"] is not None
     assert chunks and all(c[2] > 0 for c in chunks)
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
                         "-of", "csv=p=0", str(tmp_path / "mp4.stream.mp4")],
                        capture_output=True, text=True, check=True)
     kinds = r.stdout.split()
     assert "video" in kinds and "audio" in kinds
+
+
+def test_streaming_mp4_crop_matches_process_audio(tmp_path):
+    src = _make_video(tmp_path / "clip.mp4", seconds=2.0)
+    res, chunks = compare(tmp_path, "mp4crop", data=src.read_bytes(), suffix=".mp4",
+                          out_fmt="mp4", window=0.5, hop=0.25, start=0.4, end=1.4)
+    assert res["restarted"] is False and res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] > 0 for c in chunks)
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "csv=p=0", str(tmp_path / "mp4crop.stream.mp4")],
+                       capture_output=True, text=True, check=True)
+    assert float(r.stdout.strip()) == pytest.approx(1.0, abs=0.12)
+
+
+def test_streaming_mp4_overshoot_restarts_and_matches(tmp_path):
+    src = _make_video(tmp_path / "clip.mp4", seconds=1.0)
+    res, chunks = compare(tmp_path, "mp4over", data=src.read_bytes(), suffix=".mp4",
+                          out_fmt="mp4", window=0.5, hop=0.25, gain=20.0, linear=True)
+    assert res["restarted"] is True and res["gpu_pass_s"] is not None
+    assert chunks and all(c[2] > 0 for c in chunks)
+
+
+def test_streaming_mp4_keeps_source_tags(tmp_path):
+    plain = _make_video(tmp_path / "plain.mp4", seconds=1.0)
+    tagged = tmp_path / "tagged.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(plain),
+                    "-metadata", "title=Evening Talk", "-metadata", "artist=Timmy",
+                    "-c", "copy", str(tagged)], check=True, timeout=120)
+    res, chunks = compare(tmp_path, "mp4tag", data=tagged.read_bytes(), suffix=".mp4",
+                          out_fmt="mp4", window=0.5, hop=0.25)
+    assert res["gpu_pass_s"] is not None
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags",
+                        "-of", "json", str(tmp_path / "mp4tag.stream.mp4")],
+                       capture_output=True, text=True, check=True)
+    import json
+    tags = {k.lower(): v for k, v in (json.loads(r.stdout)["format"].get("tags") or {}).items()}
+    assert tags.get("title") == "Evening Talk" and tags.get("artist") == "Timmy"
 
 
 # ---------------------------------------------------------------- progress / streaming
